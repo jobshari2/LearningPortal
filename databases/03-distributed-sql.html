@@ -1,0 +1,1406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distributed SQL and NewSQL | Databases | Field Guide</title>
+<meta name="description" content="Distributed SQL and NewSQL explained: when one primary is not enough, Vitess and Citus sharding versus natively distributed databases, ranges and Raft groups, distributed transactions and clocks, Spanner, CockroachDB, YugabyteDB, TiDB and Aurora DSQL compared, multi-region designs and geo-partitioning, retries and hot ranges, with a hands-on three-node CockroachDB lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="databases" data-module="distributed-sql">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">03</p>
+  <h1>Distributed SQL and NewSQL</h1>
+  <p class="plate-lede">Learn when one primary database stops being enough, how Vitess and Citus shard the engines you already know while Spanner, CockroachDB, YugabyteDB, TiDB and Aurora DSQL distribute SQL natively, how ranges, Raft and clocks keep every copy in agreement, and what multi-region designs cost you in latency, money and retries.</p>
+</header>
+
+<p class="lede">A relational database on one primary server is the right answer for most applications, but it has three hard limits: one machine's write capacity, one machine's disk, and one place where writes happen. Distributed SQL databases remove all three while keeping SQL, transactions and strong consistency, at a price paid in latency, cost and new failure modes. This module shows how they work, how the products differ, and how to tell whether you need one at all.</p>
+
+<p>It builds on <a href="02-relational-databases.html">Relational databases</a>, which takes one PostgreSQL or MySQL server as far as it will go, and on three System Design modules that this page summarises rather than repeats: <a href="../system-design/08-replication-sharding.html">Replication and sharding</a> (leaders and followers, shard keys, consistent hashing, rebalancing), <a href="../system-design/09-consistency-consensus.html">Consistency, CAP and consensus</a> (isolation levels, two-phase commit, Raft, clocks) and the short <a href="../system-design/07-databases.html#newsql">NewSQL overview</a> in Choosing a database. The examples use the shop from every track: customers alice and bob, orders such as <code>ord_42</code>, a catalogue of 2 million products, and about 500,000 orders a day. Everything is as of December 2026.</p>
+
+<h2 id="bank-branches">A bank whose branches must agree</h2>
+
+<p>Picture a bank with branches in Frankfurt, Virginia and Singapore. Customers walk into whichever branch is nearest and deposit, withdraw and transfer money. The bank has one iron rule: every branch must agree on every balance, so a customer can never spend the same euro twice by visiting two branches quickly. The obvious design, phoning head office before every deposit, is slow for everyone far from head office and stops the whole bank when the line to head office is cut.</p>
+
+<p>So the bank does something cleverer. It splits the ledger into <strong>pages</strong>, a few thousand accounts per page. Each page is copied at three branches in different cities, and for each page one of those branches is the <strong>head clerk</strong> who takes deposits for its accounts. A deposit counts as done only when a <strong>majority</strong> of the branches holding that page (two of three) have written it in ink. If one branch floods, the other two still hold every completed deposit, and the bank makes a fresh third copy somewhere else. When a page fills up, it is split into two pages. When a new branch opens, some pages are moved there so no branch is overworked. A transfer between accounts on pages held by different branches is recorded on a <strong>transfer slip</strong> that says, in one place, whether the whole transfer happened. And every entry is stamped with the time, from clocks the branches keep carefully in step.</p>
+
+<p>That is a distributed SQL database. Map the bank to the real terms:</p>
+
+<dl class="terms">
+  <dt>Ledger page: range</dt><dd>A contiguous slice of a table's rows, sorted by primary key. CockroachDB calls it a <em>range</em>, YugabyteDB a <em>tablet</em>, TiKV a <em>Region</em> and Spanner a <em>split</em>. The database splits ranges as they grow.</dd>
+  <dt>Three branches per page: replicas</dt><dd>Each range is stored on three (or five) machines, usually in different availability zones or regions.</dd>
+  <dt>Head clerk: leader or leaseholder</dt><dd>One replica of each range coordinates its writes and serves its consistent reads. Different ranges have their head clerks on different machines, so the work is shared and there is no head office.</dd>
+  <dt>Written in ink at a majority: consensus</dt><dd>A write commits once a majority of the range's replicas have it in their logs, using Raft (CockroachDB, YugabyteDB, TiKV) or Paxos (Spanner). Raft is taught step by step in <a href="../system-design/09-consistency-consensus.html#raft">Consistency, CAP and consensus</a>.</dd>
+  <dt>Transfer slip: transaction record</dt><dd>A transaction that touches several ranges keeps one record whose status (pending, committed, aborted) decides the fate of all its writes at once.</dd>
+  <dt>Synchronised clocks: timestamps</dt><dd>Every row version carries a timestamp, so every replica can agree on what a consistent snapshot is. Spanner uses atomic clocks and GPS; most others use hybrid logical clocks or a central timestamp service.</dd>
+</dl>
+
+<h2 id="when-needed">When one primary is not enough</h2>
+
+<p>A single-primary database funnels every write through one server. Replicas add read capacity and a standby for failover (<a href="02-relational-databases.html#replicas">read replicas</a>), but they do not add write capacity, and an asynchronous replica can lose the last few transactions when it is promoted. Five pressures push teams beyond that design.</p>
+
+<h3 id="five-pressures">Five pressures</h3>
+
+<table>
+  <thead><tr><th>Pressure</th><th>What it looks like</th><th>Why one primary struggles</th></tr></thead>
+  <tbody>
+    <tr><td>Write throughput</td><td>The primary's CPU or disk is saturated by inserts and updates even after tuning, batching and the biggest instance size</td><td>Every write lands on one machine; replicas cannot take writes</td></tr>
+    <tr><td>Data size</td><td>Tens of terabytes of hot data; backups and restores take many hours; index builds take days</td><td>One machine's disk, memory and recovery time put a ceiling on size</td></tr>
+    <tr><td>Zone or region failure</td><td>The business needs zero data loss (an RPO of zero) and automatic recovery in seconds when a data centre or a whole region fails</td><td>Asynchronous replicas lag; synchronous replication to another region on one primary is possible but fragile and slow to fail over</td></tr>
+    <tr><td>Users on several continents</td><td>Customers in Europe, America and Asia all write, and a round trip to one far-away primary adds 100 ms or more to every write</td><td>Writes can only happen where the primary is</td></tr>
+    <tr><td>Data residency</td><td>Laws or contracts require some customers' rows to stay in a jurisdiction (the EU's GDPR is the usual example, together with national rules)</td><td>One database lives in one place; splitting it by country by hand means many databases and an application that routes between them</td></tr>
+  </tbody>
+</table>
+
+<p>RPO (recovery point objective) is how much data you may lose and RTO (recovery time objective) is how long recovery may take; both are explained in <a href="../system-design/13-resilience-patterns.html#rpo-rto">Resilience patterns</a>. Notice that only the first two pressures are about scale. Many teams adopt distributed SQL for the last three: surviving a region, serving several continents, and keeping data where the law wants it.</p>
+
+<h3 id="honest-counterpoint">The honest counterpoint</h3>
+
+<p>Most applications never feel any of these pressures. Run the shop's numbers: 500,000 orders a day is about 6 orders a second on average and perhaps 20 a second at peak. Even if each order causes ten row writes, that is a few hundred writes a second, while one well-tuned PostgreSQL or MySQL server on current hardware sustains thousands to tens of thousands of simple writes a second (orders of magnitude, not a benchmark). The order rows grow by about 1 GB a day, a few hundred gigabytes a year, which one server stores comfortably. PostgreSQL 19, released in November 2026, and MySQL 8.4 keep raising that ceiling.</p>
+
+<p>Before you reach for distributed SQL, climb the ladder in <a href="02-relational-databases.html#scaling">Scaling one relational database</a>: fix slow queries and indexes, add a connection pooler, cache hot reads, move reads to replicas, partition and archive old data, buy a bigger machine, and split unrelated domains into their own databases (<a href="02-relational-databases.html#beyond-one-primary">Beyond one primary</a>). That ladder takes most applications through their whole life. Distributed SQL charges three costs you pay on every request, every month and every incident:</p>
+
+<ul>
+  <li><strong>Latency.</strong> Every write waits for a majority of replicas to acknowledge it: a millisecond or two across zones in one region, tens to hundreds of milliseconds when the majority spans regions. A transaction that touches several ranges waits for more round trips.</li>
+  <li><strong>Money.</strong> A production cluster starts at three nodes, often three per region, and the commercial products charge licences or per-use fees on top of the machines. A query that would touch one machine may touch several.</li>
+  <li><strong>Operational learning.</strong> New failure modes (hot ranges, clock skew, retry storms), new tools, query plans that include network hops, and compatibility gaps with the PostgreSQL or MySQL features your code already uses.</li>
+</ul>
+
+<div class="callout tip">
+  <strong>A useful rule</strong>
+  <p>If you can name the pressure from the table above, measure it today, and show that the next rung of the ladder will not relieve it within two years, evaluate distributed SQL. If you cannot, stay on one primary with replicas, and choose a PostgreSQL- or MySQL-compatible database now so that a later move is a migration rather than a rewrite.</p>
+</div>
+
+<h2 id="two-routes">Two routes to SQL beyond one machine</h2>
+
+<p>There are two ways to spread a relational database across machines. The first keeps the engine you know and puts a <strong>sharding layer</strong> in front of many copies of it. The second builds a database that was <strong>distributed from the first line of code</strong>, with SQL on top of a replicated, automatically split storage layer. The term <strong>NewSQL</strong> was coined in 2011 for databases that kept SQL and ACID transactions while scaling out like NoSQL stores; today the second route is usually called <strong>distributed SQL</strong>.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="routes-title routes-desc">
+  <title id="routes-title">Two routes: a sharding layer over ordinary databases, or one natively distributed database</title>
+  <desc id="routes-desc">On the left, the orders API talks to a router such as VTGate or the Citus coordinator, which sends each query to one of three shards; each shard is an ordinary MySQL or PostgreSQL primary with its own replicas. On the right, the orders API can connect to any of three nodes; every node runs the SQL layer and stores replicas of ranges R1, R2 and R3, with the leaseholder of each range on a different node and each range forming its own Raft group.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="344" height="320" rx="10"/>
+  <text class="k-t k-t-b" x="26" y="36">Route 1: a sharding layer</text>
+  <text class="k-t-sm" x="26" y="54">Vitess for MySQL, Citus for PostgreSQL</text>
+  <use href="#i-server" x="160" y="64" width="32" height="32" class="i-helm"/>
+  <text class="k-t-sm" x="200" y="85">orders API</text>
+  <path class="k-line" d="M176 98 V120" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="76" y="124" width="200" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="176" y="143">router</text>
+  <text class="k-t-sm k-t-c" x="176" y="160">VTGate or Citus coordinator</text>
+  <path class="k-line" d="M126 168 L80 200" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M176 168 V200" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M226 168 L272 200" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="22" y="204" width="100" height="88" rx="8"/>
+  <use href="#i-db" x="59" y="208" width="26" height="26"/>
+  <text class="k-t-sm k-t-b k-t-c" x="72" y="250">shard 1</text>
+  <text class="k-t-sm k-t-c" x="72" y="265">primary and</text>
+  <text class="k-t-sm k-t-c" x="72" y="280">replicas</text>
+  <rect class="k-box" x="126" y="204" width="100" height="88" rx="8"/>
+  <use href="#i-db" x="163" y="208" width="26" height="26"/>
+  <text class="k-t-sm k-t-b k-t-c" x="176" y="250">shard 2</text>
+  <text class="k-t-sm k-t-c" x="176" y="265">primary and</text>
+  <text class="k-t-sm k-t-c" x="176" y="280">replicas</text>
+  <rect class="k-box" x="230" y="204" width="100" height="88" rx="8"/>
+  <use href="#i-db" x="267" y="208" width="26" height="26"/>
+  <text class="k-t-sm k-t-b k-t-c" x="280" y="250">shard 3</text>
+  <text class="k-t-sm k-t-c" x="280" y="265">primary and</text>
+  <text class="k-t-sm k-t-c" x="280" y="280">replicas</text>
+  <text class="k-t-sm k-t-b" x="26" y="312">Many ordinary databases behind one router</text>
+  <text class="k-t-sm" x="26" y="326">each shard keeps its engine and its tools</text>
+
+  <rect class="k-panel" x="366" y="10" width="344" height="320" rx="10"/>
+  <text class="k-t k-t-b" x="382" y="36">Route 2: natively distributed</text>
+  <text class="k-t-sm" x="382" y="54">Spanner, CockroachDB, YugabyteDB, TiDB</text>
+  <use href="#i-server" x="514" y="64" width="32" height="32" class="i-helm"/>
+  <text class="k-t-sm" x="554" y="85">orders API</text>
+  <path class="k-line" d="M530 98 V122" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M518 98 L446 124"/>
+  <path class="k-line k-dash" d="M542 98 L614 124"/>
+
+  <rect class="k-node" x="380" y="126" width="96" height="166" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="428" y="144">node 1</text>
+  <rect class="k-cp" x="388" y="152" width="80" height="24" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="428" y="168">SQL</text>
+  <rect class="k-pod-new" x="388" y="186" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="428" y="201">R1</text>
+  <rect class="k-box" x="388" y="214" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="428" y="229">R2</text>
+  <rect class="k-box" x="388" y="242" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="428" y="257">R3</text>
+  <text class="k-t-sm k-t-c" x="428" y="282">KV + Raft</text>
+
+  <rect class="k-node" x="482" y="126" width="96" height="166" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="530" y="144">node 2</text>
+  <rect class="k-cp" x="490" y="152" width="80" height="24" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="530" y="168">SQL</text>
+  <rect class="k-box" x="490" y="186" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="530" y="201">R1</text>
+  <rect class="k-pod-new" x="490" y="214" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="530" y="229">R2</text>
+  <rect class="k-box" x="490" y="242" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="530" y="257">R3</text>
+  <text class="k-t-sm k-t-c" x="530" y="282">KV + Raft</text>
+
+  <rect class="k-node" x="584" y="126" width="96" height="166" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="632" y="144">node 3</text>
+  <rect class="k-cp" x="592" y="152" width="80" height="24" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="632" y="168">SQL</text>
+  <rect class="k-box" x="592" y="186" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="632" y="201">R1</text>
+  <rect class="k-box" x="592" y="214" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="632" y="229">R2</text>
+  <rect class="k-pod-new" x="592" y="242" width="80" height="22" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="632" y="257">R3</text>
+  <text class="k-t-sm k-t-c" x="632" y="282">KV + Raft</text>
+
+  <path class="k-line-helm k-dash" d="M468 225 H490"/>
+  <path class="k-line-helm k-dash" d="M570 225 H592"/>
+  <text class="k-t-sm k-t-b" x="382" y="312">One database built from many nodes</text>
+  <text class="k-t-sm" x="382" y="326">blue: leaseholder of that range's Raft group</text>
+</svg>
+<figcaption>Route 1 keeps MySQL or PostgreSQL and adds a router that knows which shard holds which rows; each shard is still a normal database with its own primary. Route 2 has no primary: every node accepts SQL, the data is split into ranges, and each range is replicated by its own Raft group (the dashed line joins the three replicas of R2). The leaseholders are spread out, so every node leads some ranges and follows others.</figcaption>
+</figure>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Sharding layer (Vitess, Citus)</h4>
+    <p>You keep the engine, its SQL dialect, its extensions, its backup tools and its operational knowledge. Queries that name the shard key go to one shard and run at single-node speed; adding shards adds write capacity almost linearly. You must choose a shard key carefully, queries and transactions across shards are slower and weaker, and high availability inside each shard is still ordinary primary-and-replica replication with failover.</p>
+  </div>
+  <div class="panel">
+    <h4>Natively distributed SQL</h4>
+    <p>Splitting, replication, rebalancing and failover are automatic, every transaction is ACID across the whole cluster, and a committed write survives the loss of a zone (or a region, if you place replicas that way) with nothing lost. You pay a consensus round trip on every write, a new engine whose compatibility with PostgreSQL or MySQL is good but never complete, and retries when concurrent transactions conflict.</p>
+  </div>
+</div>
+
+<p>Sharding itself (range, hash and directory sharding, choosing a shard key, resharding) is taught in <a href="../system-design/08-replication-sharding.html#sharding-strategies">Replication and sharding</a>. This module concentrates on how the second route works and on the products of both routes.</p>
+
+<h2 id="how-it-works">How natively distributed SQL works</h2>
+
+<p>Every natively distributed SQL database is built as two layers. On top sits a <strong>SQL layer</strong> that parses queries, plans them and runs them, much like PostgreSQL's or MySQL's. Underneath sits a <strong>distributed, transactional, sorted key-value store</strong> that splits its key space into ranges and replicates each range with consensus. The SQL layer never thinks about machines: it reads and writes keys, and the key-value layer finds the replicas.</p>
+
+<h3 id="rows-to-keys">From rows to keys</h3>
+
+<p>To store a table in a sorted key-value store, each row becomes one or more key-value pairs. The key starts with the table and index, followed by the primary key; the value holds the remaining columns. Each secondary index gets its own keys, sorted by the indexed columns. In CockroachDB's notation, the <code>orders</code> table (table ID 106) with an index on <code>customer</code> looks like this:</p>
+
+<pre class="code" data-lang="Keys and values"><code>/Table/106/1/'9f2c41d0-…'/0          →  customer='alice', total_cents=2400, created_at=…
+/Table/106/1/'a07b11e3-…'/0          →  customer='bob',   total_cents=1200, created_at=…
+/Table/106/2/'alice'/'9f2c41d0-…'/0  →  (empty: the key alone is the index entry)
+/Table/106/2/'bob'/'a07b11e3-…'/0    →  (empty)</code></pre>
+
+<p>Index 1 is the primary key, so rows are stored in primary key order; index 2 is the secondary index. Two consequences follow for the rest of this module. First, rows with neighbouring primary keys sit next to each other, in the same range, which makes range scans by primary key fast and makes a monotonically increasing key send every new row to the same place (<a href="#hot-ranges">hot ranges</a>, below). Second, inserting one row writes its primary key entry and one entry per secondary index, and those entries can live in different ranges on different machines, so even a single-row <code>INSERT</code> can be a distributed transaction.</p>
+
+<h3 id="ranges">Ranges, tablets and Regions</h3>
+
+<p>The sorted key space is cut into contiguous <strong>ranges</strong>. A small table starts as one range; as it grows, the database splits it. Each range is small enough to copy quickly to a new machine (hundreds of megabytes rather than terabytes), which is what makes rebalancing and recovery fast. A node holds replicas of thousands of ranges, and a lookup structure (CockroachDB's meta ranges, TiDB's placement driver, YugabyteDB's master service) maps every key to the range that holds it and to the nodes holding that range's replicas. Gateways cache this map and refresh it when a range moves.</p>
+
+<p>The four best-known engines use the same design under different names:</p>
+
+<table>
+  <thead><tr><th></th><th>CockroachDB</th><th>YugabyteDB</th><th>TiDB (TiKV)</th><th>Spanner</th></tr></thead>
+  <tbody>
+    <tr><td>Unit of data</td><td>range</td><td>tablet</td><td>Region</td><td>split</td></tr>
+    <tr><td>How keys are assigned</td><td>Range of primary key values</td><td>Hash of the first primary key column by default; range sharding on request</td><td>Range of keys</td><td>Range of primary key values</td></tr>
+    <tr><td>Splits</td><td>Automatic by size (512 MiB by default) and by load; small neighbours merge</td><td>Automatic tablet splitting; tables can be pre-split</td><td>Automatic by size and load, scheduled by PD</td><td>Automatic by size and load</td></tr>
+    <tr><td>Consensus per unit</td><td>Raft</td><td>Raft</td><td>Raft</td><td>Paxos</td></tr>
+    <tr><td>Replica that leads</td><td>leaseholder (normally also the Raft leader)</td><td>tablet leader</td><td>Region leader</td><td>split leader</td></tr>
+    <tr><td>Storage engine</td><td>Pebble, an LSM-tree in Go</td><td>DocDB, built on a fork of RocksDB</td><td>RocksDB inside TiKV, plus TiFlash column store</td><td>Google's Colossus file system</td></tr>
+    <tr><td>Timestamps</td><td>Hybrid logical clocks</td><td>Hybrid logical clocks</td><td>Timestamp oracle in PD</td><td>TrueTime</td></tr>
+  </tbody>
+</table>
+
+<p>LSM-trees, which almost all of these engines use because they turn random writes into sequential ones, are explained in <a href="../system-design/07-databases.html#storage-engines">Storage engines</a>. Range-based and hash-based placement each have a cost: range placement makes scans by key cheap but invites hot spots for sequential keys, while hash placement spreads writes but turns a range scan into a query to every tablet. The trade-off is covered in <a href="../system-design/08-replication-sharding.html#sharding-strategies">Sharding strategies</a>.</p>
+
+<h3 id="raft-groups">Each range is a Raft group</h3>
+
+<p>Each range is replicated by its own consensus group, three replicas by default and five for important system ranges or when you ask for it. One replica is the <strong>leader</strong>; it orders the writes, appends them to its log and sends them to the followers; a write is <strong>committed</strong> as soon as a majority of the group (two of three, three of five) has it on disk. A cluster therefore runs thousands of small Raft groups at once ("multi-Raft"), each electing its own leader, so leadership and load spread across all nodes. The algorithm itself (terms, elections, log matching, the election restriction) is in <a href="../system-design/09-consistency-consensus.html#raft">Raft, step by step</a>; here is what it means for a single <code>INSERT</code>.</p>
+
+<p>CockroachDB adds a <strong>leaseholder</strong>: the one replica allowed to serve consistent reads and propose writes for the range during its lease. Because no other replica can commit anything while the lease is valid, the leaseholder can answer reads from its own copy without a consensus round trip, so reads cost one network hop, not a majority vote. The leaseholder is normally also the Raft leader. Leases, and why a lease must expire before anyone else can take over, are explained in <a href="../system-design/09-consistency-consensus.html#leases">Leases</a>.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">One INSERT: routed to its range, replicated across three zones, committed by a majority</figcaption>
+<svg viewBox="0 0 720 306" role="img" aria-labelledby="insert-title">
+  <title id="insert-title">The orders API sends an INSERT to node n1, which finds that the new key belongs to range R2 led by n2; n2 appends the write to the Raft log of R2, replicates it to n1 and n3 in other zones, commits once two of three replicas have it, replies, and n3 catches up later</title>
+
+  <rect class="k-pod-new" x="12" y="60" width="22" height="14" rx="3"/>
+  <text class="k-t-sm" x="40" y="71">leaseholder</text>
+  <rect class="k-box" x="12" y="84" width="22" height="14" rx="3"/>
+  <text class="k-t-sm" x="40" y="95">follower</text>
+
+  <use href="#i-server" x="20" y="150" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-b k-t-c" x="40" y="206">orders API</text>
+  <text class="k-t-sm k-t-c" x="40" y="222" data-text="1:sends INSERT;2:waiting;6:INSERT 0 1">sends INSERT</text>
+
+  <text class="k-t-sm k-t-b" x="150" y="26">range map: orders split by key</text>
+  <use href="#i-pin" x="488" y="8" width="22" height="22" class="i-helm" data-show="2-" data-hl="2"/>
+  <text class="k-t k-t-mono" x="514" y="25" data-show="2-">9f2c…</text>
+  <rect class="k-box" x="150" y="34" width="184" height="26" rx="4"/>
+  <text class="k-t-sm k-t-c" x="242" y="51">R1: 00… to 55…</text>
+  <rect class="k-box" x="338" y="34" width="184" height="26" rx="4" data-hl="2"/>
+  <text class="k-t-sm k-t-b k-t-c" x="430" y="51">R2: 55… to aa…</text>
+  <rect class="k-box" x="526" y="34" width="180" height="26" rx="4"/>
+  <text class="k-t-sm k-t-c" x="616" y="51">R3: aa… to ff…</text>
+
+  <rect class="k-panel" x="150" y="78" width="176" height="192" rx="10"/>
+  <text class="k-t-sm k-t-b" x="162" y="96">zone a</text>
+  <use href="#i-server" x="162" y="104" width="30" height="30"/>
+  <text class="k-t k-t-b" x="200" y="118">n1</text>
+  <text class="k-t-sm" x="200" y="133">gateway node</text>
+  <rect class="k-pod-new" x="162" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="186" y="162">R1</text>
+  <rect class="k-box" x="214" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="238" y="162">R2</text>
+  <rect class="k-box" x="266" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="290" y="162">R3</text>
+  <text class="k-t-sm" x="162" y="190">Raft log of R2</text>
+  <rect class="k-pod" x="162" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="177" y="213">41</text>
+  <rect class="k-pod" x="196" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="211" y="213">42</text>
+  <rect class="k-pod" x="230" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="245" y="213">43</text>
+  <rect class="k-ghost" x="264" y="198" width="40" height="22" rx="4"/>
+  <rect class="k-pod" x="264" y="198" width="40" height="22" rx="4" data-show="5-" data-hl="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="284" y="213" data-show="5-">44</text>
+  <text class="k-t-sm" x="162" y="258" data-text="1:receives the INSERT;2:finds R2 on n2;3:forwards the write;4:;5:stores 44, acks;6:returns the result;7:">receives the INSERT</text>
+
+  <rect class="k-panel" x="340" y="78" width="176" height="192" rx="10"/>
+  <text class="k-t-sm k-t-b" x="352" y="96">zone b</text>
+  <use href="#i-server" x="352" y="104" width="30" height="30"/>
+  <text class="k-t k-t-b" x="390" y="118">n2</text>
+  <text class="k-t-sm" x="390" y="133">R2 leaseholder</text>
+  <rect class="k-box" x="352" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="376" y="162">R1</text>
+  <rect class="k-pod-new" x="404" y="146" width="48" height="24" rx="4" data-hl="2"/>
+  <text class="k-t-sm k-t-b k-t-c" x="428" y="162">R2</text>
+  <rect class="k-box" x="456" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="480" y="162">R3</text>
+  <text class="k-t-sm" x="352" y="190">Raft log of R2</text>
+  <rect class="k-pod" x="352" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="367" y="213">41</text>
+  <rect class="k-pod" x="386" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="401" y="213">42</text>
+  <rect class="k-pod" x="420" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="435" y="213">43</text>
+  <rect class="k-ghost" x="454" y="198" width="40" height="22" rx="4"/>
+  <rect class="k-pod-new" x="454" y="198" width="40" height="22" rx="4" data-show="3-" data-cls="3:k-pod-new;5:k-pod" data-hl="3"/>
+  <text class="k-t-sm k-t-b k-t-c" x="474" y="213" data-show="3-">44</text>
+  <text class="k-t-sm" x="352" y="258" data-text="1:;3:appends entry 44;4:sends AppendEntries;5:2 of 3: committed;6:applies, replies;7:"></text>
+
+  <rect class="k-panel" x="530" y="78" width="176" height="192" rx="10"/>
+  <text class="k-t-sm k-t-b" x="542" y="96">zone c</text>
+  <use href="#i-server" x="542" y="104" width="30" height="30"/>
+  <text class="k-t k-t-b" x="580" y="118">n3</text>
+  <text class="k-t-sm" x="580" y="133">R2 follower</text>
+  <rect class="k-box" x="542" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="566" y="162">R1</text>
+  <rect class="k-box" x="594" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="618" y="162">R2</text>
+  <rect class="k-pod-new" x="646" y="146" width="48" height="24" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="670" y="162">R3</text>
+  <text class="k-t-sm" x="542" y="190">Raft log of R2</text>
+  <rect class="k-pod" x="542" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="557" y="213">41</text>
+  <rect class="k-pod" x="576" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="591" y="213">42</text>
+  <rect class="k-pod" x="610" y="198" width="30" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="625" y="213">43</text>
+  <rect class="k-ghost" x="644" y="198" width="40" height="22" rx="4"/>
+  <rect class="k-pod" x="644" y="198" width="40" height="22" rx="4" data-show="7-" data-hl="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="664" y="213" data-show="7-">44</text>
+  <text class="k-t-sm" x="542" y="258" data-text="1:;5:message delayed;6:one entry behind;7:caught up"></text>
+
+  <path class="k-line-helm" d="M62 162 C110 162, 120 119, 156 119" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <path class="k-line-helm" d="M282 112 H346" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line-helm" d="M468 220 V232 H284 V225" marker-end="url(#k-arrow-helm)" data-show="4"/>
+  <path class="k-line-helm" d="M480 220 V232 H664 V225" marker-end="url(#k-arrow-helm)" data-show="4,7"/>
+  <path class="k-line-ok" d="M290 221 V240 H462 V225" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <path class="k-line-ok" d="M346 126 H288" marker-end="url(#k-arrow-ok)" data-show="6"/>
+  <path class="k-line-ok" d="M156 128 C120 128, 110 178, 66 178" marker-end="url(#k-arrow-ok)" data-show="6"/>
+
+  <text class="k-t k-t-b k-t-c" x="360" y="294" data-text="1:The API sends an INSERT to any node: n1 becomes the gateway;2:The range map says key 9f2c… is in R2, whose leaseholder is n2;3:n1 forwards the write to n2, which appends it to the Raft log;4:n2 sends entry 44 to the R2 replicas in zones a and c;5:n1 acks: 2 of 3 replicas is a majority, so entry 44 commits;6:n2 applies the write and replies, and n1 answers the API;7:n3 catches up a moment later: all three zones hold the order">The API sends an INSERT to any node: n1 becomes the gateway</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Any node can take the query.</strong> The orders API connects through a load balancer to whichever node answers, here <code>n1</code> in zone a, and sends <code>INSERT INTO orders (id, customer, total_cents) VALUES ('9f2c41d0-…', 'alice', 2400)</code>. The node that receives a query is its <strong>gateway</strong>: it parses and plans the SQL and coordinates the transaction, but it does not need to hold the data.</li>
+  <li><strong>Find the range.</strong> The SQL layer turns the row into keys (<code>/Table/106/1/'9f2c…'</code>), and the gateway looks up the key in its cached range map: keys from <code>55…</code> to <code>aa…</code> belong to range R2, whose leaseholder is <code>n2</code> in zone b. If the cache is stale because R2 has split or moved, the old leaseholder redirects the gateway and the cache is refreshed.</li>
+  <li><strong>The leaseholder proposes the write.</strong> <code>n1</code> sends the write to <code>n2</code>. Before accepting it, <code>n2</code> checks for conflicts: another transaction's lock on the same key, or a read of that key at a later timestamp. It then appends the write to R2's Raft log as entry 44. Blue means appended but not yet committed.</li>
+  <li><strong>Replicate.</strong> <code>n2</code>, the Raft leader of R2, sends entry 44 to the other two replicas of R2, on <code>n1</code> in zone a and <code>n3</code> in zone c, in <code>AppendEntries</code> messages. Within one region the zones are a millisecond or two apart, so this round trip dominates the write's latency.</li>
+  <li><strong>A majority commits.</strong> <code>n1</code> writes entry 44 to disk and acknowledges. The leader plus one follower is two of three replicas, a majority, so entry 44 is <strong>committed</strong>: whichever single zone fails next, at least one surviving replica holds it, and Raft's election rules guarantee that the next leader will too. <code>n3</code> has not answered yet; for this write, it does not need to.</li>
+  <li><strong>Apply and reply.</strong> <code>n2</code> applies the committed entry to its storage engine and tells the gateway, which (because this single-statement transaction is now complete) returns <code>INSERT 0 1</code> to the API. Total cost: one hop to the leaseholder plus one consensus round trip, a few milliseconds inside one region.</li>
+  <li><strong>The slow follower catches up.</strong> <code>n3</code> receives entry 44 a moment later and appends it. If it had been down for a long time, the leader would send it a snapshot of the whole range instead. If it never comes back, the cluster notices after a timeout (five minutes by default in CockroachDB) and builds a new third replica on another node from the surviving two.</li>
+</ol>
+</figure>
+
+<p>Two things follow from this picture. A cluster of three replicas survives the loss of any one zone and keeps accepting writes, but if two of three replicas of a range are lost, that range stops accepting reads and writes until one comes back: consensus chooses consistency over availability, which makes these databases CP systems in the language of <a href="../system-design/09-consistency-consensus.html#cap">CAP</a>. And because every write waits for a majority, the latency of a write is set by the distance to the nearest majority, which is why placement across zones and regions matters so much later in this module.</p>
+
+<h3 id="splits-rebalancing">Automatic splitting and rebalancing</h3>
+
+<p>Nobody chooses shard boundaries in a natively distributed database. Ranges split by themselves when they grow past a size limit or when one range is receiving so much traffic that splitting it would spread the load (<strong>load-based splitting</strong>), and neighbouring ranges that shrink are merged again. A component that CockroachDB calls the <strong>allocator</strong> and TiDB calls the placement driver watches every node's replica count, disk use and load, and moves replicas and leases to even them out. Moving a replica never stops the range: the new replica joins the Raft group as a non-voting <strong>learner</strong>, receives a snapshot, catches up, and only then becomes a voter while another replica leaves. Membership changes are themselves agreed through the Raft log.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A range grows, splits, and is rebalanced onto a new node</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="split-title">
+  <title id="split-title">Range R2 on three nodes grows to 512 MiB and splits into R2 and R4; a fourth node is added, receives a snapshot of R4 as a learner, becomes a voter while n1's copy is removed, and the rebalancer moves more replicas and one lease until every node holds three replicas</title>
+
+  <text class="k-t-sm k-t-b" x="20" y="22">orders key space</text>
+  <rect class="k-box" x="20" y="30" width="220" height="26" rx="4"/>
+  <text class="k-t-sm k-t-c" x="130" y="47">R1: 00… to 55…</text>
+  <rect class="k-box" x="244" y="30" width="220" height="26" rx="4" data-show="-2" data-cls="1:k-box;2:s-warn" data-hl="2"/>
+  <text class="k-t-sm k-t-b k-t-c" x="354" y="47" data-show="-2">R2: 55… to aa…</text>
+  <rect class="k-box" x="244" y="30" width="108" height="26" rx="4" data-show="3-"/>
+  <text class="k-t-sm k-t-c" x="298" y="47" data-show="3-">R2: 55… to 80…</text>
+  <rect class="k-pod-new" x="356" y="30" width="108" height="26" rx="4" data-show="3-" data-hl="3"/>
+  <text class="k-t-sm k-t-b k-t-c" x="410" y="47" data-show="3-">R4: 80… to aa…</text>
+  <rect class="k-box" x="468" y="30" width="232" height="26" rx="4"/>
+  <text class="k-t-sm k-t-c" x="584" y="47">R3: aa… to ff…</text>
+  <text class="k-t-sm k-t-c" x="354" y="74" data-text="1:R2 holds 300 MiB and is growing;2:R2 reaches 512 MiB;3:each half is about 256 MiB;4:">R2 holds 300 MiB and is growing</text>
+
+  <rect class="k-node" x="20" y="86" width="152" height="182" rx="10"/>
+  <use href="#i-server" x="30" y="94" width="28" height="28"/>
+  <text class="k-t k-t-b" x="66" y="108">n1</text>
+  <text class="k-t-sm" x="66" y="122" data-text="1:3 replicas;3:4 replicas;6:3 replicas">3 replicas</text>
+  <rect class="k-pod-new" x="30" y="136" width="64" height="22" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="62" y="151">R1</text>
+  <rect class="k-box" x="30" y="162" width="64" height="22" rx="4" data-hl="2"/>
+  <text class="k-t-sm k-t-c" x="62" y="177">R2</text>
+  <rect class="k-box" x="30" y="188" width="64" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="62" y="203">R3</text>
+  <rect class="k-box" x="30" y="214" width="64" height="22" rx="4" data-show="3-6" data-cls="3:k-box;6:k-ghost" data-hl="3,6"/>
+  <text class="k-t-sm k-t-c" x="62" y="229" data-show="3-6">R4</text>
+  <text class="k-t-sm k-t-bad" x="102" y="229" data-show="6">removed</text>
+
+  <rect class="k-node" x="196" y="86" width="152" height="182" rx="10"/>
+  <use href="#i-server" x="206" y="94" width="28" height="28"/>
+  <text class="k-t k-t-b" x="242" y="108">n2</text>
+  <text class="k-t-sm" x="242" y="122" data-text="1:3 replicas;3:4 replicas;7:3 replicas">3 replicas</text>
+  <rect class="k-box" x="206" y="136" width="64" height="22" rx="4" data-cls="1:k-box;7:k-ghost"/>
+  <text class="k-t-sm k-t-c" x="238" y="151">R1</text>
+  <text class="k-t-sm k-t-bad" x="278" y="151" data-show="7">moved</text>
+  <rect class="k-pod-new" x="206" y="162" width="64" height="22" rx="4" data-hl="2"/>
+  <text class="k-t-sm k-t-b k-t-c" x="238" y="177">R2</text>
+  <rect class="k-box" x="206" y="188" width="64" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="238" y="203">R3</text>
+  <rect class="k-pod-new" x="206" y="214" width="64" height="22" rx="4" data-show="3-" data-cls="3:k-pod-new;7:k-box" data-hl="3,5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="238" y="229" data-show="3-">R4</text>
+  <text class="k-t-sm k-t-helm" x="278" y="229" data-show="5">snapshot</text>
+
+  <rect class="k-node" x="372" y="86" width="152" height="182" rx="10"/>
+  <use href="#i-server" x="382" y="94" width="28" height="28"/>
+  <text class="k-t k-t-b" x="418" y="108">n3</text>
+  <text class="k-t-sm" x="418" y="122" data-text="1:3 replicas;3:4 replicas;7:3 replicas">3 replicas</text>
+  <rect class="k-box" x="382" y="136" width="64" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="414" y="151">R1</text>
+  <rect class="k-box" x="382" y="162" width="64" height="22" rx="4" data-cls="1:k-box;7:k-ghost" data-hl="2"/>
+  <text class="k-t-sm k-t-c" x="414" y="177">R2</text>
+  <text class="k-t-sm k-t-bad" x="454" y="177" data-show="7">moved</text>
+  <rect class="k-pod-new" x="382" y="188" width="64" height="22" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="414" y="203">R3</text>
+  <rect class="k-box" x="382" y="214" width="64" height="22" rx="4" data-show="3-" data-hl="3"/>
+  <text class="k-t-sm k-t-c" x="414" y="229" data-show="3-">R4</text>
+
+  <rect class="k-node" x="548" y="86" width="152" height="182" rx="10" data-cls="1:k-ghost;4:k-node" data-hl="4"/>
+  <use href="#i-server" x="558" y="94" width="28" height="28" data-cls="1:i-mute;4:i-ink"/>
+  <text class="k-t k-t-b" x="594" y="108">n4</text>
+  <text class="k-t-sm" x="594" y="122" data-text="1:not added yet;4:0 replicas;6:1 replica;7:3 replicas">not added yet</text>
+  <rect class="k-ghost" x="558" y="136" width="64" height="22" rx="4" data-show="5-" data-cls="5:k-ghost;6:k-box;7:k-pod-new" data-hl="5,6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="590" y="151" data-show="5-">R4</text>
+  <text class="k-t-sm k-t-helm" x="630" y="151" data-text="5:learner;6:voter;7:lease" data-show="5-">learner</text>
+  <rect class="k-box" x="558" y="162" width="64" height="22" rx="4" data-show="7" data-hl="7"/>
+  <text class="k-t-sm k-t-c" x="590" y="177" data-show="7">R1</text>
+  <text class="k-t-sm k-t-ok" x="630" y="177" data-show="7">from n2</text>
+  <rect class="k-box" x="558" y="188" width="64" height="22" rx="4" data-show="7" data-hl="7"/>
+  <text class="k-t-sm k-t-c" x="590" y="203" data-show="7">R2</text>
+  <text class="k-t-sm k-t-ok" x="630" y="203" data-show="7">from n3</text>
+
+  <path class="k-line-helm" d="M238 236 V250 H600 V162" marker-end="url(#k-arrow-helm)" data-show="5"/>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Steady state.</strong> Three nodes hold three ranges of the <code>orders</code> table, each replicated three times, so every node has one replica of every range and leads one of them (blue). New orders keep landing in R2, which holds 300 MiB and is growing.</li>
+  <li><strong>The range reaches its limit.</strong> R2 passes the maximum range size, 512 MiB by default in CockroachDB (the <code>range_max_bytes</code> zone setting). A range that is merely busy can also be split early by load-based splitting, so that two leaseholders on different nodes can share its traffic.</li>
+  <li><strong>Split.</strong> R2's leaseholder picks a split key near the middle of the range (<code>80…</code>) and proposes the split through R2's own Raft log. Every replica splits its copy in place, so no data moves: there are now two ranges, R2 and R4, each about 256 MiB, on the same three nodes. The lease for R4 starts on the node that led R2. Each node now holds four replicas.</li>
+  <li><strong>Add a node.</strong> An operator starts <code>n4</code> with the same <code>--join</code> list as the others. It joins the cluster and announces its empty store through gossip. Nothing has to be configured: the allocator sees that <code>n4</code> holds no replicas while the others hold four each.</li>
+  <li><strong>Send a snapshot to a learner.</strong> The allocator decides to move one replica of R4 to <code>n4</code>. R4's leaseholder adds <code>n4</code> to the Raft group as a <strong>learner</strong>, a member that receives the log but does not vote, and streams it a snapshot of the range. Because the learner cannot vote, a slow transfer never weakens the range's majority.</li>
+  <li><strong>Promote, then remove.</strong> Once the learner has caught up, a configuration change through the Raft log makes it a voter and removes the replica on <code>n1</code>, so R4 still has exactly three voters: <code>n2</code>, <code>n3</code> and <code>n4</code>. Writes to R4 continued throughout.</li>
+  <li><strong>Keep balancing.</strong> The allocator repeats this until replica counts are even: R1 moves from <code>n2</code> and R2 from <code>n3</code>, so every node holds three replicas and every range still has three, on three different nodes. Leases are balanced too: R4's lease moves to <code>n4</code>, a cheap operation because it moves no data. Real clusters also weigh disk usage, CPU load and placement rules (zones, regions) when they choose.</li>
+</ol>
+</figure>
+
+<p>Rebalancing is what makes scaling out an operations non-event: add nodes and data flows to them; remove a node (<code>cockroach node decommission</code>) and its replicas move away first. The same machinery repairs failures. When a node has been unreachable for longer than a timeout, its replicas are declared lost and rebuilt elsewhere from the survivors, as long as the remaining nodes have room and satisfy the placement rules. The general theory of rebalancing, including why a fixed number of partitions or dynamic splitting beats <code>hash mod N</code>, is in <a href="../system-design/08-replication-sharding.html#rebalancing">Rebalancing partitions</a>.</p>
+
+<h3 id="distributed-transactions">Transactions across ranges</h3>
+
+<p>A checkout writes the order row (in one range) and decrements the product's stock (in another range, probably led by another node). Both must commit or neither. Classic <strong>two-phase commit</strong> (2PC) solves this with a coordinator that asks every participant to prepare and then tells them all to commit, but it has a famous weakness: if the coordinator dies between the two phases, the participants hold their locks and wait, possibly for a long time (<a href="../system-design/09-consistency-consensus.html#distributed-transactions">Distributed transactions</a> walks through it). Distributed SQL databases keep the two phases but make every participant, and the commit decision itself, a replicated consensus group, so no single crash can leave the outcome unknown.</p>
+
+<p>The other ingredient is <strong>multi-version concurrency control</strong> (MVCC, explained in <a href="02-relational-databases.html#mvcc">Relational databases</a>): every write creates a new version of the key stamped with the transaction's timestamp, and a read at timestamp <em>t</em> sees, for every key, the newest version at or below <em>t</em>. Readers do not block writers, and a whole transaction reads one consistent snapshot even when its keys are spread across machines. Step through a checkout in CockroachDB's style:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A checkout that writes two ranges: write intents, one transaction record, one commit point</figcaption>
+<svg viewBox="0 0 720 284" role="img" aria-labelledby="txn2-title">
+  <title id="txn2-title">Transaction T1 inserts order ord_42 into range R2 and lowers the stock of product p_7 in range R7 as provisional write intents; bob's concurrent read of p_7 finds the intent and checks T1's transaction record; T1 commits by flipping its record to committed in one replicated write, and the intents are then resolved into ordinary values</title>
+
+  <text class="k-t k-t-mono" x="24" y="30" data-hl="1">BEGIN;</text>
+  <text class="k-t k-t-mono" x="24" y="48" data-hl="2">INSERT INTO orders …;</text>
+  <text class="k-t k-t-mono" x="24" y="66" data-hl="3">UPDATE products …;</text>
+  <text class="k-t k-t-mono" x="24" y="84" data-hl="5">COMMIT;</text>
+
+  <use href="#i-server" x="30" y="114" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-b k-t-c" x="50" y="170">checkout</text>
+  <rect class="k-cp" x="104" y="110" width="150" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="179" y="134">n1: gateway</text>
+  <text class="k-t-sm k-t-c" x="179" y="154">txn T1 at ts 100</text>
+  <path class="k-line-helm" d="M72 128 H100" marker-end="url(#k-arrow-helm)" data-show="1-3"/>
+  <path class="k-line-ok" d="M100 152 H74" marker-end="url(#k-arrow-ok)" data-show="5-"/>
+
+  <g data-show="4-">
+    <use href="#i-user" x="30" y="206" width="34" height="34" class="i-helm"/>
+    <text class="k-t-sm k-t-b k-t-c" x="47" y="256">bob</text>
+    <text class="k-t k-t-mono" x="96" y="216">SELECT stock</text>
+  </g>
+  <path class="k-line" d="M68 224 H310" marker-end="url(#k-arrow)" data-show="4"/>
+  <path class="k-line-ok" d="M314 238 H70" marker-end="url(#k-arrow-ok)" data-show="6"/>
+
+  <rect class="k-panel" x="300" y="14" width="400" height="118" rx="10"/>
+  <text class="k-t k-t-b" x="316" y="36">range R2: orders</text>
+  <text class="k-t-sm k-t-e" x="688" y="36">leaseholder n2, 3 replicas</text>
+  <rect class="k-ghost" x="316" y="48" width="176" height="72" rx="6" data-cls="1:k-ghost;2:s-warn;5:s-good" data-hl="2,5"/>
+  <text class="k-t-sm k-t-b" x="328" y="66">txn record of T1</text>
+  <text class="k-t k-t-b" x="328" y="88" data-text="1:none yet;2:PENDING;5:COMMITTED">none yet</text>
+  <text class="k-t-sm" x="328" y="108" data-text="1:;2:ts 100;5:ts 100, final;6:removed later"></text>
+  <rect class="k-ghost" x="508" y="48" width="180" height="72" rx="6" data-cls="1:k-ghost;2:s-warn;6:s-good" data-hl="2,6"/>
+  <text class="k-t-sm k-t-b" x="520" y="66">key ord_42</text>
+  <text class="k-t k-t-mono" x="520" y="88" data-text="1:(no row yet);2:intent of T1;6:alice, 2400">(no row yet)</text>
+  <text class="k-t-sm" x="520" y="108" data-text="1:;2:provisional;6:committed at 100"></text>
+
+  <rect class="k-panel" x="300" y="146" width="400" height="126" rx="10"/>
+  <text class="k-t k-t-b" x="316" y="168">range R7: products</text>
+  <text class="k-t-sm k-t-e" x="688" y="168">leaseholder n3, 3 replicas</text>
+  <rect class="k-box" x="316" y="182" width="176" height="76" rx="6" data-cls="1:k-box;3:s-warn;6:s-good" data-hl="3,6"/>
+  <text class="k-t-sm k-t-b" x="328" y="200">key p_7</text>
+  <text class="k-t k-t-mono" x="328" y="222" data-text="1:stock 40;3:intent: 39;6:stock 39">stock 40</text>
+  <text class="k-t-sm" x="328" y="242" data-text="1:committed;3:provisional;6:committed at 100">committed</text>
+  <rect class="k-box" x="508" y="182" width="180" height="76" rx="6" data-show="4-" data-hl="4"/>
+  <text class="k-t-sm k-t-b" x="520" y="200" data-show="4-">bob's read at ts 105</text>
+  <text class="k-t-sm" x="520" y="222" data-show="4-" data-text="4:meets T1's intent;5:T1 is committed;6:sees stock 39">meets T1's intent</text>
+  <text class="k-t-sm" x="520" y="242" data-show="4-" data-text="4:checks the record, waits;5:can now finish;6:no lock left behind">checks the record, waits</text>
+
+  <path class="k-line-helm" d="M256 128 C282 128, 284 84, 312 84" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-helm" d="M256 152 C282 152, 284 220, 312 220" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line k-dash" d="M508 200 H500 V140 H404 V125" marker-end="url(#k-arrow)" data-show="4"/>
+  <path class="k-line-ok" d="M256 124 C282 124, 284 98, 312 98" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <path class="k-line-ok k-dash" d="M492 84 H504" marker-end="url(#k-arrow-ok)" data-show="6"/>
+  <path class="k-line-ok k-dash" d="M410 121 V140 H500 V214 H497" marker-end="url(#k-arrow-ok)" data-show="6"/>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Begin.</strong> The checkout service opens a transaction on gateway <code>n1</code>, which becomes T1's coordinator and gives it a timestamp, 100, from its hybrid logical clock. Every write T1 makes will be stamped 100 unless a conflict pushes it later, and every read sees the database as of 100.</li>
+  <li><strong>First write: an intent.</strong> <code>INSERT</code> for <code>ord_42</code> goes to range R2's leaseholder. Instead of a normal value it writes a <strong>write intent</strong>: a provisional value that points at T1's transaction record and acts as an exclusive lock on the key. The intent is replicated through R2's Raft group like any write. T1's <strong>transaction record</strong>, which holds its status, lives in the range of its first written key (CockroachDB writes it lazily, but its home is fixed by that key), and starts as <code>PENDING</code>.</li>
+  <li><strong>Second write, another range.</strong> <code>UPDATE products</code> writes an intent "stock 39" on <code>p_7</code> in range R7, led by <code>n3</code> and replicated by R7's own Raft group. T1 now has provisional writes on two ranges on two nodes. This is phase one of two-phase commit: every participant has durably prepared.</li>
+  <li><strong>A concurrent reader meets the intent.</strong> bob's product page reads <code>p_7</code> at timestamp 105. It finds T1's intent, which may or may not become real, so it cannot simply ignore it. It looks up T1's record, sees <code>PENDING</code>, and waits in a queue for T1 to finish (if T1's coordinator had stopped sending heartbeats, bob's request could abort T1 instead). Readers that started before timestamp 100 would simply read the older version, 40, and not wait at all.</li>
+  <li><strong>Commit is one write.</strong> T1's <code>COMMIT</code> changes the record to <code>COMMITTED</code> in a single Raft write in R2. That write is the <strong>commit point</strong>: at that instant both intents become committed, atomically, even though nobody has touched them yet, and the gateway answers the checkout service. CockroachDB's <em>parallel commits</em> overlap this with the last intent writes so a typical transaction commits in one round of consensus.</li>
+  <li><strong>Resolve the intents.</strong> In the background the intents are rewritten as ordinary committed versions at timestamp 100, and the record is eventually removed. bob's read resumes and returns stock 39. If <code>n1</code> had crashed right after the commit point, nothing would be stuck: anyone who finds an intent reads the replicated record and finishes the cleanup, which is how these databases avoid classic 2PC's blocked participants.</li>
+</ol>
+</figure>
+
+<p>The other products reach the same result by different routes. <strong>Spanner</strong> runs two-phase commit between Paxos groups, with the coordinator itself a replicated group, and takes locks for read-write transactions while read-only transactions read a snapshot without locks. <strong>TiDB</strong> uses Google's Percolator design: one key of the transaction holds the primary lock, every other key holds a secondary lock pointing at it, and committing the primary lock commits the whole transaction. <strong>YugabyteDB</strong> writes provisional records and keeps each transaction's status in a dedicated, replicated status tablet. <strong>Aurora DSQL</strong> takes no locks at all: it records what a transaction read and wrote, and at commit an adjudicator checks whether any concurrent transaction committed a conflicting write first; if so, the later transaction is aborted.</p>
+
+<h3 id="isolation">Isolation and retries</h3>
+
+<p>Distributed SQL databases default to stronger isolation than PostgreSQL's <code>READ COMMITTED</code> or MySQL's <code>REPEATABLE READ</code>, because strong isolation is cheaper to provide than to explain away in a distributed system. The levels and the anomalies each prevents (lost updates, write skew, phantoms) are taught in <a href="../system-design/09-consistency-consensus.html#isolation-levels">Isolation levels</a>.</p>
+
+<table>
+  <thead><tr><th>Product</th><th>Default isolation</th><th>Concurrency control</th><th>What your code sees on a conflict</th></tr></thead>
+  <tbody>
+    <tr><td>Spanner</td><td>Serializable, plus external consistency</td><td>Locks with wound-wait for read-write transactions; lock-free snapshot reads</td><td>An <code>ABORTED</code> error that client libraries retry for you</td></tr>
+    <tr><td>CockroachDB</td><td><code>SERIALIZABLE</code>; <code>READ COMMITTED</code> also available since 2024</td><td>MVCC, write intents as locks, read refreshing</td><td>SQLSTATE <code>40001</code>, "restart transaction"</td></tr>
+    <tr><td>YugabyteDB</td><td>Snapshot isolation; serializable and read committed available</td><td>MVCC, provisional records, locking</td><td>SQLSTATE <code>40001</code> serialization errors</td></tr>
+    <tr><td>TiDB</td><td>Snapshot isolation, reported as <code>REPEATABLE READ</code></td><td>Percolator with pessimistic locking by default; optimistic mode available</td><td>Lock waits; write conflicts in optimistic mode</td></tr>
+    <tr><td>Aurora DSQL</td><td>Snapshot isolation, equivalent to PostgreSQL <code>REPEATABLE READ</code></td><td>Optimistic: no locks, conflicts detected at commit</td><td>SQLSTATE <code>40001</code> at <code>COMMIT</code></td></tr>
+    <tr><td>Vitess, Citus</td><td>Whatever MySQL or PostgreSQL gives on each shard</td><td>The engine's own locks and MVCC</td><td>The engine's normal errors; cross-shard work is weaker</td></tr>
+  </tbody>
+</table>
+
+<p>The practical consequence is that <strong>your application must retry transactions</strong>. A serialization failure is not a bug: it is the database telling you that committing your transaction as it stands would break serializability, and that running it again from the top will probably succeed. How to write the retry loop is in <a href="#retries">Retries are part of the API</a>, below.</p>
+
+<h3 id="clocks">Clocks: TrueTime, hybrid logical clocks and timestamp oracles</h3>
+
+<p>MVCC needs every transaction to get a timestamp, and those timestamps must agree with reality closely enough that a transaction which starts after another one committed never reads an older snapshot. On one machine a counter does the job. Across machines whose clocks drift by milliseconds, there are three designs:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 284" role="img" aria-labelledby="clock-title clock-desc">
+  <title id="clock-title">Three ways to timestamp distributed transactions</title>
+  <desc id="clock-desc">Three lanes. TrueTime in Spanner: read the clock as an interval plus or minus epsilon, choose the commit timestamp s at the latest end, wait until the earliest possible time has passed s, then make the commit visible so every later transaction gets a larger timestamp. Hybrid logical clocks in CockroachDB and YugabyteDB: stamp the transaction with wall time plus a counter, treat values up to the maximum clock offset in the future as uncertain, restart a read that finds a value in that window, and retry it at a later timestamp. Timestamp oracle in TiDB: ask the placement driver leader for a start timestamp, read the snapshot at that timestamp, ask again for a commit timestamp, and get a single total order with no clock skew. A note says Aurora DSQL uses precise clocks with a known error bound from the Amazon Time Sync Service.</desc>
+
+  <rect class="k-panel" x="10" y="12" width="700" height="72" rx="8"/>
+  <text class="k-t k-t-b" x="24" y="38">TrueTime</text>
+  <text class="k-t-sm" x="24" y="56">Spanner</text>
+  <text class="k-t-sm" x="24" y="72">atomic clocks, GPS</text>
+  <rect class="k-box" x="170" y="20" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="180" y="38">read the clock</text>
+  <text class="k-t-sm" x="180" y="54">TT.now() is an</text>
+  <text class="k-t-sm" x="180" y="68">interval ±ε</text>
+  <rect class="k-box" x="306" y="20" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="316" y="38">choose s</text>
+  <text class="k-t-sm" x="316" y="54">s = latest end</text>
+  <text class="k-t-sm" x="316" y="68">of the interval</text>
+  <rect class="s-warn" x="442" y="20" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="452" y="38">commit wait</text>
+  <text class="k-t-sm" x="452" y="54">wait until</text>
+  <text class="k-t-sm" x="452" y="68">earliest &gt; s</text>
+  <rect class="s-good" x="578" y="20" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="588" y="38">visible</text>
+  <text class="k-t-sm" x="588" y="54">every later txn</text>
+  <text class="k-t-sm" x="588" y="68">gets a ts &gt; s</text>
+  <path class="k-line" d="M288 49 H303" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M424 49 H439" marker-end="url(#k-arrow)"/>
+  <path class="k-line-ok" d="M560 49 H575" marker-end="url(#k-arrow-ok)"/>
+
+  <rect class="k-panel" x="10" y="94" width="700" height="72" rx="8"/>
+  <text class="k-t k-t-b" x="24" y="120">HLC</text>
+  <text class="k-t-sm" x="24" y="138">CockroachDB,</text>
+  <text class="k-t-sm" x="24" y="154">YugabyteDB</text>
+  <rect class="k-box" x="170" y="102" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="180" y="120">stamp the txn</text>
+  <text class="k-t-sm" x="180" y="136">wall time plus</text>
+  <text class="k-t-sm" x="180" y="150">a counter</text>
+  <rect class="k-box" x="306" y="102" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="316" y="120">uncertainty</text>
+  <text class="k-t-sm" x="316" y="136">window: up to</text>
+  <text class="k-t-sm" x="316" y="150">the max offset</text>
+  <rect class="s-warn" x="442" y="102" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="452" y="120">read restart</text>
+  <text class="k-t-sm" x="452" y="136">newer value in</text>
+  <text class="k-t-sm" x="452" y="150">the window?</text>
+  <rect class="s-good" x="578" y="102" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="588" y="120">retry higher</text>
+  <text class="k-t-sm" x="588" y="136">read again at a</text>
+  <text class="k-t-sm" x="588" y="150">later timestamp</text>
+  <path class="k-line" d="M288 131 H303" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M424 131 H439" marker-end="url(#k-arrow)"/>
+  <path class="k-line-ok" d="M560 131 H575" marker-end="url(#k-arrow-ok)"/>
+
+  <rect class="k-panel" x="10" y="176" width="700" height="72" rx="8"/>
+  <text class="k-t k-t-b" x="24" y="202">TSO</text>
+  <text class="k-t-sm" x="24" y="220">TiDB with PD</text>
+  <text class="k-t-sm" x="24" y="236">one leader</text>
+  <rect class="k-box" x="170" y="184" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="180" y="202">ask PD</text>
+  <text class="k-t-sm" x="180" y="218">start_ts from</text>
+  <text class="k-t-sm" x="180" y="232">the PD leader</text>
+  <rect class="k-box" x="306" y="184" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="316" y="202">read snapshot</text>
+  <text class="k-t-sm" x="316" y="218">MVCC versions</text>
+  <text class="k-t-sm" x="316" y="232">at start_ts</text>
+  <rect class="k-box" x="442" y="184" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="452" y="202">ask PD again</text>
+  <text class="k-t-sm" x="452" y="218">commit_ts</text>
+  <text class="k-t-sm" x="452" y="232">at commit</text>
+  <rect class="s-good" x="578" y="184" width="118" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="588" y="202">ordered</text>
+  <text class="k-t-sm" x="588" y="218">one counter,</text>
+  <text class="k-t-sm" x="588" y="232">no clock skew</text>
+  <path class="k-line" d="M288 213 H303" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M424 213 H439" marker-end="url(#k-arrow)"/>
+  <path class="k-line-ok" d="M560 213 H575" marker-end="url(#k-arrow-ok)"/>
+
+  <use href="#i-clock" x="20" y="256" width="20" height="20" class="i-helm"/>
+  <text class="k-t-sm" x="48" y="271">Aurora DSQL: precise clocks with a known error bound from the Amazon Time Sync Service</text>
+</svg>
+<figcaption>Each design pays for ordering somewhere. TrueTime pays with special hardware and a few milliseconds of commit wait. Hybrid logical clocks pay with occasional read restarts and a dependency on reasonably synchronised clocks. A timestamp oracle pays with a round trip to one leader for every transaction, which is cheap in one region and expensive across continents.</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>TrueTime (Spanner)</dt><dd>Google's data centres have GPS receivers and atomic clocks, and the TrueTime API returns an interval guaranteed to contain the true time, a few milliseconds wide. Spanner picks the commit timestamp at the top of the interval and then <strong>waits out the uncertainty</strong> before making the commit visible. Any transaction that starts afterwards is therefore guaranteed a later timestamp. That gives <strong>external consistency</strong> (also called strict serializability): the order of timestamps matches the order of real-world events, across the whole planet.</dd>
+  <dt>Hybrid logical clocks (CockroachDB, YugabyteDB)</dt><dd>A hybrid logical clock (HLC) timestamp is the node's wall-clock time plus a logical counter, and every message carries one, so causally related events always get increasing timestamps. Ordinary NTP or cloud time sync keeps clocks within a configured maximum offset (500 ms by default in both CockroachDB and YugabyteDB). A read that finds a value whose timestamp is slightly ahead of its own, inside that window, cannot tell whether the write really happened first, so it <strong>restarts at a higher timestamp</strong>; that is one source of <code>40001</code> retries. A node whose clock drifts too far from the others shuts itself down rather than risk wrong answers. CockroachDB guarantees serializability and that a read never misses a write that committed before the read began, but it does not claim Spanner's full external consistency for unrelated keys. The theory is in <a href="../system-design/09-consistency-consensus.html#hlc-truetime">Hybrid logical clocks and TrueTime</a>.</dd>
+  <dt>Timestamp oracle (TiDB)</dt><dd>TiDB's placement driver (PD) leader hands out strictly increasing timestamps, batching requests so it can serve very high rates. One source of time means no clock skew at all, at the price of a round trip to the PD leader at the start and at the commit of each transaction. In one region that costs well under a millisecond; a deployment whose PD leader is on another continent pays that distance on every transaction.</dd>
+  <dt>Bounded-error clocks (Aurora DSQL)</dt><dd>Aurora DSQL uses the Amazon Time Sync Service, which gives instances very precise time together with a known bound on its error, an approach in the spirit of TrueTime without Google's private hardware.</dd>
+</dl>
+
+<h3 id="reads">Reads: current, local or slightly stale</h3>
+
+<p>A strongly consistent read goes to the range's leaseholder (or leader), wherever it is. Inside one region that is a millisecond away; across regions it is a full round trip. Every product therefore offers <strong>stale reads</strong> that any nearby replica can serve: you ask for the data as it was a few seconds ago, and a follower that has applied the log up to that time answers from its own copy. The result is a consistent snapshot, just not the newest one.</p>
+
+<pre class="code" data-lang="SQL"><code>-- CockroachDB: read from the nearest replica, a few seconds in the past
+SELECT name, price_cents FROM products
+  AS OF SYSTEM TIME follower_read_timestamp()
+WHERE id = 7;
+
+-- CockroachDB: read the freshest local data that is at most 10 seconds old
+SELECT name, price_cents FROM products
+  AS OF SYSTEM TIME with_max_staleness('10s')
+WHERE id = 7;</code></pre>
+
+<p>Spanner offers the same as <em>exact</em> and <em>bounded staleness</em> reads, TiDB as stale reads and follower reads, and YugabyteDB as follower reads. They are ideal for product pages, search filters and dashboards, and wrong for anything that must see the user's own latest write, such as "show me the order I just placed" (the read-your-writes problem in <a href="../system-design/08-replication-sharding.html#read-your-writes">Replication and sharding</a>).</p>
+
+<h2 id="products">The products</h2>
+
+<p>Seven products cover most real deployments. Five are natively distributed (Spanner, CockroachDB, YugabyteDB, TiDB and Aurora DSQL) and two are sharding layers over a classic engine (Vitess for MySQL and Citus for PostgreSQL). For each one: what makes it different, and where it fits best. The <a href="#comparison">comparison table</a> below puts them side by side, and the <a href="catalog.html">database catalog</a> lists more.</p>
+
+<h3 id="spanner">Google Spanner</h3>
+
+<p>Spanner is the system that proved the design. Google described it in a 2012 paper, after years of running its advertising business on it, and opened it to customers as Cloud Spanner in 2017. Its data is split into <em>splits</em>, each replicated by <strong>Paxos</strong> (not Raft) across zones or regions, and transactions are ordered by <strong>TrueTime</strong>, which makes Spanner externally consistent: if transaction A commits before transaction B starts anywhere on Earth, B sees A.</p>
+
+<ul>
+  <li><strong>What makes it different:</strong> external consistency with no clock caveats; regional, dual-region and multi-region configurations, with a 99.999% availability SLA for multi-region instances; capacity bought in nodes or in smaller <em>processing units</em> (a node is 1,000), so small databases are possible; two SQL dialects, <strong>GoogleSQL</strong> and a <strong>PostgreSQL interface</strong> that accepts PostgreSQL syntax and drivers (through the PGAdapter proxy for many clients). In 2024 Google added <strong>Spanner Graph</strong>, which queries the same tables as a property graph in GQL, and vector search, turning it into a multi-model system of record.</li>
+  <li><strong>Co-location:</strong> <strong>interleaved tables</strong> store a child's rows physically inside the parent's key range, so a customer and their orders live in the same split and a transaction on one customer stays local.</li>
+  <li><strong>Avoid sequential keys:</strong> Spanner recommends random UUIDs or its <em>bit-reversed sequences</em>, which spread new keys across splits.</li>
+  <li><strong>Delivery:</strong> managed only, on Google Cloud; an emulator runs locally for development.</li>
+  <li><strong>Best for:</strong> global systems of record on Google Cloud (payments, ledgers, inventory, identity, game state at very large scale) where external consistency and five nines matter more than the cost.</li>
+</ul>
+
+<pre class="code" data-lang="SQL (GoogleSQL)"><code>CREATE TABLE customers (
+  customer_id STRING(36) NOT NULL,
+  username    STRING(64) NOT NULL,
+) PRIMARY KEY (customer_id);
+
+-- each customer's orders are stored inside the customer's key range
+CREATE TABLE orders (
+  customer_id STRING(36) NOT NULL,
+  order_id    STRING(36) NOT NULL,
+  total_cents INT64      NOT NULL,
+) PRIMARY KEY (customer_id, order_id),
+  INTERLEAVE IN PARENT customers ON DELETE CASCADE;</code></pre>
+
+<h3 id="cockroachdb">CockroachDB</h3>
+
+<p>CockroachDB was started in 2015 by former Google engineers who wanted Spanner's design without Google's clocks. It is written in Go, speaks the <strong>PostgreSQL wire protocol</strong> and much of its SQL dialect, splits data into 512 MiB ranges replicated by Raft, and runs everything at <code>SERIALIZABLE</code> by default. It is not a fork of PostgreSQL: the SQL engine is its own, so PostgreSQL drivers and most ORMs work, but PostgreSQL extensions do not (spatial types and a pgvector-compatible <code>VECTOR</code> type are built in instead).</p>
+
+<ul>
+  <li><strong>What makes it different:</strong> the most complete <strong>multi-region SQL</strong> of any product. You declare a database's regions and a <em>survival goal</em> (survive a zone or a whole region), then give each table a locality: <code>REGIONAL BY ROW</code> homes each row in the region named by a hidden <code>crdb_region</code> column, <code>REGIONAL BY TABLE</code> homes a whole table in one region, and <code>GLOBAL</code> makes a table readable quickly everywhere at the price of slow writes. The database works out replica and lease placement from those declarations (<a href="#multi-region">Multi-region designs</a>, below).</li>
+  <li><strong>Transactions:</strong> serializable by default, with client-side retries on SQLSTATE <code>40001</code>; <code>READ COMMITTED</code> has also been available since 2024 for applications ported from PostgreSQL that cannot easily retry.</li>
+  <li><strong>Data out:</strong> <em>changefeeds</em> stream row changes to Kafka, cloud storage or webhooks for change data capture (<a href="../system-design/12-distributed-data-patterns.html#cdc">CDC</a>).</li>
+  <li><strong>Licence:</strong> in November 2024, with version 24.3, Cockroach Labs retired the source-available Core edition and moved everything to the proprietary <strong>CockroachDB Software License</strong>. Enterprise features are free for individuals and for businesses below a revenue threshold (an "Enterprise Free" licence that must be renewed and that requires sending telemetry), with trial and paid licences otherwise. Earlier versions remain under their old licences (the Business Source License core and the Cockroach Community License), but they are out of support. Treat CockroachDB today as a commercial product with a free tier, not as open source.</li>
+  <li><strong>Delivery:</strong> self-hosted on VMs or Kubernetes (with an operator), or <strong>CockroachDB Cloud</strong> on AWS, Google Cloud and Azure, in Basic (serverless, billed by use), Standard and Advanced plans.</li>
+  <li><strong>Best for:</strong> PostgreSQL-style applications that must run active-active across zones, regions or clouds with strong consistency: user accounts, payments and ledgers, inventory, SaaS control planes, and data that must be pinned to a jurisdiction row by row.</li>
+</ul>
+
+<h3 id="yugabytedb">YugabyteDB</h3>
+
+<p>YugabyteDB, from a company founded in 2016 by engineers who had built distributed databases at Facebook, takes the opposite approach to compatibility: instead of writing its own SQL engine, its <strong>YSQL</strong> API reuses PostgreSQL's actual query layer (parser, planner and executor) on top of a distributed storage layer called <strong>DocDB</strong>. As a result it supports more of PostgreSQL than any other distributed SQL database: stored procedures, triggers, partial and expression indexes, and many extensions, pgvector included. Its query layer, originally taken from PostgreSQL 11, was rebased onto PostgreSQL 15 in 2025.</p>
+
+<ul>
+  <li><strong>What makes it different:</strong> PostgreSQL compatibility through reuse; a second API, <strong>YCQL</strong>, compatible with Cassandra's query language but backed by the same strongly consistent storage; <strong>hash sharding by default</strong> on the first primary key column, which spreads inserts automatically (range sharding with <code>ASC</code> or <code>DESC</code> keys when you need ordered scans).</li>
+  <li><strong>Storage:</strong> DocDB splits tables into <em>tablets</em>, each a Raft group, stored in a fork of RocksDB; tablets split automatically, small tables can be <em>colocated</em> in one tablet to save overhead, and <em>tablespaces</em> pin partitions to regions for geo-partitioning.</li>
+  <li><strong>Between clusters:</strong> besides synchronous replication inside a cluster, <em>xCluster</em> replicates asynchronously between two clusters (for example two regions that each write locally, with eventual consistency between them), and <em>read replicas</em> serve stale reads far away.</li>
+  <li><strong>Licence and delivery:</strong> the database is <strong>Apache 2.0</strong>, all features included. Yugabyte sells <strong>YugabyteDB Aeon</strong> (the managed service, renamed from YugabyteDB Managed in 2024) and YugabyteDB Anywhere, a commercial control plane for running it yourself.</li>
+  <li><strong>Best for:</strong> teams that want distributed PostgreSQL with the fewest compatibility surprises and an open-source licence; migrations from PostgreSQL or Oracle that rely on stored procedures and triggers; Cassandra-style workloads that need strong consistency.</li>
+</ul>
+
+<pre class="code" data-lang="SQL (YugabyteDB YSQL)"><code>-- the first key column is hashed, so new orders spread over every tablet
+CREATE TABLE orders (
+  id          uuid    NOT NULL DEFAULT gen_random_uuid(),
+  customer    text    NOT NULL,
+  total_cents integer NOT NULL,
+  PRIMARY KEY (id HASH)
+) SPLIT INTO 12 TABLETS;</code></pre>
+
+<h3 id="tidb">TiDB</h3>
+
+<p>TiDB, from PingCAP (founded 2015), is the MySQL-compatible member of the family. It speaks the MySQL protocol and most of MySQL 8.0's SQL, so MySQL drivers, ORMs and many tools work unchanged. Inside, it is split into separately scalable services:</p>
+
+<dl class="terms">
+  <dt>TiDB servers</dt><dd>Stateless SQL nodes behind a load balancer. Add more when queries need more CPU.</dd>
+  <dt>TiKV</dt><dd>The storage layer: a distributed transactional key-value store written in Rust, split into <em>Regions</em>, each a Raft group, stored in RocksDB. TiKV is a graduated CNCF project in its own right (<a href="../cncf/storage.html#tikv">TiKV in CNCF storage</a>).</dd>
+  <dt>PD (placement driver)</dt><dd>The brain: it stores the cluster's metadata, schedules Region splits and moves, and is the timestamp oracle for every transaction. PD itself runs as a small Raft cluster.</dd>
+  <dt>TiFlash</dt><dd>A column store that keeps columnar copies of chosen tables, fed as Raft learners so they stay consistent with TiKV. The optimizer sends analytical queries to TiFlash and point lookups to TiKV automatically.</dd>
+</dl>
+
+<ul>
+  <li><strong>What makes it different:</strong> <strong>HTAP</strong> (hybrid transactional and analytical processing) on one copy of the truth. Dashboards and reports run on TiFlash's column store against data that is seconds old, without an ETL pipeline into a warehouse and without slowing the checkout path. HTAP and column stores are covered in <a href="07-analytics-olap.html">Analytical databases</a>.</li>
+  <li><strong>Transactions:</strong> Percolator-style, pessimistic locking by default (which behaves like MySQL and avoids most retries), snapshot isolation reported as <code>REPEATABLE READ</code>. Online schema changes, placement rules in SQL to pin data to regions, and TiCDC for change data capture.</li>
+  <li><strong>Hot spots:</strong> <code>AUTO_RANDOM</code> primary keys scatter generated IDs across Regions instead of appending to the last one.</li>
+  <li><strong>Licence and delivery:</strong> Apache 2.0. Self-hosted with TiUP or the TiDB Operator on Kubernetes, or <strong>TiDB Cloud</strong> as dedicated clusters or a serverless tier billed by use. A vector type and vector indexes were added in 2024.</li>
+  <li><strong>Best for:</strong> MySQL applications that have outgrown one server or a hand-sharded fleet, and businesses that want real-time analytics on their transactional data; widely used in fintech, e-commerce and gaming, especially in Asia.</li>
+</ul>
+
+<pre class="code" data-lang="SQL (TiDB)"><code>-- AUTO_RANDOM spreads new IDs across Regions instead of one hot Region
+CREATE TABLE orders (
+  id          BIGINT PRIMARY KEY AUTO_RANDOM,
+  customer    VARCHAR(64) NOT NULL,
+  total_cents INT NOT NULL,
+  created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+-- keep one columnar copy in TiFlash for analytics
+ALTER TABLE orders SET TIFLASH REPLICA 1;</code></pre>
+
+<h3 id="aurora-dsql">Amazon Aurora DSQL</h3>
+
+<p>Aurora DSQL is AWS's serverless distributed SQL database, announced at the end of 2024 and <strong>generally available since May 2025</strong>. Despite the name it shares little with classic Aurora: there are no instances to choose, no primary and no failover. It is built from disaggregated services (query processors that run each session, a journal that makes commits durable across availability zones, adjudicators that detect conflicts, and storage), each scaling on its own.</p>
+
+<ul>
+  <li><strong>What makes it different:</strong> <strong>active-active everywhere with nothing to operate.</strong> A single-region cluster spreads across three availability zones and every endpoint accepts writes. A multi-region cluster pairs two regions, both readable and writable with <strong>strong consistency</strong> (a commit in one region is visible in the other immediately afterwards), plus a third <em>witness</em> region that takes part in the quorum. You pay per use for compute and storage, so an idle database costs little.</li>
+  <li><strong>Optimistic concurrency control:</strong> DSQL never takes locks. Transactions run against a snapshot, and at <code>COMMIT</code> the adjudicators check whether another transaction committed a conflicting write first; if so, your transaction aborts with SQLSTATE <code>40001</code> and you must retry it. Reads never wait, but a heavily contended row (a single counter, the last unit of a flash-sale item) produces a storm of aborts, so design those hot spots differently.</li>
+  <li><strong>PostgreSQL-compatible, with a subset of features.</strong> It speaks the PostgreSQL protocol and reuses PostgreSQL's query processor, but at general availability it did not support foreign key constraints, triggers, sequences, temporary tables or PostgreSQL extensions, ran one DDL statement per transaction without mixing DDL and DML, and limited the size and duration of transactions. AWS has been adding features since, so <strong>check the current compatibility list</strong> before you design. Authentication uses short-lived IAM tokens instead of passwords.</li>
+  <li><strong>Delivery:</strong> serverless on AWS only.</li>
+  <li><strong>Best for:</strong> new AWS-native applications (Lambda functions, API Gateway, containers) that want a strongly consistent relational database, multi-region active-active writes and zero operations, and that can live with optimistic concurrency and the feature subset. Not a drop-in target for an existing PostgreSQL application.</li>
+</ul>
+
+<h3 id="vitess-planetscale">Vitess and PlanetScale</h3>
+
+<p>Vitess was built at YouTube in 2010 to keep MySQL growing with the site, was open-sourced, and became a <strong>graduated CNCF project</strong> in 2019 (<a href="../cncf/storage.html#vitess">Vitess in CNCF storage</a>). It runs some of the largest MySQL fleets in the world, including YouTube's, Slack's and GitHub's. It is the leading example of route 1: every shard is a normal MySQL server with normal replicas, and Vitess makes the whole fleet look like one database.</p>
+
+<dl class="terms">
+  <dt>Keyspace</dt><dd>A logical database. An unsharded keyspace is one MySQL primary; a sharded keyspace is split into shards, each owning a range of <em>keyspace IDs</em> (shards are named by their ranges, such as <code>-80</code> and <code>80-</code>).</dd>
+  <dt>Vindex</dt><dd>A function that maps a column value to a keyspace ID, and therefore to a shard. The primary vindex (for example a hash of <code>customer_id</code>) decides where a row lives; <em>lookup vindexes</em> are small mapping tables that let queries by other columns (an order ID, an email) find the right shard instead of asking all of them.</dd>
+  <dt>VTGate</dt><dd>A stateless proxy that speaks the MySQL protocol. It parses each query, uses the <em>VSchema</em> (the sharding description) to route it to one shard, or scatters it to many and merges the results.</dd>
+  <dt>VTTablet</dt><dd>A sidecar next to every MySQL server that manages it, pools connections and enforces safety limits. A topology service (usually etcd) stores the cluster map, and VTOrc repairs replication and fails over primaries automatically.</dd>
+  <dt>VReplication</dt><dd>The engine behind <code>MoveTables</code> (move tables to another keyspace), <code>Reshard</code> (split or merge shards online: copy, catch up from the binary log, switch traffic, with a way back) and online schema changes that do not lock tables.</dd>
+</dl>
+
+<pre class="code" data-lang="JSON (VSchema for the orders keyspace)"><code>{
+  "sharded": true,
+  "vindexes": {
+    "hash": { "type": "hash" }
+  },
+  "tables": {
+    "orders": {
+      "column_vindexes": [ { "column": "customer_id", "name": "hash" } ]
+    }
+  }
+}</code></pre>
+
+<p>With <code>customer_id</code> as the shard key, everything about alice lives on one shard, so her order history, her cart and her checkout transaction are single-shard and fast. A report across all customers becomes a scatter-gather query, and a transaction that spans shards is best-effort by default, with an opt-in two-phase commit mode for atomicity, so design to keep transactions inside one shard (<a href="../system-design/08-replication-sharding.html#cross-shard">Cross-shard queries</a>).</p>
+
+<p><strong>PlanetScale</strong>, founded by Vitess's co-creators, runs Vitess as a managed service and adds a developer workflow around it: schema branches, deploy requests and revertible online schema changes. It added NVMe-backed <em>Metal</em> clusters and a PostgreSQL offering in 2025; those, and its pricing model, are covered in <a href="08-serverless-edge-baas.html#planetscale">Serverless, edge and backend-as-a-service</a>.</p>
+
+<ul>
+  <li><strong>Licence and delivery:</strong> Vitess is Apache 2.0, self-hosted on VMs or Kubernetes (with an operator); PlanetScale is the managed route.</li>
+  <li><strong>Best for:</strong> MySQL at very large scale when you want to keep MySQL itself (its behaviour, tools and expertise) and your data has a natural shard key such as a customer, tenant or user.</li>
+</ul>
+
+<h3 id="citus">Citus</h3>
+
+<p>Citus does for PostgreSQL what Vitess does for MySQL, but as an <strong>extension</strong> inside PostgreSQL rather than a proxy in front of it. Microsoft bought Citus Data in 2019 and, with Citus 10 in 2021, made every feature open source under the AGPLv3, including the online shard rebalancer.</p>
+
+<ul>
+  <li><strong>How it works:</strong> one <em>coordinator</em> node holds the metadata and plans queries; <em>worker</em> nodes hold the shards, which are ordinary PostgreSQL tables. A <strong>distributed table</strong> is hash-split on a distribution column into shards (32 by default). A <strong>reference table</strong>, such as the product catalogue, is copied to every worker so joins against it stay local. Tables distributed on the same column are <strong>co-located</strong>: the orders and order items of one customer land on the same worker, so joins and transactions for one customer run on one node. Since Citus 12 (2023), <em>schema-based sharding</em> can instead place each tenant's whole schema on one node.</li>
+  <li><strong>Analytics too:</strong> queries over all shards run in parallel on every worker, and a <em>columnar</em> table access method compresses large append-only tables, which makes Citus good at real-time dashboards over big event tables.</li>
+  <li><strong>Limits:</strong> transactions across workers use two-phase commit, but a query that reads several workers does not get one global snapshot; some PostgreSQL features (certain foreign keys, correlated subqueries across shards) are restricted on distributed tables.</li>
+  <li><strong>Delivery:</strong> self-hosted as an extension on any PostgreSQL, or managed on Azure (as Azure Cosmos DB for PostgreSQL, and as elastic clusters in Azure Database for PostgreSQL flexible server).</li>
+  <li><strong>Best for:</strong> multi-tenant SaaS on PostgreSQL where some tenants are very large, and real-time analytics over billions of rows, when you want to stay on real PostgreSQL with its extensions.</li>
+</ul>
+
+<pre class="code" data-lang="SQL (PostgreSQL with Citus)"><code>CREATE EXTENSION citus;
+-- shard orders and their items by customer, and keep them together
+SELECT create_distributed_table('orders', 'customer_id');
+SELECT create_distributed_table('order_items', 'customer_id', colocate_with =&gt; 'orders');
+-- copy the product catalogue to every worker for local joins
+SELECT create_reference_table('products');</code></pre>
+
+<h3 id="other-products">Others worth knowing, and some that are not distributed SQL</h3>
+
+<ul>
+  <li><strong>SingleStore</strong> (called MemSQL until 2020) is a distributed SQL database with the MySQL wire protocol that combines an in-memory row store with a disk-based column store. It aims at HTAP and real-time analytics on fresh data rather than at multi-region consistency. Proprietary; managed (SingleStore Helios) or self-managed. Best for operational dashboards and analytics that must query data seconds after it is written.</li>
+  <li><strong>OceanBase</strong>, from Ant Group, is a Paxos-replicated distributed SQL database that grew up running Alipay's payments. Its community edition is open source and MySQL-compatible; Oracle compatibility is in the enterprise edition. Best for very large financial workloads, mostly in China and Asia.</li>
+  <li><strong>Amazon Aurora PostgreSQL Limitless Database</strong>, generally available since late 2024, is AWS's managed take on route 1: sharded tables and reference tables behind a router, inside Aurora PostgreSQL.</li>
+  <li><strong>Sharding for PostgreSQL in progress:</strong> in 2025 Supabase announced <em>Multigres</em> and PlanetScale announced a sharding layer for its PostgreSQL service, both Vitess-style projects led by people who built Vitess. Check how mature they are before you rely on them.</li>
+  <li><strong>Not distributed SQL, though often listed beside it:</strong> Google <strong>AlloyDB</strong> (PostgreSQL-compatible, one primary plus read pools, disaggregated storage and a columnar engine), classic <strong>Amazon Aurora</strong> (one writer over storage copied six ways across three zones), <strong>Azure SQL Hyperscale</strong>, and <strong>Neon</strong> (serverless PostgreSQL with separate storage, owned by Databricks since May 2025). They scale storage and reads and fail over fast, but every write still goes through one primary. They are covered in <a href="02-relational-databases.html#managed">Relational databases</a> and <a href="08-serverless-edge-baas.html">Serverless, edge and backend-as-a-service</a>.</li>
+</ul>
+
+<h2 id="multi-region">Multi-region designs</h2>
+
+<p>Inside one region, the replicas of a range are a millisecond or two apart and consensus is cheap. Across regions, physics takes over: a round trip between Western Europe and the US east coast takes on the order of 80 ms, and between either of them and South-East Asia on the order of 200 ms (orders of magnitude; the exact figures depend on the route). Every multi-region design is a decision about which operations pay those round trips. The general patterns (active-passive, active-active, GeoDNS in front) are in <a href="../system-design/13-resilience-patterns.html#multi-region">Resilience patterns</a>; here is how distributed SQL databases express them.</p>
+
+<h3 id="survival-goals">Survive a zone or survive a region</h3>
+
+<p>Where the voting replicas of a range sit decides both what failure it survives and how long its writes take. CockroachDB names this choice a <strong>survival goal</strong>; Spanner and Aurora DSQL express it as an instance or cluster configuration.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Zone survival</h4>
+    <p>All voting replicas of a range sit in its home region, spread over three availability zones. Writes commit at in-region speed, a few milliseconds. Losing a zone changes nothing visible; losing the whole home region makes that region's data unavailable until the region returns (and copies elsewhere, if any, may be slightly behind). CockroachDB's default (<code>SURVIVE ZONE FAILURE</code>), and the usual choice when a region outage can be tolerated or handled by a disaster-recovery plan.</p>
+  </div>
+  <div class="panel">
+    <h4>Region survival</h4>
+    <p>Voting replicas are spread over at least three regions, so a majority survives the loss of any one region with no committed data lost (an RPO of zero). The price is that <strong>every write waits for a round trip to at least one other region</strong>, tens of milliseconds even to the nearest one. CockroachDB's <code>SURVIVE REGION FAILURE</code>, Spanner's multi-region configurations and Aurora DSQL's multi-region clusters (two active regions plus a witness) work this way.</p>
+  </div>
+</div>
+
+<h3 id="geo-partitioning">Geo-partitioning: rows that live near their owners</h3>
+
+<p>The shop has customers in Europe and the US. With <strong>geo-partitioning</strong>, each row of a table is homed in the region of the customer it belongs to: alice's orders have their voting replicas and leaseholder in Europe, bob's in the US. Each customer reads and writes their own data at in-region latency, and alice's personal data stays in Europe, which is the starting point for data residency rules such as the GDPR.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 316" role="img" aria-labelledby="geo-title geo-desc">
+  <title id="geo-title">A shop database spread over Europe, US East and Asia with regional-by-row orders and a global products table</title>
+  <desc id="geo-desc">Three region panels. In each, the orders table is regional by row: Europe holds the voting replicas of alice's rows, US East those of bob's rows, Asia those of shoppers in Asia, and each region also holds non-voting copies of the other regions' rows. Below, the products table is global: every region can read it locally and quickly, but writes to it are slow. Underneath, alice writes locally in Europe, bob writes locally in US East, and an analyst in Asia uses a follower read that is a few seconds stale.</desc>
+
+  <rect class="k-panel" x="10" y="14" width="226" height="212" rx="10"/>
+  <use href="#i-pin" x="20" y="22" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="50" y="39">Europe</text>
+  <rect class="k-box" x="20" y="52" width="206" height="94" rx="6"/>
+  <text class="k-t-sm k-t-b" x="30" y="70">orders: REGIONAL BY ROW</text>
+  <text class="k-t-sm" x="30" y="88">alice's rows: voters here</text>
+  <text class="k-t-sm" x="30" y="104">other regions' rows: copies</text>
+  <rect class="k-pod-new" x="30" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="45" y="128">V</text>
+  <rect class="k-pod-new" x="64" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="79" y="128">V</text>
+  <rect class="k-pod-new" x="98" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="113" y="128">V</text>
+  <rect class="k-ghost" x="142" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-c" x="157" y="128">NV</text>
+  <rect class="k-ghost" x="176" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-c" x="191" y="128">NV</text>
+  <rect class="k-pod" x="20" y="156" width="206" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="30" y="176">products: GLOBAL</text>
+  <text class="k-t-sm" x="30" y="194">fast local reads, slow writes</text>
+
+  <rect class="k-panel" x="247" y="14" width="226" height="212" rx="10"/>
+  <use href="#i-pin" x="257" y="22" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="287" y="39">US East</text>
+  <rect class="k-box" x="257" y="52" width="206" height="94" rx="6"/>
+  <text class="k-t-sm k-t-b" x="267" y="70">orders: REGIONAL BY ROW</text>
+  <text class="k-t-sm" x="267" y="88">bob's rows: voters here</text>
+  <text class="k-t-sm" x="267" y="104">other regions' rows: copies</text>
+  <rect class="k-pod-new" x="267" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="282" y="128">V</text>
+  <rect class="k-pod-new" x="301" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="316" y="128">V</text>
+  <rect class="k-pod-new" x="335" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="350" y="128">V</text>
+  <rect class="k-ghost" x="379" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-c" x="394" y="128">NV</text>
+  <rect class="k-ghost" x="413" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-c" x="428" y="128">NV</text>
+  <rect class="k-pod" x="257" y="156" width="206" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="267" y="176">products: GLOBAL</text>
+  <text class="k-t-sm" x="267" y="194">fast local reads, slow writes</text>
+
+  <rect class="k-panel" x="484" y="14" width="226" height="212" rx="10"/>
+  <use href="#i-pin" x="494" y="22" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="524" y="39">Asia</text>
+  <rect class="k-box" x="494" y="52" width="206" height="94" rx="6"/>
+  <text class="k-t-sm k-t-b" x="504" y="70">orders: REGIONAL BY ROW</text>
+  <text class="k-t-sm" x="504" y="88">Asian shoppers' rows here</text>
+  <text class="k-t-sm" x="504" y="104">other regions' rows: copies</text>
+  <rect class="k-pod-new" x="504" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="519" y="128">V</text>
+  <rect class="k-pod-new" x="538" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="553" y="128">V</text>
+  <rect class="k-pod-new" x="572" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="587" y="128">V</text>
+  <rect class="k-ghost" x="616" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-c" x="631" y="128">NV</text>
+  <rect class="k-ghost" x="650" y="114" width="30" height="20" rx="4"/>
+  <text class="k-t-sm k-t-c" x="665" y="128">NV</text>
+  <rect class="k-pod" x="494" y="156" width="206" height="58" rx="6"/>
+  <text class="k-t-sm k-t-b" x="504" y="176">products: GLOBAL</text>
+  <text class="k-t-sm" x="504" y="194">fast local reads, slow writes</text>
+
+  <use href="#i-user" x="103" y="250" width="30" height="30" class="i-helm"/>
+  <path class="k-line-ok" d="M118 248 V232" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm k-t-b" x="142" y="263">alice: local writes</text>
+  <text class="k-t-sm" x="142" y="279">in-region latency</text>
+  <use href="#i-user" x="340" y="250" width="30" height="30" class="i-helm"/>
+  <path class="k-line-ok" d="M355 248 V232" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm k-t-b" x="379" y="263">bob: local writes</text>
+  <text class="k-t-sm" x="379" y="279">in-region latency</text>
+  <use href="#i-chart" x="566" y="250" width="30" height="30" class="i-helm"/>
+  <path class="k-line-helm" d="M581 248 V232" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-b" x="604" y="263">follower read</text>
+  <text class="k-t-sm" x="604" y="279">stale by seconds</text>
+
+  <text class="k-t-sm" x="20" y="306">Writes to GLOBAL tables, and to rows homed in another region, wait for cross-region round trips.</text>
+</svg>
+<figcaption>A geo-partitioned shop with zone survival. V marks a voting replica (one per availability zone of the home region) and NV a non-voting copy kept in another region for stale local reads. alice and bob write at in-region speed because their rows are homed where they are. The catalogue is a GLOBAL table: every region reads it locally and up to date, and the rare price change pays for that with a slow write.</figcaption>
+</figure>
+
+<p>In CockroachDB the whole design is a few statements. Region names must match the <code>--locality</code> flags the nodes were started with:</p>
+
+<pre class="code" data-lang="SQL (CockroachDB multi-region)"><code>ALTER DATABASE shop SET PRIMARY REGION "europe-west1";
+ALTER DATABASE shop ADD REGION "us-east1";
+ALTER DATABASE shop ADD REGION "asia-southeast1";
+ALTER DATABASE shop SURVIVE ZONE FAILURE;
+
+-- each order row is homed by the hidden crdb_region column,
+-- which defaults to the region of the node that inserted it
+ALTER TABLE orders SET LOCALITY REGIONAL BY ROW;
+
+-- read everywhere at local speed, written rarely
+ALTER TABLE products SET LOCALITY GLOBAL;
+
+-- home a row explicitly, for example from the customer's country
+INSERT INTO orders (id, customer, total_cents, crdb_region)
+VALUES (gen_random_uuid(), 'alice', 2400, 'europe-west1');</code></pre>
+
+<p>The other products offer the same idea with different controls: YugabyteDB places table partitions in <strong>tablespaces</strong> tied to regions, TiDB attaches <strong>placement policies</strong> to tables and partitions, and in Vitess or Citus you route each customer to a shard that lives in their region.</p>
+
+<div class="callout warn">
+  <strong>Geo-partitioning is not a compliance programme</strong>
+  <p>By default CockroachDB keeps non-voting copies of regional rows in the other regions (that is what makes follower reads local), so alice's rows would leave Europe. <code>ALTER DATABASE shop PLACEMENT RESTRICTED</code>, or grouping regions into <em>super regions</em>, keeps every replica of regional data inside its home region or group. Even then, check what else crosses borders: GLOBAL tables, backups and their storage location, logs and metrics, change feeds into other systems, support access, and the database's own metadata. Residency is a legal question first; the database is one of several tools for answering it. Encryption and key management for regulated data are in <a href="../security/12-secrets-management.html">Secrets management</a>.</p>
+</div>
+
+<h3 id="global-tables">Global tables and follower reads</h3>
+
+<p>Some data is read everywhere and changed rarely: the product catalogue, currencies and tax rates, feature flags, configuration. A <strong>GLOBAL</strong> table in CockroachDB keeps replicas in every region and commits writes at a timestamp slightly in the future, far enough ahead that every region can serve consistent, up-to-date reads from its local replica without waiting. Reads are fast and current everywhere; writes take hundreds of milliseconds, because they wait out that future timestamp as well as cross-region consensus. Spanner's read-only replicas and Aurora DSQL's multi-region clusters give similar local reads by other means.</p>
+
+<p>For everything else, <strong>follower reads</strong> (shown in <a href="#reads">Reads</a> above) serve slightly stale data from the nearest replica: perfect for dashboards, search filters and the analyst in Asia, wrong for anything that must see the latest write.</p>
+
+<h3 id="latency-table">What each choice costs in latency</h3>
+
+<table>
+  <thead><tr><th>Operation</th><th>What it waits for</th><th>Typical latency (orders of magnitude)</th></tr></thead>
+  <tbody>
+    <tr><td>Write to one PostgreSQL primary, asynchronous replicas</td><td>A local log flush</td><td>About a millisecond</td></tr>
+    <tr><td>Write, replicas in three zones of one region</td><td>One consensus round trip between zones</td><td>A few milliseconds</td></tr>
+    <tr><td>Write to a row homed in your region (zone survival)</td><td>Consensus inside the home region</td><td>A few milliseconds</td></tr>
+    <tr><td>Write to a row homed in another region</td><td>A round trip to the remote leaseholder, plus its consensus</td><td>Tens to hundreds of milliseconds</td></tr>
+    <tr><td>Any write with region survival</td><td>A majority that includes another region</td><td>Tens of milliseconds at least</td></tr>
+    <tr><td>Write to a GLOBAL table</td><td>Cross-region consensus and a future commit timestamp</td><td>Hundreds of milliseconds</td></tr>
+    <tr><td>Consistent read of a row homed elsewhere</td><td>A round trip to its leaseholder</td><td>Tens to hundreds of milliseconds</td></tr>
+    <tr><td>Follower read, or any read of a GLOBAL table</td><td>The local replica</td><td>About a millisecond</td></tr>
+  </tbody>
+</table>
+
+<h2 id="costs-gotchas">Costs and gotchas</h2>
+
+<p>Teams moving from one PostgreSQL or MySQL server to a distributed SQL database usually hit the same handful of surprises. None is a reason to avoid the technology; all are reasons to test with your real workload before you commit.</p>
+
+<h3 id="retries">Retries are part of the API</h3>
+
+<p>Under serializable or optimistic concurrency, a transaction can fail with SQLSTATE <code>40001</code> because a concurrent transaction got in first, or (with hybrid logical clocks) because a read hit the uncertainty window. The right response is to roll back and run the <em>whole</em> transaction again, with a short randomised backoff. Wrap every transaction in a helper like this one (Python with psycopg 3; every language has an equivalent, and some drivers and ORMs, including Spanner's client libraries, retry for you):</p>
+
+<pre class="code" data-lang="Python"><code>import random
+import time
+
+import psycopg
+from psycopg import errors
+
+
+def run_transaction(conn, work, max_attempts=5):
+    """Run work(conn) in a transaction, retrying on serialization failures."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with conn.transaction():       # BEGIN ... COMMIT, or ROLLBACK on error
+                return work(conn)
+        except errors.SerializationFailure:  # SQLSTATE 40001
+            if attempt == max_attempts:
+                raise
+            # exponential backoff with full jitter: up to 10, 20, 40, 80 ms
+            time.sleep(random.uniform(0, 0.01 * 2 ** (attempt - 1)))
+
+
+def place_order(conn):
+    conn.execute("INSERT INTO orders (id, customer, total_cents) "
+                 "VALUES (gen_random_uuid(), 'alice', 2400)")
+    conn.execute("UPDATE products SET stock = stock - 1 WHERE id = 7 AND stock &gt; 0")
+
+
+with psycopg.connect("postgresql://root@localhost:26257/shop?sslmode=disable",
+                     autocommit=True) as conn:
+    run_transaction(conn, place_order)</code></pre>
+
+<ul>
+  <li><strong>Retry the whole transaction</strong>, from its first statement, so every read is repeated against fresh data. Retrying only the failed statement is wrong.</li>
+  <li><strong>Keep side effects out.</strong> Never charge a card, send an email or call another service inside the retried function; it would happen once per attempt. Commit first, then do the external work, made reliable with a <a href="../system-design/12-distributed-data-patterns.html#transactional-outbox">transactional outbox</a> and safe to repeat with <a href="../apis/05-reliability-performance.html#idempotency-keys">idempotency keys</a>.</li>
+  <li><strong>Cap and back off.</strong> Unbounded, immediate retries turn contention into a retry storm (<a href="../apis/05-reliability-performance.html#backoff-jitter">backoff and jitter</a>). Count retries in your metrics: a rising rate is the early warning of a hot row.</li>
+  <li><strong>Make conflicts rare.</strong> Keep transactions short, touch hot rows last, and avoid read-then-write patterns that a single <code>UPDATE ... WHERE stock &gt; 0</code> can replace.</li>
+</ul>
+
+<h3 id="hot-ranges">Hot ranges from sequential keys</h3>
+
+<p>Because rows are stored in primary key order, a key that always increases (an auto-increment integer, a timestamp, a time-ordered ID) sends <em>every</em> new row to the last range of the table. One leaseholder does all the insert work while the rest of the cluster idles, and splitting does not help, because the new right-hand range immediately becomes the hot one. The same happens to a secondary index on <code>created_at</code>. This is the distributed version of the hot partition problem in <a href="../system-design/08-replication-sharding.html#hot-partitions">Replication and sharding</a>; the ID schemes themselves are compared in <a href="../system-design/15-scale-techniques.html#unique-ids">Techniques for scale</a>.</p>
+
+<pre class="code" data-lang="SQL (CockroachDB)"><code>-- random UUIDs spread inserts over every range
+CREATE TABLE orders (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  customer    STRING NOT NULL,
+  total_cents INT8 NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- keep a time-ordered index, but hash-shard it into buckets
+CREATE INDEX orders_by_time ON orders (created_at) USING HASH;</code></pre>
+
+<p>The other products have their own fixes: YugabyteDB hashes the first key column by default, TiDB has <code>AUTO_RANDOM</code>, and Spanner recommends UUIDv4 keys or bit-reversed sequences. The cost of hashing is that "the latest 100 orders" is no longer one contiguous scan; it becomes a query to every bucket, merged. A <strong>hot row</strong> is a different problem with the same symptom: a single counter, the stock of the one product in a flash sale, or a tenant's settings row updated by every request. Split counters into several rows and sum them, batch updates, or move the hot path to a structure built for it, such as a Redis counter in front of the database (<a href="04-key-value-in-memory.html">Key-value and in-memory databases</a>).</p>
+
+<h3 id="cross-range">Cross-range transactions cost more</h3>
+
+<p>A transaction confined to one range commits with one consensus round. One that touches several ranges needs intents in each, a transaction record and intent resolution, and if those ranges have leaseholders in different regions, it pays the distance too. Design so that data changed together is stored together: Spanner's interleaved tables, Citus co-location and Vitess shard keys do this explicitly; in CockroachDB, composite primary keys with a shared prefix (<code>PRIMARY KEY (customer_id, order_id)</code>) keep a customer's rows adjacent (trading some spread of inserts for locality). Every secondary index is another set of keys to write, often in another range, so index what your queries need and no more.</p>
+
+<h3 id="schema-changes">Schema changes are online, and asynchronous</h3>
+
+<p>Adding a column or an index to a billion-row distributed table never locks it, which is a big improvement on many single-node databases. But the change runs as a <strong>background job</strong> that backfills data across the cluster, takes minutes to hours, consumes resources while it runs, and is not transactional with your other statements in the way PostgreSQL's DDL is. In CockroachDB, <code>SHOW JOBS</code> tracks it; in Aurora DSQL, each DDL statement runs in its own transaction; Vitess and PlanetScale run online schema changes through VReplication. Plan migrations as expand and contract (add the new column, deploy code that writes both, backfill, switch reads, drop the old), as described in <a href="../system-design/14-observability-operations.html#online-schema-change">Online schema changes</a>.</p>
+
+<h3 id="connections">Connections and load balancing</h3>
+
+<p>Every node is a gateway, so clients should spread connections across all of them through a load balancer (a cloud load balancer, or HAProxy, for which <code>cockroach gen haproxy</code> writes a configuration), with health checks so a node being drained stops receiving new connections. Keep application pools modest: more connections than the cluster has cores to serve them just adds queueing; CockroachDB's guidance is a small multiple of the cluster's total vCPUs. Serverless functions that open a connection per invocation can overwhelm any database; use a pooler, a provider's HTTP driver or a database built for it, as discussed in <a href="02-relational-databases.html#pooling">Connection pooling</a> and <a href="08-serverless-edge-baas.html#connection-problem">the serverless connection problem</a>.</p>
+
+<h3 id="minimum-footprint">The minimum footprint</h3>
+
+<p>Consensus needs at least three replicas, so a production cluster starts at <strong>three nodes</strong> in three zones; surviving a region needs nodes in at least <strong>three regions</strong>, often three or more per region. Add the commercial licence or managed-service fee where there is one, cross-region network transfer charges, and engineers' time to learn a new system. Managed serverless tiers (CockroachDB Basic, TiDB Cloud's serverless tier, Aurora DSQL) shrink the entry price for small workloads by billing per use; describe your workload to the vendor's calculator rather than trusting anyone's rule of thumb, because pricing models change often.</p>
+
+<h3 id="compatibility">Compatibility gaps</h3>
+
+<p>"PostgreSQL-compatible" and "MySQL-compatible" mean the wire protocol and most everyday SQL, never everything. Things that commonly differ, and that you should test before migrating:</p>
+
+<ul>
+  <li><strong>Extensions.</strong> CockroachDB and Aurora DSQL do not run PostgreSQL extensions (CockroachDB builds in spatial and vector types instead); YugabyteDB supports many, because it reuses PostgreSQL's code.</li>
+  <li><strong>Procedural code.</strong> TiDB does not support stored procedures or triggers. CockroachDB has been adding PL/pgSQL routines and triggers in recent releases, with limitations. Aurora DSQL lacked triggers at general availability.</li>
+  <li><strong>Generated IDs.</strong> CockroachDB's <code>SERIAL</code> uses <code>unique_rowid()</code>, which is unique and roughly time-ordered but not consecutive; TiDB's <code>AUTO_INCREMENT</code> values are unique but not consecutive across TiDB servers. Code that assumes gap-free IDs breaks.</li>
+  <li><strong>Queues and locks.</strong> <code>LISTEN</code>/<code>NOTIFY</code> and advisory locks, which job queues often rely on, are missing or behave differently.</li>
+  <li><strong>Isolation defaults.</strong> Code written for PostgreSQL's read committed may suddenly see <code>40001</code> errors under serializable; code written for MySQL may notice snapshot isolation differences in TiDB.</li>
+  <li><strong>Query plans.</strong> A query that was fast on one node may now fan out across the network. Read <code>EXPLAIN ANALYZE</code> output for network hops and rows read, not just for index use.</li>
+</ul>
+
+<p>Wire compatibility as an exit strategy, and how to migrate between engines, are covered in <a href="10-choosing-a-database.html#wire-compatibility">Choosing a database</a>.</p>
+
+<h2 id="comparison">The products compared</h2>
+
+<table>
+  <thead><tr><th>Product</th><th>Model / engine</th><th>Compatibility</th><th>Consistency</th><th>Licence</th><th>Delivery</th><th>Best for</th></tr></thead>
+  <tbody>
+    <tr><td>Google Spanner</td><td>Native; splits replicated by Paxos; TrueTime</td><td>GoogleSQL and a PostgreSQL interface</td><td>External consistency (strict serializability)</td><td>Proprietary</td><td>Managed, Google Cloud only</td><td>Global systems of record on Google Cloud; five-nines multi-region</td></tr>
+    <tr><td>CockroachDB</td><td>Native; 512 MiB ranges, Raft, Pebble; HLC</td><td>PostgreSQL wire protocol and most of its SQL; no extensions</td><td>Serializable by default; read committed available</td><td>CockroachDB Software License (proprietary, free tier) since November 2024</td><td>Self-hosted, Kubernetes, CockroachDB Cloud (Basic, Standard, Advanced)</td><td>Multi-region active-active PostgreSQL-style apps; row-level data residency</td></tr>
+    <tr><td>YugabyteDB</td><td>Native; tablets, Raft, DocDB on RocksDB; HLC</td><td>PostgreSQL's own query layer (YSQL); Cassandra-compatible YCQL</td><td>Snapshot by default; serializable and read committed</td><td>Apache 2.0</td><td>Self-hosted, Kubernetes, YugabyteDB Aeon</td><td>Distributed PostgreSQL with the fewest compatibility gaps, open source</td></tr>
+    <tr><td>TiDB</td><td>Native; TiKV Regions with Raft, TiFlash columnar replicas; PD timestamp oracle</td><td>MySQL protocol and most MySQL 8.0 SQL</td><td>Snapshot isolation (as REPEATABLE READ)</td><td>Apache 2.0</td><td>Self-hosted, Kubernetes operator, TiDB Cloud (dedicated or serverless)</td><td>MySQL beyond one server; HTAP with real-time analytics</td></tr>
+    <tr><td>Amazon Aurora DSQL</td><td>Native, serverless, disaggregated; optimistic concurrency</td><td>PostgreSQL protocol, a subset of features</td><td>Snapshot (REPEATABLE READ), strongly consistent across regions</td><td>Proprietary</td><td>Serverless, AWS only (generally available since May 2025)</td><td>New AWS-native serverless apps needing multi-region active-active</td></tr>
+    <tr><td>Vitess / PlanetScale</td><td>Sharding layer over MySQL; VTGate routing, vindexes, VReplication</td><td>MySQL itself on every shard</td><td>MySQL per shard; cross-shard best effort or opt-in 2PC</td><td>Apache 2.0 (Vitess); PlanetScale is a commercial service</td><td>Self-hosted, Kubernetes; PlanetScale managed</td><td>MySQL at very large scale with a natural shard key</td></tr>
+    <tr><td>Citus</td><td>Sharding extension inside PostgreSQL; coordinator and workers</td><td>Real PostgreSQL with its extensions</td><td>PostgreSQL per node; 2PC across workers, no global snapshot</td><td>AGPLv3</td><td>Self-hosted extension; managed on Azure</td><td>Multi-tenant SaaS with large tenants; real-time analytics on PostgreSQL</td></tr>
+    <tr><td>SingleStore</td><td>Distributed row store in memory plus column store on disk</td><td>MySQL wire protocol</td><td>Per-partition transactions</td><td>Proprietary</td><td>Managed (Helios) or self-managed</td><td>Real-time analytics and operational dashboards (HTAP)</td></tr>
+    <tr><td>OceanBase</td><td>Native; Paxos replication</td><td>MySQL (community), Oracle (enterprise)</td><td>Strong, per Paxos group, with distributed transactions</td><td>Open-source community edition; commercial enterprise edition</td><td>Self-hosted, managed cloud service</td><td>Very large financial workloads, mostly in Asia</td></tr>
+  </tbody>
+</table>
+
+<h2 id="best-fit">Best fit: scenarios and products</h2>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Global SaaS that needs strong consistency</h4>
+    <p>Customers on several continents, one product, no tolerance for lost writes or conflicting edits. <strong>CockroachDB</strong> or <strong>Spanner</strong> (on Google Cloud), with tenants' rows homed near them; <strong>YugabyteDB</strong> when PostgreSQL compatibility and an open-source licence matter most.</p>
+  </div>
+  <div class="panel">
+    <h4>Payments and ledgers across regions</h4>
+    <p>A transfer must never be lost or applied twice, even if a region fails: region survival with an RPO of zero. <strong>Spanner</strong>, <strong>CockroachDB</strong> with <code>SURVIVE REGION FAILURE</code>, or <strong>Aurora DSQL</strong> multi-region on AWS. Within one region, PostgreSQL at serializable is still the simpler answer (<a href="10-choosing-a-database.html#for-fintech">For fintech</a>).</p>
+  </div>
+  <div class="panel">
+    <h4>Data residency by row</h4>
+    <p>EU customers' rows must stay in the EU, US customers' in the US, in one logical database. <strong>CockroachDB</strong> <code>REGIONAL BY ROW</code> with restricted placement, <strong>YugabyteDB</strong> tablespaces, <strong>TiDB</strong> placement policies; or one database per jurisdiction if cross-region queries are rare (<a href="10-choosing-a-database.html#for-regulated">For regulated industries</a>).</p>
+  </div>
+  <div class="panel">
+    <h4>MySQL at very large scale</h4>
+    <p>A big MySQL application whose writes outgrow one primary and whose data has a natural shard key. <strong>Vitess</strong> (self-hosted) or <strong>PlanetScale</strong> (managed) to keep MySQL itself; <strong>TiDB</strong> to stop thinking about shards, especially if you also want real-time analytics.</p>
+  </div>
+  <div class="panel">
+    <h4>Multi-tenant PostgreSQL with very large tenants</h4>
+    <p>Thousands of tenants, a few of them huge, all in one schema. <strong>Citus</strong>, distributing by <code>tenant_id</code> and co-locating every tenant table, keeps each tenant's work on one node while keeping real PostgreSQL and its extensions (<a href="10-choosing-a-database.html#for-saas">For SaaS</a>).</p>
+  </div>
+  <div class="panel">
+    <h4>Serverless on AWS with multi-region writes</h4>
+    <p>A new Lambda-based API that must accept writes in two regions with strong consistency and no servers to run. <strong>Aurora DSQL</strong>, provided its PostgreSQL subset and optimistic concurrency suit the design; DynamoDB global tables if a key-value model and last-writer-wins are acceptable (<a href="04-key-value-in-memory.html#global-tables">Global tables</a>).</p>
+  </div>
+  <div class="panel">
+    <h4>Transactions plus live analytics</h4>
+    <p>Dashboards that must show revenue seconds after each order without a warehouse pipeline. <strong>TiDB</strong> with TiFlash replicas, or <strong>SingleStore</strong>; at larger analytical scale, stream changes into a column store instead (<a href="07-analytics-olap.html#htap">HTAP</a>).</p>
+  </div>
+  <div class="panel">
+    <h4>Avoid it when one node would do</h4>
+    <p>A single region, writes in the hundreds or low thousands per second, data in the low terabytes, and an acceptable RPO of seconds with a fast failover: that is <strong>PostgreSQL or MySQL with replicas</strong>, managed or not (<a href="02-relational-databases.html">Relational databases</a>). It is faster per query, cheaper, simpler and has every feature. The shop sits firmly here.</p>
+  </div>
+</div>
+
+<p>Try the database chooser with the payments ledger preset, then change the consistency, scale and hosting answers and watch when distributed SQL rises to the top of the list:</p>
+
+<div class="play" data-play="dbpick" data-preset="ledger"></div>
+
+<div class="callout tip">
+  <strong>For APIs</strong>
+  <p>A distributed SQL database is a strong system of record for an API that must stay writable through a zone or region failure, or serve writes on several continents. Three API habits make it work well: route every request's database work through one retrying transaction helper (SQLSTATE <code>40001</code> is normal, so never surface it as a 500 on the first try); require <a href="../apis/05-reliability-performance.html#idempotency-keys">idempotency keys</a> on POST so a retried request cannot create two orders; and use random or hash-sharded IDs, which also make good opaque public identifiers. Serve read-mostly endpoints (catalogue, search filters) from follower reads or global tables. The decision guide is in <a href="10-choosing-a-database.html#for-apis">Choosing a database for APIs</a>.</p>
+</div>
+
+<div class="callout tip">
+  <strong>For AI apps</strong>
+  <p>Most products in this family now store vectors next to relational data: Spanner added vector search in 2024, TiDB a vector type and vector indexes in 2024, CockroachDB a pgvector-compatible <code>VECTOR</code> type and distributed vector indexing, and YugabyteDB runs the pgvector extension. That lets a globally distributed application keep product embeddings, agent memory and conversation state in the same transactional, multi-region store as orders, with residency rules applying to them too. For heavy similarity search, compare them with the dedicated engines in <a href="09-vector-ai-databases.html">Databases for AI</a>, and give AI agents a read-only role and a statement timeout. More in <a href="10-choosing-a-database.html#for-ai-apps">Choosing a database for AI apps</a>.</p>
+</div>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th></tr></thead>
+  <tbody>
+    <tr><td>One primary with replicas</td><td>Lowest latency, every engine feature, simplest operations</td><td>One machine's write ceiling; failover may lose recent writes; writes in one region</td></tr>
+    <tr><td>Sharding layer (Vitess, Citus)</td><td>Keep MySQL or PostgreSQL and their tools; writes scale with shards</td><td>Shard key decides everything; cross-shard queries and transactions are slower and weaker</td></tr>
+    <tr><td>Natively distributed SQL</td><td>Automatic splitting, rebalancing and failover; ACID across the cluster; RPO zero</td><td>A consensus round trip per write; retries; compatibility gaps; at least three nodes</td></tr>
+    <tr><td>Serializable by default</td><td>No anomalies to reason about</td><td>Transactions must be retried on SQLSTATE 40001</td></tr>
+    <tr><td>Optimistic concurrency (Aurora DSQL)</td><td>No locks, no lock waits, simple scaling</td><td>Conflicts abort at commit; hot rows cause abort storms</td></tr>
+    <tr><td>Zone survival</td><td>Fast in-region writes</td><td>A region outage makes that region's data unavailable</td></tr>
+    <tr><td>Region survival</td><td>Survive losing a whole region with nothing lost</td><td>Every write waits for another region</td></tr>
+    <tr><td>Regional-by-row tables</td><td>Local latency for each customer; a basis for data residency</td><td>Remote access is slow; replica placement needs care for compliance</td></tr>
+    <tr><td>Global tables</td><td>Fast, current reads in every region</td><td>Writes take hundreds of milliseconds</td></tr>
+    <tr><td>Follower reads</td><td>Cheap local reads anywhere</td><td>Data a few seconds old</td></tr>
+    <tr><td>Random or hash-sharded keys</td><td>Inserts spread over every range</td><td>Time-ordered scans fan out to every bucket</td></tr>
+    <tr><td>Managed or serverless service</td><td>No operations; per-use billing for small workloads</td><td>Vendor lock-in and costs that grow with traffic</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: a three-node CockroachDB cluster that survives a failure</h2>
+<p class="lab-goal">Goal: run three CockroachDB 24.3 nodes in Docker as if they were three availability zones, load 100,000 orders, see the table split into ranges with three replicas and a leaseholder each, kill a node and keep reading and writing, bring it back, and provoke a serialization conflict that returns SQLSTATE 40001. You need Docker with about 4 GB of memory and two terminal windows for the last step. It takes about 25 minutes. Range IDs, node IDs and leaseholders on your machine will differ from the sample output.</p>
+
+<div class="callout warn">
+  <strong>Insecure mode is for learning only</strong>
+  <p><code>--insecure</code> turns off TLS between nodes and clients and lets anyone connect as <code>root</code> without a password. Never use it outside a laptop. Real clusters use certificates (<code>cockroach cert</code>) or CockroachDB Cloud. Version 24.3 is also the first release under the CockroachDB Software License: an unlicensed cluster is meant for short evaluations like this one, the DB Console may remind you to add a licence key, and anything longer-lived needs a licence (free for individuals and smaller businesses).</p>
+</div>
+
+<ol class="steps">
+<li>
+<p>Create the lab network (Docker says so if it already exists from another lab) and start three nodes. Each container's host name is its node's address, every node is told about the other two with <code>--join</code>, and <code>--locality</code> labels them as zones a, b and c. Only <code>roach1</code> publishes ports: 26257 for SQL and 8080 for the DB Console.</p>
+<pre class="shell"><code>docker network create dblab
+docker run -d --name roach1 --hostname roach1 --network dblab \
+  -p 26257:26257 -p 8080:8080 \
+  cockroachdb/cockroach:v24.3.0 start --insecure \
+  --join=roach1,roach2,roach3 --locality=zone=a
+docker run -d --name roach2 --hostname roach2 --network dblab \
+  cockroachdb/cockroach:v24.3.0 start --insecure \
+  --join=roach1,roach2,roach3 --locality=zone=b
+docker run -d --name roach3 --hostname roach3 --network dblab \
+  cockroachdb/cockroach:v24.3.0 start --insecure \
+  --join=roach1,roach2,roach3 --locality=zone=c</code></pre>
+<p>The nodes start but wait: a new cluster does nothing until it is initialised exactly once.</p>
+</li>
+<li>
+<p>Initialise the cluster through <code>roach1</code>, retrying until the node is listening, then wait until all three nodes have joined and list them. Inside the container the binary is <code>./cockroach</code> in the working directory.</p>
+<pre class="shell"><code>until docker exec roach1 ./cockroach init --insecure 2&gt;&amp;1 | grep -q initialized; do sleep 2; done
+until [ "$(docker exec roach1 ./cockroach node ls --insecure --format=csv | grep -c '^[0-9]')" -ge 3 ]; do sleep 2; done
+docker exec roach1 ./cockroach node status --insecure --format=table</code></pre>
+<pre class="output"><code>  id |   address    | build   | locality | is_available | is_live
+-----+--------------+---------+----------+--------------+----------
+   1 | roach1:26257 | v24.3.0 | zone=a   | true         | true
+   2 | roach2:26257 | v24.3.0 | zone=b   | true         | true
+   3 | roach3:26257 | v24.3.0 | zone=c   | true         | true
+(3 rows)</code></pre>
+<p>The real output has more columns (SQL address, start and update times); they are trimmed here. Node IDs are handed out in the order nodes join, so <code>roach2</code> may be node 3.</p>
+</li>
+<li>
+<p>Open the DB Console at <a href="http://localhost:8080">http://localhost:8080</a>. In insecure mode there is no login. The overview shows three live nodes, and the <strong>Metrics</strong> page has a <strong>Replication</strong> dashboard with ranges, replicas per node and leaseholders per node. Keep it open: you will watch it change when a node dies.</p>
+</li>
+<li>
+<p>Create the <code>shop</code> database and an <code>orders</code> table, and load 100,000 orders with <code>generate_series</code>, alternating between alice and bob. The lab uses integer IDs so that the split points in the next step are easy to read; a real table would use UUIDs or a hash-sharded key, as <a href="#hot-ranges">Hot ranges</a> explains.</p>
+<pre class="shell"><code>docker exec -i roach1 ./cockroach sql --insecure --format=table &lt;&lt;'SQL'
+CREATE DATABASE shop;
+CREATE TABLE shop.orders (
+  id          INT8 PRIMARY KEY,
+  customer    STRING NOT NULL,
+  total_cents INT8 NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO shop.orders (id, customer, total_cents)
+SELECT i, CASE WHEN i % 2 = 0 THEN 'alice' ELSE 'bob' END, 500 + (i * 37) % 20000
+FROM generate_series(1, 100000) AS g(i);
+SELECT customer, count(*) AS orders, sum(total_cents) AS total_cents
+FROM shop.orders GROUP BY customer ORDER BY customer;
+SQL</code></pre>
+<pre class="output"><code>CREATE DATABASE
+CREATE TABLE
+INSERT 0 100000
+  customer | orders | total_cents
+-----------+--------+--------------
+  alice    |  50000 |   524950000
+  bob      |  50000 |   525000000
+(2 rows)</code></pre>
+</li>
+<li>
+<p>Look at how the table is stored. The zone configuration shows the defaults that every range inherits: three replicas, and a split once a range passes 512 MiB (536,870,912 bytes). The table is only a few megabytes, so it is a single range, replicated on all three nodes, with one leaseholder.</p>
+<pre class="shell"><code>docker exec -i roach1 ./cockroach sql --insecure --format=table &lt;&lt;'SQL'
+SHOW ZONE CONFIGURATION FROM TABLE shop.orders;
+SELECT range_id, lease_holder, replicas FROM [SHOW RANGES FROM TABLE shop.orders WITH DETAILS];
+SQL</code></pre>
+<pre class="output"><code>     target     |              raw_config_sql
+----------------+-------------------------------------------
+  RANGE default | ALTER RANGE default CONFIGURE ZONE USING
+                |     range_min_bytes = 134217728,
+                |     range_max_bytes = 536870912,
+                |     gc.ttlseconds = 14400,
+                |     num_replicas = 3,
+                |     constraints = '[]',
+                |     lease_preferences = '[]'
+(1 row)
+
+  range_id | lease_holder | replicas
+-----------+--------------+-----------
+        70 |            1 | {1,2,3}
+(1 row)</code></pre>
+<p>The square brackets turn a <code>SHOW</code> statement into a table you can <code>SELECT</code> from. <code>replicas</code> lists the node IDs holding a copy; <code>lease_holder</code> is the node that serves reads and coordinates writes for the range.</p>
+</li>
+<li>
+<p>Split the table by hand into four ranges, as the database would do by itself at 512 MiB, then list the ranges again and ask which range holds order 42. Run the second query again a minute later: the allocator spreads the leases across the nodes, so <code>lease_holder</code> changes while <code>replicas</code> stays <code>{1,2,3}</code> (with three nodes and three replicas, every node holds every range).</p>
+<pre class="shell"><code>docker exec -i roach1 ./cockroach sql --insecure --format=table &lt;&lt;'SQL'
+ALTER TABLE shop.orders SPLIT AT VALUES (25000), (50000), (75000);
+SELECT range_id, lease_holder, replicas FROM [SHOW RANGES FROM TABLE shop.orders WITH DETAILS];
+SELECT range_id, lease_holder, replicas FROM [SHOW RANGE FROM TABLE shop.orders FOR ROW (42)];
+SQL</code></pre>
+<pre class="output"><code>  range_id | lease_holder | replicas
+-----------+--------------+-----------
+        70 |            1 | {1,2,3}
+        71 |            3 | {1,2,3}
+        72 |            1 | {1,2,3}
+        73 |            2 | {1,2,3}
+(4 rows)
+
+  range_id | lease_holder | replicas
+-----------+--------------+-----------
+        70 |            1 | {1,2,3}
+(1 row)</code></pre>
+<p>The <code>SPLIT AT</code> statement also prints one row per split point, omitted here. Order 42 is in the first range, the one that covers IDs below 25,000.</p>
+</li>
+<li>
+<p>Simulate a zone failure: kill <code>roach3</code> without letting it shut down cleanly, then write and read through <code>roach1</code>. The first statement may pause for several seconds while the leases that <code>roach3</code> held expire and move to the survivors; after that, every range still has two of its three replicas, a majority, so both the write and the read succeed.</p>
+<pre class="shell"><code>docker kill roach3
+docker exec -i roach1 ./cockroach sql --insecure --format=table &lt;&lt;'SQL'
+INSERT INTO shop.orders (id, customer, total_cents) VALUES (100001, 'alice', 4200);
+SELECT count(*) FROM shop.orders;
+SQL
+docker exec roach1 ./cockroach node status --insecure --format=table</code></pre>
+<pre class="output"><code>INSERT 0 1
+   count
+-----------
+  100001
+(1 row)
+
+  id |   address    | build   | locality | is_available | is_live
+-----+--------------+---------+----------+--------------+----------
+   1 | roach1:26257 | v24.3.0 | zone=a   | true         | true
+   2 | roach2:26257 | v24.3.0 | zone=b   | true         | true
+   3 | roach3:26257 | v24.3.0 | zone=c   | false        | false
+(3 rows)</code></pre>
+<p>It can take about ten seconds for the dead node to show <code>false</code>. In the DB Console, the overview now reports a suspect node and the Replication dashboard shows <strong>under-replicated ranges</strong>: each has two replicas instead of three. After five minutes the cluster would normally rebuild the missing replicas on another node, but with only two nodes left there is nowhere to put a third copy of each range, so they stay under-replicated and fully available. If a second node failed now, each range would have one replica of three, no majority, and reads and writes would stop until a node returned: the CP choice from <a href="../system-design/09-consistency-consensus.html#cap">CAP</a>.</p>
+</li>
+<li>
+<p>Bring <code>roach3</code> back. It restarts with its old data and the same <code>--join</code> list, rejoins, and catches up on what it missed (including order 100001) from the Raft logs of its ranges, or from snapshots if it fell too far behind. Wait until it accepts SQL, then read the new order through it.</p>
+<pre class="shell"><code>docker start roach3
+until docker exec roach3 ./cockroach sql --insecure -e "SELECT 1" &gt;/dev/null 2&gt;&amp;1; do sleep 2; done
+docker exec roach3 ./cockroach sql --insecure --format=table -e "SELECT id, customer, total_cents FROM shop.orders WHERE id = 100001"</code></pre>
+<pre class="output"><code>    id   | customer | total_cents
+---------+----------+--------------
+  100001 | alice    |        4200
+(1 row)</code></pre>
+<p>A query through <code>roach3</code> is routed to each range's leaseholder, wherever it is, so this proves the cluster has the row rather than that <code>roach3</code>'s copy has caught up. The DB Console proves the second part: within a minute the under-replicated count returns to zero and the leases rebalance onto <code>roach3</code> again.</p>
+</li>
+<li>
+<p>Provoke a serialization conflict. Open two SQL shells in two terminal windows, one through <code>roach1</code> (call it A) and one through <code>roach2</code> (B).</p>
+<pre class="shell"><code>docker exec -it roach1 ./cockroach sql --insecure -d shop</code></pre>
+<pre class="shell"><code>docker exec -it roach2 ./cockroach sql --insecure -d shop</code></pre>
+<p>Type these statements in order, switching windows as the comments say. Both transactions read order 1 and then try to update it: exactly the read-then-write pattern that could lose an update under weaker isolation.</p>
+<pre class="code" data-lang="SQL (two shells)"><code>-- shell A
+BEGIN;
+SELECT total_cents FROM orders WHERE id = 1;
+
+-- shell B
+BEGIN;
+SELECT total_cents FROM orders WHERE id = 1;
+
+-- shell A
+UPDATE orders SET total_cents = total_cents + 100 WHERE id = 1;
+
+-- shell B: this statement waits, because A holds a write intent on the row
+UPDATE orders SET total_cents = total_cents + 200 WHERE id = 1;
+
+-- shell A: A commits, and B's waiting UPDATE fails at once
+COMMIT;
+
+-- shell B: the transaction is dead, so roll it back
+ROLLBACK;</code></pre>
+<p>Shell B shows an error like this (the text after <code>restart transaction:</code> varies by version and by the exact conflict; the SQLSTATE is what your code checks):</p>
+<pre class="output"><code>ERROR: restart transaction: TransactionRetryWithProtoRefreshError: WriteTooOldError: ...
+SQLSTATE: 40001</code></pre>
+<p>B had read order 1 before A changed it, so letting B write on top of A's change would have lost A's update. CockroachDB refuses, and B must run its transaction again from <code>BEGIN</code>, which is what the <a href="#retries">retry helper</a> does automatically. Run <code>SELECT total_cents FROM orders WHERE id = 1;</code> in either shell to see that only A's +100 was applied, then type <code>\q</code> in both shells to leave them.</p>
+</li>
+<li>
+<p>Clean up: remove the three containers with their data volumes, and the network. If another lab's containers are still attached to <code>dblab</code>, Docker refuses to remove the network; remove it when you finish that lab.</p>
+<pre class="shell"><code>docker rm -f -v roach1 roach2 roach3
+docker network rm dblab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create dblab</code></td><td>Create the shared network for the Databases labs.</td></tr>
+    <tr><td><code>docker run -d --name roach1 --hostname roach1 --network dblab -p 26257:26257 -p 8080:8080 cockroachdb/cockroach:v24.3.0 start --insecure --join=roach1,roach2,roach3 --locality=zone=a</code></td><td>Start one CockroachDB node that will join the others (insecure, for learning only).</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach init --insecure</code></td><td>Initialise a new cluster, once, through any node.</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach node status --insecure --format=table</code></td><td>List nodes with their address, locality, availability and liveness.</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach node ls --insecure</code></td><td>List the IDs of the nodes in the cluster.</td></tr>
+    <tr><td><code>docker exec -it roach1 ./cockroach sql --insecure -d shop</code></td><td>Open an interactive SQL shell on the <code>shop</code> database.</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach sql --insecure -e "SHOW ZONE CONFIGURATION FROM TABLE shop.orders"</code></td><td>Show replication factor, range size limits and placement for a table.</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach sql --insecure -e "SELECT range_id, lease_holder, replicas FROM [SHOW RANGES FROM TABLE shop.orders WITH DETAILS]"</code></td><td>List a table's ranges with their leaseholders and replicas.</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach sql --insecure -e "SHOW RANGE FROM TABLE shop.orders FOR ROW (42)"</code></td><td>Find the range, leaseholder and replicas holding one row.</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach sql --insecure -e "ALTER TABLE shop.orders SPLIT AT VALUES (25000), (50000), (75000)"</code></td><td>Split a table's ranges manually at chosen keys.</td></tr>
+    <tr><td><code>docker exec roach1 ./cockroach sql --insecure -e "SHOW JOBS"</code></td><td>List background jobs, such as schema changes and backups.</td></tr>
+    <tr><td><code>docker kill roach3</code></td><td>Stop a node abruptly, as a crash or zone failure would.</td></tr>
+    <tr><td><code>docker start roach3</code></td><td>Restart the node; it rejoins and catches up from its peers.</td></tr>
+    <tr><td><code>docker rm -f -v roach1 roach2 roach3</code></td><td>Remove the lab containers and their data volumes.</td></tr>
+    <tr><td><code>docker network rm dblab</code></td><td>Remove the lab network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>The shop has 500,000 orders a day, all its customers in Europe, and one PostgreSQL primary with two replicas. A colleague proposes moving to CockroachDB "to scale". What do you ask, and what do you recommend?</summary>
+  <div><p>Ask which pressure they are solving: write throughput, data size, surviving a region, writes from several continents, or data residency. At about 6 orders a second on average and a few hundred gigabytes a year, none of the scale pressures applies, and with customers in one region neither do the geographic ones. Recommend staying on PostgreSQL with replicas (and a pooler, indexes and caching as needed), unless the business requires surviving the loss of a whole region with zero data loss. Distributed SQL would add write latency, retries, cost and compatibility work for no measurable gain.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A range has three replicas in zones a, b and c. Zone c fails. What happens to reads and writes on that range? What if zones b and c fail together?</summary>
+  <div><p>With zone c down, the replicas in a and b are two of three, a majority. If the leaseholder was in c, its lease expires after a few seconds and a survivor takes over; from then on reads and writes continue normally, and the cluster rebuilds a third replica elsewhere if it has room. With b and c both down, one replica of three cannot form a majority, so the range stops serving consistent reads and writes until one of them returns. That is the consistency-over-availability (CP) behaviour of consensus systems; five replicas over five zones would survive two failures.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>An orders table in CockroachDB uses an auto-incrementing integer primary key, and under load one node runs at 100% CPU while the others are idle. Why, and what are two fixes?</summary>
+  <div><p>Rows are stored in primary key order, so ever-increasing keys always land in the last range of the table, and that range's leaseholder does all the insert work. Splitting does not help, because the new last range becomes hot in turn. Fixes: use random keys (<code>UUID DEFAULT gen_random_uuid()</code>), or keep the ordered column but hash-shard the index or primary key (<code>USING HASH</code>), which spreads writes over buckets. In TiDB the equivalent is <code>AUTO_RANDOM</code>; in YugabyteDB, hash sharding is the default.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your API's checkout occasionally fails with SQLSTATE 40001 on CockroachDB or Aurora DSQL. What should the code do, and what must be true of the code inside the transaction?</summary>
+  <div><p>Roll back and run the whole transaction again from its first statement, with a capped number of attempts and a short randomised backoff, and record the retry in metrics. The transaction body must be safe to run more than once: no payment calls, emails or messages to other services inside it (do those after commit, through an outbox), and reads must be repeated rather than reused from the failed attempt. The API request itself should carry an idempotency key so that a client retry after a timeout cannot create a second order.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>alice lives in Germany and bob in the US. The shop's orders table is REGIONAL BY ROW with zone survival, and products is GLOBAL. What latency does each see for placing an order, and what happens if bob orders while travelling in Europe?</summary>
+  <div><p>Each places orders at in-region speed (a few milliseconds of consensus) because their rows are homed in their own region, and both read the catalogue quickly from their local replica of the GLOBAL table. If bob's order is routed to the European region but his row (or his customer record) is homed in the US, reads and writes of those rows cross the Atlantic: tens to over a hundred milliseconds per round trip. New rows default to the region of the gateway, so the application should set <code>crdb_region</code> from the customer's home rather than from where the request arrived, or accept the slower path while he travels.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why does Spanner deliberately wait a few milliseconds before making a commit visible, and how does CockroachDB manage without atomic clocks?</summary>
+  <div><p>TrueTime gives a time interval guaranteed to contain the true time. Spanner chooses the commit timestamp at the top of that interval and waits until the interval has passed it (commit wait), so any transaction that starts later anywhere is guaranteed a larger timestamp: external consistency. CockroachDB uses hybrid logical clocks synchronised by ordinary NTP within a maximum offset. A read that finds a value whose timestamp falls inside its uncertainty window restarts at a later timestamp, and nodes whose clocks drift too far shut down. It guarantees serializability and that reads never miss earlier committed writes, but not full external consistency for unrelated keys.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A large MySQL application at a social network shards naturally by user ID and must keep MySQL-specific behaviour. Would you pick Vitess or TiDB, and why might the answer change?</summary>
+  <div><p>Vitess (or PlanetScale): every shard is real MySQL, so behaviour, tools and expertise carry over, and a user-ID vindex keeps each user's data and transactions on one shard. TiDB becomes the better choice if the team would rather not manage shard keys and resharding, needs many cross-user transactions or queries, or wants real-time analytics on the same data with TiFlash, and can accept TiDB's MySQL compatibility gaps (for example no stored procedures or triggers).</p></div>
+</details>
+
+<details class="quiz">
+  <summary>On Aurora DSQL, a flash sale updates one product's stock row thousands of times a second. What goes wrong, and how would you redesign it?</summary>
+  <div><p>DSQL uses optimistic concurrency: transactions do not lock, and at commit any transaction whose row was changed by a concurrent committed transaction is aborted with 40001. On one hot row almost every transaction conflicts, so throughput collapses into retries. Spread the contention: split the stock into many bucket rows and decrement a random bucket, reserve stock in a fast in-memory counter (for example Redis with an atomic decrement) and write orders to the database asynchronously, or queue purchases and process them in order. The flash-sale design is worked through in the System Design capstone.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>One primary with replicas fits most applications for years; reach for distributed SQL only for a named, measured pressure: write throughput, data size, surviving a zone or region with zero data loss, writes on several continents, or data residency.</li>
+  <li>There are two routes: a sharding layer over an existing engine (Vitess for MySQL, Citus for PostgreSQL), or a natively distributed database (Spanner, CockroachDB, YugabyteDB, TiDB, Aurora DSQL).</li>
+  <li>Native distributed SQL is a SQL layer over a sorted, transactional key-value store split into ranges; each range is a Raft (or Paxos) group of three or five replicas with a leader or leaseholder, and a write commits when a majority has it.</li>
+  <li>Ranges split and rebalance automatically, using learners and snapshots, so adding nodes adds capacity without downtime.</li>
+  <li>Cross-range transactions use write intents, a replicated transaction record and MVCC timestamps: two-phase commit without a coordinator that can block everyone.</li>
+  <li>Timestamps come from TrueTime (Spanner), hybrid logical clocks (CockroachDB, YugabyteDB), a timestamp oracle (TiDB) or bounded-error clocks (Aurora DSQL), and each choice has a cost.</li>
+  <li>Strong isolation is the default, so transactions must be retried on SQLSTATE 40001, with side effects kept outside the retried code and idempotency keys on API requests.</li>
+  <li>Multi-region design is placement design: zone survival for fast writes, region survival for an RPO of zero at the cost of cross-region latency, regional-by-row tables for locality and residency, global tables for read-everywhere data, follower reads for stale but local reads.</li>
+  <li>Avoid sequential keys, co-locate data that changes together, keep transactions short, expect asynchronous schema changes, balance connections across nodes, and test PostgreSQL or MySQL compatibility with your real code.</li>
+  <li>CockroachDB is proprietary with a free tier since November 2024, YugabyteDB, TiDB and Vitess are Apache 2.0, Citus is AGPLv3, and Spanner and Aurora DSQL are managed services on one cloud each.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

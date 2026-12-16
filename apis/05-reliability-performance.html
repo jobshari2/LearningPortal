@@ -1,0 +1,1033 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reliable and fast APIs | APIs | Field Guide</title>
+<meta name="description" content="Reliable and fast APIs explained: latency percentiles, timeouts and deadline budgets, retries with exponential backoff and jitter, idempotency keys, rate limiting algorithms and 429 responses, circuit breakers and load shedding, HTTP caching with ETags (RFC 9111), If-Match, compression and asynchronous work, with a hands-on Python lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="apis" data-module="reliability-performance">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">05</p>
+  <h1>Reliable and fast APIs</h1>
+  <p class="plate-lede">Learn how to keep an API correct and quick when networks drop, servers stall and clients misbehave: timeouts and retries that do not make things worse, idempotency keys, rate limits, HTTP caching, smaller payloads and asynchronous work.</p>
+</header>
+
+<p class="lede">Every API call crosses a network that can lose, delay or duplicate it, and lands on a server that can be slow, overloaded or halfway through a deploy. Your users never see the architecture; they see a spinner, a double charge or an error page. This module covers the small set of HTTP patterns that turn those everyday failures into non-events, and the measurements that tell you whether they work.</p>
+
+<p>It builds on <a href="03-rest-design.html">Designing REST APIs</a>, which introduced safe and idempotent methods, status codes and long-running operations. The abuse side of limits (scrapers, credential stuffing, cost attacks) is covered in the Security track's <a href="../security/11-api-security.html#resource-consumption">API security module</a>; here the focus is on keeping honest traffic flowing. Throughout, the examples use the shop's orders API at <code>https://api.shop.example/v1</code>, its customers alice and bob, and the partner integration <code>acme-logistics</code>.</p>
+
+<h2 id="failure-is-normal">Failure is normal</h2>
+
+<p>Imagine ordering a taxi by phone. You give the address, and the line goes dead. Is a taxi coming? You cannot know. If you call again you might get two taxis; if you do not, you might get none. Every API client faces exactly this question many times a day, because a request can fail at several points that look identical from the outside:</p>
+
+<ul>
+  <li><strong>The request never arrived.</strong> A connection was refused or reset before the server read anything. Trying again is harmless.</li>
+  <li><strong>The server failed halfway.</strong> It crashed or was redeployed after writing to the database but before answering.</li>
+  <li><strong>The response was lost.</strong> The work is done, but a mobile network dropped or a proxy timed out on the way back.</li>
+  <li><strong>It was just slow.</strong> The client's patience ran out first. The server may still be working on it.</li>
+  <li><strong>The server said no for now.</strong> <code>503 Service Unavailable</code> during overload or a deploy, or <code>429 Too Many Requests</code> because a limit was hit.</li>
+</ul>
+
+<p>The client cannot tell the middle three apart. Reliable APIs therefore rest on three ideas that the rest of this module builds out: <strong>never wait forever</strong> (timeouts), <strong>try again carefully</strong> (retries with backoff), and <strong>make trying again harmless</strong> (idempotency). Speed comes from doing less work: caching, smaller payloads and moving slow work out of the request.</p>
+
+<h3 id="percentiles">Measure latency with percentiles, not averages</h3>
+
+<p>Latency is the time from sending a request to receiving the full response. If you collect it for many requests and sort them, a <strong>percentile</strong> is the value below which a given share of requests fall. <strong>p50</strong> (the median) is the typical request, <strong>p95</strong> means 95 out of 100 requests were at least this fast, and <strong>p99</strong> describes the slowest 1 in 100. The slow end of the distribution is called the <strong>tail</strong>.</p>
+
+<p>Averages hide the tail. API latency is almost never a neat bell curve: most requests are quick, and a few hit a cold cache, a lock, a garbage-collection pause or a slow disk. In the lab at the end of this module, an endpoint where 3 requests in 100 take the slow path gives a mean of 37 ms but a p99 of 419 ms. The mean is <em>higher</em> than the p95, so it describes no real request at all.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="lat-title lat-desc">
+  <title id="lat-title">A latency histogram with a long tail</title>
+  <desc id="lat-desc">A bar chart of request counts by response time. Most requests finish between 20 and 100 milliseconds, but a thin tail stretches past 500 milliseconds. Markers show the median at 40 ms, the mean at 75 ms, p95 at 120 ms and p99 at 450 ms. A note says one request in 100 waits 450 ms or more, and a page making 20 calls meets one of those on 18 percent of loads.</desc>
+  <path class="k-line" d="M60 110 V250 H680"/>
+  <text class="k-t-sm k-t-e" x="54" y="118">requests</text>
+  <rect class="k-pod" x="61" y="140" width="38" height="110"/>
+  <rect class="k-pod" x="101" y="122" width="38" height="128"/>
+  <rect class="k-pod" x="141" y="188" width="38" height="62"/>
+  <rect class="s-warn" x="181" y="220" width="38" height="30"/>
+  <rect class="s-warn" x="221" y="232" width="38" height="18"/>
+  <rect class="s-warn" x="261" y="238" width="38" height="12"/>
+  <rect class="s-warn" x="301" y="241" width="38" height="9"/>
+  <rect class="s-warn" x="341" y="243" width="38" height="7"/>
+  <rect class="s-warn" x="381" y="244" width="38" height="6"/>
+  <rect class="s-warn" x="421" y="245" width="38" height="5"/>
+  <rect class="s-warn" x="461" y="245" width="38" height="5"/>
+  <rect class="k-pod-bad" x="501" y="246" width="38" height="4"/>
+  <rect class="k-pod-bad" x="541" y="247" width="38" height="3"/>
+  <rect class="k-pod-bad" x="581" y="247" width="38" height="3"/>
+
+  <path class="k-line-helm k-dash" d="M100 48 V250"/>
+  <text class="k-t-sm k-t-b k-t-helm" x="104" y="44">p50 = 40 ms</text>
+  <path class="k-line k-dash" d="M135 68 V250"/>
+  <text class="k-t-sm k-t-b" x="139" y="64">mean = 75 ms</text>
+  <path class="k-line k-dash" d="M180 88 V250"/>
+  <text class="k-t-sm k-t-b" x="184" y="84">p95 = 120 ms</text>
+  <path class="k-line-bad k-dash" d="M510 48 V250"/>
+  <text class="k-t-sm k-t-b k-t-bad" x="514" y="44">p99 = 450 ms</text>
+
+  <rect class="s-bad" x="530" y="108" width="176" height="110" rx="8"/>
+  <use href="#i-clock" class="i-bad" x="540" y="116" width="24" height="24"/>
+  <text class="k-t k-t-b" x="572" y="133">The tail matters</text>
+  <text class="k-t-sm" x="542" y="158">1 request in 100 waits</text>
+  <text class="k-t-sm" x="542" y="174">450 ms or more. A page</text>
+  <text class="k-t-sm" x="542" y="190">making 20 calls meets one</text>
+  <text class="k-t-sm" x="542" y="206">on 18% of its loads.</text>
+
+  <text class="k-t-sm k-t-c" x="60" y="266">0</text>
+  <text class="k-t-sm k-t-c" x="160" y="266">100</text>
+  <text class="k-t-sm k-t-c" x="260" y="266">200</text>
+  <text class="k-t-sm k-t-c" x="360" y="266">300</text>
+  <text class="k-t-sm k-t-c" x="460" y="266">400</text>
+  <text class="k-t-sm k-t-c" x="560" y="266">500</text>
+  <text class="k-t-sm k-t-c" x="660" y="266">600</text>
+  <text class="k-t-sm k-t-c" x="360" y="288">response time in milliseconds</text>
+</svg>
+<figcaption>A typical API latency distribution. The mean sits well above the median and says little about either the typical request or the slow ones. Set targets on percentiles, such as "p99 under 300 ms", and watch the red tail.</figcaption>
+</figure>
+
+<p>The tail matters more than it looks, because requests multiply. If a mobile screen makes 20 API calls and each has a 1% chance of being slow, the chance that at least one is slow is <code>1 - 0.99<sup>20</sup></code>, about 18%. Behind the API the same thing happens again: one request that fans out to five services waits for the slowest of the five. Three practical rules follow:</p>
+
+<ul>
+  <li><strong>Record histograms, not averages.</strong> Percentiles cannot be averaged across servers; histograms (counts per latency bucket) can be added up and turned into percentiles afterwards, which is how Prometheus and OpenTelemetry work (<a href="../modules/20-observability.html#golden-signals">Kubernetes observability</a>).</li>
+  <li><strong>Measure where the user is.</strong> Client-side latency includes DNS, TLS, the network and queueing; server timings are the optimistic view.</li>
+  <li><strong>Count errors separately.</strong> A fast <code>503</code> improves the latency graph while ruining the user's day.</li>
+</ul>
+
+<h2 id="timeouts">Timeouts and deadline budgets</h2>
+
+<p>When you phone a shop and are put on hold, you decide how long you are willing to wait before you hang up. If the assistant then phones the warehouse to check stock, they had better give up on the warehouse <em>before</em> you give up on them. Otherwise they are still on the line to the warehouse after you have hung up: work that nobody is waiting for, while other customers queue.</p>
+
+<p>A <strong>timeout</strong> is that limit on waiting. Without one, a client that calls a stuck server waits forever, holding a thread, a connection and memory, and enough stuck clients take your own service down. Many HTTP libraries have <em>no</em> timeout by default: Python's <code>urllib</code> and the popular <code>requests</code> package both wait indefinitely unless you pass <code>timeout=</code>. There are usually several distinct timeouts to set:</p>
+
+<p>There are usually three limits to set: a short <strong>connect timeout</strong> (1 to 3 seconds) for the TCP and TLS handshake, since a server that cannot accept a connection quickly will not answer well; a <strong>read timeout</strong> based on the dependency's measured p99 plus a margin; and a <strong>deadline</strong>, the total budget for the whole operation including retries, which is the one users feel.</p>
+
+<p>Across a chain of services, the timeouts must <strong>shrink as you go deeper</strong>, so that every caller gives up after the work it started has already been abandoned below it. The cleanest way is <strong>deadline propagation</strong>: the first service computes a deadline and passes the remaining time downstream, and each hop uses whatever is left. gRPC does this for you (a deadline set by the client travels with the call); over plain HTTP you pass it in a header your services agree on, and some proxies help: Envoy, for example, can tell the service its own route timeout in the <code>x-envoy-expected-rq-timeout-ms</code> header.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="budget-title budget-desc">
+  <title id="budget-title">A deadline budget that shrinks at each hop</title>
+  <desc id="budget-desc">Four timelines on a 3-second axis. The mobile app gives up after 3 seconds. The API gateway, starting slightly later, times out at 2.7 seconds. The orders API has a deadline of 2.4 seconds. Its database calls have a 500 millisecond timeout: the first one times out and a retry succeeds, both well inside the service's budget.</desc>
+  <path class="k-line-bad k-dash" d="M630 38 V254"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="630" y="30">deadline</text>
+
+  <use href="#i-phone" class="i-helm" x="16" y="44" width="32" height="32"/>
+  <text class="k-t k-t-b" x="54" y="65">mobile app</text>
+  <rect class="s-trust" x="150" y="46" width="480" height="28" rx="5"/>
+  <text class="k-t k-t-c" x="390" y="65">the app gives up after 3 s</text>
+
+  <use href="#i-gateway" x="16" y="94" width="32" height="32"/>
+  <text class="k-t k-t-b" x="54" y="115">API gateway</text>
+  <rect class="k-svc" x="166" y="96" width="432" height="28" rx="5"/>
+  <text class="k-t k-t-c" x="382" y="115">gateway timeout 2.7 s</text>
+
+  <use href="#i-server" x="16" y="144" width="32" height="32"/>
+  <text class="k-t k-t-b" x="54" y="165">orders API</text>
+  <rect class="k-pod" x="182" y="146" width="384" height="28" rx="5"/>
+  <text class="k-t k-t-c" x="374" y="165">service deadline 2.4 s</text>
+
+  <use href="#i-db" x="16" y="194" width="32" height="32"/>
+  <text class="k-t k-t-b" x="54" y="215">database</text>
+  <rect class="k-pod-bad" x="198" y="196" width="80" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="238" y="214">500 ms</text>
+  <rect class="k-pod" x="294" y="196" width="80" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="334" y="214">500 ms</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="238" y="240">timed out</text>
+  <text class="k-t-sm k-t-b k-t-ok k-t-c" x="334" y="240">retry worked</text>
+  <text class="k-t-sm" x="392" y="214">one retry fits in the budget</text>
+
+  <path class="k-line" d="M150 254 H630"/>
+  <text class="k-t-sm k-t-c" x="150" y="270">0 s</text>
+  <text class="k-t-sm k-t-c" x="230" y="270">0.5</text>
+  <text class="k-t-sm k-t-c" x="310" y="270">1 s</text>
+  <text class="k-t-sm k-t-c" x="390" y="270">1.5</text>
+  <text class="k-t-sm k-t-c" x="470" y="270">2 s</text>
+  <text class="k-t-sm k-t-c" x="550" y="270">2.5</text>
+</svg>
+<figcaption>Each hop gets less time than its caller, so nobody keeps working on a request whose client has already given up. The database timeout is short enough that one retry still fits inside the orders API's budget.</figcaption>
+</figure>
+
+<p>On the command line, <code>curl</code> separates the two limits:</p>
+
+<pre class="shell"><code># Give the connection 2 seconds and the whole transfer 5 seconds
+curl --connect-timeout 2 --max-time 5 -s -o /dev/null -w '%{http_code} in %{time_total}s\n' https://example.com/</code></pre>
+<pre class="output"><code>200 in 0.412817s</code></pre>
+
+<div class="callout warn">
+  <strong>A timeout does not cancel the work</strong>
+  <p>When a client times out, the server usually carries on: the payment may still be charged and the row may still be written. A timeout means "I don't know", never "it didn't happen", so retries after a timeout must be safe: the job of <a href="#idempotency-keys">idempotency keys</a>. Also, many libraries apply the timeout to each read, not the whole call, so a server trickling one byte a second never trips it. Enforce a total deadline too.</p>
+</div>
+
+
+<h2 id="retries">Retries done right</h2>
+
+<p>When a phone call drops you redial, and when the line is busy you wait a little before trying again, a bit longer each time. What you do not do is hit redial a hundred times a second. Yet that is what naive retry code does, and when a thousand clients do it at once to a server that is already struggling, the retries become the outage. Good retries answer three questions: <em>what</em> is safe to retry, <em>when</em> to try again, and <em>how much</em> retrying the system can afford.</p>
+
+<h3 id="what-to-retry">What is safe to retry</h3>
+
+<p>RFC 9110 (HTTP semantics) defines a method as <strong>idempotent</strong> when sending it twice has the same effect on the server as sending it once. <code>GET</code>, <code>HEAD</code>, <code>OPTIONS</code>, <code>PUT</code> and <code>DELETE</code> are idempotent; <code>POST</code> and <code>PATCH</code> are not. Idempotent requests can be retried after any failure. Non-idempotent ones can be retried only when you know the server never saw them, or when they carry an <a href="#idempotency-keys">idempotency key</a>.</p>
+
+<table>
+  <thead><tr><th>What happened</th><th>Retry?</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Connection refused, DNS failure, reset before the request was sent</td><td>Yes</td><td>The server never saw the request.</td></tr>
+    <tr><td>Timeout or connection lost after the request was sent</td><td>Only if idempotent or keyed</td><td>The server may have done the work.</td></tr>
+    <tr><td><code>408 Request Timeout</code></td><td>Yes</td><td>The server gave up waiting for the request body.</td></tr>
+    <tr><td><code>429 Too Many Requests</code></td><td>Yes, after <code>Retry-After</code></td><td>You hit a limit; waiting fixes it.</td></tr>
+    <tr><td><code>502 Bad Gateway</code>, <code>503 Service Unavailable</code>, <code>504 Gateway Timeout</code></td><td>Yes, with backoff</td><td>Usually temporary. After a 504 the upstream may still be working, so the idempotency rule applies.</td></tr>
+    <tr><td><code>500 Internal Server Error</code></td><td>At most once, idempotent only</td><td>Often a bug that fails the same way again.</td></tr>
+    <tr><td><code>400</code>, <code>403</code>, <code>404</code>, <code>405</code>, <code>409</code>, <code>422</code></td><td>No</td><td>The answer will not change until the request changes.</td></tr>
+    <tr><td><code>401 Unauthorized</code></td><td>Once, after refreshing the token</td><td>The token expired; a new one fixes it, the same one never will.</td></tr>
+    <tr><td><code>412 Precondition Failed</code></td><td>Only after reading again</td><td>Someone else changed the resource (<a href="#optimistic-concurrency">see If-Match</a>).</td></tr>
+  </tbody>
+</table>
+
+<h3 id="backoff-jitter">Exponential backoff with jitter</h3>
+
+<p><strong>Exponential backoff</strong> doubles the wait after each failed attempt (0.5 s, 1 s, 2 s, 4 s), up to a cap, so a struggling server gets progressively more breathing room. On its own it has a flaw: clients that failed at the same moment also back off in lockstep and return at the same moment, in waves. <strong>Jitter</strong> adds randomness so the retries spread out. The simplest version, called "full jitter" in a widely cited AWS Architecture Blog analysis, sleeps a random time between zero and the backoff value:</p>
+
+<pre class="code" data-lang="Text"><code>sleep = random_between(0, min(cap, base * 2 ** attempt))</code></pre>
+
+<p>When the server sends <code>Retry-After</code> (seconds, or an HTTP date) with a <code>429</code> or <code>503</code>, it knows better than your formula: wait at least that long. Here is a complete retry helper in standard-library Python:</p>
+
+<pre class="code" data-lang="Python"><code>import random, time, urllib.error, urllib.request
+
+RETRYABLE = {408, 429, 502, 503, 504}
+
+def get_with_retries(url, attempts=4, base=0.5, cap=8.0):
+    for attempt in range(attempts):
+        last = attempt == attempts - 1
+        try:
+            with urllib.request.urlopen(url, timeout=3) as reply:
+                return reply.status, reply.read()
+        except urllib.error.HTTPError as err:          # the server answered with an error status
+            if err.code not in RETRYABLE or last:
+                raise
+            hint = err.headers.get("Retry-After", "")
+            wait = float(hint) if hint.isdigit() else random.uniform(0, min(cap, base * 2 ** attempt))
+        except OSError:                                # timeout, refused or reset connection
+            if last:
+                raise
+            wait = random.uniform(0, min(cap, base * 2 ** attempt))
+        time.sleep(wait)</code></pre>
+
+<p>The helper only retries <code>GET</code>, which is idempotent, so retrying after a timeout is safe. Mature HTTP clients and SDKs have retries built in (Python's <code>urllib3</code> <code>Retry</code>, the AWS SDKs, Polly for .NET, Resilience4j for Java): configure those rather than hand-writing loops. <code>curl --retry</code>, used in the lab, doubles its wait but adds no jitter, which is fine for one person at a terminal.</p>
+
+<h3 id="retry-storms">Retry storms and retry budgets</h3>
+
+<p>Retries multiply load exactly when the system has the least to spare. Two effects make this dangerous:</p>
+
+<ul>
+  <li><strong>Synchronised clients.</strong> An outage fails everyone at the same moment, so without jitter they all come back together.</li>
+  <li><strong>Layered retries.</strong> If the app, the gateway and the service each try up to 3 times, one user action can become 3 &times; 3 &times; 3 = 27 calls to the database. Retry at <em>one</em> layer, usually the outermost client or the edge, and let inner layers fail fast.</li>
+</ul>
+
+<p>A <strong>retry budget</strong> caps the damage: retries may add at most, say, 10% on top of normal traffic, and once the budget is spent, failures are returned immediately. Envoy's retry budgets and gRPC's retry throttling work this way, and a <a href="#overload">circuit breaker</a> takes the idea further by stopping calls to a dependency that is clearly down.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">How retries can keep an API down, and how backoff, jitter and budgets let it recover</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="storm-title">
+  <title id="storm-title">Retry traffic reaching an API after a two-second outage, with no backoff, with exponential backoff, with jitter and with a retry budget</title>
+
+  <use href="#i-phone" class="i-helm" x="20" y="52" width="30" height="30"/>
+  <use href="#i-phone" class="i-helm" x="56" y="52" width="30" height="30"/>
+  <use href="#i-phone" class="i-helm" x="92" y="52" width="30" height="30"/>
+  <text class="k-t k-t-b" x="20" y="108">1,000 clients</text>
+  <text class="k-t-sm" x="20" y="126">retry failed calls</text>
+  <text class="k-t-sm k-t-b" x="20" y="160">retry policy</text>
+  <text class="k-t-sm" x="20" y="178" data-text="1:none yet;2:immediately;3:backoff 1, 2, 4 s;4:backoff + jitter;5:jitter + budget">none yet</text>
+
+  <text class="k-t-sm" x="170" y="30">requests per second reaching the API</text>
+  <rect class="s-bad" x="170" y="40" width="100" height="150"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="220" y="56">API down</text>
+  <path class="k-line k-dash" d="M170 120 H570"/>
+  <text class="k-t-sm" x="576" y="124">capacity</text>
+  <rect class="k-box" x="170" y="190" width="400" height="40"/>
+  <text class="k-t-sm k-t-c" x="370" y="214">normal traffic</text>
+
+  <g data-show="2">
+    <rect class="k-pod-bad" x="173" y="80" width="44" height="110"/>
+    <rect class="k-pod-bad" x="223" y="80" width="44" height="110"/>
+    <rect class="k-pod-bad" x="273" y="80" width="44" height="110"/>
+    <rect class="k-pod-bad" x="323" y="80" width="44" height="110"/>
+    <rect class="k-pod-bad" x="373" y="80" width="44" height="110"/>
+    <rect class="k-pod-bad" x="423" y="80" width="44" height="110"/>
+  </g>
+  <g data-show="3">
+    <rect class="k-pod-bad" x="211" y="80" width="18" height="110"/>
+    <rect class="k-pod-bad" x="311" y="86" width="18" height="104"/>
+    <rect class="k-pod-bad" x="511" y="92" width="18" height="98"/>
+  </g>
+  <g data-show="4">
+    <rect class="k-pod" x="173" y="150" width="44" height="40"/>
+    <rect class="k-pod" x="223" y="154" width="44" height="36"/>
+    <rect class="k-pod" x="273" y="160" width="44" height="30"/>
+    <rect class="k-pod" x="323" y="166" width="44" height="24"/>
+    <rect class="k-pod" x="373" y="172" width="44" height="18"/>
+    <rect class="k-pod" x="423" y="177" width="44" height="13"/>
+    <rect class="k-pod" x="473" y="181" width="44" height="9"/>
+    <rect class="k-pod" x="523" y="184" width="44" height="6"/>
+  </g>
+  <g data-show="5">
+    <rect class="k-pod" x="273" y="176" width="44" height="14"/>
+    <rect class="k-pod" x="323" y="178" width="44" height="12"/>
+    <rect class="k-pod" x="373" y="180" width="44" height="10"/>
+    <rect class="k-pod" x="423" y="182" width="44" height="8"/>
+    <rect class="k-pod" x="473" y="184" width="44" height="6"/>
+    <rect class="k-pod" x="523" y="186" width="44" height="4"/>
+  </g>
+
+  <path class="k-line" d="M170 230 H570"/>
+  <text class="k-t-sm k-t-c" x="170" y="246">0 s</text>
+  <text class="k-t-sm k-t-c" x="270" y="246">2 s</text>
+  <text class="k-t-sm k-t-c" x="370" y="246">4 s</text>
+  <text class="k-t-sm k-t-c" x="470" y="246">6 s</text>
+  <text class="k-t-sm k-t-c" x="570" y="246">8 s</text>
+
+  <use href="#i-server" class="i-bad" x="650" y="52" width="40" height="40" data-cls="1:i-bad;4:i-ok"/>
+  <text class="k-t k-t-b k-t-c" x="670" y="112" data-text="1:down;2:overloaded;4:recovered">down</text>
+  <text class="k-t-sm k-t-c" x="670" y="130" data-text="1:503 for 2 s;2:over capacity;3:spiky load;4:smooth load">503 for 2 s</text>
+
+  <rect class="k-box" x="170" y="262" width="400" height="36" rx="6"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="370" y="285" data-text="1:first attempt fails with 503;2:sleep = 0;3:sleep = 1 s * 2^attempt;4:sleep = random(0, 1 s * 2^attempt);5:+ Retry-After: 2 and a 10% retry budget">first attempt fails with 503</text>
+</svg>
+<ol class="anim-steps">
+  <li>The orders API has a two-second hiccup, perhaps a database failover. Every request in that window fails with <code>503</code>, and a thousand clients want to retry.</li>
+  <li><strong>Immediate retries.</strong> Every client retries at once, again and again. Traffic stays far above capacity, so the API stays down long after the original problem is gone. This is a <strong>retry storm</strong>.</li>
+  <li><strong>Exponential backoff alone.</strong> Clients wait 1 s, 2 s, then 4 s. Everyone waits the <em>same</em> time, so retries arrive in synchronised waves, each big enough to knock the API over again.</li>
+  <li><strong>Backoff with full jitter.</strong> Each client sleeps a random time up to the backoff value. The same number of retries now arrives spread out, under capacity, and the API recovers.</li>
+  <li><strong>Respect <code>Retry-After</code> and keep a budget.</strong> The <code>503</code> carried <code>Retry-After: 2</code>, so well-behaved clients wait out the outage, and a retry budget caps extra traffic at 10%.</li>
+</ol>
+</figure>
+
+<h2 id="idempotency-keys">Idempotency keys: safe retries for POST</h2>
+
+<p>At a busy deli counter you take a numbered ticket. If you hand the same ticket in twice, the server sees that number 42 has already been served and hands you the sandwich you already paid for, instead of making (and charging for) a second one. An <strong>idempotency key</strong> is that ticket for an API request: a unique value the client generates for one logical operation and sends with every attempt at it. The server remembers the key and the result, and answers repeats with the stored result instead of doing the work again.</p>
+
+<p>This turns a non-idempotent <code>POST</code>, such as "charge alice 25.00 for <code>ord_42</code>", into something that is safe to retry after a timeout. Stripe popularised the pattern with an <code>Idempotency-Key</code> request header, and the IETF HTTPAPI working group is standardising that header. It is still an <strong>Internet-Draft</strong> (<code>draft-ietf-httpapi-idempotency-key-header</code>), not an RFC, so treat its details as a strong convention rather than a finished standard.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A payment times out, the client retries with the same key, and the card is charged once</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="idem-title">
+  <title id="idem-title">The shop app sends a payment with an idempotency key, the reply is lost, the app retries with the same key and receives the stored response without a second charge</title>
+
+  <rect class="k-box" x="20" y="24" width="170" height="104" rx="10" data-hl="1,5"/>
+  <use href="#i-phone" class="i-helm" x="32" y="34" width="36" height="36"/>
+  <text class="k-t k-t-b" x="76" y="52">shop app</text>
+  <text class="k-t-sm" x="76" y="68">alice, ord_42</text>
+  <use href="#i-clock" class="i-bad" x="152" y="36" width="26" height="26" data-show="4"/>
+  <text class="k-t-sm" x="32" y="112" data-text="1:sends the payment;2:waiting;4:timed out: paid or not?;5:same receipt as before;6:fixes its bug">sends the payment</text>
+
+  <rect class="k-box" x="275" y="24" width="180" height="104" rx="10" data-hl="2,6"/>
+  <use href="#i-server" x="287" y="34" width="36" height="36"/>
+  <text class="k-t k-t-b" x="331" y="52">payments API</text>
+  <text class="k-t-sm" x="331" y="68">POST /v1/payments</text>
+  <text class="k-t-sm" x="287" y="112" data-text="1:receives the request;2:claims the key first;3:calls the card network;4:done, but the reply is lost;5:key seen: replays reply;6:compares fingerprints">receives the request</text>
+
+  <rect class="k-box" x="540" y="24" width="160" height="104" rx="10" data-hl="3,5"/>
+  <use href="#i-globe" x="552" y="34" width="36" height="36"/>
+  <text class="k-t k-t-b" x="596" y="52">card</text>
+  <text class="k-t k-t-b" x="596" y="68">network</text>
+  <text class="k-t k-t-b" x="552" y="112" data-text="1:charges: 0;3:charges: 1">charges: 0</text>
+
+  <path class="k-line-helm" d="M190 64 H272" marker-end="url(#k-arrow-helm)" data-show="1-3,5-6"/>
+  <path class="k-line-helm" d="M455 64 H537" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <g data-show="5">
+    <path class="k-line k-dash" d="M455 64 H537"/>
+    <use href="#i-cross" class="i-mute" x="484" y="52" width="24" height="24"/>
+  </g>
+  <g data-show="4">
+    <path class="k-line-bad k-dash" d="M272 96 H192" marker-end="url(#k-arrow-bad)"/>
+    <use href="#i-cross" class="i-bad" x="218" y="84" width="24" height="24"/>
+  </g>
+  <path class="k-line-ok" d="M272 96 H192" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <path class="k-line-bad" d="M272 96 H192" marker-end="url(#k-arrow-bad)" data-show="6"/>
+
+  <rect class="k-box" x="20" y="150" width="250" height="122" rx="8"/>
+  <text class="k-t-sm k-t-b" x="32" y="170" data-text="1:Request;5:Retry: same key, same body;6:Retry: same key, new body">Request</text>
+  <text class="k-t-sm k-t-mono" x="32" y="192">POST /v1/payments</text>
+  <text class="k-t-sm k-t-mono" x="32" y="212">Idempotency-Key: 7c1f0b2e</text>
+  <text class="k-t-sm k-t-mono" x="32" y="236">"order": "ord_42",</text>
+  <text class="k-t-sm k-t-mono" x="32" y="256" data-text='1:"amount": "25.00";6:"amount": "250.00"' data-cls="1:;6:k-t-bad">"amount": "25.00"</text>
+
+  <path class="k-line k-dash" d="M365 128 V148" data-show="2-"/>
+  <rect class="k-box" x="290" y="150" width="210" height="122" rx="8" data-hl="2,4,5"/>
+  <use href="#i-db" x="302" y="160" width="28" height="28"/>
+  <text class="k-t-sm k-t-b" x="338" y="178">idempotency keys</text>
+  <text class="k-t-sm k-t-mono" x="302" y="210" data-text="1:(empty);2:7c1f0b2e  processing;4:7c1f0b2e  done">(empty)</text>
+  <text class="k-t-sm" x="302" y="232" data-show="2-">+ fingerprint of the body</text>
+  <text class="k-t-sm" x="302" y="252" data-show="4-">+ stored reply: 201, pay_8f2c</text>
+
+  <rect class="k-box" x="520" y="150" width="180" height="122" rx="8"/>
+  <text class="k-t-sm k-t-b" x="532" y="170">Response</text>
+  <text class="k-t k-t-b" x="532" y="196" data-text="1:waiting;4:lost on the way;5:201 Created;6:422 Unprocessable" data-cls="1:;4:k-t-bad;5:k-t-ok;6:k-t-bad">waiting</text>
+  <text class="k-t-sm" x="532" y="218" data-text="1:;5:the same pay_8f2c;6:key reused, body differs"></text>
+  <text class="k-t-sm" x="532" y="238" data-text="1:;5:no second charge;6:409 if still running"></text>
+</svg>
+<ol class="anim-steps">
+  <li>alice taps Pay. The app generates a random key (a UUID) for this payment and sends it in <code>Idempotency-Key</code>. Every retry of <em>this</em> payment reuses it; a new payment gets a new key.</li>
+  <li>Before anything else, the API atomically <strong>claims the key</strong> in a store shared by all instances, marked "processing", with a fingerprint (hash) of the request.</li>
+  <li>The API charges the card: exactly one charge.</li>
+  <li>The reply is lost: the train entered a tunnel, or the app's timeout fired first. The API stored the response against the key, but the app cannot tell whether alice has paid.</li>
+  <li>The app retries with the <strong>same key and the same body</strong>. The API finds the key done and replays the stored <code>201 Created</code> with the same payment ID, without calling the card network. Stripe marks such replies with an <code>Idempotent-Replayed: true</code> header, and so does the lab.</li>
+  <li>Two edge cases. If buggy code reuses the key with a different body (250.00), the fingerprint differs and the API refuses with <code>422</code>. If a retry arrives while the first attempt is still running, it gets <code>409 Conflict</code> and tries again shortly.</li>
+</ol>
+</figure>
+
+<h3 id="idempotency-server">Implementing idempotency keys on the server</h3>
+
+<p>The pattern is easy to get subtly wrong. The rules that matter:</p>
+
+<ol>
+  <li><strong>Scope the key</strong> to the caller (account or API client), so two customers who pick the same key never see each other's results.</li>
+  <li><strong>Claim it atomically, before any side effect.</strong> Check-then-insert in two steps lets two concurrent retries both pass the check.</li>
+  <li><strong>Store a fingerprint</strong> of the request (say SHA-256 of method, path and body) and refuse a reused key with a different fingerprint. The draft suggests <code>422</code> for that, <code>409</code> while the original is still running and <code>400</code> for a missing key.</li>
+  <li><strong>Store the response</strong> and replay it verbatim, including business errors such as "card declined". Do not store requests that failed validation before any work began; the client may fix them and reuse the key.</li>
+  <li><strong>Expire keys</strong> after a published window longer than any client's retry schedule. Stripe documents that keys may be removed after at least 24 hours.</li>
+  <li><strong>Pass it downstream.</strong> Send your payment provider an idempotency key derived from yours, so your own retries cannot double-charge either.</li>
+</ol>
+
+<p>In a relational database, the store is one table, and the claim is a single <code>INSERT</code> that only one request can win:</p>
+
+<pre class="code" data-lang="SQL"><code>-- PostgreSQL
+CREATE TABLE idempotency_keys (
+  account_id   text        NOT NULL,
+  idem_key     text        NOT NULL,
+  fingerprint  text        NOT NULL,          -- SHA-256 of method, path and body
+  state        text        NOT NULL,          -- 'processing' or 'done'
+  status_code  integer,
+  response     jsonb,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (account_id, idem_key)
+);
+
+-- Claim the key. If no row comes back, someone already holds it: read it and replay or refuse.
+INSERT INTO idempotency_keys (account_id, idem_key, fingerprint, state)
+VALUES ($1, $2, $3, 'processing')
+ON CONFLICT DO NOTHING
+RETURNING idem_key;</code></pre>
+
+<p>When the side effect is in the same database, write the business row and mark the key done in <strong>one transaction</strong>, so a crash cannot leave one without the other. A job that deletes rows older than the expiry window keeps the table small.</p>
+
+<p>Keys are not the only route to idempotency. A client-chosen ID with <code>PUT /v1/orders/ord_42</code> creates the order once and repeats harmlessly, <a href="#optimistic-concurrency"><code>If-Match</code></a> protects updates, and event consumers deduplicate by event ID. Make sure every write has one of them.</p>
+
+<h2 id="rate-limiting">Rate limiting and quotas</h2>
+
+<p>A popular bakery lets each customer buy at most a dozen loaves, so one bulk buyer cannot empty the shelves before everyone else arrives. A <strong>rate limit</strong> does the same for an API: it caps how many requests one caller may make in a period, so a buggy script, a runaway retry loop or one big customer cannot use up capacity that everyone shares. The Security track covers limits as a defence against abuse (<a href="../security/11-api-security.html#what-to-limit">what to limit</a>); this section is about the mechanics.</p>
+
+<h3 id="limit-algorithms">Four ways to count</h3>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 344" role="img" aria-labelledby="rl-title rl-desc">
+  <title id="rl-title">Four rate limiting algorithms</title>
+  <desc id="rl-desc">Fixed window counts requests per clock minute and lets 20 requests through around a window boundary despite a limit of 10. Sliding window counts the last 60 seconds from now. Token bucket refills one token per second, holds at most ten and lets each request spend one. Leaky bucket queues requests and releases them at a fixed rate.</desc>
+
+  <rect class="k-box" x="20" y="16" width="330" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="34" y="40">Fixed window</text>
+  <text class="k-t-sm" x="34" y="58">count per clock minute, reset at :00</text>
+  <path class="k-line k-dash" d="M185 72 V128"/>
+  <rect class="s-warn" x="148" y="84" width="34" height="36"/>
+  <text class="k-t-sm k-t-b k-t-c" x="165" y="106">10</text>
+  <rect class="s-warn" x="188" y="84" width="34" height="36"/>
+  <text class="k-t-sm k-t-b k-t-c" x="205" y="106">10</text>
+  <path class="k-line" d="M40 120 H330"/>
+  <text class="k-t-sm k-t-c" x="56" y="138">12:00</text>
+  <text class="k-t-sm k-t-c" x="185" y="138">12:01</text>
+  <text class="k-t-sm k-t-c" x="314" y="138">12:02</text>
+  <text class="k-t-sm k-t-bad" x="34" y="158">limit 10 a minute, yet 20 pass around 12:01</text>
+
+  <rect class="k-box" x="370" y="16" width="330" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="384" y="40">Sliding window</text>
+  <text class="k-t-sm" x="384" y="58">count the last 60 seconds, ending now</text>
+  <rect class="k-ghost" x="516" y="72" width="152" height="48" rx="4"/>
+  <text class="k-t-sm k-t-c" x="592" y="88">last 60 s: 5</text>
+  <rect class="k-ghost" x="398" y="98" width="6" height="22"/>
+  <rect class="k-ghost" x="428" y="98" width="6" height="22"/>
+  <rect class="k-ghost" x="458" y="98" width="6" height="22"/>
+  <rect class="k-ghost" x="494" y="98" width="6" height="22"/>
+  <rect class="k-pod" x="532" y="98" width="6" height="22"/>
+  <rect class="k-pod" x="562" y="98" width="6" height="22"/>
+  <rect class="k-pod" x="596" y="98" width="6" height="22"/>
+  <rect class="k-pod" x="626" y="98" width="6" height="22"/>
+  <rect class="k-pod" x="650" y="98" width="6" height="22"/>
+  <path class="k-line" d="M390 120 H680"/>
+  <path class="k-line-helm" d="M668 66 V128"/>
+  <text class="k-t-sm k-t-b k-t-helm k-t-c" x="668" y="142">now</text>
+  <text class="k-t-sm" x="384" y="158">no boundary burst, more state to keep</text>
+
+  <rect class="k-box" x="20" y="180" width="330" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="34" y="204">Token bucket</text>
+  <text class="k-t-sm" x="34" y="222">a burst allowance that refills</text>
+  <path class="k-line" d="M44 238 V312 H134 V238"/>
+  <circle class="k-dot" cx="60" cy="300" r="7"/>
+  <circle class="k-dot" cx="79" cy="300" r="7"/>
+  <circle class="k-dot" cx="98" cy="300" r="7"/>
+  <circle class="k-dot" cx="117" cy="300" r="7"/>
+  <circle class="k-dot" cx="60" cy="282" r="7"/>
+  <circle class="k-dot" cx="79" cy="282" r="7"/>
+  <use href="#i-ticket" class="i-helm" x="150" y="236" width="22" height="22"/>
+  <text class="k-t-sm" x="180" y="252">+1 token every second</text>
+  <text class="k-t-sm" x="150" y="276">each request spends one token</text>
+  <text class="k-t-sm" x="150" y="296">holds 10: bursts up to 10 pass</text>
+  <text class="k-t-sm k-t-bad" x="150" y="316">empty: 429 + Retry-After</text>
+
+  <rect class="k-box" x="370" y="180" width="330" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="384" y="204">Leaky bucket</text>
+  <text class="k-t-sm" x="384" y="222">a queue drained at a fixed rate</text>
+  <rect class="k-box" x="384" y="240" width="120" height="40" rx="4"/>
+  <rect class="k-pod" x="392" y="248" width="16" height="24"/>
+  <rect class="k-pod" x="414" y="248" width="16" height="24"/>
+  <rect class="k-pod" x="436" y="248" width="16" height="24"/>
+  <rect class="k-pod" x="458" y="248" width="16" height="24"/>
+  <rect class="k-ghost" x="480" y="248" width="16" height="24"/>
+  <path class="k-line-helm" d="M504 260 H526" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm" x="540" y="252">leaves at a fixed rate</text>
+  <text class="k-t-sm" x="540" y="272">1 request per 100 ms</text>
+  <text class="k-t-sm" x="540" y="292">smooth, but adds waiting</text>
+  <text class="k-t-sm" x="384" y="300">bursts wait in line</text>
+  <text class="k-t-sm k-t-bad" x="384" y="318">a full queue rejects</text>
+</svg>
+<figcaption>Fixed windows are cheap but let twice the limit through around a boundary. Sliding windows fix that at the cost of more state. Token buckets, the most common choice for APIs, allow short bursts and enforce an average rate. Leaky buckets smooth traffic into a steady stream, which suits protecting a fragile backend.</figcaption>
+</figure>
+
+<p>Whatever the algorithm, every instance serving a caller must share the counter: ten gateway replicas each allowing 100 requests a minute is really a limit of 1,000. Gateways offer <em>local</em> counters (fast, per instance, approximate) and <em>shared</em> counters in a store such as Redis (accurate, one extra network hop). Kong's <code>rate-limiting</code> plugin, for example, has <code>local</code>, <code>cluster</code> and <code>redis</code> policies (<a href="08-api-gateways.html">API gateways</a>).</p>
+
+<h3 id="limit-what">Who to limit, and limits versus quotas</h3>
+
+<ul>
+  <li><strong>Per API key or OAuth client</strong> is the default for authenticated traffic, and <strong>per user</strong> within a client stops one heavy user exhausting a partner app's allowance.</li>
+  <li><strong>Per IP address</strong> suits unauthenticated endpoints such as login, knowing that offices and mobile carriers put many people behind one address.</li>
+  <li><strong>Per tenant or plan</strong> gives the free and enterprise tiers different numbers, and <strong>per route</strong> reflects that one search or export costs far more than one <code>GET</code>. Some APIs count cost units instead of requests; GraphQL APIs often limit by query cost.</li>
+</ul>
+
+<p>A <strong>quota</strong> looks similar but does a different job. A rate limit protects capacity over seconds or minutes ("20 requests per second"); a quota meters consumption over days or months ("100,000 calls a month on the Starter plan"), is usually tied to billing and warns before the cut-off. <a href="09-apim-platforms.html">API management platforms</a> covers plans and quotas.</p>
+
+<h3 id="limit-responses">Telling clients about limits</h3>
+
+<p>Over the limit, answer <code>429 Too Many Requests</code> (RFC 6585) with <code>Retry-After</code> and a problem-details body saying which limit was hit. Clients behave better when they can see a limit approaching, so most APIs also send allowance headers on every response:</p>
+
+<pre class="code" data-lang="HTTP"><code>HTTP/1.1 429 Too Many Requests
+Retry-After: 7
+Content-Type: application/problem+json
+RateLimit-Policy: "default";q=100;w=60
+RateLimit: "default";a=0;w=7
+
+{"title": "Too Many Requests", "status": 429,
+ "detail": "Limit of 100 requests per minute for client acme-logistics. Try again in 7 s."}</code></pre>
+
+<ul>
+  <li><strong><code>RateLimit-Policy</code> and <code>RateLimit</code></strong> come from an IETF Internet-Draft (<code>draft-ietf-httpapi-ratelimit-headers</code>), not an RFC. In recent revisions the policy gives the quota (<code>q</code>) and window in seconds (<code>w</code>), and <code>RateLimit</code> gives the quota still available (<code>a</code>). The syntax has changed between revisions: earlier ones used separate <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code> and <code>RateLimit-Reset</code> headers, which some gateways, Kong included, still send.</li>
+  <li><strong><code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code> and <code>X-RateLimit-Reset</code></strong> are an older de facto convention used by many public APIs, with small differences (some give the reset as seconds, others as a Unix timestamp). Document which you mean.</li>
+</ul>
+
+<p>Publish your limits, make them generous enough for real workloads, offer batch endpoints so clients do not need thousands of small calls, and count retries against the limit so a retry storm cannot sail through.</p>
+
+<h2 id="overload">Circuit breakers, bulkheads and load shedding</h2>
+
+<p>Timeouts and retries deal with single requests. When a dependency is properly down, you need protection for the whole service. Three patterns, all named after physical safety devices, provide it.</p>
+
+<h3 id="circuit-breakers">Circuit breakers</h3>
+
+<p>A circuit breaker in your home cuts the power when a fault draws too much current, and you reset it once the fault is fixed. A software <strong>circuit breaker</strong> wraps calls to a dependency and watches the outcomes. When failures or timeouts cross a threshold it <em>opens</em>: calls fail immediately instead of waiting for a timeout, which saves your threads and gives the dependency room to recover. After a cool-down it goes <em>half-open</em> and lets a few trial calls through: if they succeed it closes again, and if one fails it reopens. A breaker turns a slow failure, where every call waits for a timeout, into a fast one.</p>
+
+<p>Typical settings are a failure-rate threshold over recent calls (say 50% of the last 20, counting timeouts), a cool-down of seconds to a minute and a few trial calls. Resilience4j (Java) and Polly (.NET) provide breakers in code; proxies and meshes provide related features such as Envoy's outlier detection, which ejects failing instances from the load-balancing pool (<a href="../cncf/networking.html#envoy">Envoy</a>, <a href="../cncf/service-mesh.html#istio">Istio</a>). Decide what an open breaker returns: a cached value, a default ("delivery estimate unavailable") or a fast <code>503</code>.</p>
+
+<h3 id="bulkheads">Bulkheads and load shedding</h3>
+
+<p>Ships are divided into watertight compartments called bulkheads, so one hole floods one compartment instead of sinking the ship. A software <strong>bulkhead</strong> gives each dependency or class of work its own limited pool of connections or concurrency slots: if the recommendations service hangs, it ties up only its own 20 connections while checkout keeps flowing.</p>
+
+<p><strong>Load shedding</strong> rejects some work early and cheaply when the server is near its limit, so the work it accepts still finishes on time. A server at 120% of capacity that accepts everything serves everyone slowly; one that rejects the extra 20% with an immediate <code>503</code> and <code>Retry-After</code> serves the rest well. Shed by priority (analytics beacons before checkouts), drop requests that have already outlived their client's deadline, and keep queues bounded: an unbounded queue is just a slow way to run out of memory.</p>
+
+<h2 id="caching">HTTP caching: the fastest request is the one you never send</h2>
+
+<p>If a colleague asks you the office Wi-Fi password every morning, you eventually write it on a sticky note, and check it only when it stops working. HTTP caching is that sticky note, with rules for how long it can be trusted and how to check it cheaply. RFC 9111 defines caching, and RFC 9110 defines the validators and conditional requests used with it. A <strong>private cache</strong> belongs to one user (a browser or client library); a <strong>shared cache</strong> sits between many users and your API, such as a CDN (content delivery network), reverse proxy or gateway. Responses that differ per user must never land in a shared cache.</p>
+
+<h3 id="cache-control">Cache-Control: how long a response stays fresh</h3>
+
+<table>
+  <thead><tr><th>Directive</th><th>Meaning</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td><code>max-age=60</code></td><td>Fresh for 60 seconds; reuse without asking</td><td>Catalogue and reference data</td></tr>
+    <tr><td><code>s-maxage=300</code></td><td>Like <code>max-age</code>, for shared caches only</td><td>Let the CDN keep it longer</td></tr>
+    <tr><td><code>no-cache</code></td><td>May be stored, but revalidate before every use</td><td>Changes unpredictably, has an <code>ETag</code></td></tr>
+    <tr><td><code>no-store</code></td><td>Do not store at all</td><td>Tokens, payments, personal data</td></tr>
+    <tr><td><code>private</code></td><td>Only a private cache may store it</td><td>alice's orders</td></tr>
+    <tr><td><code>stale-while-revalidate=30</code></td><td>Serve a stale copy for 30 s while refreshing in the background (RFC 5861)</td><td>Hide revalidation latency</td></tr>
+  </tbody>
+</table>
+
+<p>Two traps: <code>no-cache</code> does not mean "do not cache" (<code>no-store</code> does), and <strong><code>Vary</code></strong> must list every request header that changes the response, such as <code>Accept-Encoding</code> or <code>Accept-Language</code>, or a shared cache can hand one client's version to another. RFC 9111 stops shared caches reusing responses to requests that carry <code>Authorization</code> unless the response explicitly allows it, but the safest rule for personal data is simply <code>private</code> or <code>no-store</code>.</p>
+
+<h3 id="conditional-get">Validators and conditional GET</h3>
+
+<p>A stale copy is not necessarily wrong. Instead of downloading it again, the client asks "has it changed since this version?" An <strong><code>ETag</code></strong> (entity tag) is an opaque version label on a response, such as a hash of the body or a row version. The client sends it back in <code>If-None-Match</code>, and if it still matches the server answers <code>304 Not Modified</code> with no body. <code>Last-Modified</code> and <code>If-Modified-Since</code> do the same with one-second timestamps; prefer ETags for APIs.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A conditional GET: reuse while fresh, revalidate with If-None-Match, download only when changed</figcaption>
+<svg viewBox="0 0 720 262" role="img" aria-labelledby="cg-title">
+  <title id="cg-title">The shop app caches a product, serves it from cache while fresh, revalidates it with an ETag and downloads it again only after it changes</title>
+
+  <rect class="k-box" x="20" y="30" width="200" height="110" rx="10" data-hl="2"/>
+  <use href="#i-browser" class="i-helm" x="32" y="40" width="36" height="36"/>
+  <text class="k-t k-t-b" x="76" y="58">shop app</text>
+  <text class="k-t-sm" x="76" y="76">product page</text>
+  <text class="k-t-sm" x="32" y="120" data-text="1:first visit;2:opens it again;3:a minute later;4:shows the cached copy;5:after a price change">first visit</text>
+
+  <rect class="k-box" x="500" y="30" width="200" height="110" rx="10" data-hl="3-5"/>
+  <use href="#i-server" x="512" y="40" width="36" height="36"/>
+  <text class="k-t k-t-b" x="556" y="58">orders API</text>
+  <text class="k-t-sm" x="556" y="76">products</text>
+  <text class="k-t-sm" x="512" y="104" data-text="1:p_1 price 12.00;5:p_1 price 13.00">p_1 price 12.00</text>
+  <text class="k-t-sm k-t-mono" x="512" y="124" data-text='1:ETag "a1b2";5:ETag "c3d4"'>ETag "a1b2"</text>
+
+  <path class="k-line-helm" d="M220 70 H496" marker-end="url(#k-arrow-helm)" data-show="1,3,5"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="360" y="60" data-text='1:GET /v1/products/p_1;2:;3:If-None-Match: "a1b2";5:If-None-Match: "a1b2"'>GET /v1/products/p_1</text>
+  <text class="k-t k-t-b k-t-ok k-t-c" x="360" y="96" data-show="2">served from the local cache</text>
+  <path class="k-line-ok" d="M500 114 H224" marker-end="url(#k-arrow-ok)" data-show="1,4,5"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="360" y="106" data-text='1:200 OK  ETag "a1b2";2:;4:304 Not Modified;5:200 OK  ETag "c3d4"'>200 OK  ETag "a1b2"</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="360" y="132" data-text="1:Cache-Control: max-age=60;2:;4:Cache-Control: max-age=60;5:Cache-Control: max-age=60">Cache-Control: max-age=60</text>
+
+  <rect class="k-box" x="20" y="160" width="200" height="86" rx="10" data-hl="2,4"/>
+  <use href="#i-db" x="32" y="170" width="26" height="26"/>
+  <text class="k-t-sm k-t-b" x="66" y="188">local cache</text>
+  <text class="k-t-sm k-t-mono" x="32" y="214" data-text='1:p_1  "a1b2";5:p_1  "c3d4"'>p_1  "a1b2"</text>
+  <text class="k-t-sm" x="32" y="234" data-text="1:fresh for 60 s;2:fresh: 20 s old;3:stale: 75 s old;4:fresh for 60 s more;5:replaced, fresh 60 s" data-cls="1:k-t-ok;3:k-t-warn;4:k-t-ok">fresh for 60 s</text>
+
+  <rect class="k-box" x="250" y="160" width="450" height="86" rx="10"/>
+  <text class="k-t-sm k-t-b" x="264" y="184">What crossed the network</text>
+  <text class="k-t" x="264" y="208" data-text="1:the full body: 2.1 KB;2:nothing at all;3:one small request;4:headers only, no body;5:the full body, because it changed">the full body: 2.1 KB</text>
+  <text class="k-t-sm" x="264" y="230" data-text="1:the response says how long it stays fresh;2:the fastest request is the one you never send;3:max-age has passed, so ask: still a1b2?;4:a few hundred bytes instead of 2.1 KB;5:the cache stores the new copy and ETag">the response says how long it stays fresh</text>
+</svg>
+<ol class="anim-steps">
+  <li>The first request downloads the product. The response carries an <code>ETag</code> that identifies this version and <code>Cache-Control: max-age=60</code>, so the app's cache may reuse it for a minute.</li>
+  <li>Twenty seconds later the page is opened again. The cached copy is still fresh, so no request is sent at all. This is where most of the savings of caching come from.</li>
+  <li>After 75 seconds the copy is stale. Rather than throwing it away, the client sends a <strong>conditional request</strong>: the same <code>GET</code> with <code>If-None-Match: "a1b2"</code>, meaning "only send the body if it is no longer version a1b2".</li>
+  <li>Nothing has changed, so the API answers <code>304 Not Modified</code> with headers and no body. The cache marks its copy fresh for another 60 seconds. If computing the ETag is cheap, such as a version column, the server can skip most of the work too.</li>
+  <li>Later the price changes and the server's ETag becomes <code>"c3d4"</code>. The next conditional request no longer matches, so the API sends a normal <code>200</code> with the new body and ETag, and the cache replaces its copy.</li>
+</ol>
+</figure>
+
+<p>On the server: compute the ETag from the representation you send (including its encoding), compare <code>If-None-Match</code> weakly (<code>W/"a1b2"</code> matches <code>"a1b2"</code>), repeat the <code>ETag</code>, <code>Cache-Control</code> and <code>Vary</code> headers on the <code>304</code>, and remember that weak ETags cannot be used with <code>If-Match</code>. To invalidate CDN copies early, after a price change for example, use the CDN's purge API.</p>
+
+<h2 id="optimistic-concurrency">Optimistic concurrency with If-Match</h2>
+
+<p>The same ETags prevent the <strong>lost update</strong> from <a href="03-rest-design.html">Designing REST APIs</a>, where two people edit <code>ord_42</code> and the second save silently overwrites the first. The client sends the ETag it read in <code>If-Match</code>; the server applies the change only if the ETag still matches, and otherwise answers <code>412 Precondition Failed</code> so the client re-reads and merges. Do the compare and the write as one atomic step (<code>UPDATE ... WHERE id = $1 AND version = $2</code>, then check one row changed), and answer <code>428 Precondition Required</code> (RFC 6585) to updates without <code>If-Match</code>. A conditional update is also safe to retry: if the first attempt succeeded, the retry gets <code>412</code>.</p>
+
+<h2 id="payloads">Smaller payloads: compression, pagination and field selection</h2>
+
+<ul>
+  <li><strong>Compression.</strong> The client lists what it accepts in <code>Accept-Encoding</code> and the server names its choice in <code>Content-Encoding</code>: <code>gzip</code> everywhere, <code>br</code> (Brotli) for better ratios, <code>zstd</code> (Zstandard, RFC 8878) where supported. Repetitive JSON often shrinks to a small fraction of its size. Skip tiny and already-compressed bodies, and add <code>Vary: Accept-Encoding</code>.</li>
+  <li><strong>Pagination.</strong> Never return unbounded lists; cap the page size and prefer cursors for large collections (<a href="03-rest-design.html">Designing REST APIs</a>).</li>
+  <li><strong>Field selection.</strong> Let clients ask for less, such as <code>?fields=id,status,total</code>, or send a summary in lists and the full object on its own URL. GraphQL builds this in, and gRPC with Protocol Buffers shrinks internal traffic further (<a href="02-api-styles.html">API styles</a>).</li>
+</ul>
+
+<p>Limit request sizes too: reject oversized bodies with <code>413 Content Too Large</code> before reading them, and send large uploads to object storage through pre-signed URLs.</p>
+
+<h2 id="async-work">Move slow work out of the request</h2>
+
+<p>Generating a year of invoices or waiting 30 seconds on a partner's API does not belong inside one HTTP request: it ties up a worker, hits gateway timeouts and turns every network blip into a failed job. Accept the job, put it on a queue and answer <code>202 Accepted</code> with a status URL to poll or a webhook to wait for (<a href="03-rest-design.html">Designing REST APIs</a>). Queues also absorb bursts and decouple your uptime from a dependency's. The price is <strong>at-least-once delivery</strong>: a worker can crash after doing the work but before acknowledging it, so consumers must be idempotent, typically by recording processed message IDs. Webhook receivers need the same, plus signature checks (<a href="../security/11-api-security.html#request-signing">signed webhooks</a>). Event-driven APIs are covered in <a href="02-api-styles.html">API styles</a>.</p>
+
+<h2 id="degradation">Graceful degradation and health endpoints</h2>
+
+<p>A shop whose recommendations service is down should still sell things. <strong>Graceful degradation</strong> means deciding in advance which features are essential and what the others do when a dependency fails: a cached or default value, a hidden widget, or a partial response that says what is missing. Platforms also need honest health answers, usually from two endpoints that mirror Kubernetes probes (<a href="../modules/17-health-lifecycle.html#readiness">readiness and liveness</a>): <strong>liveness</strong> (<code>/healthz</code>, "is the process working?", kept trivial so a database blip does not restart every replica) and <strong>readiness</strong> (<code>/readyz</code>, "should I get traffic now?", failing while warming up, shutting down or cut off from an essential dependency). Keep detailed health output private, and shut down gracefully: fail readiness, finish in-flight requests, then exit (<a href="../modules/17-health-lifecycle.html#graceful-shutdown">graceful shutdown</a>).</p>
+
+<h2 id="load-testing">Load testing: find the limits before your users do</h2>
+
+<p>Timeouts, retry budgets, rate limits and pool sizes should come from measurement. A <strong>load test</strong> sends realistic traffic at a controlled rate and records percentiles and errors: a <em>baseline</em> at expected peak, a <em>stress</em> test that ramps up until something breaks (does it fail cleanly with <code>429</code> and <code>503</code>?), a <em>soak</em> test for hours to expose leaks, and a <em>spike</em> test for sudden jumps. Open source tools include k6, Locust, Gatling, <code>hey</code> and <code>wrk</code>. Test an environment shaped like production, watch the server side too, and beware <strong>coordinated omission</strong>: a tool that waits for each response before sending the next request sends less exactly when the server is slow, hiding the tail. The <a href="../modules/16-autoscaling.html#generating-load">autoscaling module</a> generates load inside Kubernetes; the lab below has a tiny load tester you can read in one screen.</p>
+
+<section class="lab">
+<h2 id="lab">Lab: make a flaky API behave</h2>
+<p class="lab-goal">Run a small shop API that fails half the time, charges cards slowly, versions products with ETags and enforces a token-bucket rate limit. Then use <code>curl</code> to retry safely, recover from a timeout with an idempotency key, make conditional requests, hit the rate limit and measure tail latency. You need Python 3.9 or newer, <code>curl</code> and <code>jq</code>; it takes about 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create a folder and save the server. It uses only the Python standard library, and each feature from this module is a few commented lines.</p>
+<pre class="shell"><code>mkdir -p ~/api-reliability-lab &amp;&amp; cd ~/api-reliability-lab
+cat &gt; shop_api.py &lt;&lt;'EOF'
+import hashlib, json, math, os, random, threading, time, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8080"))
+FAIL_RATE = float(os.environ.get("FAIL_RATE", "0.5"))   # share of /v1/flaky calls that fail
+BURST, REFILL = 10, 1.0         # token bucket: up to 10 requests at once, then 1 per second
+KEY_TTL = 24 * 3600             # remember idempotency keys for 24 hours
+lock = threading.Lock()
+
+products = {"p_1": {"id": "p_1", "name": "Coffee mug", "price": "12.00", "stock": 40}}
+payments = []                   # every charge actually made
+idem = {}                       # (client, key) -&gt; state, fingerprint, status, body, time
+buckets = {}                    # client -&gt; (tokens, time of last refill)
+
+def dump(obj):
+    return json.dumps(obj, indent=2).encode() + b"\n"
+
+def etag_of(body):
+    return '"%s"' % hashlib.sha256(body).hexdigest()[:16]
+
+def take_token(client):
+    with lock:
+        tokens, last = buckets.get(client, (BURST, time.monotonic()))
+        now = time.monotonic()
+        tokens = min(BURST, tokens + (now - last) * REFILL)
+        allowed = tokens &gt;= 1
+        if allowed:
+            tokens -= 1
+        buckets[client] = (tokens, now)
+    return allowed, int(tokens), math.ceil((1 - tokens) / REFILL)
+
+class Api(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    extra = []                  # headers to add to the next response
+
+    def send(self, status, body=b"", headers=(), ctype="application/json"):
+        self.send_response(status)
+        for name, value in list(headers) + self.extra:
+            self.send_header(name, value)
+        self.extra = []
+        if body:
+            self.send_header("Content-Type", ctype)
+        if status != 304:       # a 304 has no body, so no Content-Length either
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def problem(self, status, title, detail, headers=()):
+        body = dump({"type": "about:blank", "title": title, "status": status, "detail": detail})
+        self.send(status, body, headers, "application/problem+json")
+
+    def rate_limited(self):
+        allowed, left, wait = take_token(self.client_address[0])
+        self.extra = [("RateLimit-Policy", '"default";q=%d;w=%d' % (BURST, BURST / REFILL)),
+                      ("RateLimit", '"default";a=%d' % left)]
+        if not allowed:
+            self.problem(429, "Too Many Requests", "Wait %d s and try again." % wait, [("Retry-After", str(wait))])
+        return not allowed
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/healthz":
+            return self.send(200, dump({"status": "ok"}))
+        if path == "/v1/flaky":
+            if random.random() &lt; FAIL_RATE:
+                return self.problem(503, "Service Unavailable", "Temporary overload.", [("Retry-After", "1")])
+            return self.send(200, dump({"status": "ok", "served_at": time.strftime("%H:%M:%S")}))
+        if path == "/v1/search":
+            slow = random.random() &lt; 0.03                    # 3 in 100 requests hit a slow path
+            time.sleep(random.uniform(0.3, 0.5) if slow else random.uniform(0.01, 0.03))
+            return self.send(200, dump({"results": []}))
+        if path == "/v1/payments":
+            with lock:
+                listing = {"count": len(payments), "payments": list(payments)}
+            return self.send(200, dump(listing))
+        if path.startswith("/v1/products/"):
+            if self.rate_limited():
+                return
+            with lock:
+                product = products.get(path.rsplit("/", 1)[1])
+                body = dump(product) if product else b""
+            if not product:
+                return self.problem(404, "Not Found", "No such product.")
+            tag = etag_of(body)
+            headers = [("ETag", tag), ("Cache-Control", "private, no-cache")]
+            sent = [t.strip().removeprefix("W/") for t in self.headers.get("If-None-Match", "").split(",")]
+            if tag in sent or "*" in sent:
+                return self.send(304, b"", headers)           # "you already have it"
+            return self.send(200, body, headers)
+        self.problem(404, "Not Found", "No route " + path)
+
+    do_HEAD = do_GET
+
+    def do_PUT(self):
+        data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        path = self.path.split("?")[0]
+        if not path.startswith("/v1/products/"):
+            return self.problem(405, "Method Not Allowed", "PUT is not supported here.")
+        if self.rate_limited():
+            return
+        if_match = self.headers.get("If-Match", "").strip()
+        if not if_match:
+            return self.problem(428, "Precondition Required", "Send If-Match with the ETag you read.")
+        try:
+            change = json.loads(data)
+        except ValueError:
+            change = None
+        if not (isinstance(change, dict) and change and set(change) &lt;= {"name", "price", "stock"}):
+            return self.problem(422, "Unprocessable Content", "Send a JSON object with name, price or stock.")
+        with lock:                                           # compare and update in one step
+            product = products.get(path.rsplit("/", 1)[1])
+            current = etag_of(dump(product)) if product else None
+            matched = product is not None and if_match in (current, "*")
+            if matched:
+                product.update(change)
+                body = dump(product)
+        if product is None:
+            return self.problem(404, "Not Found", "No such product.")
+        if not matched:
+            return self.problem(412, "Precondition Failed", "Changed since you read it. GET it again.",
+                                [("ETag", current)])
+        self.send(200, body, [("ETag", etag_of(body))])
+
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path != "/v1/payments":
+            return self.problem(404, "Not Found", "No route " + self.path)
+        key = self.headers.get("Idempotency-Key", "")
+        if not 8 &lt;= len(key) &lt;= 255:
+            return self.problem(400, "Bad Request", "Send an Idempotency-Key header (8 to 255 characters).")
+        try:
+            order = json.loads(data)
+            charge = {"order": str(order["order"]), "amount": str(order["amount"])}
+        except (ValueError, KeyError, TypeError):
+            return self.problem(422, "Unprocessable Content", "Send a JSON object with order and amount.")
+        scope = (self.client_address[0], key)                # in production: (account ID, key)
+        fingerprint = hashlib.sha256(data).hexdigest()
+        with lock:
+            now = time.time()
+            for old in [k for k, v in idem.items() if now - v["at"] &gt; KEY_TTL]:
+                del idem[old]
+            saved = dict(idem.get(scope, {}))
+            if not saved:                                    # first time: claim the key
+                idem[scope] = {"state": "processing", "fingerprint": fingerprint, "at": now}
+        if saved and saved["fingerprint"] != fingerprint:
+            return self.problem(422, "Unprocessable Content", "This key was already used with a different body.")
+        if saved and saved["state"] == "processing":
+            return self.problem(409, "Conflict", "A request with this key is still running.", [("Retry-After", "1")])
+        if saved:                                            # a retry: replay the stored answer
+            return self.send(saved["status"], saved["body"], saved["headers"] + [("Idempotent-Replayed", "true")])
+
+        time.sleep(2)                                        # the card network is slow today
+        payment = dict(id="pay_" + uuid.uuid4().hex[:8], status="captured", **charge)
+        body, headers = dump(payment), [("Location", "/v1/payments/" + payment["id"])]
+        with lock:
+            payments.append(payment)
+            idem[scope].update(state="done", status=201, body=body, headers=headers)
+        try:
+            self.send(201, body, headers)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                                             # the client gave up, but the charge happened
+
+if __name__ == "__main__":
+    print("Shop API listening on http://127.0.0.1:%d" % PORT, flush=True)
+    ThreadingHTTPServer(("127.0.0.1", PORT), Api).serve_forever()
+EOF</code></pre>
+</li>
+<li>
+<p>Start it in this terminal and leave it running. Port 8080 must be free; if it is not, run <code>PORT=8081 python3 shop_api.py</code> and use that port below.</p>
+<pre class="shell"><code>python3 shop_api.py</code></pre>
+<pre class="output"><code>Shop API listening on http://127.0.0.1:8080</code></pre>
+</li>
+<li>
+<p>Open a second terminal for everything else. Call the flaky endpoint ten times: about half the calls fail with <code>503</code>. Then let <code>curl</code> retry for you. Its <code>--retry</code> option retries timeouts and <code>408</code>, <code>429</code>, <code>500</code>, <code>502</code>, <code>503</code> and <code>504</code>, doubling the wait each time (your numbers will differ, since failures are random).</p>
+<pre class="shell"><code>cd ~/api-reliability-lab
+API=http://127.0.0.1:8080
+for i in $(seq 1 10); do curl -s -o /dev/null -w '%{http_code} ' $API/v1/flaky; done; echo
+curl --no-progress-meter -o /dev/null -w 'final status %{http_code}\n' --retry 5 $API/v1/flaky</code></pre>
+<pre class="output"><code>503 200 200 503 200 200 503 503 503 200
+Warning: Problem : HTTP error. Will retry in 1 seconds. 5 retries left.
+Warning: Problem : HTTP error. Will retry in 2 seconds. 4 retries left.
+final status 200</code></pre>
+</li>
+<li>
+<p>Now see why "retry everything" is wrong. <code>--retry-all-errors</code> makes <code>curl</code> retry any failure, including a <code>400</code> that can never succeed. Three identical bad requests, three seconds wasted:</p>
+<pre class="shell"><code>curl --no-progress-meter --fail --retry 2 --retry-all-errors -o /dev/null -w 'final status %{http_code}\n' -X POST $API/v1/payments</code></pre>
+<pre class="output"><code>curl: (22) The requested URL returned error: 400
+Warning: Problem (retrying all errors). Will retry in 1 seconds. 2 retries
+Warning: left.
+curl: (22) The requested URL returned error: 400
+Warning: Problem (retrying all errors). Will retry in 2 seconds. 1 retries
+Warning: left.
+curl: (22) The requested URL returned error: 400
+final status 400</code></pre>
+</li>
+<li>
+<p>Pay for <code>ord_42</code> with a client that gives up after one second. The card network takes two, so the request times out, and you do not know whether alice was charged. Check the list of charges straight away: none yet, because the first attempt is still running.</p>
+<pre class="shell"><code>KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+BODY='{"order": "ord_42", "amount": "25.00"}'
+curl --no-progress-meter --max-time 1 -X POST $API/v1/payments -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' -d "$BODY"
+curl -s $API/v1/payments | jq .count</code></pre>
+<pre class="output"><code>curl: (28) Operation timed out after 1003 milliseconds with 0 bytes received
+0</code></pre>
+</li>
+<li>
+<p>Retry at once with the same key: the API says the original is still in progress (<code>409</code>). Wait two seconds and retry again: you get the stored <code>201</code> with an <code>Idempotent-Replayed</code> header, and there is exactly one charge.</p>
+<pre class="shell"><code>curl -s -X POST $API/v1/payments -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' -d "$BODY" | jq -r .detail
+sleep 2
+curl -s -i -X POST $API/v1/payments -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' -d "$BODY" | grep -vE '^(Server|Date):'
+curl -s $API/v1/payments | jq .count</code></pre>
+<pre class="output"><code>A request with this key is still running.
+HTTP/1.1 201 Created
+Location: /v1/payments/pay_cecee174
+Idempotent-Replayed: true
+Content-Type: application/json
+Content-Length: 93
+
+{
+  "id": "pay_cecee174",
+  "status": "captured",
+  "order": "ord_42",
+  "amount": "25.00"
+}
+1</code></pre>
+<p>Run the <code>curl -s -i</code> command a few more times: always the same payment ID, and the count stays at 1. Then try the two mistakes the server guards against: reusing the key with a different amount, and sending no key at all.</p>
+<pre class="shell"><code>curl -s -X POST $API/v1/payments -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' -d '{"order": "ord_42", "amount": "250.00"}' | jq -r '"\(.status) \(.detail)"'
+curl -s -X POST $API/v1/payments -H 'Content-Type: application/json' -d "$BODY" | jq -r '"\(.status) \(.detail)"'</code></pre>
+<pre class="output"><code>422 This key was already used with a different body.
+400 Send an Idempotency-Key header (8 to 255 characters).</code></pre>
+</li>
+<li>
+<p>Read a product and note its <code>ETag</code>. Then revalidate it with <code>If-None-Match</code>: the server answers <code>304</code> with no body.</p>
+<pre class="shell"><code>curl -s -i $API/v1/products/p_1 | grep -vE '^(Server|Date):'
+ETAG=$(curl -sI $API/v1/products/p_1 | awk 'tolower($1) == "etag:" {print $2}' | tr -d '\r')
+curl -s -o /dev/null -w '%{http_code}, %{size_download} bytes\n' -H "If-None-Match: $ETAG" $API/v1/products/p_1</code></pre>
+<pre class="output"><code>HTTP/1.1 200 OK
+ETag: "02a8817da4e21473"
+Cache-Control: private, no-cache
+RateLimit-Policy: "default";q=10;w=10
+RateLimit: "default";a=9
+Content-Type: application/json
+Content-Length: 77
+
+{
+  "id": "p_1",
+  "name": "Coffee mug",
+  "price": "12.00",
+  "stock": 40
+}
+304, 0 bytes</code></pre>
+</li>
+<li>
+<p>Update the price safely. Without <code>If-Match</code> the server refuses (<code>428</code>). With the ETag you read, the update succeeds and the ETag changes. Your old ETag is now stale, so a second update based on it gets <code>412</code>: this is the lost update being prevented.</p>
+<pre class="shell"><code>curl -s -X PUT $API/v1/products/p_1 -H 'Content-Type: application/json' -d '{"price": "13.00"}' | jq -r '"\(.status) \(.detail)"'
+curl -s -o /dev/null -w '%{http_code}\n' -X PUT $API/v1/products/p_1 -H "If-Match: $ETAG" -H 'Content-Type: application/json' -d '{"price": "13.00"}'
+curl -s -X PUT $API/v1/products/p_1 -H "If-Match: $ETAG" -H 'Content-Type: application/json' -d '{"price": "11.50"}' | jq -r '"\(.status) \(.detail)"'</code></pre>
+<pre class="output"><code>428 Send If-Match with the ETag you read.
+200
+412 Changed since you read it. GET it again.</code></pre>
+</li>
+<li>
+<p>Hit the rate limit. The bucket holds 10 tokens and refills one per second, so a burst of 15 gets 10 successes and then <code>429</code>. Look at the headers on a rejected request. (If you see fewer than ten <code>200</code>s, earlier commands used some tokens; wait ten seconds and repeat.)</p>
+<pre class="shell"><code>for i in $(seq 1 15); do curl -s -o /dev/null -w '%{http_code} ' $API/v1/products/p_1; done; echo
+curl -s -i $API/v1/products/p_1 | grep -iE '^(HTTP|Retry-After|RateLimit)'</code></pre>
+<pre class="output"><code>200 200 200 200 200 200 200 200 200 200 429 429 429 429 429
+HTTP/1.1 429 Too Many Requests
+Retry-After: 1
+RateLimit-Policy: "default";q=10;w=10
+RateLimit: "default";a=0</code></pre>
+</li>
+<li>
+<p>Measure latency. <code>/v1/search</code> sends 3 requests in 100 down a slow path. Save the load tester, which sends 300 requests, 10 at a time, and prints percentiles.</p>
+<pre class="shell"><code>cat &gt; load.py &lt;&lt;'EOF'
+import math, statistics, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+URL = sys.argv[1] if len(sys.argv) &gt; 1 else "http://127.0.0.1:8080/v1/search"
+REQUESTS, WORKERS = 300, 10          # 300 requests, 10 at a time
+
+def timed_call(_):
+    start = time.perf_counter()
+    with urllib.request.urlopen(URL, timeout=5) as reply:
+        reply.read()
+    return (time.perf_counter() - start) * 1000
+
+started = time.perf_counter()
+with ThreadPoolExecutor(WORKERS) as pool:
+    ms = sorted(pool.map(timed_call, range(REQUESTS)))
+elapsed = time.perf_counter() - started
+
+def percentile(p):                   # nearest-rank: p% of requests were this fast or faster
+    return ms[math.ceil(p / 100 * len(ms)) - 1]
+
+print("%d requests in %.1f s, %.0f per second" % (len(ms), elapsed, len(ms) / elapsed))
+print("mean %7.1f ms" % statistics.mean(ms))
+for p in (50, 90, 95, 99):
+    print("p%-3d %7.1f ms" % (p, percentile(p)))
+print("max  %7.1f ms" % ms[-1])
+EOF
+python3 load.py</code></pre>
+<pre class="output"><code>300 requests in 1.3 s, 227 per second
+mean    37.3 ms
+p50     25.6 ms
+p90     33.8 ms
+p95     35.8 ms
+p99    418.8 ms
+max    471.3 ms</code></pre>
+<p>Your numbers will differ, but not the shape: the mean is above the p95, so it describes no real request, and the p99 is over ten times the median. Run it again and see how much more the p99 moves than the p50: tails need many samples.</p>
+</li>
+<li>
+<p>Clean up: press <kbd>Ctrl</kbd>+<kbd>C</kbd> in the server's terminal, then remove the folder.</p>
+<pre class="shell"><code>cd ~ &amp;&amp; rm -rf ~/api-reliability-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>curl --connect-timeout 2 --max-time 5 URL</code></td><td>Limit the connection time and the whole transfer time.</td></tr>
+    <tr><td><code>curl --retry 5 URL</code></td><td>Retry timeouts and 408, 429, 500, 502, 503 and 504 with doubling waits.</td></tr>
+    <tr><td><code>curl --retry 3 --retry-all-errors URL</code></td><td>Retry every failure, even ones that cannot succeed. Use with care.</td></tr>
+    <tr><td><code>curl -X POST -H "Idempotency-Key: $KEY" -d "$BODY" URL</code></td><td>Send a create request that is safe to retry with the same key.</td></tr>
+    <tr><td><code>curl -H "If-None-Match: $ETAG" URL</code></td><td>Conditional GET: <code>304</code> if your copy is still current.</td></tr>
+    <tr><td><code>curl -X PUT -H "If-Match: $ETAG" -d "$BODY" URL</code></td><td>Update only if nobody changed it since you read it, else <code>412</code>.</td></tr>
+    <tr><td><code>curl --compressed URL</code></td><td>Ask for a compressed response and decompress it.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -w '%{http_code} %{time_total}\n' URL</code></td><td>Print only the status code and total time.</td></tr>
+    <tr><td><code>python3 -c 'import uuid; print(uuid.uuid4())'</code></td><td>Generate a random idempotency key.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Your API's average latency is 80 ms and the target is "fast for almost everyone". Why is the average the wrong number to watch?</summary>
+  <div><p>Latency has a long tail, so a few slow requests pull the mean up and it describes neither the typical request nor the slow ones. Watch p50 for the typical experience and p95 or p99 for the tail, which users meet often because pages make many calls.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A gateway times out after 10 seconds and the service behind it allows its database query 15 seconds. What goes wrong, and how do you fix it?</summary>
+  <div><p>After 10 seconds the client gets an error, but the service and database keep working for up to 5 more seconds on a request nobody is waiting for, holding connections others need. Timeouts must shrink as you go deeper, leaving room for a retry inside each caller's budget; propagating a deadline does this automatically.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Which of these should a client retry automatically: a 400, a 404, a 429 with Retry-After: 5, a 503, a connection reset on a POST without an idempotency key?</summary>
+  <div><p>Retry the <code>429</code> after five seconds and the <code>503</code> with backoff and jitter. Do not retry the <code>400</code> or <code>404</code>: they will fail the same way. Do not blindly retry the <code>POST</code> after a reset either: the server may have processed it, so a retry could create a duplicate. Add an idempotency key, then it is safe.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A client sends POST /v1/payments with Idempotency-Key k1 and amount 25.00, times out, then retries with key k1 and amount 250.00. What should the server do, and why?</summary>
+  <div><p>Reject the retry (the idempotency draft suggests <code>422</code>) because the request fingerprint no longer matches what was stored for k1. Replaying the 25.00 response would hide a client bug, and charging 250.00 would break the promise that a key identifies one operation. If the original were still running, the answer would be <code>409</code> instead.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>What is the difference between Cache-Control: no-cache and no-store, and which belongs on alice's order history?</summary>
+  <div><p><code>no-cache</code> lets a cache store the response but requires it to revalidate with the server, for example with <code>If-None-Match</code>, before each use. <code>no-store</code> forbids storing it at all. Personal data like alice's orders should be <code>private</code> at the very least, so shared caches never keep it, and <code>no-store</code> if it is sensitive.</p></div>
+</details>
+
+<h2 id="takeaways">Takeaways</h2>
+<ul class="takeaways">
+  <li>Failures are routine, and a client cannot tell "never arrived" from "done, but the reply was lost". Design every call for that.</li>
+  <li>Measure latency with percentiles from histograms; the tail is what users feel and it multiplies across calls.</li>
+  <li>Put a timeout on every network call, shrink timeouts at each hop and propagate a deadline.</li>
+  <li>Retry only what can succeed, at one layer, with exponential backoff, jitter, <code>Retry-After</code> and a retry budget.</li>
+  <li>Make writes safe to retry: idempotency keys for <code>POST</code>, scoped, claimed atomically, fingerprinted and expired after a published window.</li>
+  <li>Rate limit per client with a shared counter, answer <code>429</code> with <code>Retry-After</code>, and keep quotas for longer-term metering.</li>
+  <li>Circuit breakers, bulkheads and load shedding keep one failing dependency or traffic spike from taking everything down.</li>
+  <li>Cache with <code>Cache-Control</code>, <code>ETag</code> and <code>304</code>; use <code>If-Match</code> and <code>412</code> to prevent lost updates.</li>
+  <li>Send fewer bytes, move slow work to queues behind <code>202 Accepted</code>, degrade gracefully and load test to find the real numbers.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

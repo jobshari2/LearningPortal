@@ -1,0 +1,1398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Designing REST APIs | APIs | Field Guide</title>
+<meta name="description" content="How to design REST APIs that clients enjoy: resources and URLs, methods, safety and idempotency, PUT versus PATCH, status codes, RFC 9457 problem details, offset versus cursor pagination, filtering, data conventions, long-running operations, bulk operations and ETags, with a standard-library Python orders API to explore with curl and jq.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="apis" data-module="rest-design">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">03</p>
+  <h1>Designing REST APIs</h1>
+  <p class="plate-lede">Learn to shape resources and URLs, pick the right method and status code, return errors clients can act on, page through data that keeps changing, and handle work that takes longer than a request.</p>
+</header>
+
+<p class="lede">An API is a user interface for programmers. Once a partner has built against it, every awkward URL, vague error and inconsistent field name is frozen into their code, and you will live with it for years. A few hours of careful design up front saves months of support tickets, workarounds and painful version changes later.</p>
+
+<p>This module assumes you know how an HTTP request and response are put together (<a href="01-what-is-an-api.html">module 01</a>) and when REST is the right style at all (<a href="02-api-styles.html">module 02</a>). Here you design the shop's orders API at <code>https://api.shop.example/v1</code> properly, then explore a working version of it in the lab. Describing the design as an OpenAPI contract is the subject of <a href="04-openapi-versioning.html">module 04</a>, and retries, rate limits and caching are in <a href="05-reliability-performance.html">module 05</a>.</p>
+
+<h2 id="design-for-the-client">Design for the client</h2>
+
+<p>A good restaurant menu is organised for diners: starters, mains, desserts, with allergens marked. It is not organised by which station in the kitchen cooks each dish, even though that is how the kitchen thinks. APIs go wrong in the same way when they expose the inside of the system, its tables, its services and its internal codes, instead of the jobs callers want to do.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Inside-out: shaped like the database</h4>
+<pre class="code" data-lang="HTTP"><code>GET /getOrdersByCustId?cust_id=17&amp;stat=3
+
+{"ORD_ID": 42, "ORD_STAT_CD": 3,
+ "TOT_AMT": 25.0, "CRT_TS": "12/12/2026 9:30"}</code></pre>
+    <p>A verb in the path, a guessable numeric customer ID, a status code only the database understands, a floating-point price and a timestamp in no particular time zone.</p>
+  </div>
+  <div class="panel">
+    <h4>Outside-in: shaped like the job</h4>
+<pre class="code" data-lang="HTTP"><code>GET /v1/orders?customer=alice&amp;status=shipped
+
+{"id": "ord_42", "status": "shipped",
+ "total": {"amount": 2500, "currency": "EUR"},
+ "created_at": "2026-12-12T09:30:00Z"}</code></pre>
+    <p>A noun for the collection, filters in the query string, readable status values, money without rounding errors and an unambiguous UTC timestamp.</p>
+  </div>
+</div>
+
+<p>Four habits produce the second kind of API:</p>
+
+<ul>
+  <li><strong>Start from use cases.</strong> Write down what real callers need to do ("acme-logistics fetches every order that became ready to ship since its last poll") and design the calls that make those jobs short and obvious. Sketch the requests and responses before writing any code.</li>
+  <li><strong>Consistency beats cleverness.</strong> If one collection pages with <code>limit</code> and <code>cursor</code>, every collection does. If one timestamp is <code>created_at</code> in UTC, every timestamp is. A boring API that behaves the same everywhere is learned once.</li>
+  <li><strong>Least surprise.</strong> Use HTTP the way the standard (RFC 9110, HTTP Semantics) defines it, so that browsers, proxies, caches, gateways and client libraries all do the right thing without special cases.</li>
+  <li><strong>Design for change.</strong> Every decision should leave room to add fields, filters and operations later without breaking anyone. <a href="04-openapi-versioning.html">Module 04</a> covers what "breaking" means.</li>
+</ul>
+
+<div class="callout tip">
+  <strong>Write an API style guide</strong>
+  <p>Teams that publish many APIs write their conventions down once, in a short style guide: naming, IDs, errors, pagination, dates, money, versioning. Read a public one before writing yours: the Zalando RESTful API Guidelines, Google's API Improvement Proposals (AIPs) and the Microsoft REST API Guidelines are all thorough and freely available. Then enforce the rules automatically with a linter in CI (<a href="04-openapi-versioning.html">module 04</a>), so consistency does not depend on reviewers remembering them.</p>
+</div>
+
+<dl class="terms">
+  <dt>Resource</dt>
+  <dd>A thing the API lets you work with, named by a URL: one order, one customer, the collection of all orders.</dd>
+  <dt>Representation</dt>
+  <dd>What travels over the wire to describe a resource's state, usually a JSON document. The same order could also have a CSV or PDF representation.</dd>
+  <dt>Collection</dt>
+  <dd>A resource that contains other resources, such as <code>/orders</code>. You list it with <code>GET</code> and add to it with <code>POST</code>.</dd>
+  <dt>Operation</dt>
+  <dd>One method on one path, such as <code>GET /orders/{id}</code>. Documentation and SDKs are organised by operation.</dd>
+</dl>
+
+<h2 id="resources-and-urls">Resources and URLs</h2>
+
+<p>Think of URLs as postal addresses. An address names a place, not what you are going to do there: you do not write "deliver-parcel-to" on the envelope. In a REST API the path names the resource (a noun), and the HTTP method says what to do with it (the verb). <code>GET /v1/orders/ord_42</code> reads the order, <code>DELETE</code> on the same address removes it.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 286" role="img" aria-labelledby="url-title url-desc">
+  <title id="url-title">The parts of a resource-oriented URL</title>
+  <desc id="url-desc">The URL https://api.shop.example/v1/customers/alice/orders?status=shipped&amp;limit=20 is split into the host, the major version, a parent resource, a collection and a query string. Below it, GET /v1/orders/ord_42 names one order by an opaque ID, and POST /v1/orders/ord_42/cancel performs an action that is not create, read, update or delete.</desc>
+
+  <text class="k-t-sm k-t-b" x="20" y="22">A collection, narrowed by a parent resource and a filter</text>
+  <rect class="k-box" x="20" y="32" width="182" height="38" rx="6"/>
+  <text class="k-t k-t-mono k-t-c" x="111" y="56">https://api.shop.example</text>
+  <rect class="s-warn" x="206" y="32" width="40" height="38" rx="6"/>
+  <text class="k-t k-t-mono k-t-c" x="226" y="56">/v1</text>
+  <rect class="s-trust" x="250" y="32" width="126" height="38" rx="6"/>
+  <text class="k-t k-t-mono k-t-c" x="313" y="56">/customers/alice</text>
+  <rect class="s-good" x="380" y="32" width="64" height="38" rx="6"/>
+  <text class="k-t k-t-mono k-t-c" x="412" y="56">/orders</text>
+  <rect class="k-box" x="448" y="32" width="182" height="38" rx="6"/>
+  <text class="k-t k-t-mono k-t-c" x="539" y="56">?status=shipped&amp;limit=20</text>
+
+  <path class="k-line" d="M111 70 V84"/>
+  <text class="k-t-sm k-t-b k-t-c" x="111" y="98">host</text>
+  <text class="k-t-sm k-t-c" x="111" y="112">one per API</text>
+  <path class="k-line" d="M226 70 V122"/>
+  <text class="k-t-sm k-t-b k-t-c" x="226" y="136">major version</text>
+  <text class="k-t-sm k-t-c" x="226" y="150">only for breaking changes</text>
+  <path class="k-line" d="M313 70 V84"/>
+  <text class="k-t-sm k-t-b k-t-c" x="313" y="98">parent resource</text>
+  <text class="k-t-sm k-t-c" x="313" y="112">only alice's orders</text>
+  <path class="k-line" d="M412 70 V122"/>
+  <text class="k-t-sm k-t-b k-t-c" x="412" y="136">collection</text>
+  <text class="k-t-sm k-t-c" x="412" y="150">a plural noun</text>
+  <path class="k-line" d="M539 70 V84"/>
+  <text class="k-t-sm k-t-b k-t-c" x="539" y="98">query string</text>
+  <text class="k-t-sm k-t-c" x="539" y="112">filter, sort and page</text>
+
+  <text class="k-t-sm k-t-b" x="20" y="182">One resource, and an action on it</text>
+  <use href="#i-doc" x="20" y="192" width="36" height="36" class="i-helm"/>
+  <text class="k-t k-t-b k-t-mono" x="66" y="215">GET</text>
+  <text class="k-t k-t-mono" x="100" y="215">/v1/orders/</text>
+  <rect class="s-good" x="178" y="199" width="54" height="24" rx="5"/>
+  <text class="k-t k-t-mono k-t-c" x="205" y="215">ord_42</text>
+  <text class="k-t-sm" x="246" y="215">one order, named by an opaque string ID, never a row number</text>
+
+  <use href="#i-gear" x="20" y="240" width="36" height="36" class="i-helm"/>
+  <text class="k-t k-t-b k-t-mono" x="66" y="263">POST</text>
+  <text class="k-t k-t-mono" x="100" y="263">/v1/orders/ord_42/</text>
+  <rect class="s-warn" x="226" y="247" width="54" height="24" rx="5"/>
+  <text class="k-t k-t-mono k-t-c" x="253" y="263">cancel</text>
+  <text class="k-t-sm" x="294" y="263">an action that is not create, read, update or delete</text>
+</svg>
+<figcaption>The path is a chain of nouns from general to specific; the query string narrows a collection without creating new resources. Actions that do not fit the methods get a clearly named sub-path and <code>POST</code>.</figcaption>
+</figure>
+
+<p>Rules that keep URLs predictable:</p>
+
+<ul>
+  <li><strong>Nouns, not verbs.</strong> <code>/orders</code>, not <code>/getOrders</code> or <code>/createOrder</code>. The method already says what happens.</li>
+  <li><strong>Plural collections.</strong> <code>/orders</code> and <code>/orders/ord_42</code>, so the item sits naturally inside its collection. Mixing <code>/order/42</code> and <code>/customers/alice</code> forces callers to remember which is which.</li>
+  <li><strong>Lower case, words joined by hyphens</strong> (kebab case) in paths: <code>/delivery-slots</code>. URLs are case-sensitive after the host, so a single convention avoids "why does <code>/Orders</code> give 404?" tickets.</li>
+  <li><strong>Pick one case for JSON fields</strong>, snake case (<code>created_at</code>) or camel case (<code>createdAt</code>), and never mix them. This guide uses snake case.</li>
+  <li><strong>No file extensions or trailing slashes.</strong> Use the <code>Accept</code> header to ask for another format, and treat <code>/orders/</code> as a different URL that redirects or returns 404.</li>
+  <li><strong>Filters belong in the query string.</strong> <code>/orders?status=shipped</code>, not <code>/orders/shipped</code>, which looks like an order whose ID is "shipped".</li>
+</ul>
+
+<h3 id="ids">Identifiers: opaque strings</h3>
+
+<p>An ID is a name tag, not a seat number. Give every resource an ID that is a <strong>string</strong>, <strong>stable</strong> for the life of the resource and <strong>meaningless</strong> to callers. A short type prefix, as Stripe does with <code>cus_</code> and <code>ch_</code>, makes IDs self-describing in logs and support tickets: you can tell <code>ord_42</code> from <code>cus_42</code> at a glance.</p>
+
+<ul>
+  <li>Do not expose auto-increment database keys. They reveal how many orders you have, invite callers to walk through <code>/orders/1</code>, <code>/orders/2</code> and so on, and tie you to one database forever. Random or time-ordered IDs (UUIDs, ULIDs, or a prefix plus random characters) avoid that. They make guessing harder but are never a substitute for checking that the caller may see the object (<a href="../security/11-api-security.html#bola">broken object level authorization</a>).</li>
+  <li>Keep IDs strings even when they look numeric. JavaScript stores every JSON number as a 64-bit float, so integers above 2<sup>53</sup> silently lose precision, and a string leaves you free to change the format later.</li>
+  <li>Never reuse an ID after deletion. Old links, caches and logs would point at the wrong thing.</li>
+</ul>
+
+<h3 id="nesting">How deep to nest</h3>
+
+<p>Nest a resource under its parent only when it cannot exist without it, and stop at one level: <code>/orders/ord_42/items</code> is clear, <code>/customers/alice/orders/ord_42/items/3/discounts</code> is a maze. Every resource with its own ID should also be reachable at a short top-level address (<code>/orders/ord_42</code>), and the parent relationship can be a filter: <code>/orders?customer=alice</code> returns the same list as <code>/customers/alice/orders</code>, and combines with other filters.</p>
+
+<h3 id="actions">Actions that are not CRUD</h3>
+
+<p>Most operations map onto create, read, update and delete (CRUD), but real businesses have verbs: cancel an order, refund a payment, resend an invoice. Squeezing them into an update, such as <code>PATCH /orders/ord_42</code> with <code>{"status": "cancelled"}</code>, hides the business rules (can a shipped order be cancelled? does it trigger a refund?) inside a generic field change. Three styles are common:</p>
+
+<table>
+  <thead><tr><th>Style</th><th>Example</th><th>When it fits</th></tr></thead>
+  <tbody>
+    <tr><td>Action sub-resource</td><td><code>POST /v1/orders/ord_42/cancel</code></td><td>A clear, named transition with its own rules. The most common choice, and the one this guide uses.</td></tr>
+    <tr><td>Custom method (Google AIP-136)</td><td><code>POST /v1/orders/ord_42:cancel</code></td><td>The same idea with a colon, so the action can never be mistaken for a child resource.</td></tr>
+    <tr><td>Turn the verb into a noun</td><td><code>POST /v1/orders/ord_42/refunds</code></td><td>When the action creates something with its own lifecycle and ID: a refund can be listed, read and tracked later.</td></tr>
+  </tbody>
+</table>
+
+<p>Whichever you pick, use <code>POST</code>, return the updated resource (or the new one, with <code>201</code>), and answer <code>409 Conflict</code> when the current state forbids the action.</p>
+
+<h2 id="methods">Methods, safety and idempotency</h2>
+
+<p>Press a lift's call button five times and one lift comes: pressing again changes nothing. Press "buy" on a vending machine five times and you get five cans. HTTP calls the lift button <strong>idempotent</strong>: making the same request twice leaves the server in the same state as making it once. A method is <strong>safe</strong> if it is not meant to change anything at all, like reading the floor indicator.</p>
+
+<p>These properties matter because networks fail. If a request times out you cannot tell whether it was lost on the way there or on the way back. Clients, proxies and SDKs retry idempotent requests automatically; retrying a non-idempotent one can charge a card twice. RFC 9110 defines the properties for each method:</p>
+
+<table>
+  <thead><tr><th>Method</th><th>Use it to</th><th>Safe</th><th>Idempotent</th><th>Typical success</th></tr></thead>
+  <tbody>
+    <tr><td><code>GET</code></td><td>Read a resource or list a collection</td><td>Yes</td><td>Yes</td><td><code>200</code>, or <code>304</code> to a conditional request</td></tr>
+    <tr><td><code>HEAD</code></td><td>Same as <code>GET</code>, headers only</td><td>Yes</td><td>Yes</td><td><code>200</code></td></tr>
+    <tr><td><code>POST</code></td><td>Create in a collection (the server picks the ID), or run an action</td><td>No</td><td>No</td><td><code>201</code> with <code>Location</code>, <code>200</code>, <code>202</code></td></tr>
+    <tr><td><code>PUT</code></td><td>Replace the whole resource at a URL you know, or create it there</td><td>No</td><td>Yes</td><td><code>200</code>, <code>204</code>, or <code>201</code> if created</td></tr>
+    <tr><td><code>PATCH</code></td><td>Change part of a resource (RFC 5789)</td><td>No</td><td>Not by definition</td><td><code>200</code>, <code>204</code></td></tr>
+    <tr><td><code>DELETE</code></td><td>Remove a resource</td><td>No</td><td>Yes</td><td><code>204</code>, <code>200</code>, <code>202</code></td></tr>
+    <tr><td><code>OPTIONS</code></td><td>Ask what the resource supports, for example in a CORS preflight</td><td>Yes</td><td>Yes</td><td><code>204</code> or <code>200</code></td></tr>
+  </tbody>
+</table>
+
+<p>Idempotent is about the <em>state</em>, not the response. Deleting <code>ord_42</code> twice leaves it deleted both times, so <code>DELETE</code> is idempotent even though the second call may answer <code>404</code>. Your job as a designer is to keep these promises: a <code>GET</code> that sends an email, or a <code>PUT</code> that appends to a list, will eventually be retried by something and misbehave.</p>
+
+<p><code>POST</code> is the one to worry about. To make "create an order" safe to retry, the client sends a unique <code>Idempotency-Key</code> header and the server remembers the result for that key; the header is an IETF draft but widely used already, and <a href="05-reliability-performance.html">module 05</a> builds it. Actions can also be made naturally idempotent: in the lab, cancelling an order that is already cancelled simply returns it again instead of failing.</p>
+
+<h3 id="put-patch-post">PUT, PATCH or POST?</h3>
+
+<dl class="terms">
+  <dt><code>POST /orders</code>: create, the server names it</dt>
+  <dd>The usual way to create. The server assigns <code>ord_43</code> and answers <code>201 Created</code> with <code>Location: /v1/orders/ord_43</code>. Not idempotent without an idempotency key.</dd>
+  <dt><code>PUT /carts/{id}</code>: create or replace at a known name</dt>
+  <dd>The client chooses the ID (often a UUID it generated) and sends the <em>complete</em> new state. Fields you leave out are reset or removed, not kept. Naturally idempotent, which makes it handy for "upsert" style sync jobs.</dd>
+  <dt><code>PATCH /customers/alice</code>: change some fields</dt>
+  <dd>Send only what changes. Friendlier for clients and safer when two clients edit different fields, but you must say exactly what the patch document means. Two standard formats do that.</dd>
+</dl>
+
+<h3 id="merge-patch">JSON Merge Patch and JSON Patch</h3>
+
+<p>Picture correcting a form. With a <strong>merge patch</strong> you hand over a copy with only the changed boxes filled in, and a box crossed out (<code>null</code>) means "clear this". With a <strong>JSON Patch</strong> you hand over a numbered list of instructions: check box 3 says "paid", replace box 7, remove box 9. The <code>Content-Type</code> tells the server which one it is getting.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>JSON Merge Patch (RFC 7396)</h4>
+<pre class="code" data-lang="HTTP"><code>PATCH /v1/customers/alice HTTP/1.1
+Content-Type: application/merge-patch+json
+
+{"phone": null,
+ "address": {"city": "Leeds"}}</code></pre>
+    <p>Removes <code>phone</code>, sets <code>address.city</code> and leaves every other field, including the rest of the address, untouched. Simple and readable. Its limits: you cannot set a field <em>to</em> <code>null</code>, and an array is always replaced as a whole.</p>
+  </div>
+  <div class="panel">
+    <h4>JSON Patch (RFC 6902)</h4>
+<pre class="code" data-lang="HTTP"><code>PATCH /v1/orders/ord_42 HTTP/1.1
+Content-Type: application/json-patch+json
+
+[{"op": "test", "path": "/status", "value": "paid"},
+ {"op": "replace", "path": "/items/0/quantity", "value": 3},
+ {"op": "remove", "path": "/note"}]</code></pre>
+    <p>Operations <code>add</code>, <code>remove</code>, <code>replace</code>, <code>move</code>, <code>copy</code> and <code>test</code>, addressed with JSON Pointers (RFC 6901), applied atomically: if the <code>test</code> fails, nothing changes. Precise, but harder to read and to validate.</p>
+  </div>
+</div>
+
+<p>Most public APIs accept merge patch for ordinary edits and use action endpoints for state changes. Whichever you support, validate the <em>result</em> of applying the patch against the same rules as a create, and only allow the fields a caller may change; binding every incoming field onto your model is the mass assignment bug described in <a href="../security/11-api-security.html#property-level">the Security track</a>.</p>
+
+<h2 id="status-codes">Status codes in practice</h2>
+
+<p>A parcel tracking page tells you in one word what happened: delivered, left with a neighbour, address not found, refused. A status code is that one word for an HTTP response. Code that calls your API, and every proxy, gateway, cache and monitoring tool in between, decides what to do from the code alone, before reading a byte of the body. So the code must be right, and the body explains the details.</p>
+
+<p>Choose error codes by asking a few questions in order. The first "no" decides the answer:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 460" role="img" aria-labelledby="sc-title sc-desc">
+  <title id="sc-title">Choosing a status code</title>
+  <desc id="sc-desc">A request passes seven checks in order. Over the rate limit gives 429. Missing or invalid credentials give 401. A request that cannot be parsed gives 400, or 415 for a wrong media type. A caller who is not allowed gets 403, or 404 to hide that the resource exists. A missing resource gives 404, or 410 if it was removed for good. Invalid content gives 422. A state that forbids the change gives 409, or 412 when an If-Match check fails. A request that passes every check gets 200, 201 with a Location, 202 for work that continues later, or 204 when there is nothing to return.</desc>
+
+  <rect class="k-box" x="135" y="8" width="120" height="26" rx="13"/>
+  <text class="k-t-sm k-t-b k-t-c" x="195" y="25">request arrives</text>
+  <path class="k-line" d="M195 34 V50" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-b" x="400" y="25">The first "no" decides the answer</text>
+
+  <rect class="k-box" x="60" y="52" width="270" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="195" y="72">Within the rate limit?</text>
+  <path class="k-line-bad" d="M330 67 H396" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="363" y="61">no</text>
+  <rect class="s-bad" x="400" y="52" width="300" height="30" rx="6"/>
+  <text class="k-t k-t-b" x="414" y="72">429</text>
+  <text class="k-t-sm" x="448" y="71">Too Many Requests, with Retry-After</text>
+  <path class="k-line" d="M195 82 V98" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="60" y="100" width="270" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="195" y="120">Credentials present and valid?</text>
+  <path class="k-line-bad" d="M330 115 H396" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="363" y="109">no</text>
+  <rect class="s-bad" x="400" y="100" width="300" height="30" rx="6"/>
+  <text class="k-t k-t-b" x="414" y="120">401</text>
+  <text class="k-t-sm" x="448" y="119">Unauthorized, with WWW-Authenticate</text>
+  <path class="k-line" d="M195 130 V146" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="60" y="148" width="270" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="195" y="168">Can the request be parsed?</text>
+  <path class="k-line-bad" d="M330 163 H396" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="363" y="157">no</text>
+  <rect class="s-bad" x="400" y="148" width="300" height="30" rx="6"/>
+  <text class="k-t k-t-b" x="414" y="168">400</text>
+  <text class="k-t-sm" x="448" y="167">Bad Request; 415 for a wrong media type</text>
+  <path class="k-line" d="M195 178 V194" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="60" y="196" width="270" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="195" y="216">Is this caller allowed to do it?</text>
+  <path class="k-line-bad" d="M330 211 H396" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="363" y="205">no</text>
+  <rect class="s-bad" x="400" y="196" width="300" height="30" rx="6"/>
+  <text class="k-t k-t-b" x="414" y="216">403</text>
+  <text class="k-t-sm" x="448" y="215">Forbidden, or 404 to hide that it exists</text>
+  <path class="k-line" d="M195 226 V242" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="60" y="244" width="270" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="195" y="264">Does the resource exist?</text>
+  <path class="k-line-bad" d="M330 259 H396" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="363" y="253">no</text>
+  <rect class="s-bad" x="400" y="244" width="300" height="30" rx="6"/>
+  <text class="k-t k-t-b" x="414" y="264">404</text>
+  <text class="k-t-sm" x="448" y="263">Not Found; 410 Gone if removed for good</text>
+  <path class="k-line" d="M195 274 V290" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="60" y="292" width="270" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="195" y="312">Is the content valid?</text>
+  <path class="k-line-bad" d="M330 307 H396" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="363" y="301">no</text>
+  <rect class="s-bad" x="400" y="292" width="300" height="30" rx="6"/>
+  <text class="k-t k-t-b" x="414" y="312">422</text>
+  <text class="k-t-sm" x="448" y="311">Unprocessable Content: list every error</text>
+  <path class="k-line" d="M195 322 V338" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="60" y="340" width="270" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="195" y="360">Does the current state allow it?</text>
+  <path class="k-line-bad" d="M330 355 H396" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="363" y="349">no</text>
+  <rect class="s-bad" x="400" y="340" width="300" height="30" rx="6"/>
+  <text class="k-t k-t-b" x="414" y="360">409</text>
+  <text class="k-t-sm" x="448" y="359">Conflict; 412 if an If-Match check fails</text>
+
+  <path class="k-line-ok" d="M195 370 V388"/>
+  <text class="k-t-sm k-t-b k-t-ok" x="203" y="382">yes to every check</text>
+  <path class="k-line-ok" d="M114 388 H606"/>
+  <path class="k-line-ok" d="M114 388 V404" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M278 388 V404" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M442 388 V404" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M606 388 V404" marker-end="url(#k-arrow-ok)"/>
+
+  <rect class="s-good" x="39" y="406" width="150" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="114" y="424">200 OK</text>
+  <text class="k-t-sm k-t-c" x="114" y="441">the result in the body</text>
+  <rect class="s-good" x="203" y="406" width="150" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="278" y="424">201 Created</text>
+  <text class="k-t-sm k-t-c" x="278" y="441">Location: the new URL</text>
+  <rect class="s-good" x="367" y="406" width="150" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="442" y="424">202 Accepted</text>
+  <text class="k-t-sm k-t-c" x="442" y="441">the work finishes later</text>
+  <rect class="s-good" x="531" y="406" width="150" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="606" y="424">204 No Content</text>
+  <text class="k-t-sm k-t-c" x="606" y="441">nothing to send back</text>
+</svg>
+<figcaption>Client errors (4xx) mean "change the request before trying again"; server errors (5xx) mean "this is our fault, you may retry later". The order of checks matters too: never reveal whether an order exists to a caller who has not authenticated.</figcaption>
+</figure>
+
+<p>The codes you will actually use, and what goes with each:</p>
+
+<table>
+  <thead><tr><th>Code</th><th>Use it when</th><th>Remember</th></tr></thead>
+  <tbody>
+    <tr><td><code>200 OK</code></td><td>A read, update or action succeeded and you return a result.</td><td>Return the updated resource after a <code>PATCH</code> or an action, so the client does not need a second request.</td></tr>
+    <tr><td><code>201 Created</code></td><td>A new resource exists.</td><td>Add a <code>Location</code> header with its URL (relative URLs are allowed) and usually the resource in the body.</td></tr>
+    <tr><td><code>202 Accepted</code></td><td>You accepted work that will finish later.</td><td>Point to a status resource; see <a href="#long-running">long-running operations</a>.</td></tr>
+    <tr><td><code>204 No Content</code></td><td>Success with nothing to say, typically <code>DELETE</code>.</td><td>The response must have no body.</td></tr>
+    <tr><td><code>304 Not Modified</code></td><td>A conditional <code>GET</code> found the client's copy is current.</td><td>Covered with caching in <a href="05-reliability-performance.html">module 05</a>.</td></tr>
+    <tr><td><code>400 Bad Request</code></td><td>The request is malformed: broken JSON, an unknown or badly formatted query parameter.</td><td>Say which part is wrong.</td></tr>
+    <tr><td><code>401 Unauthorized</code></td><td>No credentials, or invalid or expired ones. Despite the name, it means "unauthenticated".</td><td>RFC 9110 requires a <code>WWW-Authenticate</code> header saying how to authenticate.</td></tr>
+    <tr><td><code>403 Forbidden</code></td><td>We know who you are, and you may not do this.</td><td>Retrying with the same credentials will not help.</td></tr>
+    <tr><td><code>404 Not Found</code></td><td>Nothing at this URL, or nothing <em>you</em> are allowed to know about.</td><td>Also the answer for unknown routes, in the same error format.</td></tr>
+    <tr><td><code>405 Method Not Allowed</code></td><td>The resource exists but not this method, such as <code>DELETE</code> on an order.</td><td>RFC 9110 requires an <code>Allow</code> header listing the methods that work.</td></tr>
+    <tr><td><code>409 Conflict</code></td><td>The request conflicts with the resource's current state: cancelling a shipped order, creating a duplicate.</td><td>Include the current state so the client can decide what to do.</td></tr>
+    <tr><td><code>410 Gone</code></td><td>The resource, or a retired API version, was removed on purpose and will not return.</td><td>Used at the end of a deprecation (<a href="04-openapi-versioning.html">module 04</a>).</td></tr>
+    <tr><td><code>412 Precondition Failed</code></td><td>An <code>If-Match</code> or similar condition did not hold.</td><td>See <a href="#concurrency">concurrency control</a>.</td></tr>
+    <tr><td><code>415 Unsupported Media Type</code></td><td>The body is in a format you do not accept, such as a form post to a JSON API.</td><td>Say which media types you accept.</td></tr>
+    <tr><td><code>422 Unprocessable Content</code></td><td>The body parsed fine but breaks your rules: quantity 0, unknown customer, a read-only field.</td><td>List every invalid field, not just the first.</td></tr>
+    <tr><td><code>429 Too Many Requests</code></td><td>The caller exceeded a rate limit or quota (RFC 6585).</td><td>Add <code>Retry-After</code>; details in <a href="05-reliability-performance.html">module 05</a>.</td></tr>
+    <tr><td><code>500 Internal Server Error</code></td><td>An unexpected failure in your code.</td><td>Log the details, return a generic message and a trace ID.</td></tr>
+    <tr><td><code>503 Service Unavailable</code></td><td>Temporarily overloaded or down for maintenance.</td><td><code>Retry-After</code> helps clients back off.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="400-vs-422">400 or 422?</h3>
+
+<p>Use <code>400</code> when you cannot make sense of the request at all (the JSON does not parse, a query parameter is not a number) and <code>422</code> when you understood it perfectly and the content breaks a rule. The distinction tells the client developer whether to look at their serialisation code or at their data. Many APIs use <code>400</code> for both, and that is acceptable if it is consistent; what matters more is a body that names each problem.</p>
+
+<h3 id="401-vs-403">401 or 403?</h3>
+
+<p><code>401</code> is the bouncer saying "I need to see some ID"; <code>403</code> is "I have seen your ID and you are not on the list". A client that gets <code>401</code> should refresh its token or sign in again; a client that gets <code>403</code> should stop and show a message, because new credentials of the same kind will not help.</p>
+
+<h3 id="hide-404">404 to hide existence</h3>
+
+<p>If alice asks for bob's order <code>ord_41</code>, answering <code>403</code> confirms that <code>ord_41</code> exists, and an attacker can map your data by watching which IDs return 403 and which return 404. RFC 9110 explicitly allows a server to answer <code>404</code> instead to hide a forbidden resource. Use <code>404</code> for objects the caller has no business knowing about, and <code>403</code> for operations they can see but not perform, such as a read-only partner key calling <code>POST /orders</code>.</p>
+
+<div class="callout danger">
+  <strong>Never answer 200 with an error inside</strong>
+  <p><code>200 OK</code> with <code>{"success": false, "error": "not found"}</code> breaks every tool between you and the client: retries, caches, gateways, dashboards and alerting all believe the call worked. Use the status code to say what happened, and the body to explain it.</p>
+</div>
+
+<h2 id="errors">Errors with problem details</h2>
+
+<p>When something goes wrong at a hospital, staff fill in a standard incident form: what kind of incident, a short title, what happened this time, where. Anyone in any department can read it. <strong>RFC 9457, Problem Details for HTTP APIs</strong> (it replaced RFC 7807 in 2023), is that form for APIs: a small JSON object with a registered media type, <code>application/problem+json</code>, so every error from every service has the same shape.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="pd-title pd-desc">
+  <title id="pd-title">The members of a problem details response</title>
+  <desc id="pd-desc">A 422 response with content type application/problem+json. The standard members are type, a URI naming the kind of problem; title, a short fixed summary; status, the HTTP status repeated; detail, an explanation of this occurrence; and instance, which occurrence it was. An extension member called errors lists each invalid field with a JSON Pointer.</desc>
+
+  <rect class="k-box" x="20" y="12" width="680" height="318" rx="10"/>
+  <use href="#i-doc" x="34" y="22" width="34" height="34" class="i-bad"/>
+  <text class="k-t k-t-b k-t-mono" x="78" y="36">HTTP/1.1 422 Unprocessable Content</text>
+  <text class="k-t-sm k-t-mono" x="78" y="54">Content-Type: application/problem+json</text>
+  <rect class="s-trust" x="500" y="24" width="16" height="12" rx="3"/>
+  <text class="k-t-sm" x="522" y="34">member defined by RFC 9457</text>
+  <rect class="s-warn" x="500" y="44" width="16" height="12" rx="3"/>
+  <text class="k-t-sm" x="522" y="54">extension member you define</text>
+  <path class="k-line k-dash" d="M34 68 H686"/>
+
+  <rect class="s-trust" x="34" y="80" width="100" height="24" rx="5"/>
+  <text class="k-t k-t-b k-t-mono k-t-c" x="84" y="96">type</text>
+  <text class="k-t-sm k-t-mono" x="148" y="91">"https://developer.shop.example/problems/validation-error"</text>
+  <text class="k-t-sm" x="148" y="107">A URI for the kind of problem. Clients branch on it, and it can link to your docs.</text>
+
+  <rect class="s-trust" x="34" y="122" width="100" height="24" rx="5"/>
+  <text class="k-t k-t-b k-t-mono k-t-c" x="84" y="138">title</text>
+  <text class="k-t-sm k-t-mono" x="148" y="133">"Your request is not valid"</text>
+  <text class="k-t-sm" x="148" y="149">A short summary for people, the same every time this type occurs.</text>
+
+  <rect class="s-trust" x="34" y="164" width="100" height="24" rx="5"/>
+  <text class="k-t k-t-b k-t-mono k-t-c" x="84" y="180">status</text>
+  <text class="k-t-sm k-t-mono" x="148" y="175">422</text>
+  <text class="k-t-sm" x="148" y="191">The HTTP status again, for logs and tools that lose the status line.</text>
+
+  <rect class="s-trust" x="34" y="206" width="100" height="24" rx="5"/>
+  <text class="k-t k-t-b k-t-mono k-t-c" x="84" y="222">detail</text>
+  <text class="k-t-sm k-t-mono" x="148" y="217">"Not valid: #/items/0/quantity."</text>
+  <text class="k-t-sm" x="148" y="233">This occurrence in plain words. Show it to people; never parse it.</text>
+
+  <rect class="s-trust" x="34" y="248" width="100" height="24" rx="5"/>
+  <text class="k-t k-t-b k-t-mono k-t-c" x="84" y="264">instance</text>
+  <text class="k-t-sm k-t-mono" x="148" y="259">"/v1/orders"</text>
+  <text class="k-t-sm" x="148" y="275">Which occurrence: the request path, or an ID support can look up.</text>
+
+  <rect class="s-warn" x="34" y="290" width="100" height="24" rx="5"/>
+  <text class="k-t k-t-b k-t-mono k-t-c" x="84" y="306">errors</text>
+  <text class="k-t-sm k-t-mono" x="148" y="301">[{"pointer": "#/items/0/quantity", "detail": "must be 1 to 100"}]</text>
+  <text class="k-t-sm" x="148" y="317">Extension: one entry per invalid field, located with a JSON Pointer.</text>
+</svg>
+<figcaption>Every member is optional, but <code>type</code> and <code>title</code> are what make an error useful. Clients must ignore extension members they do not understand, so you can add new ones without breaking anyone.</figcaption>
+</figure>
+
+<p>A few rules from the RFC that are easy to miss:</p>
+
+<ul>
+  <li><strong><code>type</code> is the error code.</strong> It is a URI, ideally one that opens a page explaining the problem and how to fix it. If you leave it out it defaults to <code>about:blank</code>, which means "nothing more than the HTTP status", and then <code>title</code> should be the standard status phrase.</li>
+  <li><strong>Clients must not parse <code>detail</code>.</strong> It is for humans and may change wording or language. Anything a program needs belongs in an extension member.</li>
+  <li><strong>Extension members carry the specifics.</strong> The RFC's own example of a validation error uses an <code>errors</code> array whose items have a <code>detail</code> and a <code>pointer</code> (a JSON Pointer into the request body, such as <code>#/items/0/quantity</code>). Other useful extensions: the current state for a <code>409</code>, a <code>trace_id</code> that support can search for, a <code>retry_after</code> for limits.</li>
+  <li><strong>One problem per response.</strong> Several validation failures of the same type fit in one <code>errors</code> array, but if unrelated things went wrong, report the most important one.</li>
+</ul>
+
+<p>Here is the conflict response the lab returns when you try to cancel an order that has already shipped. A client can switch on the <code>type</code>, show the <code>detail</code> to a person and read <code>current_status</code> to decide what to offer instead (a return, perhaps):</p>
+
+<pre class="code" data-lang="HTTP"><code>HTTP/1.1 409 Conflict
+Content-Type: application/problem+json
+
+{
+  "type": "https://developer.shop.example/problems/order-not-cancellable",
+  "title": "Order cannot be cancelled",
+  "status": 409,
+  "detail": "Order ord_40 is already shipped.",
+  "instance": "/v1/orders/ord_40/cancel",
+  "current_status": "shipped"
+}</code></pre>
+
+<p>Make every error use this format: validation errors, <code>404</code> for unknown routes, <code>405</code>, rate limits from the gateway and the <code>500</code> from your global exception handler. Never put stack traces, SQL, file paths or library versions in an error: they help attackers far more than callers. Log those server-side under a trace ID and return only the ID. The Security track explains <a href="../security/11-api-security.html#errors">how error messages leak</a>.</p>
+
+<h2 id="pagination">Pagination</h2>
+
+<p>No collection should return everything at once. <code>GET /orders</code> on a busy shop could mean millions of rows, a response the client cannot hold in memory and a query that ties up the database. Pagination returns a collection in pages; the question is how the client asks for the next one.</p>
+
+<h3 id="offset-vs-cursor">Offset or cursor</h3>
+
+<p>Imagine reading a long list on a noticeboard where new notices are pinned at the top while you read. If you remember "I stopped at the 20th notice", you will re-read some notices after new ones are added. If you remember "I stopped at the notice about the lost cat", you can always continue from the right place. The first is <strong>offset</strong> pagination, the second is <strong>cursor</strong> (or keyset) pagination.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">Why offset pagination repeats rows, and how a cursor fixes it</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="pg-title">
+  <title id="pg-title">A client pages through orders three at a time. With offset pagination a new order shifts every row down and page 2 returns ord_40 again. With a cursor tied to ord_40, page 2 continues correctly with ord_39, ord_38 and ord_37.</title>
+
+  <text class="k-t-sm k-t-b" x="38" y="34">Orders, newest first</text>
+  <text class="k-t-sm k-t-e" x="30" y="62">1</text>
+  <text class="k-t-sm k-t-e" x="30" y="92">2</text>
+  <text class="k-t-sm k-t-e" x="30" y="122">3</text>
+  <text class="k-t-sm k-t-e" x="30" y="152">4</text>
+  <text class="k-t-sm k-t-e" x="30" y="182">5</text>
+  <text class="k-t-sm k-t-e" x="30" y="212">6</text>
+  <text class="k-t-sm k-t-e" x="30" y="242">7</text>
+  <text class="k-t-sm k-t-e" x="30" y="272">8</text>
+  <text class="k-t-sm k-t-e" x="30" y="302">9</text>
+
+  <g data-show="2-3,5-6">
+    <rect class="k-pod-new" x="38" y="46" width="160" height="24" rx="4"/>
+    <text class="k-t-sm k-t-mono" x="48" y="62">ord_43</text>
+    <text class="k-t-sm k-t-e" x="190" y="62">15 Dec, new</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="s-good" x="38" y="46" width="160" height="24" rx="4"/>
+    <text class="k-t-sm k-t-mono" x="48" y="62">ord_42</text>
+    <text class="k-t-sm k-t-e" x="190" y="62">12 Dec</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="s-good" x="38" y="76" width="160" height="24" rx="4"/>
+    <text class="k-t-sm k-t-mono" x="48" y="92">ord_41</text>
+    <text class="k-t-sm k-t-e" x="190" y="92">11 Dec</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="s-good" x="38" y="106" width="160" height="24" rx="4" data-cls="1:s-good;3:s-bad;4:s-good"/>
+    <text class="k-t-sm k-t-mono" x="48" y="122">ord_40</text>
+    <text class="k-t-sm k-t-e" x="190" y="122">10 Dec</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="k-box" x="38" y="136" width="160" height="24" rx="4" data-cls="1:k-box;3:s-good;4:k-box;6:s-good"/>
+    <text class="k-t-sm k-t-mono" x="48" y="152">ord_39</text>
+    <text class="k-t-sm k-t-e" x="190" y="152">9 Dec</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="k-box" x="38" y="166" width="160" height="24" rx="4" data-cls="1:k-box;3:s-good;4:k-box;6:s-good"/>
+    <text class="k-t-sm k-t-mono" x="48" y="182">ord_38</text>
+    <text class="k-t-sm k-t-e" x="190" y="182">8 Dec</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="k-box" x="38" y="196" width="160" height="24" rx="4" data-cls="1:k-box;6:s-good"/>
+    <text class="k-t-sm k-t-mono" x="48" y="212">ord_37</text>
+    <text class="k-t-sm k-t-e" x="190" y="212">7 Dec</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="k-box" x="38" y="226" width="160" height="24" rx="4"/>
+    <text class="k-t-sm k-t-mono" x="48" y="242">ord_36</text>
+    <text class="k-t-sm k-t-e" x="190" y="242">6 Dec</text>
+  </g>
+  <g data-pos="2:0,30;4:0,0;5:0,30">
+    <rect class="k-box" x="38" y="256" width="160" height="24" rx="4"/>
+    <text class="k-t-sm k-t-mono" x="48" y="272">ord_35</text>
+    <text class="k-t-sm k-t-e" x="190" y="272">5 Dec</text>
+  </g>
+
+  <rect class="k-line-ok" x="33" y="42" width="170" height="92" rx="6" data-show="1,3,4,6" data-pos="3:0,90;4:0,0;6:0,120" data-cls="1:k-line-ok;3:k-line-bad;4:k-line-ok"/>
+  <text class="k-t-sm k-t-b" x="208" y="92" data-show="1,3,4,6" data-pos="3:0,90;4:0,0;6:0,120" data-text="1:page 1;3:page 2;4:page 1;6:page 2">page 1</text>
+  <g data-show="4-6" data-pos="5:0,30">
+    <use href="#i-ticket" x="206" y="107" width="22" height="22" class="i-helm"/>
+    <text class="k-t-sm k-t-b k-t-helm" x="232" y="122">cursor</text>
+  </g>
+
+  <text class="k-t-lg" x="290" y="32" data-text="1:Offset pagination;4:Cursor (keyset) pagination">Offset pagination</text>
+  <rect class="k-box" x="290" y="46" width="416" height="56" rx="8" data-hl="1,3,4,6"/>
+  <text class="k-t-sm k-t-b" x="302" y="64">Request</text>
+  <text class="k-t k-t-mono" x="302" y="88" data-text="1:GET /v1/orders?limit=3&amp;offset=0;2:POST /v1/orders (alice, meanwhile);3:GET /v1/orders?limit=3&amp;offset=3;4:GET /v1/orders?limit=3;5:POST /v1/orders (alice, meanwhile);6:GET /v1/orders?limit=3&amp;cursor=WyIy…">GET /v1/orders?limit=3&amp;offset=0</text>
+  <rect class="k-box" x="290" y="112" width="416" height="56" rx="8"/>
+  <text class="k-t-sm k-t-b" x="302" y="130">Response</text>
+  <text class="k-t k-t-mono" x="302" y="154" data-text="1:200: ord_42, ord_41, ord_40;2:201 Created: ord_43;3:200: ord_40, ord_39, ord_38;4:200: ord_42, ord_41, ord_40 + next_cursor;5:201 Created: ord_43;6:200: ord_39, ord_38, ord_37">200: ord_42, ord_41, ord_40</text>
+  <rect class="k-box" x="290" y="178" width="416" height="56" rx="8" data-cls="1:k-box;2:s-warn;3:s-bad;4:k-box;5:s-warn;6:s-good"/>
+  <text class="k-t k-t-b" x="302" y="200" data-text="1:Page 1 is positions 1 to 3;2:Every row moves down one place;3:ord_40 is returned twice;4:The cursor remembers the last row;5:Rows move, but the cursor does not care;6:No duplicates and no gaps">Page 1 is positions 1 to 3</text>
+  <text class="k-t-sm" x="302" y="220" data-text="1:offset counts positions in the sorted list;2:ord_40 is now in position 4;3:and if a row were deleted, one would be skipped;4:its sort key: created 10 Dec 09:30, id ord_40;5:it points at ord_40, not at position 3;6:and an index finds the starting row at once">offset counts positions in the sorted list</text>
+  <rect class="k-box" x="290" y="244" width="416" height="56" rx="8"/>
+  <text class="k-t-sm k-t-b" x="302" y="262">Database query</text>
+  <text class="k-t-sm k-t-mono" x="302" y="286" data-text="1:ORDER BY created_at DESC LIMIT 3 OFFSET 0;2:INSERT INTO orders VALUES ('ord_43', …);3:ORDER BY created_at DESC LIMIT 3 OFFSET 3;4:ORDER BY created_at DESC, id DESC LIMIT 3;5:INSERT INTO orders VALUES ('ord_43', …);6:WHERE (created_at, id) &lt; (:c, :id) … LIMIT 3">ORDER BY created_at DESC LIMIT 3 OFFSET 0</text>
+</svg>
+<ol class="anim-steps">
+  <li>Offset pagination asks the server to "skip 0, take 3". It sorts the orders newest first and returns positions 1 to 3: <code>ord_42</code>, <code>ord_41</code> and <code>ord_40</code>.</li>
+  <li>While the client is busy with page 1, alice places a new order. <code>ord_43</code> is now the newest, so every other order moves down one position.</li>
+  <li>The client asks for page 2 with <code>offset=3</code> and gets positions 4 to 6: <code>ord_40</code> again, then <code>ord_39</code> and <code>ord_38</code>. In a screen that is a nuisance; in an export or a sync job it means double counting. Had an order been deleted instead, every row would move up and one order would never be seen at all.</li>
+  <li>Cursor pagination starts the same way, but the response also carries <code>next_cursor</code>: an opaque token holding the sort key of the last row returned, here the creation time and ID of <code>ord_40</code>.</li>
+  <li><code>ord_43</code> arrives again and the rows shift, but the cursor is tied to <code>ord_40</code> itself, not to a position in the list.</li>
+  <li>Page 2 asks for "the next 3 orders older than the cursor". The database seeks straight to that key with an index, so the result is right however the data changes, and page 500 costs the same as page 2. New orders above the cursor are picked up by starting again from the top.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th></th><th>Offset (<code>?offset=40&amp;limit=20</code>)</th><th>Cursor (<code>?cursor=...&amp;limit=20</code>)</th></tr></thead>
+  <tbody>
+    <tr><td>Data changes between pages</td><td>Rows repeat or go missing</td><td>Stable: continues after the last row seen</td></tr>
+    <tr><td>Cost of a deep page</td><td>Grows with the offset: the database reads and throws away every skipped row</td><td>Constant: an index seek to the key</td></tr>
+    <tr><td>Jump to page 37</td><td>Easy</td><td>Not possible; only next (and sometimes previous)</td></tr>
+    <tr><td>Total count</td><td>Often provided, but expensive on large tables</td><td>Usually just "is there more?"</td></tr>
+    <tr><td>Good for</td><td>Small, slow-changing lists in admin screens</td><td>Feeds, exports, sync jobs, anything large or busy. The default choice for public APIs.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="cursor-design">Designing the cursor</h3>
+
+<ul>
+  <li><strong>Sort by a unique, stable key.</strong> Creation time alone is not unique: two orders in the same millisecond would make the cursor ambiguous. Sort by <code>(created_at, id)</code> and compare the pair, as the lab server does.</li>
+  <li><strong>Keep it opaque.</strong> Encode the key (here as Base64url JSON) and document the cursor as "a string you pass back unchanged". That leaves you free to change what is inside. Opaque is not secret: anyone can decode it, so sign or encrypt cursors if the key itself is sensitive, and validate them like any other input.</li>
+  <li><strong>Tie it to the query.</strong> A cursor from <code>?status=shipped</code> makes no sense with <code>?status=paid</code>. Either embed the filters in the cursor or reject a cursor used with different filters.</li>
+  <li><strong>Let cursors expire if you must,</strong> with a clear error that tells the client to start again from the first page.</li>
+</ul>
+
+<h3 id="link-headers">Link headers or next fields</h3>
+
+<p>There are two places to tell the client where the next page is, and many APIs use both. The <code>Link</code> header (RFC 8288, Web Linking) carries ready-made URLs with registered relation types such as <code>next</code>, <code>prev</code>, <code>first</code> and <code>last</code>; GitHub's REST API pages this way. A field in the body, like the lab's <code>next_cursor</code> or Stripe's <code>has_more</code> with a <code>starting_after</code> parameter, is easier to read in code and survives tools that drop headers.</p>
+
+<pre class="code" data-lang="HTTP"><code>HTTP/1.1 200 OK
+Content-Type: application/json
+Link: &lt;/v1/orders?limit=3&amp;cursor=WyIyMDI2LTEyLTEwVDA5OjMwOjAwWiIsIm9yZF80MCJd&gt;; rel="next"
+
+{"data": [ ...three orders... ],
+ "next_cursor": "WyIyMDI2LTEyLTEwVDA5OjMwOjAwWiIsIm9yZF80MCJd"}</code></pre>
+
+<p>Wrapping lists in an object (<code>{"data": [...]}</code>) rather than returning a bare JSON array leaves room for <code>next_cursor</code> and anything you add later. On the last page, <code>next_cursor</code> is <code>null</code> and there is no <code>next</code> link.</p>
+
+<h3 id="page-size">Page size limits</h3>
+
+<p>Give <code>limit</code> a sensible default (10 to 50) and a hard maximum (often 100). Decide what happens above the maximum and document it: rejecting <code>limit=500</code> with <code>400</code> (as the lab does) is explicit, silently clamping to 100 is friendlier but surprises callers who assumed they got everything. Avoid returning an exact total count by default; on a large, busy table <code>COUNT(*)</code> can cost more than the page itself. Unbounded page sizes are a classic way to let one caller exhaust your database, listed in the <a href="../security/11-api-security.html#resource-consumption">OWASP API Security Top 10</a> as unrestricted resource consumption.</p>
+
+<h2 id="filtering">Filtering, sorting, searching and sparse fieldsets</h2>
+
+<p>Query parameters narrow and shape a collection without inventing new URLs. Keep their names and syntax identical across every collection in the API:</p>
+
+<table>
+  <thead><tr><th>Need</th><th>Common convention</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Filter by a field</td><td><code>?status=shipped&amp;customer=alice</code></td><td>Different parameters combine with AND. Only offer filters you can serve from an index.</td></tr>
+    <tr><td>Several values</td><td><code>?status=paid,shipped</code></td><td>Or repeat the parameter (<code>?status=paid&amp;status=shipped</code>); pick one style.</td></tr>
+    <tr><td>Ranges</td><td><code>?created_after=2026-12-01T00:00:00Z</code></td><td>RFC 3339 timestamps; say whether the bound is inclusive.</td></tr>
+    <tr><td>Sorting</td><td><code>?sort=-created_at,id</code></td><td>A minus sign for descending. Always end with a unique field so the order is stable; the cursor must encode the sort.</td></tr>
+    <tr><td>Free-text search</td><td><code>?q=teapot</code></td><td>For search too complex for a URL, a <code>POST /v1/orders/search</code> with a JSON body is common, though it loses HTTP caching.</td></tr>
+    <tr><td>Sparse fieldsets</td><td><code>?fields=id,status,total</code></td><td>Return only what the client needs; JSON:API writes this as <code>fields[orders]=...</code>.</td></tr>
+    <tr><td>Embedding related data</td><td><code>?expand=customer</code></td><td>Saves a round trip per order; cap how deep and how much can be expanded.</td></tr>
+  </tbody>
+</table>
+
+<p>Decide what happens to an unknown parameter. Ignoring it sounds tolerant, but then <code>?stauts=shipped</code> (a typo) silently returns <em>every</em> order and the bug surfaces weeks later. The lab server rejects unknown parameters with a <code>400</code> that lists the supported ones, which is the safer choice for filters. If clients need rich, nested, client-chosen data shapes everywhere, that is a sign GraphQL may fit better (<a href="02-api-styles.html">module 02</a>).</p>
+
+<h2 id="data-conventions">Data conventions</h2>
+
+<p>Most integration bugs are not about HTTP at all; they are about what a value means. Is <code>"12/01/2026"</code> the 12th of January or the 1st of December? Is <code>25</code> euros or cents? Settle these once, in your style guide:</p>
+
+<table>
+  <thead><tr><th>Kind of value</th><th>Recommended form</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Timestamps</td><td><code>"2026-12-12T09:30:00Z"</code></td><td>RFC 3339 (a strict profile of ISO 8601), always in UTC with <code>Z</code>. Sorts correctly as text and parses in every language.</td></tr>
+    <tr><td>Dates without time</td><td><code>"2026-12-12"</code></td><td>Birthdays and delivery days are not instants; do not attach a time zone.</td></tr>
+    <tr><td>Local times</td><td><code>"10:00"</code> plus <code>"Europe/Berlin"</code></td><td>Use an IANA time zone name, not an offset, for anything recurring.</td></tr>
+    <tr><td>Money</td><td><code>{"amount": 2500, "currency": "EUR"}</code></td><td>An integer in the currency's minor unit with an ISO 4217 code. Never a binary float.</td></tr>
+    <tr><td>Quantities with units</td><td><code>"weight_grams": 350</code></td><td>Put the unit in the name, or use an object with a unit field.</td></tr>
+    <tr><td>IDs</td><td><code>"ord_42"</code></td><td>Strings, even when they look like numbers.</td></tr>
+    <tr><td>Enumerations</td><td><code>"status": "shipped"</code></td><td>Lower-case strings, not numeric codes. Tell clients that new values may appear and that unknown values must be handled.</td></tr>
+    <tr><td>Countries, languages</td><td><code>"GB"</code>, <code>"en-GB"</code></td><td>ISO 3166-1 alpha-2 country codes and BCP 47 language tags.</td></tr>
+    <tr><td>Yes or no</td><td><code>"is_gift": true</code></td><td>Use a boolean only if a third state will never appear; otherwise use an enumeration.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="money">Money without rounding errors</h3>
+
+<p>Binary floating point cannot represent most decimal fractions exactly: in JavaScript and Python, <code>0.1 + 0.2</code> is <code>0.30000000000000004</code>. Add enough of those and the invoice is a cent out. Send money as an integer number of minor units (cents, pence) together with the currency, because the number of decimals depends on the currency: the euro has 2, the Japanese yen has none and the Kuwaiti dinar has 3. <code>{"amount": 2500, "currency": "EUR"}</code> is €25.00; <code>{"amount": 2500, "currency": "JPY"}</code> is ¥2,500. Some APIs use a decimal string (<code>"25.00"</code>) instead, which is also exact. Either way, never a bare float.</p>
+
+<h3 id="null-vs-absent">Null or absent</h3>
+
+<p>Decide what a missing field and a <code>null</code> field mean, and write it down. A clear convention: in responses, always include every documented field, using <code>null</code> for "no value" (so clients can tell "no tracking number yet" from "this API version has no tracking numbers"); in merge patches, absent means "leave unchanged" and <code>null</code> means "clear it". Avoid fields that are sometimes a string, sometimes an object and sometimes missing: statically typed clients and generated SDKs struggle with them.</p>
+
+<p>Put together, an order from the shop's API looks like this. It is what the lab server returns:</p>
+
+<pre class="code" data-lang="JSON"><code>{
+  "id": "ord_42",
+  "customer": "alice",
+  "status": "paid",
+  "items": [{"sku": "mug", "quantity": 2}],
+  "total": {"amount": 2500, "currency": "EUR"},
+  "created_at": "2026-12-12T09:30:00Z"
+}</code></pre>
+
+<h2 id="long-running">Long-running operations</h2>
+
+<p>At a dry cleaner you do not stand at the counter while your coat is cleaned. You get a ticket, go away, and come back (or get a text) when it is ready. Some API requests are like that: exporting a year of orders, generating a report, provisioning an account. They take longer than any sensible HTTP timeout, and gateways and load balancers commonly cut idle connections after a minute or less. The pattern is: accept the work, hand back a ticket, and let the client check on it.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A long-running export: 202 Accepted, a status resource and a callback</figcaption>
+<svg viewBox="0 0 720 450" role="img" aria-labelledby="lro-title">
+  <title id="lro-title">acme-logistics starts an export. The API answers 202 with a Location for a status resource, a worker builds the file, the client polls until the status is succeeded and downloads the file. Alternatively the API calls the client back.</title>
+
+  <use href="#i-server" x="72" y="14" width="36" height="36" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="90" y="66">acme-logistics</text>
+  <use href="#i-server" x="322" y="14" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="340" y="66">orders API</text>
+  <use href="#i-gear" x="512" y="14" width="36" height="36" class="i-warn"/>
+  <text class="k-t k-t-b k-t-c" x="530" y="66">export worker</text>
+  <use href="#i-db" x="632" y="14" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="650" y="66">file storage</text>
+
+  <path class="k-line k-dash" d="M90 74 V440"/>
+  <path class="k-line k-dash" d="M340 74 V440"/>
+  <path class="k-line k-dash" d="M530 74 V440"/>
+  <path class="k-line k-dash" d="M650 74 V440"/>
+
+  <g data-show="2-3"><rect class="s-warn k-pulse" x="524" y="128" width="12" height="148" rx="3"/></g>
+  <rect class="s-warn" x="524" y="128" width="12" height="148" rx="3" data-show="4-"/>
+
+  <g data-hl="1">
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="90">POST /v1/exports</text>
+    <path class="k-line-helm" d="M90 96 H336" marker-end="url(#k-arrow-helm)"/>
+  </g>
+  <g data-show="2-" data-hl="2">
+    <text class="k-t-sm k-t-mono k-t-c" x="432" y="120">enqueue job exp_1</text>
+    <path class="k-line k-dash" d="M340 126 H520" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="150">202 Accepted, Location: …/exp_1</text>
+    <path class="k-line-ok" d="M340 156 H94" marker-end="url(#k-arrow-ok)"/>
+  </g>
+  <g data-show="3-" data-hl="3">
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="180">GET /v1/exports/exp_1</text>
+    <path class="k-line-helm" d="M90 186 H336" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="210">200 running, Retry-After: 2</text>
+    <path class="k-line-ok" d="M340 216 H94" marker-end="url(#k-arrow-ok)"/>
+  </g>
+  <g data-show="4-" data-hl="4">
+    <text class="k-t-sm k-t-mono k-t-c" x="593" y="240">save the CSV</text>
+    <path class="k-line" d="M536 246 H646" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="432" y="270">status: succeeded</text>
+    <path class="k-line k-dash" d="M524 276 H344" marker-end="url(#k-arrow)"/>
+  </g>
+  <g data-show="5-" data-hl="5">
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="300">GET /v1/exports/exp_1</text>
+    <path class="k-line-helm" d="M90 306 H336" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="330">200 succeeded, result: …/file</text>
+    <path class="k-line-ok" d="M340 336 H94" marker-end="url(#k-arrow-ok)"/>
+  </g>
+  <g data-show="6-" data-hl="6">
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="360">GET /v1/exports/exp_1/file</text>
+    <path class="k-line-helm" d="M90 366 H336" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="390">200 text/csv</text>
+    <path class="k-line-ok" d="M340 396 H94" marker-end="url(#k-arrow-ok)"/>
+  </g>
+  <g data-show="7" data-hl="7">
+    <use href="#i-bolt" x="348" y="412" width="24" height="24" class="i-warn"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="215" y="420">POST callback: export.succeeded</text>
+    <path class="k-line-secret" d="M340 426 H94" marker-end="url(#k-arrow-secret)"/>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>acme-logistics asks for a CSV export of every shipped order. Building it takes far longer than an HTTP request should stay open, so the API must not make the client wait.</li>
+  <li>The API validates the request, saves a job record, hands the job to a background worker and answers at once: <code>202 Accepted</code>, a <code>Location</code> header pointing at a status resource (<code>/v1/exports/exp_1</code>) and <code>Retry-After: 2</code> suggesting when to look again.</li>
+  <li>The client polls the status resource. The job is still running, so it gets <code>200</code> with <code>"status": "running"</code> and another <code>Retry-After</code>. The poll itself succeeded, which is why the code is 200 and not 202.</li>
+  <li>The worker finishes, writes the file to storage and marks the job <code>succeeded</code>. A job that fails is marked <code>failed</code> and carries a problem details object explaining why.</li>
+  <li>The next poll sees <code>succeeded</code> and a link to the result. Some APIs answer <code>303 See Other</code> at this point, pointing straight at the result.</li>
+  <li>The client downloads the result. Large files are often served from object storage through a short-lived signed URL rather than through the API itself.</li>
+  <li>Polling is simple and works through any firewall, but it wastes requests. If the client can receive calls, it registers a callback URL and the API notifies it when the job finishes. The status resource stays the source of truth, in case a callback is lost.</li>
+</ol>
+</figure>
+
+<p>The exchange in HTTP, as the lab server implements it:</p>
+
+<pre class="code" data-lang="HTTP"><code>POST /v1/exports HTTP/1.1
+Content-Type: application/json
+
+{"status": "shipped"}
+
+HTTP/1.1 202 Accepted
+Location: /v1/exports/exp_1
+Retry-After: 2
+Content-Type: application/json
+
+{"id": "exp_1", "status": "running", "created_at": "2026-12-15T07:41:16Z"}</code></pre>
+
+<p>Design the status resource as a small state machine, such as <code>queued</code> → <code>running</code> → <code>succeeded</code> or <code>failed</code> (and perhaps <code>cancelled</code>), with timestamps and, where you can, progress. A few more decisions to make explicitly:</p>
+
+<ul>
+  <li><strong>Polling etiquette.</strong> Send <code>Retry-After</code> and expect clients to honour it; rate-limit status endpoints like any other.</li>
+  <li><strong>Callbacks.</strong> A callback is a webhook: sign it so the client can verify it came from you, include an event ID so duplicates can be dropped, and retry on failure. The receiving side is covered in the Security track's section on <a href="../security/11-api-security.html#request-signing">request signing and webhook verification</a>, and webhooks as an API style in <a href="02-api-styles.html">module 02</a>.</li>
+  <li><strong>Cancellation and expiry.</strong> Offer <code>DELETE /v1/exports/exp_1</code> or a <code>cancel</code> action for jobs that are no longer wanted, and say how long results are kept.</li>
+  <li><strong>Idempotency.</strong> A client that times out on the <code>POST</code> may start a second job. An idempotency key (<a href="05-reliability-performance.html">module 05</a>) prevents duplicate jobs.</li>
+</ul>
+
+<h2 id="bulk">Bulk operations</h2>
+
+<p>Creating a thousand orders one request at a time means a thousand round trips and a thousand chances to fail halfway. A bulk endpoint accepts many items in one request, such as <code>POST /v1/orders/batch</code> (or <code>:batchCreate</code> in the Google style). Before adding one, decide:</p>
+
+<ul>
+  <li><strong>All or nothing?</strong> An atomic batch either succeeds completely or changes nothing, which is easy to reason about. A partial batch processes what it can and reports per item. Say which one you implement.</li>
+  <li><strong>How results are reported.</strong> Return one result per input item, in the same order, each with its own status and either the created resource or a problem details object. Answer <code>200</code> for the batch as a whole; the WebDAV status <code>207 Multi-Status</code> is sometimes used, but generic clients rarely understand it.</li>
+  <li><strong>Limits.</strong> Cap the number of items (100 is common) and the body size. Bigger imports become a long-running operation with <code>202</code>, or a file upload.</li>
+  <li><strong>Retries.</strong> Give each item a client-supplied key so a retried batch does not create duplicates.</li>
+</ul>
+
+<h2 id="concurrency">Concurrency control with ETags</h2>
+
+<p>Two support agents open order <code>ord_42</code> at the same time. One changes the delivery note, the other changes the delivery slot, and whoever saves last silently overwrites the other's change. This is the <strong>lost update</strong> problem, and HTTP has a built-in fix: every version of a resource gets an <strong>ETag</strong> (entity tag), and a change is only applied if the client proves it has seen the current version.</p>
+
+<pre class="code" data-lang="HTTP"><code>GET /v1/orders/ord_42 HTTP/1.1
+
+HTTP/1.1 200 OK
+ETag: "v7"
+...
+
+PATCH /v1/orders/ord_42 HTTP/1.1
+If-Match: "v7"
+Content-Type: application/merge-patch+json
+
+{"delivery_note": "Leave with the neighbour at number 12"}
+
+HTTP/1.1 412 Precondition Failed
+Content-Type: application/problem+json
+...the order is now at "v8": fetch it again, merge, and retry</code></pre>
+
+<p>Send an <code>ETag</code> on every resource, accept <code>If-Match</code> on <code>PUT</code>, <code>PATCH</code> and <code>DELETE</code>, and answer <code>412</code> when it no longer matches. To make clients use it, answer <code>428 Precondition Required</code> (RFC 6585) to updates that arrive without <code>If-Match</code>. The same ETags power conditional <code>GET</code> requests and caching, which <a href="05-reliability-performance.html">module 05</a> covers in depth.</p>
+
+<h2 id="hypermedia">Links and hypermedia, in moderation</h2>
+
+<p>The strictest reading of REST says clients should discover what they can do by following links in responses, the way you browse a website, rather than building URLs themselves. This is called HATEOAS (Hypermedia As The Engine Of Application State), and it is the top level of the Richardson Maturity Model, a well-known way of grading APIs from "one URL for everything" up to full hypermedia. Formats such as HAL (<code>_links</code>), JSON:API (<code>links</code>) and Siren standardise how links look.</p>
+
+<p>In practice, most client code is written against documentation and generated SDKs, not discovered at run time. Use links where they clearly help: the <code>next</code> page, the <code>Location</code> of something new, the <code>result</code> of a job, and perhaps related resources (<code>"customer_url"</code>). Do not build a hypermedia framework that no client will use.</p>
+
+<h2 id="checklist">A REST design checklist</h2>
+
+<p>Run through this list for every new endpoint, or better, turn as much of it as you can into lint rules (<a href="04-openapi-versioning.html">module 04</a>):</p>
+
+<ul>
+  <li><strong>Names:</strong> plural nouns, kebab-case paths, one JSON case, no verbs except named actions, at most one level of nesting.</li>
+  <li><strong>IDs:</strong> opaque strings with a type prefix, never sequential, never reused.</li>
+  <li><strong>Methods:</strong> <code>GET</code> is safe, <code>PUT</code> and <code>DELETE</code> are idempotent, <code>POST</code> can be retried safely with an idempotency key.</li>
+  <li><strong>Codes:</strong> <code>201</code> plus <code>Location</code> on create, <code>202</code> for async, <code>404</code> for objects the caller may not know about, <code>409</code> for state conflicts, <code>422</code> or <code>400</code> consistently, never <code>200</code> for an error.</li>
+  <li><strong>Errors:</strong> <code>application/problem+json</code> everywhere, documented <code>type</code> URIs, every invalid field listed, no stack traces.</li>
+  <li><strong>Collections:</strong> cursor pagination, a default and maximum <code>limit</code>, a stable sort, filters that combine, unknown parameters rejected.</li>
+  <li><strong>Data:</strong> RFC 3339 UTC timestamps, integer money with a currency, enums as strings, documented null and absent semantics.</li>
+  <li><strong>Long work:</strong> <code>202</code>, a status resource with <code>Retry-After</code>, signed callbacks, a cancel and an expiry.</li>
+  <li><strong>Safety:</strong> ownership checked on every object, an allow-list of writable fields, size limits on bodies, pages and batches.</li>
+  <li><strong>Change:</strong> <code>ETag</code> and <code>If-Match</code> on updates, additive evolution, a plan for deprecation (<a href="04-openapi-versioning.html">module 04</a>).</li>
+</ul>
+
+<section class="lab">
+  <h2 id="lab">Lab: explore a well-behaved orders API</h2>
+  <p class="lab-goal">Goal: run a small orders API written with nothing but the Python standard library, then use <code>curl</code> and <code>jq</code> to see cursor pagination stay correct while data changes, filters, problem details errors, <code>201</code> with <code>Location</code>, <code>422</code> validation errors, a <code>409</code> state conflict and a <code>202</code> export job. You need Python 3.10 or later, <code>curl</code> and <code>jq</code>. The server listens on <code>127.0.0.1:8080</code> only and keeps its data in memory. About 25 minutes, with two terminal windows.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a working folder and check your tools:</p>
+<pre class="shell"><code>mkdir -p ~/rest-lab &amp;&amp; cd ~/rest-lab
+python3 --version
+jq --version</code></pre>
+    </li>
+    <li>
+      <p>Save the server below as <code>server.py</code> in that folder (use the copy button). Read it first; it is short. Notice the <code>Problem</code> exception that every error goes through, the keyset comparison <code>sort_key(o) &lt; after</code> in <code>list_orders</code>, the <code>Location</code> header on create, the <code>409</code> in <code>cancel_order</code> and the <code>202</code> in <code>create_export</code>. Authentication is left out on purpose; modules <a href="06-api-authentication.html">06</a> and <a href="07-api-authorization.html">07</a> add it, and in a real API the customer would come from the token, not the body.</p>
+<pre class="code" data-lang="Python" data-file="server.py"><code>"""A small orders API for the Designing REST APIs lab. Python 3.10+, standard library only."""
+import base64
+import binascii
+import json
+import re
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+PROBLEMS = "https://developer.shop.example/problems/"
+REASONS = {200: "OK", 201: "Created", 202: "Accepted", 400: "Bad Request", 404: "Not Found",
+           405: "Method Not Allowed", 409: "Conflict", 413: "Content Too Large",
+           415: "Unsupported Media Type", 422: "Unprocessable Content"}
+STATUSES = ("pending", "paid", "shipped", "delivered", "cancelled")
+CANCELLABLE = ("pending", "paid")
+CATALOG = {"mug": 1250, "teapot": 3400, "tea-sampler": 1800}   # prices in euro cents
+CUSTOMERS = ("alice", "bob")
+MAX_BODY = 64 * 1024
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def order(n, customer, status, day, sku, qty):
+    return {"id": "ord_%d" % n, "customer": customer, "status": status,
+            "items": [{"sku": sku, "quantity": qty}],
+            "total": {"amount": CATALOG[sku] * qty, "currency": "EUR"},
+            "created_at": "2026-12-%02dT09:30:00Z" % day}
+
+
+ORDERS = {}
+for i, (who, status, sku, qty) in enumerate([
+        ("bob", "delivered", "mug", 1), ("alice", "delivered", "teapot", 1),
+        ("bob", "cancelled", "mug", 4), ("alice", "delivered", "tea-sampler", 2),
+        ("bob", "shipped", "teapot", 1), ("alice", "delivered", "mug", 2),
+        ("bob", "shipped", "tea-sampler", 1), ("alice", "paid", "mug", 6),
+        ("bob", "shipped", "mug", 2), ("alice", "shipped", "teapot", 2),
+        ("bob", "paid", "tea-sampler", 3), ("alice", "paid", "mug", 2)]):
+    o = order(31 + i, who, status, 1 + i, sku, qty)
+    ORDERS[o["id"]] = o
+NEXT_ID = [43]
+EXPORTS = {}
+LOCK = threading.Lock()                                  # requests run in threads
+
+
+def sort_key(o):
+    return (o["created_at"], int(o["id"][4:]))           # creation time, ties broken by number
+
+
+def encode_cursor(o):
+    raw = json.dumps([o["created_at"], o["id"]], separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_cursor(text):
+    raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    created_at, oid = json.loads(raw)
+    return (created_at, int(oid[4:]))
+
+
+class Problem(Exception):
+    def __init__(self, status, slug, title, detail=None, **extra):
+        super().__init__(title)
+        self.status, self.extra = status, extra
+        self.body = {"type": PROBLEMS + slug, "title": title, "status": status}
+        if detail:
+            self.body["detail"] = detail
+
+
+class Api(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def version_string(self):
+        return "shop-orders"                              # no framework or version banner
+
+    def send(self, status, body=None, headers=(), ctype="application/json"):
+        data = b"" if body is None else (body if isinstance(body, bytes) else
+                                         (json.dumps(body, indent=2) + "\n").encode())
+        self.send_response(status, REASONS.get(status))
+        for name, value in headers:
+            self.send_header(name, value)
+        if data:
+            self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_any(self, method):
+        url = urlsplit(self.path)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length &gt; MAX_BODY:
+                self.close_connection = True
+                raise Problem(413, "too-large", "Request body too large", "The limit is 64 KB.")
+            self.body = self.rfile.read(length)
+            for pattern, handlers in ROUTES:
+                match = re.fullmatch(pattern, url.path)
+                if match:
+                    if method not in handlers:
+                        allow = ", ".join(sorted(handlers))
+                        raise Problem(405, "method-not-allowed", "Method not allowed",
+                                      "%s is not supported here. Use %s." % (method, allow),
+                                      allow=allow)
+                    return handlers[method](self, parse_qs(url.query), *match.groups())
+            raise Problem(404, "not-found", "Not found", "No resource at %s." % url.path)
+        except Problem as p:
+            p.body["instance"] = url.path
+            p.body.update({k: v for k, v in p.extra.items() if k != "allow"})
+            headers = [("Allow", p.extra["allow"])] if "allow" in p.extra else []
+            self.send(p.status, p.body, headers, "application/problem+json")
+
+    def do_GET(self):
+        self.handle_any("GET")
+
+    def do_POST(self):
+        self.handle_any("POST")
+
+    def do_PUT(self):
+        self.handle_any("PUT")
+
+    def do_PATCH(self):
+        self.handle_any("PATCH")
+
+    def do_DELETE(self):
+        self.handle_any("DELETE")
+
+    def read_json(self):
+        raw = self.body
+        if not raw:
+            return {}
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise Problem(415, "unsupported-media-type", "Unsupported media type",
+                          "Send the body as application/json.")
+        try:
+            return json.loads(raw)
+        except ValueError as e:
+            raise Problem(400, "malformed-json", "Body is not valid JSON", str(e))
+
+    # GET /v1/orders?status=&amp;customer=&amp;limit=&amp;cursor=
+    def list_orders(self, query):
+        allowed = {"status", "customer", "limit", "cursor"}
+        unknown = sorted(set(query) - allowed)
+        if unknown:
+            raise Problem(400, "invalid-parameter", "Unknown query parameter",
+                          "Supported parameters: customer, cursor, limit, status.",
+                          errors=[{"parameter": u, "detail": "is not supported"} for u in unknown])
+        q = {k: v[-1] for k, v in query.items()}
+        errors = []
+        if "status" in q and q["status"] not in STATUSES:
+            errors.append({"parameter": "status",
+                           "detail": "must be one of " + ", ".join(STATUSES)})
+        limit = q.get("limit", "10")
+        if not (limit.isdigit() and 1 &lt;= int(limit) &lt;= 100):
+            errors.append({"parameter": "limit", "detail": "must be an integer from 1 to 100"})
+        after = None
+        if "cursor" in q:
+            try:
+                after = decode_cursor(q["cursor"])
+            except (ValueError, TypeError, IndexError, binascii.Error):
+                errors.append({"parameter": "cursor", "detail": "is not a cursor this API issued"})
+        if errors:
+            raise Problem(400, "invalid-parameter", "A query parameter is not valid",
+                          "Not valid: " + ", ".join(e["parameter"] for e in errors) + ".",
+                          errors=errors)
+        rows = sorted(ORDERS.values(), key=sort_key, reverse=True)
+        rows = [o for o in rows if q.get("status", o["status"]) == o["status"]
+                and q.get("customer", o["customer"]) == o["customer"]]
+        if after:
+            rows = [o for o in rows if sort_key(o) &lt; after]       # keyset: strictly older
+        page, more = rows[:int(limit)], len(rows) &gt; int(limit)
+        body = {"data": page, "next_cursor": encode_cursor(page[-1]) if more else None}
+        headers = []
+        if more:
+            params = {k: v for k, v in q.items() if k != "cursor"}
+            params["cursor"] = body["next_cursor"]
+            headers.append(("Link", '&lt;/v1/orders?%s&gt;; rel="next"' % urlencode(params)))
+        self.send(200, body, headers)
+
+    # POST /v1/orders
+    def create_order(self, query):
+        body = self.read_json()
+        if not isinstance(body, dict):
+            raise Problem(422, "validation-error", "Your request is not valid",
+                          "The body must be a JSON object.")
+        errors = [{"pointer": "#/" + k, "detail": "is not a field you can set"}
+                  for k in sorted(set(body) - {"customer", "items"})]
+        if body.get("customer") not in CUSTOMERS:
+            errors.append({"pointer": "#/customer", "detail": "must be an existing customer"})
+        items = body.get("items")
+        if not isinstance(items, list) or not 1 &lt;= len(items) &lt;= 20:
+            errors.append({"pointer": "#/items", "detail": "must be a list of 1 to 20 items"})
+            items = []
+        for n, item in enumerate(items):
+            if not isinstance(item, dict):
+                errors.append({"pointer": "#/items/%d" % n, "detail": "must be an object"})
+                continue
+            if item.get("sku") not in CATALOG:
+                errors.append({"pointer": "#/items/%d/sku" % n,
+                               "detail": "must be one of " + ", ".join(sorted(CATALOG))})
+            qty = item.get("quantity")
+            if type(qty) is not int or not 1 &lt;= qty &lt;= 100:
+                errors.append({"pointer": "#/items/%d/quantity" % n,
+                               "detail": "must be an integer from 1 to 100"})
+        if errors:
+            raise Problem(422, "validation-error", "Your request is not valid",
+                          "Not valid: " + ", ".join(e["pointer"] for e in errors) + ".",
+                          errors=errors)
+        lines = [{"sku": i["sku"], "quantity": i["quantity"]} for i in items]
+        total = sum(CATALOG[i["sku"]] * i["quantity"] for i in lines)
+        with LOCK:
+            oid = "ord_%d" % NEXT_ID[0]
+            NEXT_ID[0] += 1
+            new = {"id": oid, "customer": body["customer"], "status": "pending", "items": lines,
+                   "total": {"amount": total, "currency": "EUR"}, "created_at": now()}
+            ORDERS[oid] = new
+        self.send(201, new, [("Location", "/v1/orders/" + oid)])
+
+    # GET /v1/orders/{id}
+    def get_order(self, query, oid):
+        if oid not in ORDERS:
+            raise Problem(404, "not-found", "Order not found", "There is no order %s." % oid)
+        self.send(200, ORDERS[oid])
+
+    # POST /v1/orders/{id}/cancel
+    def cancel_order(self, query, oid):
+        self.read_json()
+        if oid not in ORDERS:
+            raise Problem(404, "not-found", "Order not found", "There is no order %s." % oid)
+        with LOCK:
+            o = ORDERS[oid]
+            if o["status"] in CANCELLABLE:
+                o["status"] = "cancelled"
+            elif o["status"] != "cancelled":                  # cancelling twice is not an error
+                raise Problem(409, "order-not-cancellable", "Order cannot be cancelled",
+                              "Order %s is already %s." % (oid, o["status"]),
+                              current_status=o["status"])
+        self.send(200, o)
+
+    # POST /v1/exports: start a slow job and answer at once
+    def create_export(self, query):
+        body = self.read_json()
+        status = body.get("status") if isinstance(body, dict) else None
+        if status is not None and status not in STATUSES:
+            raise Problem(422, "validation-error", "Your request is not valid",
+                          errors=[{"pointer": "#/status", "detail": "must be an order status"}])
+        with LOCK:
+            eid = "exp_%d" % (len(EXPORTS) + 1)
+            EXPORTS[eid] = {"id": eid, "filter": {"status": status}, "started": time.monotonic(),
+                            "created_at": now()}
+        self.send(202, self.export_view(eid),
+                  [("Location", "/v1/exports/" + eid), ("Retry-After", "2")])
+
+    def export_view(self, eid):
+        job = EXPORTS[eid]
+        done = time.monotonic() - job["started"] &gt;= 5           # the "work" takes 5 seconds
+        view = {"id": eid, "status": "succeeded" if done else "running",
+                "created_at": job["created_at"]}
+        if done:
+            view["result"] = "/v1/exports/%s/file" % eid
+        return view
+
+    # GET /v1/exports/{id}: the status resource clients poll
+    def get_export(self, query, eid):
+        if eid not in EXPORTS:
+            raise Problem(404, "not-found", "Export not found", "There is no export %s." % eid)
+        view = self.export_view(eid)
+        self.send(200, view, [] if view["status"] == "succeeded" else [("Retry-After", "2")])
+
+    # GET /v1/exports/{id}/file: the finished result
+    def get_export_file(self, query, eid):
+        if eid not in EXPORTS or self.export_view(eid)["status"] != "succeeded":
+            raise Problem(404, "not-found", "Export file not ready",
+                          "Poll /v1/exports/%s until it has succeeded." % eid)
+        wanted = EXPORTS[eid]["filter"]["status"]
+        lines = ["id,customer,status,total_amount,currency,created_at"]
+        for o in sorted(ORDERS.values(), key=sort_key):
+            if wanted in (None, o["status"]):
+                lines.append("%s,%s,%s,%d,%s,%s" % (o["id"], o["customer"], o["status"],
+                             o["total"]["amount"], o["total"]["currency"], o["created_at"]))
+        self.send(200, ("\n".join(lines) + "\n").encode(), ctype="text/csv")
+
+
+ROUTES = [
+    (r"/v1/orders", {"GET": Api.list_orders, "POST": Api.create_order}),
+    (r"/v1/orders/([^/]+)", {"GET": Api.get_order}),
+    (r"/v1/orders/([^/]+)/cancel", {"POST": Api.cancel_order}),
+    (r"/v1/exports", {"POST": Api.create_export}),
+    (r"/v1/exports/([^/]+)", {"GET": Api.get_export}),
+    (r"/v1/exports/([^/]+)/file", {"GET": Api.get_export_file}),
+]
+
+if __name__ == "__main__":
+    print("Orders API on http://127.0.0.1:8080/v1  (Ctrl+C to stop)", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", 8080), Api).serve_forever()</code></pre>
+    </li>
+    <li>
+      <p>In the <strong>first terminal</strong>, start the server and leave it running. It logs one line per request.</p>
+<pre class="shell"><code>cd ~/rest-lab
+python3 server.py</code></pre>
+<pre class="output"><code>Orders API on http://127.0.0.1:8080/v1  (Ctrl+C to stop)</code></pre>
+    </li>
+    <li>
+      <p>In a <strong>second terminal</strong>, fetch the first page of three orders. First look only at the status line and headers: note the <code>Link</code> header with <code>rel="next"</code> and the <code>Server</code> header, which names the service but no framework or version.</p>
+<pre class="shell"><code>cd ~/rest-lab
+API=http://127.0.0.1:8080/v1
+# Status line and headers of page 1 only
+curl -s -D - -o /dev/null "$API/orders?limit=3"</code></pre>
+<pre class="output"><code>HTTP/1.1 200 OK
+Server: shop-orders
+Date: Tue, 15 Dec 2026 07:41:16 GMT
+Link: &lt;/v1/orders?limit=3&amp;cursor=WyIyMDI2LTEyLTEwVDA5OjMwOjAwWiIsIm9yZF80MCJd&gt;; rel="next"
+Content-Type: application/json
+Content-Length: 993</code></pre>
+      <p>Now the body. Save the cursor for page 2 and decode it, to see that it is just the sort key of the last order on the page:</p>
+<pre class="shell"><code># The three orders on page 1, newest first
+curl -s "$API/orders?limit=3" | jq -c '.data[] | {id, customer, status, created_at}'
+# Keep the cursor for page 2, and look inside it
+CURSOR=$(curl -s "$API/orders?limit=3" | jq -r .next_cursor)
+echo "$CURSOR"
+python3 -c "import base64, sys; c = sys.argv[1]; print(base64.urlsafe_b64decode(c + '=' * (-len(c) % 4)).decode())" "$CURSOR"</code></pre>
+<pre class="output"><code>{"id":"ord_42","customer":"alice","status":"paid","created_at":"2026-12-12T09:30:00Z"}
+{"id":"ord_41","customer":"bob","status":"paid","created_at":"2026-12-11T09:30:00Z"}
+{"id":"ord_40","customer":"alice","status":"shipped","created_at":"2026-12-10T09:30:00Z"}
+WyIyMDI2LTEyLTEwVDA5OjMwOjAwWiIsIm9yZF80MCJd
+["2026-12-10T09:30:00Z","ord_40"]</code></pre>
+    </li>
+    <li>
+      <p>Change the data between pages, exactly as in the animation. Create an order for alice and look at the whole response: <code>201 Created</code>, a <code>Location</code> header with the new order's URL, and the order itself with a server-calculated total in cents.</p>
+<pre class="shell"><code>curl -si -X POST "$API/orders" -H "Content-Type: application/json" \
+  -d '{"customer":"alice","items":[{"sku":"teapot","quantity":1},{"sku":"mug","quantity":2}]}'</code></pre>
+<pre class="output"><code>HTTP/1.1 201 Created
+Server: shop-orders
+Date: Tue, 15 Dec 2026 07:41:16 GMT
+Location: /v1/orders/ord_43
+Content-Type: application/json
+Content-Length: 293
+
+{
+  "id": "ord_43",
+  "customer": "alice",
+  "status": "pending",
+  "items": [
+    {
+      "sku": "teapot",
+      "quantity": 1
+    },
+    {
+      "sku": "mug",
+      "quantity": 2
+    }
+  ],
+  "total": {
+    "amount": 5900,
+    "currency": "EUR"
+  },
+  "created_at": "2026-12-15T07:41:16Z"
+}</code></pre>
+      <p>Page 1 has changed, but the cursor you saved still continues exactly after <code>ord_40</code>. With <code>offset=3</code> you would have seen <code>ord_40</code> twice.</p>
+<pre class="shell"><code># Page 1 now starts with the new order
+curl -s "$API/orders?limit=3" | jq -c '[.data[].id]'
+# The old cursor still continues after ord_40: no duplicate
+curl -s "$API/orders?limit=3&amp;cursor=$CURSOR" | jq -c '[.data[].id]'</code></pre>
+<pre class="output"><code>["ord_43","ord_42","ord_41"]
+["ord_39","ord_38","ord_37"]</code></pre>
+    </li>
+    <li>
+      <p>Filter the collection. Filters combine, and they are carried into the <code>next</code> link so page 2 keeps them. Then send two bad parameters at once: both are reported in one problem details response.</p>
+<pre class="shell"><code>curl -s "$API/orders?status=shipped" | jq -r '.data[] | "\(.id) \(.customer) \(.status)"'
+curl -s -D - -o /dev/null "$API/orders?status=shipped&amp;customer=bob&amp;limit=2" | grep -i '^link'
+curl -si "$API/orders?status=lost&amp;limit=500"</code></pre>
+<pre class="output"><code>ord_40 alice shipped
+ord_39 bob shipped
+ord_37 bob shipped
+ord_35 bob shipped
+Link: &lt;/v1/orders?status=shipped&amp;customer=bob&amp;limit=2&amp;cursor=WyIyMDI2LTEyLTA3VDA5OjMwOjAwWiIsIm9yZF8zNyJd&gt;; rel="next"
+HTTP/1.1 400 Bad Request
+Server: shop-orders
+Date: Tue, 15 Dec 2026 07:41:16 GMT
+Content-Type: application/problem+json
+Content-Length: 435
+
+{
+  "type": "https://developer.shop.example/problems/invalid-parameter",
+  "title": "A query parameter is not valid",
+  "status": 400,
+  "detail": "Not valid: status, limit.",
+  "instance": "/v1/orders",
+  "errors": [
+    {
+      "parameter": "status",
+      "detail": "must be one of pending, paid, shipped, delivered, cancelled"
+    },
+    {
+      "parameter": "limit",
+      "detail": "must be an integer from 1 to 100"
+    }
+  ]
+}</code></pre>
+    </li>
+    <li>
+      <p>Send a well-formed order that breaks three rules: an unknown customer, a quantity of 0 and a <code>status</code> field the client may not set (a mass assignment attempt). The answer is <code>422</code> with one entry per problem, each located with a JSON Pointer:</p>
+<pre class="shell"><code>curl -si -X POST "$API/orders" -H "Content-Type: application/json" \
+  -d '{"customer":"carol","items":[{"sku":"mug","quantity":0}],"status":"delivered"}'</code></pre>
+<pre class="output"><code>HTTP/1.1 422 Unprocessable Content
+Server: shop-orders
+Date: Tue, 15 Dec 2026 07:41:16 GMT
+Content-Type: application/problem+json
+Content-Length: 525
+
+{
+  "type": "https://developer.shop.example/problems/validation-error",
+  "title": "Your request is not valid",
+  "status": 422,
+  "detail": "Not valid: #/status, #/customer, #/items/0/quantity.",
+  "instance": "/v1/orders",
+  "errors": [
+    {
+      "pointer": "#/status",
+      "detail": "is not a field you can set"
+    },
+    {
+      "pointer": "#/customer",
+      "detail": "must be an existing customer"
+    },
+    {
+      "pointer": "#/items/0/quantity",
+      "detail": "must be an integer from 1 to 100"
+    }
+  ]
+}</code></pre>
+      <p>Compare that with requests the server cannot even read. <code>curl -d</code> without a content type sends a form post, which gets <code>415</code>; broken JSON gets <code>400</code>:</p>
+<pre class="shell"><code>curl -s -o /dev/null -w '%{http_code} %{content_type}\n' -X POST "$API/orders" -d 'customer=alice'
+curl -s -X POST "$API/orders" -H "Content-Type: application/json" -d '{"customer": "alice",' | jq -r '"\(.status) \(.title): \(.detail)"'</code></pre>
+<pre class="output"><code>415 application/problem+json
+400 Body is not valid JSON: Expecting property name enclosed in double quotes: line 1 column 22 (char 21)</code></pre>
+    </li>
+    <li>
+      <p>Change state with an action. Cancel the new order, then cancel it again: the second call succeeds too, because the action is idempotent. Then try to cancel <code>ord_40</code>, which has shipped:</p>
+<pre class="shell"><code>curl -s -X POST "$API/orders/ord_43/cancel" | jq -r '"\(.id) \(.status)"'
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/orders/ord_43/cancel"
+curl -si -X POST "$API/orders/ord_40/cancel"</code></pre>
+<pre class="output"><code>ord_43 cancelled
+200
+HTTP/1.1 409 Conflict
+Server: shop-orders
+Date: Tue, 15 Dec 2026 07:41:16 GMT
+Content-Type: application/problem+json
+Content-Length: 256
+
+{
+  "type": "https://developer.shop.example/problems/order-not-cancellable",
+  "title": "Order cannot be cancelled",
+  "status": 409,
+  "detail": "Order ord_40 is already shipped.",
+  "instance": "/v1/orders/ord_40/cancel",
+  "current_status": "shipped"
+}</code></pre>
+      <p>Two more errors in the same format: an order that does not exist, and a method the resource does not support, which comes with the required <code>Allow</code> header:</p>
+<pre class="shell"><code>curl -s "$API/orders/ord_999" | jq -r '"\(.status) \(.title): \(.detail)"'
+curl -s -D - -o /dev/null -X DELETE "$API/orders/ord_42" | grep -E '^HTTP|^Allow'</code></pre>
+<pre class="output"><code>404 Order not found: There is no order ord_999.
+HTTP/1.1 405 Method Not Allowed
+Allow: GET</code></pre>
+    </li>
+    <li>
+      <p>Start a long-running export of shipped orders. The answer comes back immediately with <code>202</code>, a <code>Location</code> and a <code>Retry-After</code>:</p>
+<pre class="shell"><code>curl -si -X POST "$API/exports" -H "Content-Type: application/json" -d '{"status":"shipped"}'</code></pre>
+<pre class="output"><code>HTTP/1.1 202 Accepted
+Server: shop-orders
+Date: Tue, 15 Dec 2026 07:41:16 GMT
+Location: /v1/exports/exp_1
+Retry-After: 2
+Content-Type: application/json
+Content-Length: 83
+
+{
+  "id": "exp_1",
+  "status": "running",
+  "created_at": "2026-12-15T07:41:16Z"
+}</code></pre>
+      <p>Poll the status resource every two seconds until the job has succeeded (the server pretends the work takes five seconds), then download the result. <code>jq -e</code> sets its exit code from the expression, which makes it handy in shell loops:</p>
+<pre class="shell"><code>until curl -s "$API/exports/exp_1" | jq -e '.status == "succeeded"' &gt; /dev/null; do echo "still running..."; sleep 2; done
+curl -s "$API/exports/exp_1" | jq -c .
+curl -s "$API/exports/exp_1/file"</code></pre>
+<pre class="output"><code>still running...
+still running...
+{"id":"exp_1","status":"succeeded","created_at":"2026-12-15T07:41:16Z","result":"/v1/exports/exp_1/file"}
+id,customer,status,total_amount,currency,created_at
+ord_35,bob,shipped,3400,EUR,2026-12-05T09:30:00Z
+ord_37,bob,shipped,1800,EUR,2026-12-07T09:30:00Z
+ord_39,bob,shipped,2500,EUR,2026-12-09T09:30:00Z
+ord_40,alice,shipped,6800,EUR,2026-12-10T09:30:00Z</code></pre>
+      <p>Your dates and the number of "still running" lines will differ. Look at the first terminal: the server logged each request with its status code, which is the raw material for the monitoring in <a href="10-api-best-practices.html">module 10</a>.</p>
+    </li>
+    <li>
+      <p>Extend it if you like: add <code>?sort=</code> and make the cursor encode the sort; add <code>PATCH /v1/orders/{id}</code> with JSON Merge Patch and an <code>ETag</code>; or add a <code>failed</code> state to exports. When you are done, stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd> in the first terminal, then clean up in the second:</p>
+<pre class="shell"><code>unset API CURSOR
+cd ~ &amp;&amp; rm -rf ~/rest-lab</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 server.py</code></td><td>Start the lab orders API on <code>127.0.0.1:8080</code>.</td></tr>
+    <tr><td><code>curl -si "$API/orders?limit=3"</code></td><td>Show the status line, headers and body of a response.</td></tr>
+    <tr><td><code>curl -s -D - -o /dev/null "$API/orders?limit=3"</code></td><td>Show only the status line and headers.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -w '%{http_code}\n' "$API/orders/ord_42"</code></td><td>Show only the status code.</td></tr>
+    <tr><td><code>curl -s "$API/orders?limit=3" | jq -r .next_cursor</code></td><td>Extract the cursor for the next page.</td></tr>
+    <tr><td><code>curl -s "$API/orders?limit=3&amp;cursor=$CURSOR" | jq -c '[.data[].id]'</code></td><td>Fetch the next page and list its IDs on one line.</td></tr>
+    <tr><td><code>curl -si -X POST "$API/orders" -H "Content-Type: application/json" -d '{"customer":"alice","items":[{"sku":"mug","quantity":2}]}'</code></td><td>Create an order and see the <code>201</code> and <code>Location</code>.</td></tr>
+    <tr><td><code>curl -si -X POST "$API/orders/ord_40/cancel"</code></td><td>Run an action; a shipped order answers <code>409</code>.</td></tr>
+    <tr><td><code>curl -si -X PATCH "$API/orders/ord_42" -H "Content-Type: application/merge-patch+json" -H 'If-Match: "v7"' -d '{"note":null}'</code></td><td>Send a JSON Merge Patch guarded by an ETag, on an API that supports <code>PATCH</code>.</td></tr>
+    <tr><td><code>until curl -s "$API/exports/exp_1" | jq -e '.status == "succeeded"' &gt; /dev/null; do sleep 2; done</code></td><td>Poll a status resource until a job has finished.</td></tr>
+    <tr><td><code>jq -r '.data[] | "\(.id) \(.status)"'</code></td><td>Print chosen fields of each item as plain text.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A client sends <code>{"items": [{"sku": "mug", "quantity": "two"}]}</code> with valid JSON syntax. Should the API answer 400 or 422, and what should the body contain?</summary>
+  <p>The JSON parses, so the request was understood; the content breaks a rule. <code>422 Unprocessable Content</code> fits best (a consistent <code>400</code> is acceptable if that is your convention). The body should be <code>application/problem+json</code> with a documented <code>type</code>, a <code>title</code>, and an <code>errors</code> extension listing every invalid field with a JSON Pointer, such as <code>#/items/0/quantity</code>, and what is wrong with it.</p>
+</details>
+
+<details class="quiz">
+  <summary>acme-logistics syncs all orders every night with <code>?offset=N&amp;limit=100</code>, and finds a few orders duplicated and a few missing each morning. Why, and what would you change?</summary>
+  <p>Orders are created and cancelled while the sync runs. Each insert above the current position shifts every later row down (duplicates), and each removal shifts them up (gaps), because offset counts positions, not rows. Switch to cursor pagination with a unique, stable sort key such as <code>(created_at, id)</code>: each page continues strictly after the last row seen. Deep pages also get faster, since the database seeks with an index instead of skipping rows.</p>
+</details>
+
+<details class="quiz">
+  <summary>alice requests <code>GET /v1/orders/ord_41</code>, which belongs to bob. Should the answer be 403 or 404?</summary>
+  <p>Usually <code>404</code>. A <code>403</code> confirms that <code>ord_41</code> exists, which lets an attacker map your data by probing IDs. RFC 9110 allows a server to answer <code>404</code> to hide a forbidden resource. Keep <code>403</code> for operations the caller can see but is not permitted to perform, and remember that the ownership check itself is what protects the data.</p>
+</details>
+
+<details class="quiz">
+  <summary>A request to <code>POST /v1/orders</code> times out. Is it safe for the client to send it again? What about <code>PUT /v1/carts/c_9f2e</code>?</summary>
+  <p>Not by default: <code>POST</code> is not idempotent, so if the first request reached the server, a retry creates a second order. The fix is an <code>Idempotency-Key</code> header the server remembers (an IETF draft, see module 05). <code>PUT</code> is idempotent: it replaces the cart with the same complete state, so sending it twice leaves the same result as sending it once.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why should the shop send <code>{"amount": 2500, "currency": "EUR"}</code> rather than <code>"total": 25.0</code>?</summary>
+  <p>Binary floating point cannot represent most decimal fractions exactly, so sums drift by fractions of a cent. An integer in minor units is exact, and the currency code says both which currency it is and how many decimals it has (2 for EUR, 0 for JPY, 3 for KWD). A bare number also leaves the currency to guesswork.</p>
+</details>
+
+<details class="quiz">
+  <summary>Generating a yearly sales report takes three minutes. Design the API for it.</summary>
+  <p><code>POST /v1/reports</code> validates the request, stores a job and answers <code>202 Accepted</code> with <code>Location: /v1/reports/rep_7</code> and <code>Retry-After</code>. <code>GET /v1/reports/rep_7</code> returns <code>200</code> with a status such as <code>running</code>, then <code>succeeded</code> plus a link to the result (or <code>failed</code> plus a problem details object). Optionally, the client registers a signed callback URL to be notified, but the status resource remains the source of truth. Add an idempotency key, a way to cancel, and an expiry for results.</p>
+</details>
+
+<details class="quiz">
+  <summary>Two support agents edit the same order at once and one change disappears. Which HTTP mechanism prevents this?</summary>
+  <p>Optimistic concurrency with ETags. The server sends an <code>ETag</code> with each version; the client sends it back in <code>If-Match</code> when updating; if the resource has changed since, the server refuses with <code>412 Precondition Failed</code> and the client re-reads and merges. Answering <code>428 Precondition Required</code> to updates without <code>If-Match</code> makes the check mandatory.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Design outside-in from your callers' jobs, and write the conventions down in a style guide so every endpoint behaves the same way.</li>
+  <li>Paths are plural nouns with opaque string IDs; methods are the verbs; named business actions get <code>POST</code> on an action sub-resource and <code>409</code> when the state forbids them.</li>
+  <li>Keep the method promises: <code>GET</code> is safe, <code>PUT</code> and <code>DELETE</code> are idempotent, <code>POST</code> needs an idempotency key to be retried safely. Use merge patch or JSON Patch to say exactly what a <code>PATCH</code> means.</li>
+  <li>The status code tells every tool what happened: <code>201</code> plus <code>Location</code>, <code>202</code> for async work, <code>401</code> versus <code>403</code>, <code>404</code> to hide objects, <code>422</code> for invalid content, never <code>200</code> for an error.</li>
+  <li>Return every error as RFC 9457 problem details with a documented <code>type</code>, every invalid field listed, and no internals.</li>
+  <li>Page with cursors over a unique, stable sort key; cap page sizes; make filters consistent and reject unknown ones.</li>
+  <li>Agree data conventions once: RFC 3339 UTC timestamps, integer money with an ISO 4217 currency, string IDs and enums. Handle slow work with <code>202</code> and a status resource, and lost updates with <code>ETag</code> and <code>If-Match</code>.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

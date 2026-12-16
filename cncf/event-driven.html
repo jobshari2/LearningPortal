@@ -1,0 +1,2182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autoscaling, serverless, messaging and batch | Kubernetes | Field Guide</title>
+<meta name="description" content="CNCF event-driven projects on Kubernetes: KEDA, Knative, NATS, Strimzi, CloudEvents, Volcano and OpenKruise. How each one works, how to install it, integration snippets and a small hands-on project for each on a local kind cluster.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="cncf" data-cncf="event-driven">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">EVT</p>
+  <h1>Autoscaling, serverless, messaging and batch</h1>
+  <p class="plate-lede">Seven CNCF projects that turn Kubernetes into an event-driven platform: scale on queue depth, run services that sleep at zero, move messages reliably, describe events in one standard format, schedule batch jobs as a gang and roll out workloads without recreating Pods.</p>
+</header>
+
+<p class="lede">Plain Kubernetes scales on CPU, schedules one Pod at a time and replaces Pods to update them. That is a poor fit for queue workers that sit idle on CPU while 50,000 messages wait, for HTTP services that get two requests an hour, and for distributed training jobs that are useless unless every worker starts. The projects on this page fill those gaps. Each section explains what the project adds to the cluster, how to install it, the YAML or code an application team writes, and a small project you can finish on a local kind cluster.</p>
+
+<div class="callout">
+  <strong>Before you start</strong>
+  <p>You need Docker, <a href="https://kind.sigs.k8s.io/">kind</a>, <code>kubectl</code> and Helm 3. Every mini project uses its own kind cluster so you can delete it afterwards with one command. This page builds on <a href="../modules/16-autoscaling.html">module 16, Autoscaling</a> (HPA, the external metrics API and a first look at KEDA) and <a href="../modules/08-statefulsets-daemonsets-jobs.html">module 08, StatefulSets, DaemonSets and Jobs</a>. Versions quoted here were current in December 2026; each install step says how to find the latest one.</p>
+</div>
+
+<h2 id="how-they-fit">How these projects fit together</h2>
+
+<p>Think of an online shop. The orders API publishes an event each time someone checks out. The events land in a durable log (NATS JetStream or Kafka). They are described in a common envelope (CloudEvents) so any consumer can route them. Workers that process them are scaled by the length of the backlog (KEDA), notification services run only when an event arrives (Knative), and the nightly recommendation model is trained as a batch job whose workers must all start together (Volcano). OpenKruise keeps all of those workloads updated with less disruption than a Deployment.</p>
+
+<figure class="anim" data-autoplay data-interval="3200">
+<figcaption class="anim-title">One order event, from producer to scaled workers and a gang-scheduled batch job</figcaption>
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="evt-flow-title evt-flow-desc">
+  <title id="evt-flow-title">How an event flows through messaging, eventing, autoscaling and batch scheduling</title>
+  <desc id="evt-flow-desc">A producer publishes messages to NATS or Kafka. Each message is described as a CloudEvent. KEDA watches the backlog and scales a worker Deployment from zero to three Pods, while Knative Eventing delivers the CloudEvent to a Knative Service that wakes from zero. A Volcano job with four Pods waits until all four fit and then starts them together. Finally the backlog drains and everything scales back to zero.</desc>
+  <g data-hl="1">
+    <rect class="k-box" x="20" y="140" width="110" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="75" y="166">Producer</text>
+    <text class="k-t-sm k-t-c" x="75" y="186">orders API</text>
+  </g>
+  <path class="k-line-helm k-flow" d="M130 170 H168" marker-end="url(#k-arrow-helm)"/>
+  <g data-hl="1">
+    <rect class="k-store" x="170" y="130" width="150" height="80" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="245" y="158">NATS or Kafka</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="245" y="178">stream: orders</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="245" y="198" data-text="1:backlog 120;7:backlog 0">backlog 120</text>
+  </g>
+  <path class="k-line k-dash" d="M300 130 C 300 75, 330 75, 358 75" marker-end="url(#k-arrow)" data-show="2-"/>
+  <g data-show="2-" data-hl="2">
+    <rect class="k-box" x="360" y="20" width="170" height="110" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="445" y="42">CloudEvent</text>
+    <text class="k-t-sm k-t-mono" x="374" y="64">specversion: 1.0</text>
+    <text class="k-t-sm k-t-mono" x="374" y="82">type: order.created</text>
+    <text class="k-t-sm k-t-mono" x="374" y="100">source: /orders</text>
+    <text class="k-t-sm k-t-mono" x="374" y="118">id: 7f3a-91</text>
+  </g>
+  <g data-hl="3,7">
+    <rect class="k-cp" x="360" y="200" width="170" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="445" y="226">KEDA</text>
+    <text class="k-t-sm k-t-c" x="445" y="246">ScaledObject worker</text>
+  </g>
+  <path class="k-line k-dash" d="M360 222 C 340 222, 340 196, 322 196" marker-end="url(#k-arrow)" data-show="3-"/>
+  <path class="k-line-ok" d="M530 230 H558" marker-end="url(#k-arrow-ok)" data-show="3-"/>
+  <path class="k-line-helm" d="M530 75 H558" marker-end="url(#k-arrow-helm)" data-show="4-"/>
+  <g data-hl="4,7">
+    <rect class="k-node" x="560" y="20" width="150" height="110" rx="10"/>
+    <text class="k-t-sm k-t-b k-t-c" x="635" y="40">Knative Service</text>
+    <rect class="k-ghost" x="585" y="54" width="100" height="56" rx="8" data-cls="1:k-ghost;4:k-pod;7:k-ghost"/>
+    <text class="k-t-sm k-t-b k-t-c" x="635" y="78">notify</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="635" y="96" data-text="1:0 Pods;4:1 Pod;7:0 Pods">0 Pods</text>
+  </g>
+  <g data-hl="3,7">
+    <rect class="k-node" x="560" y="150" width="150" height="110" rx="10"/>
+    <text class="k-t-sm k-t-b k-t-c" x="635" y="170">worker Deployment</text>
+    <rect class="k-ghost" x="572" y="184" width="38" height="30" rx="6" data-cls="1:k-ghost;3:k-pod;7:k-ghost"/>
+    <rect class="k-ghost" x="616" y="184" width="38" height="30" rx="6" data-cls="1:k-ghost;3:k-pod;7:k-ghost"/>
+    <rect class="k-ghost" x="660" y="184" width="38" height="30" rx="6" data-cls="1:k-ghost;3:k-pod;7:k-ghost"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="635" y="246" data-text="1:replicas 0;3:replicas 3;7:replicas 0">replicas 0</text>
+  </g>
+  <path class="k-line k-dash" d="M600 260 V268 H120 V274" marker-end="url(#k-arrow)" data-show="5-"/>
+  <g data-hl="5-6">
+    <rect class="k-cp" x="20" y="276" width="150" height="52" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="95" y="298">Volcano</text>
+    <text class="k-t-sm k-t-c" x="95" y="316">gang scheduler</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-ghost" x="200" y="284" width="60" height="36" rx="6" data-cls="5:k-ghost;6:k-pod"/>
+    <text class="k-t-sm k-t-c" x="230" y="307">train-0</text>
+    <rect class="k-ghost" x="270" y="284" width="60" height="36" rx="6" data-cls="5:k-ghost;6:k-pod"/>
+    <text class="k-t-sm k-t-c" x="300" y="307">train-1</text>
+    <rect class="k-ghost" x="340" y="284" width="60" height="36" rx="6" data-cls="5:k-ghost;6:k-pod"/>
+    <text class="k-t-sm k-t-c" x="370" y="307">train-2</text>
+    <rect class="k-ghost" x="410" y="284" width="60" height="36" rx="6" data-cls="5:k-ghost;6:k-pod"/>
+    <text class="k-t-sm k-t-c" x="440" y="307">train-3</text>
+    <text class="k-t-sm k-t-b" x="490" y="298">vcjob train, minAvailable 4</text>
+    <text class="k-t-sm" x="490" y="316" data-text="5:waiting until all 4 fit;6:all 4 bound together">waiting until all 4 fit</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>The orders API publishes 120 <code>order.created</code> messages. <a href="#nats">NATS JetStream</a> or a Kafka cluster run by <a href="#strimzi">Strimzi</a> stores them durably until consumers catch up.</li>
+  <li>Each message is described as a <a href="#cloudevents">CloudEvent</a>: the same required attributes (<code>specversion</code>, <code>type</code>, <code>source</code>, <code>id</code>) whether it travels over HTTP, Kafka or NATS, so consumers can route on <code>type</code> without parsing the payload.</li>
+  <li><a href="#keda">KEDA</a> polls the backlog, sees work waiting and scales the worker Deployment from 0 to 3 Pods. Between 1 and N it drives a normal HPA that it created for you.</li>
+  <li><a href="#knative">Knative Eventing</a>: a Broker receives the CloudEvent, a Trigger that matches <code>type: order.created</code> delivers it over HTTP, and the Knative Service <code>notify</code> wakes up from zero Pods to handle it.</li>
+  <li>A worker submits a batch job that needs 4 Pods to make progress. <a href="#volcano">Volcano</a> holds the whole job instead of starting some Pods and leaving the rest Pending.</li>
+  <li>As soon as there is room for all 4, they are bound together in one scheduling cycle. That is gang scheduling: all or nothing.</li>
+  <li>The backlog drains to 0. After the cooldown, KEDA and Knative scale back to zero Pods. When you roll out a new image to these workers, <a href="#openkruise">OpenKruise</a> can update them in place instead of recreating them.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Project</th><th>Role in the flow</th><th>What it adds to Kubernetes</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#keda">KEDA</a></td><td>Scale consumers on backlog, including to and from zero</td><td>ScaledObject, ScaledJob, TriggerAuthentication; an external metrics server</td></tr>
+    <tr><td><a href="#knative">Knative</a></td><td>Request-driven services and event routing</td><td>Serving (Service, Revision, Route) and Eventing (Broker, Trigger, sources)</td></tr>
+    <tr><td><a href="#nats">NATS</a></td><td>Lightweight messaging and streaming (JetStream)</td><td>A StatefulSet installed by Helm; optional CRDs for streams and consumers</td></tr>
+    <tr><td><a href="#strimzi">Strimzi</a></td><td>Apache Kafka run by an operator</td><td>Kafka, KafkaNodePool, KafkaTopic, KafkaUser and more</td></tr>
+    <tr><td><a href="#cloudevents">CloudEvents</a></td><td>The envelope every event travels in</td><td>Nothing to install: a specification plus SDKs</td></tr>
+    <tr><td><a href="#volcano">Volcano</a></td><td>Batch and AI job scheduling</td><td>A second scheduler, Queue, PodGroup and its own Job kind</td></tr>
+    <tr><td><a href="#openkruise">OpenKruise</a></td><td>Safer, faster rollouts of the workers</td><td>CloneSet, Advanced StatefulSet and DaemonSet, SidecarSet and more</td></tr>
+  </tbody>
+</table>
+
+<section class="project">
+  <h2 id="keda">KEDA</h2>
+  <p class="proj-meta"><span class="badge graduated">Graduated</span><span>Event-driven autoscaling</span>
+    <a href="https://keda.sh">keda.sh</a><a href="https://github.com/kedacore/keda">Source</a></p>
+  <p><strong>KEDA</strong> (Kubernetes Event-Driven Autoscaling) scales your workloads on the signal that actually means "there is work to do": the length of a queue, the lag of a Kafka consumer group, the result of a Prometheus query, or a time window. It ships more than 70 <em>scalers</em> (Kafka, RabbitMQ, Redis, NATS JetStream, SQS, Azure Service Bus, PostgreSQL, cron, Prometheus and many others) and it can scale a Deployment all the way to zero Pods and back. Teams reach for it because CPU-based HPAs react too late for queue consumers, and because paying for idle workers overnight adds up. <a href="../modules/16-autoscaling.html#keda">Module 16</a> introduces the idea; this section goes deeper.</p>
+
+  <h3 id="keda-how">How it works with Kubernetes</h3>
+  <p>KEDA does not replace the HorizontalPodAutoscaler, it feeds it. When you create a <code>ScaledObject</code>, KEDA creates a normal HPA named <code>keda-hpa-&lt;name&gt;</code> and serves the trigger values to it through the <code>external.metrics.k8s.io</code> API. Scaling therefore has two phases:</p>
+  <ul>
+    <li><strong>Activation (0 to 1 and 1 to 0).</strong> The KEDA operator itself decides whether the workload should run at all. A trigger is <em>active</em> when its value is above its activation threshold (for example <code>activationListLength</code>, default 0). When every trigger has been inactive for <code>cooldownPeriod</code> seconds, KEDA scales the target to zero.</li>
+    <li><strong>Scaling (1 to N).</strong> The HPA divides the metric by the per-replica target (for example <code>listLength: "5"</code>) and sets <code>ceil(value / target)</code> replicas, bounded by <code>minReplicaCount</code> and <code>maxReplicaCount</code>.</li>
+  </ul>
+  <dl class="terms">
+    <dt>keda-operator</dt>
+    <dd>Deployment in the <code>keda</code> namespace. Watches ScaledObjects and ScaledJobs, polls scalers every <code>pollingInterval</code>, creates the HPA and handles activation.</dd>
+    <dt>keda-operator-metrics-apiserver</dt>
+    <dd>Registers itself as the cluster's external metrics API, so only one such adapter can exist per cluster.</dd>
+    <dt>keda-admission-webhooks</dt>
+    <dd>Validates your objects, for example rejecting two ScaledObjects that target the same Deployment.</dd>
+    <dt>ScaledObject / ScaledJob</dt>
+    <dd>Scale a Deployment, StatefulSet or any resource with a <code>/scale</code> subresource; or create one Kubernetes Job per unit of work.</dd>
+    <dt>TriggerAuthentication / ClusterTriggerAuthentication</dt>
+    <dd>Where a scaler gets its credentials: Secrets, environment variables, HashiCorp Vault, or cloud workload identity. Keeps passwords out of the ScaledObject.</dd>
+  </dl>
+
+  <figure class="anim">
+  <figcaption class="anim-title">KEDA scales a Redis worker from 0 to 5 and back to 0</figcaption>
+  <svg viewBox="0 0 720 260" role="img" aria-labelledby="keda-scale-title">
+    <title id="keda-scale-title">KEDA activation and HPA scaling of a worker Deployment driven by a Redis list</title>
+    <rect class="k-store" x="20" y="95" width="170" height="70" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="105" y="124">Redis list: jobs</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="105" y="146" data-text="1:length 0;2:length 50;4:length 22;5:length 0">length 0</text>
+    <g data-hl="1-2,5-6">
+      <rect class="k-cp" x="230" y="20" width="180" height="60" rx="8"/>
+      <text class="k-t k-t-b k-t-c" x="320" y="46">keda-operator</text>
+      <text class="k-t-sm k-t-c" x="320" y="66">polls every 5s</text>
+    </g>
+    <path class="k-line k-dash" d="M230 50 C 130 50, 105 60, 105 93" marker-end="url(#k-arrow)"/>
+    <g data-hl="3-4">
+      <rect class="k-cp" x="230" y="180" width="180" height="60" rx="8"/>
+      <text class="k-t k-t-b k-t-c" x="320" y="206">keda-hpa-worker</text>
+      <text class="k-t-sm k-t-c" x="320" y="226">HPA, min 1, max 5</text>
+    </g>
+    <path class="k-line" d="M320 80 V178" marker-end="url(#k-arrow)" data-show="3-"/>
+    <text class="k-t-sm" x="328" y="134" data-show="3-">external metric</text>
+    <path class="k-line-ok" d="M410 50 H448" marker-end="url(#k-arrow-ok)" data-show="2,6"/>
+    <path class="k-line-ok" d="M410 210 H448" marker-end="url(#k-arrow-ok)" data-show="3-5"/>
+    <rect class="k-node" x="450" y="20" width="250" height="220" rx="10"/>
+    <text class="k-t-sm k-t-b" x="466" y="42">Deployment worker</text>
+    <text class="k-t-sm k-t-mono k-t-e" x="686" y="42" data-text="1:replicas 0;2:replicas 1;3:replicas 5;6:replicas 0">replicas 0</text>
+    <rect class="k-ghost" x="470" y="70" width="60" height="50" rx="8" data-cls="1:k-ghost;2:k-pod;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="500" y="100">w-1</text>
+    <rect class="k-ghost" x="545" y="70" width="60" height="50" rx="8" data-cls="1:k-ghost;3:k-pod;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="575" y="100">w-2</text>
+    <rect class="k-ghost" x="620" y="70" width="60" height="50" rx="8" data-cls="1:k-ghost;3:k-pod;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="650" y="100">w-3</text>
+    <rect class="k-ghost" x="470" y="140" width="60" height="50" rx="8" data-cls="1:k-ghost;3:k-pod;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="500" y="170">w-4</text>
+    <rect class="k-ghost" x="545" y="140" width="60" height="50" rx="8" data-cls="1:k-ghost;3:k-pod;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="575" y="170">w-5</text>
+    <text class="k-t-sm k-t-c" x="575" y="222" data-text="1:trigger inactive;2:KEDA: 0 to 1 (activation);3:HPA: 1 to 5 (scaling);4:workers drain the list;5:inactive, cooldown 30s;6:KEDA: back to 0">trigger inactive</text>
+  </svg>
+  <ol class="anim-steps">
+    <li>The list is empty. The trigger is inactive (length 0 is not above <code>activationListLength</code> 0), so the Deployment stays at 0 replicas and costs nothing.</li>
+    <li>50 jobs are pushed. On its next poll the operator sees an active trigger and scales the Deployment from 0 to 1 itself. The HPA cannot do this step.</li>
+    <li>Now the HPA takes over. It reads the list length through the external metrics API: 50 / 5 per replica = 10, capped at <code>maxReplicaCount: 5</code>.</li>
+    <li>Five workers drain the list in parallel. The HPA keeps them all while there is backlog.</li>
+    <li>The list is empty and the trigger is inactive again. KEDA starts counting <code>cooldownPeriod</code> (30 seconds in this example, 300 by default).</li>
+    <li>The cooldown expires and KEDA scales the Deployment straight to 0, without waiting for the HPA's own scale-down window.</li>
+  </ol>
+  </figure>
+
+  <h3 id="keda-install">Install it on Kubernetes</h3>
+  <p>Helm is the usual route. The chart version equals the KEDA version; run <code>helm search repo kedacore/keda --versions</code> or check the <a href="https://github.com/kedacore/keda/releases">releases page</a> for the newest. KEDA 2.21 is tested against Kubernetes 1.34 to 1.36.</p>
+<pre class="shell"><code># Add the chart repository and install KEDA into its own namespace
+helm repo add kedacore https://kedacore.github.io/charts
+helm repo update
+helm install keda kedacore/keda --namespace keda --create-namespace --version 2.21.1
+
+# Three Deployments: operator, metrics API server and admission webhooks
+kubectl get pods -n keda
+
+# The CRDs KEDA added
+kubectl get crd | grep keda.sh
+
+# KEDA now serves the external metrics API (AVAILABLE should be True)
+kubectl get apiservice v1beta1.external.metrics.k8s.io</code></pre>
+<pre class="shell"><code># Alternative without Helm: one manifest per release (server-side apply is required)
+kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.21.1/keda-2.21.1.yaml</code></pre>
+
+  <h3 id="keda-integrate">Integrate it with your workloads</h3>
+  <p>An application team writes two things: a ScaledObject that points at their Deployment, and, if the event source needs credentials, a TriggerAuthentication that points at a Secret. The Deployment itself needs no changes.</p>
+<pre class="yaml" data-file="redis-scaledobject.yaml"><code>apiVersion: v1
+kind: Secret
+metadata:
+  name: redis-auth
+  namespace: shop
+stringData:
+  password: s3cr3t-redis-pass
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: redis-auth
+  namespace: shop
+spec:
+  secretTargetRef:
+    - parameter: password        # scaler parameter to fill
+      name: redis-auth           # Secret name
+      key: password              # key inside the Secret
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: order-worker
+  namespace: shop
+spec:
+  scaleTargetRef:
+    name: order-worker           # a Deployment in the same namespace
+  pollingInterval: 15            # seconds between scaler checks (default 30)
+  cooldownPeriod: 120            # wait before scaling to 0 (default 300)
+  minReplicaCount: 0             # allow scale to zero (default 0)
+  maxReplicaCount: 20            # default 100
+  fallback:                      # if the scaler errors 3 times, hold 4 replicas
+    failureThreshold: 3
+    replicas: 4
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.shop.svc.cluster.local:6379
+        listName: orders
+        listLength: "10"         # target items per replica
+        activationListLength: "0"
+      authenticationRef:
+        name: redis-auth</code></pre>
+  <p>Triggers are interchangeable. A few you will meet often (each goes under <code>spec.triggers</code>; several triggers can be combined and the highest replica count wins):</p>
+<pre class="yaml" data-file="more-triggers.yaml"><code>triggers:
+  # Kafka consumer-group lag, for example against a Strimzi cluster
+  - type: kafka
+    metadata:
+      bootstrapServers: my-cluster-kafka-bootstrap.kafka.svc:9092
+      consumerGroup: order-workers   # the group your consumers use
+      topic: orders
+      lagThreshold: "50"             # target lag per replica
+      # replicas never exceed the partition count unless allowIdleConsumers: "true"
+
+  # Any PromQL query that returns a single value
+  - type: prometheus
+    metadata:
+      serverAddress: http://prometheus-operated.monitoring.svc:9090
+      query: sum(rate(http_requests_total{service="checkout"}[2m]))
+      threshold: "100"               # target value per replica
+
+  # A time window: 10 replicas during business hours, 0 at night (with minReplicaCount: 0)
+  - type: cron
+    metadata:
+      timezone: Europe/Berlin        # IANA time zone name
+      start: 0 8 * * 1-5
+      end: 0 18 * * 1-5
+      desiredReplicas: "10"</code></pre>
+  <p>For run-to-completion work, use a <strong>ScaledJob</strong>: KEDA creates Kubernetes Jobs (one Pod each by default) in proportion to the backlog, and each Job processes one item and exits. This suits long or memory-hungry tasks such as video transcoding, where you do not want a long-lived Pod to be scaled down in the middle of a task.</p>
+<pre class="yaml" data-file="scaledjob.yaml"><code>apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: transcode
+  namespace: media
+spec:
+  jobTargetRef:                     # a normal batch/v1 Job spec
+    backoffLimit: 2
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: transcode
+            image: ghcr.io/example/transcoder:3.2.0
+  pollingInterval: 10
+  maxReplicaCount: 20               # at most 20 Jobs running at once
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.media.svc.cluster.local:6379
+        listName: videos
+        listLength: "1"             # one Job per queued video</code></pre>
+  <p>HTTP services have no queue to measure, so KEDA offers the <strong>HTTP add-on</strong> (beta). An interceptor proxy sits in front of the app, counts requests, holds them while the app scales from 0 to 1, and pushes the request rate to KEDA. Since add-on v0.14 you describe routing with an <code>InterceptorRoute</code> and scaling with an ordinary ScaledObject; the older <code>HTTPScaledObject</code> is deprecated.</p>
+<pre class="shell"><code># Install the add-on next to KEDA (check the chart version with: helm search repo kedacore/keda-add-ons-http)
+helm install http-add-on kedacore/keda-add-ons-http --namespace keda --version 0.16.0</code></pre>
+<pre class="yaml" data-file="http-scaling.yaml"><code>apiVersion: http.keda.sh/v1beta1
+kind: InterceptorRoute
+metadata:
+  name: catalog
+  namespace: shop
+spec:
+  target:
+    service: catalog        # the app's normal ClusterIP Service
+    port: 80
+  rules:
+    - hosts:
+        - catalog.example.com
+  scalingMetric:
+    requestRate:
+      targetValue: 20       # requests per second per replica
+      window: 1m
+      granularity: 1s
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: catalog
+  namespace: shop
+spec:
+  scaleTargetRef:
+    name: catalog
+  minReplicaCount: 0
+  maxReplicaCount: 10
+  triggers:
+    - type: external-push
+      metadata:
+        scalerAddress: keda-add-ons-http-external-scaler.keda:9090
+        interceptorRoute: catalog   # must equal the InterceptorRoute name</code></pre>
+  <p>Your Ingress or Gateway must send traffic to the <code>keda-add-ons-http-interceptor-proxy</code> Service in the <code>keda</code> namespace (port 8080), not directly to the app, otherwise the add-on never sees the requests.</p>
+
+  <div class="callout warn">
+    <strong>Scale to zero has a cold start</strong>
+    <p>With zero replicas, the first message waits for the next poll, scheduling, image pull and app startup, and possibly a new node. Lower <code>pollingInterval</code> for faster activation, keep <code>minReplicaCount: 1</code> for latency-sensitive consumers, and never create your own HPA for a workload that a ScaledObject already manages: the two will fight.</p>
+  </div>
+
+  <div class="mini-project">
+    <h3 id="keda-project">Mini project: scale a Redis queue worker from 0 to 5 and back</h3>
+    <p class="lab-goal">Goal: push 50 jobs into a Redis list and watch KEDA wake a worker Deployment from zero, scale it to five, and put it back to sleep once the list is empty. Runs on a local kind cluster in about 15 minutes.</p>
+    <ol class="steps">
+      <li>
+        <p>Create a cluster and install KEDA:</p>
+<pre class="shell"><code>kind create cluster --name keda-lab
+helm repo add kedacore https://kedacore.github.io/charts
+helm install keda kedacore/keda --namespace keda --create-namespace --version 2.21.1
+# Wait until all three KEDA Pods are Running
+kubectl wait --for=condition=Available deployment --all -n keda --timeout=180s</code></pre>
+      </li>
+      <li>
+        <p>Deploy Redis and a worker. The worker uses the Redis image too, because it already contains <code>redis-cli</code>: it blocks on <code>BLPOP</code>, "processes" each job for three seconds, and repeats. It starts with <code>replicas: 0</code>.</p>
+<pre class="yaml" data-file="keda-demo.yaml"><code>apiVersion: v1
+kind: Namespace
+metadata:
+  name: keda-demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: keda-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: redis }
+  template:
+    metadata:
+      labels: { app: redis }
+    spec:
+      containers:
+        - name: redis
+          image: redis:8.4
+          ports:
+            - containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: keda-demo
+spec:
+  selector: { app: redis }
+  ports:
+    - port: 6379
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: keda-demo
+spec:
+  replicas: 0                      # KEDA decides from now on
+  selector:
+    matchLabels: { app: worker }
+  template:
+    metadata:
+      labels: { app: worker }
+    spec:
+      containers:
+        - name: worker
+          image: redis:8.4
+          command: ["sh", "-c"]
+          args:
+            - |
+              while true; do
+                item=$(redis-cli -h redis --raw BLPOP jobs 0 | tail -n 1)
+                echo "processing job $item"
+                sleep 3
+              done</code></pre>
+<pre class="shell"><code>kubectl apply -f keda-demo.yaml
+kubectl -n keda-demo rollout status deployment/redis</code></pre>
+      </li>
+      <li>
+        <p>Attach a ScaledObject to the worker:</p>
+<pre class="yaml" data-file="worker-scaledobject.yaml"><code>apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker
+  namespace: keda-demo
+spec:
+  scaleTargetRef:
+    name: worker
+  pollingInterval: 5
+  cooldownPeriod: 30
+  minReplicaCount: 0
+  maxReplicaCount: 5
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.keda-demo.svc.cluster.local:6379
+        listName: jobs
+        listLength: "5"</code></pre>
+<pre class="shell"><code>kubectl apply -f worker-scaledobject.yaml
+# READY should be True and ACTIVE False (the list is empty)
+kubectl -n keda-demo get scaledobject worker
+# KEDA created an HPA for the 1-to-N range
+kubectl -n keda-demo get hpa</code></pre>
+      </li>
+      <li>
+        <p>In a second terminal, watch the Deployment. Then push 50 jobs:</p>
+<pre class="shell"><code># Terminal 2: watch replicas change
+kubectl -n keda-demo get deployment worker --watch
+
+# Terminal 1: push jobs 1..50 onto the list
+kubectl -n keda-demo exec deploy/redis -- redis-cli RPUSH jobs $(seq 1 50)</code></pre>
+<pre class="output"><code>NAME     READY   UP-TO-DATE   AVAILABLE   AGE
+worker   0/0     0            0           2m
+worker   0/1     0            0           2m6s
+worker   1/1     1            1           2m9s
+worker   1/5     1            1           2m24s
+worker   5/5     5            5           2m28s</code></pre>
+      </li>
+      <li>
+        <p>Verify that the work is spread over several Pods and that the list drains:</p>
+<pre class="shell"><code># Each line is prefixed with the Pod that printed it
+kubectl -n keda-demo logs -l app=worker --prefix --tail=3
+# Remaining items; repeat until it prints 0
+kubectl -n keda-demo exec deploy/redis -- redis-cli LLEN jobs
+# Why KEDA did what it did
+kubectl -n keda-demo describe scaledobject worker | tail -n 15</code></pre>
+      </li>
+      <li>
+        <p>Keep watching terminal 2. About 30 seconds after the list is empty (the <code>cooldownPeriod</code>) the Deployment drops to <code>0/0</code>. Push another batch and it wakes again.</p>
+      </li>
+      <li>
+        <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name keda-lab</code></pre>
+      </li>
+    </ol>
+  </div>
+
+  <h3 id="keda-when">When to use it, and alternatives</h3>
+  <p>Use KEDA for anything that consumes from a queue, stream or schedule, and whenever you want scale to zero for non-HTTP workloads. It is also the simplest way to feed an HPA with an external metric. Alternatives: a plain <a href="../modules/16-autoscaling.html#hpa">HPA</a> with the Prometheus Adapter (no scale to zero, more plumbing), Knative's own autoscaler for request-driven HTTP services (next section), or cloud-specific adapters. Because only one external metrics server can be registered per cluster, KEDA and another external metrics adapter cannot both serve <code>external.metrics.k8s.io</code>.</p>
+</section>
+
+<section class="project">
+  <h2 id="knative">Knative</h2>
+  <p class="proj-meta"><span class="badge graduated">Graduated</span><span>Serverless platform</span>
+    <a href="https://knative.dev">knative.dev</a><a href="https://github.com/knative">Source</a></p>
+  <p><strong>Knative</strong> gives Kubernetes a serverless developer experience without tying you to one cloud. It has two independent halves. <strong>Serving</strong> runs stateless HTTP containers that scale with request load, including down to zero, and keeps every deployed version as an immutable <em>Revision</em> so you can split traffic between versions or roll back instantly. <strong>Eventing</strong> routes CloudEvents from sources to consumers through Brokers and Triggers, so producers and consumers never need to know about each other. Teams pick Knative when they want "give me a container image, get a URL that scales" on their own clusters, and an event mesh built on open standards.</p>
+
+  <h3 id="knative-how">How it works with Kubernetes</h3>
+  <p>Knative is a set of controllers and CRDs. You normally create only the top-level <code>Service</code> (careful: a Knative Service, <code>serving.knative.dev/v1</code>, not a core <code>v1</code> Service) and Knative creates everything else.</p>
+  <dl class="terms">
+    <dt>Service (ksvc)</dt>
+    <dd>Owns one Configuration and one Route. This is what you write.</dd>
+    <dt>Configuration and Revision</dt>
+    <dd>Every change to the Pod template creates a new, immutable Revision (<code>hello-00001</code>, <code>hello-00002</code>, or a name you choose). Each Revision is backed by its own Deployment and scales on its own.</dd>
+    <dt>Route</dt>
+    <dd>Maps a URL to one or more Revisions by percentage, and can give a Revision a <em>tag</em> with its own URL for testing.</dd>
+    <dt>queue-proxy, autoscaler and activator</dt>
+    <dd>A <code>queue-proxy</code> sidecar in every Pod counts in-flight requests and reports them to the <code>autoscaler</code> (the Knative Pod Autoscaler, KPA). When a Revision has zero Pods, the Route points at the <code>activator</code>, which holds incoming requests, asks for a Pod and forwards the requests once it is ready.</dd>
+    <dt>Networking layer</dt>
+    <dd>Knative does not ship its own proxy. It programs Kourier (lightweight, used by the quickstart), Istio or Contour through a pluggable ingress class.</dd>
+    <dt>Broker, Trigger and sources (Eventing)</dt>
+    <dd>A Broker is an event bus with an HTTP ingress. A Trigger subscribes a consumer (any addressable: Knative Service, core Service, URL) to the Broker, with an attribute filter such as <code>type: order.created</code>. Sources such as PingSource, ApiServerSource, KafkaSource and ContainerSource turn outside events into CloudEvents and send them to a <em>sink</em>.</dd>
+  </dl>
+
+  <figure class="fig framed">
+  <svg viewBox="0 0 720 280" role="img" aria-labelledby="kn-route-title kn-route-desc">
+    <title id="kn-route-title">Knative traffic splitting between two Revisions</title>
+    <desc id="kn-route-desc">A client request passes through the Kourier ingress to the Route hello, which sends 80 percent of requests to Revision hello-v1 and 20 percent to Revision hello-v2, tagged candidate. When a Revision has no Pods, the Route sends requests to the Activator, which buffers them until a Pod is ready.</desc>
+    <rect class="k-box" x="20" y="95" width="110" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="75" y="121">Client</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="75" y="141">curl</text>
+    <path class="k-line-helm k-flow" d="M130 125 H163" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-svc" x="165" y="95" width="120" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="225" y="121">Kourier</text>
+    <text class="k-t-sm k-t-c" x="225" y="141">ingress</text>
+    <path class="k-line" d="M285 125 H318" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="320" y="95" width="130" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="385" y="121">Route hello</text>
+    <text class="k-t-sm k-t-c" x="385" y="141">traffic: 80 / 20</text>
+    <path class="k-line-ok" d="M450 115 C 475 115, 475 58, 498 58" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-helm" d="M450 135 C 475 135, 475 158, 498 158" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-pod" x="500" y="20" width="200" height="76" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="600" y="48">Revision hello-v1</text>
+    <text class="k-t-sm k-t-c" x="600" y="72">80% of requests</text>
+    <rect class="k-pod-new" x="500" y="120" width="200" height="76" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="600" y="148">Revision hello-v2</text>
+    <text class="k-t-sm k-t-c" x="600" y="172">20%, tag: candidate</text>
+    <path class="k-line k-dash" d="M385 155 V210" marker-end="url(#k-arrow)"/>
+    <rect class="k-cp" x="320" y="212" width="380" height="54" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="510" y="235">Activator</text>
+    <text class="k-t-sm k-t-c" x="510" y="255">buffers requests while a Revision is scaled to 0</text>
+  </svg>
+  <figcaption>The Route, not the Deployment, decides which version answers. Both Revisions keep running and scale independently, so promoting or rolling back is an instant change to the percentages.</figcaption>
+  </figure>
+
+  <h3 id="knative-install">Install it on Kubernetes</h3>
+  <p>For learning, the <code>kn quickstart</code> plugin creates a kind cluster named <code>knative</code> with Serving, Kourier, sslip.io DNS, Eventing and an in-memory Broker in one command (see the mini project). For a real cluster, apply the release manifests, pinned to a version. The latest release is listed on the <a href="https://github.com/knative/serving/releases">Serving releases page</a>; Serving was at <code>knative-v1.24.2</code> and Eventing at <code>knative-v1.24.1</code> when this page was written. Production teams often use the <a href="https://knative.dev/docs/install/operator/knative-with-operators/">Knative Operator</a> instead.</p>
+<pre class="shell"><code># Knative Serving: CRDs, then the core components
+kubectl apply -f https://github.com/knative/serving/releases/download/knative-v1.24.2/serving-crds.yaml
+kubectl apply -f https://github.com/knative/serving/releases/download/knative-v1.24.2/serving-core.yaml
+
+# Networking layer: Kourier, and tell Serving to use it
+kubectl apply -f https://github.com/knative-extensions/net-kourier/releases/download/knative-v1.24.2/kourier.yaml
+kubectl patch configmap/config-network --namespace knative-serving --type merge \
+  --patch '{"data":{"ingress-class":"kourier.ingress.networking.knative.dev"}}'
+
+# Optional: sslip.io "magic DNS" (needs a LoadBalancer with an IPv4 address)
+kubectl apply -f https://github.com/knative/serving/releases/download/knative-v1.24.2/serving-default-domain.yaml
+
+# Verify: activator, autoscaler, controller, webhook and net-kourier-controller Running
+kubectl get pods -n knative-serving</code></pre>
+<pre class="shell"><code># Knative Eventing: CRDs, core, an in-memory channel and the channel-based Broker
+kubectl apply -f https://github.com/knative/eventing/releases/download/knative-v1.24.1/eventing-crds.yaml
+kubectl apply -f https://github.com/knative/eventing/releases/download/knative-v1.24.1/eventing-core.yaml
+kubectl apply -f https://github.com/knative/eventing/releases/download/knative-v1.24.1/in-memory-channel.yaml
+kubectl apply -f https://github.com/knative/eventing/releases/download/knative-v1.24.1/mt-channel-broker.yaml
+kubectl get pods -n knative-eventing</code></pre>
+  <div class="callout warn">
+    <strong>In-memory channels lose events</strong>
+    <p>The in-memory channel keeps events only in RAM and is for development. In production back your Brokers with Kafka (the Knative Kafka Broker works well with a <a href="#strimzi">Strimzi</a> cluster), RabbitMQ or another durable channel.</p>
+  </div>
+
+  <h3 id="knative-integrate">Integrate it with your workloads</h3>
+  <p>A Knative Service looks like a Deployment's Pod template with a few extra knobs. The container must listen on the port it declares (Knative also sets <code>$PORT</code>) and should be stateless.</p>
+<pre class="yaml" data-file="catalog-ksvc.yaml"><code>apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: catalog
+  namespace: shop
+  labels:
+    networking.knative.dev/visibility: cluster-local   # remove to expose outside the cluster
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/min-scale: "0"    # allow scale to zero
+        autoscaling.knative.dev/max-scale: "10"
+        autoscaling.knative.dev/target: "50"      # soft target: 50 concurrent requests per Pod
+    spec:
+      containerConcurrency: 100                   # hard limit per Pod (0 = unlimited)
+      timeoutSeconds: 60
+      containers:
+        - image: ghcr.io/example/catalog:1.4.0
+          ports:
+            - containerPort: 8080
+          env:
+            - name: DB_HOST
+              value: postgres.shop.svc.cluster.local
+          readinessProbe:
+            httpGet:
+              path: /healthz</code></pre>
+  <p>Traffic splitting is declared in the same object. Naming the Revision yourself makes the percentages easy to read:</p>
+<pre class="yaml" data-file="catalog-traffic.yaml"><code>spec:
+  template:
+    metadata:
+      name: catalog-v2              # must start with the Service name
+  traffic:
+    - revisionName: catalog-v1
+      percent: 90
+    - revisionName: catalog-v2
+      percent: 10
+      tag: candidate                # extra URL: candidate-catalog.shop.&lt;domain&gt;</code></pre>
+  <p>The <code>kn</code> CLI does the same without YAML:</p>
+<pre class="shell"><code># Create a Service from an image (prints its URL)
+kn service create catalog --image ghcr.io/example/catalog:1.4.0 --port 8080
+# A new Revision is created by any template change
+kn service update catalog --env LOG_LEVEL=debug
+kn revision list
+# Send 10 percent to the newest Revision and tag it
+kn service update catalog --traffic catalog-00001=90 --traffic @latest=10 --tag @latest=candidate
+kn service describe catalog</code></pre>
+  <p>On the eventing side, a team usually creates a Broker per namespace, a Trigger per consumer, and sources for anything that does not speak CloudEvents yet:</p>
+<pre class="yaml" data-file="eventing.yaml"><code>apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: default
+  namespace: shop
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: notify-on-order
+  namespace: shop
+spec:
+  broker: default
+  filter:
+    attributes:                     # exact match on CloudEvent attributes
+      type: com.example.order.created
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: notify
+---
+apiVersion: sources.knative.dev/v1
+kind: PingSource                    # emits a CloudEvent on a cron schedule
+metadata:
+  name: nightly-report
+  namespace: shop
+spec:
+  schedule: "0 2 * * *"
+  contentType: application/json
+  data: '{"report": "daily-sales"}'
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default</code></pre>
+  <p>Producers inside the cluster simply POST a CloudEvent to the Broker's address, <code>http://broker-ingress.knative-eventing.svc.cluster.local/&lt;namespace&gt;/&lt;broker&gt;</code>. The <a href="#cloudevents">CloudEvents</a> section shows exactly what that request looks like.</p>
+
+  <div class="mini-project">
+    <h3 id="knative-project">Mini project: scale to zero, split traffic and route an event with the kn quickstart</h3>
+    <p class="lab-goal">Goal: deploy two versions of a service, watch it scale to zero, split traffic 80/20, then deliver scheduled CloudEvents through a Broker and Trigger. Runs on a local kind cluster (created by the quickstart) in about 25 minutes. Docker needs at least 3 CPUs and 3 GB of memory, and port 80 on your machine must be free.</p>
+    <ol class="steps">
+      <li>
+        <p>Install the <code>kn</code> CLI and the quickstart plugin (Homebrew shown; Linux and Windows binaries are on the <a href="https://github.com/knative/client/releases">client</a> and <a href="https://github.com/knative-extensions/kn-plugin-quickstart/releases">quickstart</a> release pages):</p>
+<pre class="shell"><code>brew install knative/client/kn
+brew install knative-extensions/kn-plugins/quickstart
+kn version
+kn quickstart --help</code></pre>
+      </li>
+      <li>
+        <p>Create the cluster. This builds a kind cluster called <code>knative</code>, installs Serving with Kourier and sslip.io, and installs Eventing with a Broker called <code>example-broker</code>:</p>
+<pre class="shell"><code>kn quickstart kind
+kind get clusters
+kubectl get pods -n knative-serving
+kubectl get pods -n knative-eventing
+# The Broker the quickstart created, and its ingress URL
+kn broker list</code></pre>
+      </li>
+      <li>
+        <p>Deploy version 1. <code>hashicorp/http-echo</code> is a tiny server that answers every request with fixed text:</p>
+<pre class="yaml" data-file="hello.yaml"><code>apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: hello
+  namespace: default
+spec:
+  template:
+    metadata:
+      name: hello-v1
+      annotations:
+        autoscaling.knative.dev/min-scale: "0"
+        autoscaling.knative.dev/max-scale: "3"
+    spec:
+      containers:
+        - image: hashicorp/http-echo:1.0
+          args: ["-listen=:8080", "-text=hello from v1"]
+          ports:
+            - containerPort: 8080</code></pre>
+<pre class="shell"><code>kubectl apply -f hello.yaml
+kn service list
+# On kind the sslip.io address resolves to 127.0.0.1
+curl http://hello.default.127.0.0.1.sslip.io</code></pre>
+<pre class="output"><code>hello from v1</code></pre>
+      </li>
+      <li>
+        <p>Watch it scale to zero. Leave it alone for about 90 seconds and the Pod terminates. Then time a request to feel the cold start through the activator:</p>
+<pre class="shell"><code># Terminal 2
+kubectl get pods -l serving.knative.dev/service=hello --watch
+# Terminal 1, after the Pod has gone
+time curl http://hello.default.127.0.0.1.sslip.io</code></pre>
+      </li>
+      <li>
+        <p>Deploy version 2 and send it 20 percent of the traffic. Edit <code>hello.yaml</code>: change the Revision name to <code>hello-v2</code>, the text to <code>hello from v2</code>, and add a <code>traffic</code> block at the end of <code>spec</code>:</p>
+<pre class="yaml" data-file="hello.yaml (changed parts)"><code>spec:
+  template:
+    metadata:
+      name: hello-v2
+    spec:
+      containers:
+        - image: hashicorp/http-echo:1.0
+          args: ["-listen=:8080", "-text=hello from v2"]
+  traffic:
+    - revisionName: hello-v1
+      percent: 80
+    - revisionName: hello-v2
+      percent: 20
+      tag: candidate</code></pre>
+<pre class="shell"><code>kubectl apply -f hello.yaml
+kn revision list
+# 20 requests: roughly 16 from v1 and 4 from v2
+for i in $(seq 1 20); do curl -s http://hello.default.127.0.0.1.sslip.io; done | sort | uniq -c
+# The tag gives v2 its own URL, ideal for testing before promotion
+curl http://candidate-hello.default.127.0.0.1.sslip.io</code></pre>
+      </li>
+      <li>
+        <p>Promote v2 to 100 percent with one command, and confirm:</p>
+<pre class="shell"><code>kn service update hello --traffic hello-v2=100
+kn service describe hello</code></pre>
+      </li>
+      <li>
+        <p>Now Eventing. Deploy a small event sink that prints every CloudEvent it receives (a few lines of Python using only the standard library), subscribe it to the Broker, and point a PingSource at the Broker:</p>
+<pre class="yaml" data-file="event-sink.yaml"><code>apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: event-sink
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - image: python:3.13-slim
+          ports:
+            - containerPort: 8080
+          command: ["python", "-u", "-c"]
+          args:
+            - |
+              import http.server, json
+              class Sink(http.server.BaseHTTPRequestHandler):
+                  def do_POST(self):
+                      body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                      ce = {k: v for k, v in self.headers.items() if k.lower().startswith("ce-")}
+                      print("content-type:", self.headers.get("Content-Type"))
+                      print("ce-* headers:", json.dumps(ce))
+                      print("body:", body.decode())
+                      self.send_response(202)
+                      self.end_headers()
+                  def log_message(self, *args):
+                      pass
+              http.server.HTTPServer(("", 8080), Sink).serve_forever()
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: ping-to-sink
+  namespace: default
+spec:
+  broker: example-broker
+  filter:
+    attributes:
+      type: dev.knative.sources.ping    # the type PingSource events carry
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-sink
+---
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: every-minute
+  namespace: default
+spec:
+  schedule: "*/1 * * * *"
+  contentType: application/json
+  data: '{"message": "tick"}'
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: example-broker</code></pre>
+<pre class="shell"><code>kubectl apply -f event-sink.yaml
+kn trigger list
+kn source ping list
+# Within a minute the sink wakes up from zero and prints the event
+kubectl logs -l serving.knative.dev/service=event-sink -c user-container -f</code></pre>
+<pre class="output"><code>content-type: application/json
+ce-* headers: {"Ce-Id": "...", "Ce-Source": "/apis/v1/namespaces/default/pingsources/every-minute", "Ce-Specversion": "1.0", "Ce-Type": "dev.knative.sources.ping", ...}
+body: {"message": "tick"}</code></pre>
+      </li>
+      <li>
+        <p>Keep this cluster if you want to do the <a href="#cloudevents-project">CloudEvents mini project</a> next. Otherwise clean up:</p>
+<pre class="shell"><code>kind delete cluster --name knative</code></pre>
+      </li>
+    </ol>
+  </div>
+
+  <h3 id="knative-when">When to use it, and alternatives</h3>
+  <p>Use Knative Serving for stateless HTTP or gRPC services with bursty or low traffic, preview environments and canary releases; use Knative Eventing when many producers and consumers should be decoupled through CloudEvents. It is not meant for long-running background workers (use KEDA), stateful workloads, or anything that must keep a connection open for hours. Alternatives: the KEDA HTTP add-on for scale to zero on plain Deployments, OpenFaaS or Fission for function-style platforms, Argo Events for event-driven automation, and managed offerings such as Google Cloud Run, which implements the Knative Serving API.</p>
+</section>
+
+<section class="project">
+  <h2 id="nats">NATS</h2>
+  <p class="proj-meta"><span class="badge graduated">Graduated</span><span>Messaging and streaming</span>
+    <a href="https://nats.io">nats.io</a><a href="https://github.com/nats-io/nats-server">Source</a></p>
+  <p><strong>NATS</strong> is a connective layer for services, written in Go and shipped as one small binary. <strong>Core NATS</strong> is fire-and-forget publish/subscribe on hierarchical <em>subjects</em> such as <code>orders.created.eu</code>, with request/reply and load-balanced queue groups built in. <strong>JetStream</strong>, built into the same server, adds persistence: <em>streams</em> store messages, <em>consumers</em> track what each reader has acknowledged, and the same engine provides a key/value store and an object store. Teams choose NATS when they want messaging that is simple to operate, very fast, and that stretches from the cloud to edge devices with leaf nodes.</p>
+
+  <h3 id="nats-how">How it works with Kubernetes</h3>
+  <ul>
+    <li><strong>StatefulSet.</strong> The official Helm chart runs NATS as a StatefulSet (one server per Pod, plus a config-reloader sidecar), with a headless Service for cluster routes and a client Service on port 4222. With JetStream enabled, each server gets a PersistentVolumeClaim for its file store.</li>
+    <li><strong>Clustering.</strong> Set <code>config.cluster.enabled</code> and three or more replicas; streams can then be replicated (R3) so a node can fail without losing messages.</li>
+    <li><strong>Monitoring port 8222.</strong> HTTP endpoints (<code>/varz</code>, <code>/jsz</code>, <code>/healthz</code>) used by probes, the Prometheus exporter and KEDA's JetStream scaler.</li>
+    <li><strong>nats-box.</strong> The chart also deploys a small Pod with the <code>nats</code> CLI already pointed at the server, ideal for debugging.</li>
+    <li><strong>NACK (optional).</strong> The JetStream controller manages streams and consumers as Kubernetes objects (<code>jetstream.nats.io/v1beta2</code> <code>Stream</code>, <code>Consumer</code>, and in control-loop mode <code>KeyValue</code>, <code>ObjectStore</code>, <code>Account</code>), so they can live in Git next to your Deployments.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Need</th><th>Core NATS</th><th>JetStream</th></tr></thead>
+    <tbody>
+      <tr><td>Delivery guarantee</td><td>At most once: offline subscribers miss messages</td><td>At least once (exactly once with message de-duplication and double ack)</td></tr>
+      <tr><td>Replay history</td><td>No</td><td>Yes, from the start, a time or a sequence number</td></tr>
+      <tr><td>Work queue</td><td>Queue groups spread live messages</td><td>Pull consumers with acks, redelivery and backlog you can scale on</td></tr>
+      <tr><td>Typical use</td><td>Request/reply RPC, live telemetry, control signals</td><td>Orders, jobs, event sourcing, anything you cannot lose</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="nats-install">Install it on Kubernetes</h3>
+  <p>The chart version tracks the server version (2.15.3 at the time of writing; run <code>helm search repo nats/nats --versions</code> for the newest). For a laptop, one server with a small JetStream volume is enough:</p>
+<pre class="shell"><code>helm repo add nats https://nats-io.github.io/k8s/helm/charts/
+helm repo update
+# One server, JetStream on a 1Gi volume, monitoring port exposed on the Service (for KEDA)
+helm install nats nats/nats --namespace nats --create-namespace --version 2.15.3 \
+  --set config.jetstream.enabled=true \
+  --set config.jetstream.fileStore.pvc.size=1Gi \
+  --set service.ports.monitor.enabled=true
+
+# The server StatefulSet Pod and the nats-box Deployment
+kubectl get pods -n nats
+# JetStream status for the default account, from inside nats-box
+kubectl exec -n nats deploy/nats-box -- nats account info</code></pre>
+<pre class="yaml" data-file="nats-values-prod.yaml"><code># A production-style values file: 3 servers spread over nodes, replicated JetStream
+config:
+  cluster:
+    enabled: true
+    replicas: 3
+  jetstream:
+    enabled: true
+    fileStore:
+      pvc:
+        size: 50Gi
+podTemplate:
+  topologySpreadConstraints:
+    kubernetes.io/hostname:
+      maxSkew: 1
+      whenUnsatisfiable: DoNotSchedule</code></pre>
+
+  <h3 id="nats-integrate">Integrate it with your workloads</h3>
+  <p>Applications connect with a client library (Go, Java, Python, JavaScript, Rust, .NET, C and more) to <code>nats://nats.nats.svc.cluster.local:4222</code>. This Go program uses the <code>jetstream</code> package of <code>nats.go</code> to create a stream, publish with an acknowledgement, and consume with explicit acks:</p>
+<pre class="code" data-lang="Go"><code>package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+func main() {
+	nc, err := nats.Connect("nats://nats.nats.svc.cluster.local:4222")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer nc.Drain()
+
+	js, _ := jetstream.New(nc)
+	ctx := context.Background()
+
+	// Idempotent: creates the stream or updates its config
+	stream, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:     "ORDERS",
+		Subjects: []string{"orders.&gt;"},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Publish waits for the server to confirm the message is stored
+	if _, err := js.Publish(ctx, "orders.created", []byte(`{"orderId":42}`)); err != nil {
+		log.Fatal(err)
+	}
+
+	// A durable pull consumer remembers its position across restarts
+	cons, _ := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable:   "worker",
+		AckPolicy: jetstream.AckExplicitPolicy,
+	})
+	cc, _ := cons.Consume(func(msg jetstream.Msg) {
+		log.Printf("got %s: %s", msg.Subject(), msg.Data())
+		msg.Ack() // unacked messages are redelivered after AckWait
+	})
+	defer cc.Stop()
+	select {}
+}</code></pre>
+  <p>With NACK installed (<code>helm install nack nats/nack --set jetstream.nats.url=nats://nats.nats.svc.cluster.local:4222</code>, see the <a href="https://github.com/nats-io/nack">NACK README</a> for CRD installation), the same stream and consumer become manifests:</p>
+<pre class="yaml" data-file="orders-stream.yaml"><code>apiVersion: jetstream.nats.io/v1beta2
+kind: Stream
+metadata:
+  name: orders
+spec:
+  name: ORDERS
+  subjects: ["orders.&gt;"]
+  storage: file
+  maxAge: 24h
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: orders-worker
+spec:
+  streamName: ORDERS
+  durableName: worker
+  deliverPolicy: all
+  ackPolicy: explicit
+  maxDeliver: 20</code></pre>
+  <p>And KEDA can scale the consumers on the number of messages they have not yet processed:</p>
+<pre class="yaml" data-file="nats-scaledobject.yaml"><code>apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: orders-worker
+  namespace: nats
+spec:
+  scaleTargetRef:
+    name: orders-worker
+  minReplicaCount: 0
+  maxReplicaCount: 5
+  triggers:
+    - type: nats-jetstream
+      metadata:
+        natsServerMonitoringEndpoint: "nats.nats.svc.cluster.local:8222"   # host:port, no scheme
+        account: "$G"            # the default account when no accounts are configured
+        stream: "ORDERS"
+        consumer: "worker"
+        lagThreshold: "10"       # pending messages per replica</code></pre>
+
+  <div class="mini-project">
+    <h3 id="nats-project">Mini project: a durable producer and consumer with JetStream</h3>
+    <p class="lab-goal">Goal: run a producer Job and a consumer Deployment inside the cluster, prove that JetStream keeps messages while the consumer is down, and (optionally) let KEDA scale the consumer. Runs on a local kind cluster in about 15 minutes.</p>
+    <ol class="steps">
+      <li>
+        <p>Create a cluster and install NATS with JetStream (the Helm command from the install section):</p>
+<pre class="shell"><code>kind create cluster --name nats-lab
+helm repo add nats https://nats-io.github.io/k8s/helm/charts/
+helm install nats nats/nats --namespace nats --create-namespace --version 2.15.3 \
+  --set config.jetstream.enabled=true \
+  --set config.jetstream.fileStore.pvc.size=1Gi \
+  --set service.ports.monitor.enabled=true
+kubectl -n nats rollout status statefulset/nats
+kubectl -n nats rollout status deployment/nats-box</code></pre>
+      </li>
+      <li>
+        <p>Create a work-queue stream (messages are removed once acknowledged) and a durable pull consumer, using the CLI in nats-box:</p>
+<pre class="shell"><code>kubectl -n nats exec deploy/nats-box -- nats stream add ORDERS --subjects "orders.&gt;" --storage file --retention work --defaults
+kubectl -n nats exec deploy/nats-box -- nats consumer add ORDERS worker --pull --deliver all --ack explicit --defaults
+kubectl -n nats exec deploy/nats-box -- nats stream ls</code></pre>
+      </li>
+      <li>
+        <p>Deploy the consumer and the producer. Both use the nats-box image so you need no custom code; <code>NATS_URL</code> tells the CLI where the server is. The producer publishes 30 messages and waits for JetStream to acknowledge each one (<code>--jetstream</code>).</p>
+<pre class="yaml" data-file="nats-apps.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-worker
+  namespace: nats
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: orders-worker }
+  template:
+    metadata:
+      labels: { app: orders-worker }
+    spec:
+      containers:
+        - name: worker
+          image: natsio/nats-box:0.20.2
+          env:
+            - name: NATS_URL
+              value: nats://nats.nats.svc.cluster.local:4222
+          command: ["sh", "-c"]
+          args:
+            - |
+              while true; do
+                # fetch and ack one message; if none arrives before the timeout, pause briefly
+                nats consumer next ORDERS worker --raw || sleep 2
+                sleep 1
+              done
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: orders-producer
+  namespace: nats
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: producer
+          image: natsio/nats-box:0.20.2
+          env:
+            - name: NATS_URL
+              value: nats://nats.nats.svc.cluster.local:4222
+          command: ["nats", "pub", "orders.created", "order {{Count}}", "--count", "30", "--jetstream"]</code></pre>
+<pre class="shell"><code>kubectl apply -f nats-apps.yaml
+# The worker prints "order 1", "order 2", ... one per second
+kubectl -n nats logs deploy/orders-worker -f</code></pre>
+      </li>
+      <li>
+        <p>Prove durability: stop the consumer, publish again, and look at the stream. The messages wait for the consumer instead of being lost, which is the difference from core NATS.</p>
+<pre class="shell"><code>kubectl -n nats scale deployment orders-worker --replicas=0
+# Publish 30 more messages from nats-box while nobody is consuming
+kubectl -n nats exec deploy/nats-box -- nats pub orders.created "late order {{Count}}" --count 30 --jetstream
+# The stream reports 30 stored messages and the consumer reports them as unprocessed
+kubectl -n nats exec deploy/nats-box -- nats stream info ORDERS
+kubectl -n nats exec deploy/nats-box -- nats consumer info ORDERS worker
+# Start the worker again: it resumes exactly where it stopped
+kubectl -n nats scale deployment orders-worker --replicas=1</code></pre>
+      </li>
+      <li>
+        <p>Optional: install KEDA (see the <a href="#keda-install">KEDA install</a>), apply the <code>nats-scaledobject.yaml</code> from above, publish 300 messages with the same <code>nats pub ... --count 300 --jetstream</code> command, and watch <code>kubectl -n nats get deployment orders-worker --watch</code> go from 0 to 5 and back.</p>
+      </li>
+      <li>
+        <p>Try core NATS too, from two terminals. With no subscriber running, a message published to a plain subject is simply gone:</p>
+<pre class="shell"><code># Terminal 2: subscribe to every subject under greet.
+kubectl -n nats exec -it deploy/nats-box -- nats sub "greet.&gt;"
+# Terminal 1: publish
+kubectl -n nats exec deploy/nats-box -- nats pub greet.eu "hello"</code></pre>
+      </li>
+      <li>
+        <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name nats-lab</code></pre>
+      </li>
+    </ol>
+  </div>
+
+  <h3 id="nats-when">When to use it, and alternatives</h3>
+  <p>Use NATS for service-to-service messaging, request/reply, IoT and edge (leaf nodes connect remote sites to a central cluster), and for work queues and event streams that do not need the Kafka ecosystem. It is lighter to run than Kafka and starts in milliseconds. Choose Kafka (with <a href="#strimzi">Strimzi</a>) when you need its ecosystem of connectors and stream processors, or very long retention of huge topics. Other alternatives: RabbitMQ (AMQP routing), Apache Pulsar, and Redis Streams for small setups.</p>
+</section>
+
+<section class="project">
+  <h2 id="strimzi">Strimzi</h2>
+  <p class="proj-meta"><span class="badge incubating">Incubating</span><span>Apache Kafka operator</span>
+    <a href="https://strimzi.io">strimzi.io</a><a href="https://github.com/strimzi/strimzi-kafka-operator">Source</a></p>
+  <p><strong>Strimzi</strong> runs Apache Kafka on Kubernetes the declarative way. Instead of hand-crafting StatefulSets, configuration files, TLS certificates and rolling restarts, you describe a Kafka cluster, its node pools, topics and users as custom resources and the Strimzi operators make the cluster match, including safe rolling upgrades, certificate renewal, scaling and rebalancing. Teams adopt it when they need Kafka's ecosystem (Kafka Connect, MirrorMaker, Streams) but want to own the platform on their own clusters rather than buy a managed service.</p>
+
+  <h3 id="strimzi-how">How it works with Kubernetes</h3>
+  <ul>
+    <li><strong>Cluster Operator</strong> (a Deployment, usually in the <code>kafka</code> namespace) watches <code>Kafka</code>, <code>KafkaNodePool</code>, <code>KafkaConnect</code>, <code>KafkaConnector</code>, <code>KafkaMirrorMaker2</code>, <code>KafkaBridge</code> and <code>KafkaRebalance</code>. It creates the broker and controller Pods through its own <code>StrimziPodSet</code> resource (not StatefulSets, so it can roll individual Pods in a Kafka-aware order), plus Services, ConfigMaps, PVCs and the cluster's CA Secrets.</li>
+    <li><strong>Entity Operator</strong> (deployed per Kafka cluster) contains the <strong>Topic Operator</strong>, which syncs <code>KafkaTopic</code> resources into Kafka, and the <strong>User Operator</strong>, which turns <code>KafkaUser</code> resources into credentials (TLS certificates or SCRAM passwords stored in Secrets) and ACLs.</li>
+    <li><strong>KRaft only.</strong> ZooKeeper support has been removed; Kafka's own Raft controllers store metadata. Node roles are set per <code>KafkaNodePool</code>: <code>controller</code>, <code>broker</code>, or both for small clusters.</li>
+    <li><strong>API version <code>kafka.strimzi.io/v1</code>.</strong> Since Strimzi 1.0 the <code>v1</code> API is the only supported version; the older <code>v1beta2</code> resources must be converted before upgrading. Many blog posts still show <code>v1beta2</code>, so check what your operator serves with <code>kubectl api-resources --api-group=kafka.strimzi.io</code>.</li>
+  </ul>
+
+  <figure class="fig framed">
+  <svg viewBox="0 0 720 280" role="img" aria-labelledby="strimzi-ops-title strimzi-ops-desc">
+    <title id="strimzi-ops-title">What the Strimzi operators create from your custom resources</title>
+    <desc id="strimzi-ops-desc">The Kafka and KafkaNodePool resources are watched by the Cluster Operator, which creates the Kafka node Pod my-cluster-dual-role-0, the bootstrap Service and the Entity Operator. The KafkaTopic and KafkaUser resources are watched by the Entity Operator, which creates topics in Kafka and a Secret with the user's credentials.</desc>
+    <rect class="k-box" x="20" y="30" width="200" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="57">Kafka my-cluster</text>
+    <rect class="k-box" x="20" y="90" width="200" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="117">KafkaNodePool</text>
+    <rect class="k-box" x="20" y="150" width="200" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="177">KafkaTopic orders</text>
+    <rect class="k-box" x="20" y="210" width="200" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="237">KafkaUser app</text>
+    <path class="k-line" d="M220 52 L268 72" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M220 112 L268 92" marker-end="url(#k-arrow)"/>
+    <rect class="k-cp" x="270" y="50" width="160" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="350" y="78">Cluster Operator</text>
+    <text class="k-t-sm k-t-c" x="350" y="98">Deployment</text>
+    <path class="k-line-ok" d="M350 110 V168" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line" d="M220 172 L268 195" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M220 232 L268 225" marker-end="url(#k-arrow)"/>
+    <rect class="k-cp" x="270" y="170" width="160" height="80" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="350" y="198">Entity Operator</text>
+    <text class="k-t-sm k-t-c" x="350" y="218">Topic Operator</text>
+    <text class="k-t-sm k-t-c" x="350" y="236">User Operator</text>
+    <path class="k-line-ok" d="M430 70 L478 65" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M430 92 L478 140" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M430 215 H478" marker-end="url(#k-arrow-ok)"/>
+    <rect class="k-pod" x="480" y="30" width="220" height="70" rx="10"/>
+    <text class="k-t-sm k-t-b k-t-c k-t-mono" x="590" y="58">my-cluster-dual-role-0</text>
+    <text class="k-t-sm k-t-c" x="590" y="80">broker + controller (KRaft)</text>
+    <rect class="k-svc" x="480" y="120" width="220" height="50" rx="8"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="590" y="150">my-cluster-kafka-bootstrap</text>
+    <rect class="k-store" x="480" y="190" width="220" height="50" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="590" y="211">Secret app</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="590" y="229">user.crt, user.key</text>
+  </svg>
+  <figcaption>You write the four resources on the left; the operators create and keep reconciling everything on the right. The Topic Operator also talks to Kafka's admin API to create the topic inside the cluster.</figcaption>
+  </figure>
+
+  <h3 id="strimzi-install">Install it on Kubernetes</h3>
+  <p>The quickest install is the manifest bundle that the Strimzi website renders for your namespace. It always points at the newest release (1.4.0 with Kafka 4.4.0 when this was written); use the Helm chart when you want to pin a version. Releases and supported Kafka versions are listed on the <a href="https://github.com/strimzi/strimzi-kafka-operator/releases">releases page</a>.</p>
+<pre class="shell"><code># Operator from the rendered bundle (latest release, watching the kafka namespace)
+kubectl create namespace kafka
+kubectl create -f 'https://strimzi.io/install/latest?namespace=kafka' -n kafka
+
+# Or pinned, from the OCI Helm chart
+helm install strimzi-cluster-operator oci://quay.io/strimzi-helm/strimzi-kafka-operator \
+  --namespace kafka --create-namespace --version 1.4.0
+
+# Verify: the operator Pod is Running and the CRDs exist
+kubectl -n kafka get pods
+kubectl get crd | grep strimzi.io</code></pre>
+<pre class="shell"><code># Let one operator manage Kafka clusters in other namespaces too (Helm values)
+helm upgrade strimzi-cluster-operator oci://quay.io/strimzi-helm/strimzi-kafka-operator \
+  --namespace kafka --version 1.4.0 --set watchNamespaces="{team-a,team-b}"</code></pre>
+
+  <h3 id="strimzi-integrate">Integrate it with your workloads</h3>
+  <p>A platform team owns the <code>Kafka</code> and <code>KafkaNodePool</code> resources. This is a small but production-shaped cluster: three combined nodes, TLS client authentication and ACLs.</p>
+<pre class="yaml" data-file="kafka-prod.yaml"><code>apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: dual-role
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: my-cluster     # which Kafka this pool belongs to
+spec:
+  replicas: 3
+  roles: [controller, broker]
+  storage:
+    type: jbod
+    volumes:
+      - id: 0
+        type: persistent-claim
+        size: 100Gi
+        kraftMetadata: shared         # this volume also holds the KRaft metadata log
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: my-cluster
+  namespace: kafka
+spec:
+  kafka:
+    version: 4.4.0
+    listeners:
+      - name: tls
+        port: 9093
+        type: internal
+        tls: true
+        authentication:
+          type: tls                   # clients present a certificate
+    authorization:
+      type: simple                    # enforce ACLs from KafkaUser resources
+    config:
+      default.replication.factor: 3
+      min.insync.replicas: 2
+  entityOperator:
+    topicOperator: {}
+    userOperator: {}</code></pre>
+  <p>Application teams own their <code>KafkaTopic</code> and <code>KafkaUser</code> resources, in Git next to their Deployment:</p>
+<pre class="yaml" data-file="orders-kafka.yaml"><code>apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: orders
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  partitions: 6
+  replicas: 3
+  config:
+    retention.ms: 604800000           # 7 days
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: order-service
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  authentication:
+    type: tls                         # creates Secret order-service with user.crt / user.key / user.p12
+  authorization:
+    type: simple
+    acls:
+      - resource: { type: topic, name: orders, patternType: literal }
+        operations: [Describe, Read, Write]
+      - resource: { type: group, name: order-workers, patternType: literal }
+        operations: [Read]</code></pre>
+  <p>The app then mounts two Secrets the operators created: its own certificate (<code>order-service</code>) and the cluster CA (<code>my-cluster-cluster-ca-cert</code>, key <code>ca.crt</code>) to trust the brokers, and connects to <code>my-cluster-kafka-bootstrap.kafka.svc:9093</code>. To scale the consumers on lag, point a KEDA <code>kafka</code> trigger at the same bootstrap address and consumer group (see <a href="#keda-integrate">KEDA triggers</a>).</p>
+<pre class="yaml" data-file="order-service-deploy.yaml (excerpt)"><code>      containers:
+        - name: app
+          image: ghcr.io/example/order-service:2.0.1
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: my-cluster-kafka-bootstrap.kafka.svc:9093
+          volumeMounts:
+            - { name: user-cert, mountPath: /etc/kafka/user, readOnly: true }
+            - { name: cluster-ca, mountPath: /etc/kafka/ca, readOnly: true }
+      volumes:
+        - name: user-cert
+          secret: { secretName: order-service }
+        - name: cluster-ca
+          secret: { secretName: my-cluster-cluster-ca-cert }</code></pre>
+
+  <div class="mini-project">
+    <h3 id="strimzi-project">Mini project: a single-node Kafka on kind, with console producer and consumer</h3>
+    <p class="lab-goal">Goal: install the operator, create a one-node KRaft cluster and a topic from YAML, send and read messages with Kafka's console clients, and inspect consumer-group lag. Runs on a local kind cluster in about 20 minutes; give Docker at least 4 GB of memory.</p>
+    <ol class="steps">
+      <li>
+        <p>Create a cluster and install the operator:</p>
+<pre class="shell"><code>kind create cluster --name kafka-lab
+kubectl create namespace kafka
+kubectl create -f 'https://strimzi.io/install/latest?namespace=kafka' -n kafka
+kubectl -n kafka rollout status deployment/strimzi-cluster-operator --timeout=300s</code></pre>
+      </li>
+      <li>
+        <p>Create a single-node cluster (one pool with both roles and a 1 GiB volume, which is plenty for a laptop):</p>
+<pre class="yaml" data-file="kafka-single-node.yaml"><code>apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: dual-role
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  replicas: 1
+  roles: [controller, broker]
+  storage:
+    type: jbod
+    volumes:
+      - id: 0
+        type: persistent-claim
+        size: 1Gi
+        kraftMetadata: shared
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: my-cluster
+spec:
+  kafka:
+    version: 4.4.0
+    metadataVersion: 4.4-IV2
+    listeners:
+      - name: plain
+        port: 9092
+        type: internal
+        tls: false
+    config:
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+  entityOperator:
+    topicOperator: {}
+    userOperator: {}</code></pre>
+<pre class="shell"><code>kubectl apply -f kafka-single-node.yaml -n kafka
+# Takes a few minutes: the node Pod starts, then the entity operator
+kubectl wait kafka/my-cluster --for=condition=Ready --timeout=600s -n kafka
+kubectl -n kafka get pods</code></pre>
+<pre class="output"><code>NAME                                          READY   STATUS    RESTARTS   AGE
+my-cluster-dual-role-0                        1/1     Running   0          2m
+my-cluster-entity-operator-7c9d8b6b5d-xk2lp   2/2     Running   0          60s
+strimzi-cluster-operator-6b8f9d7c4-8hq2m      1/1     Running   0          5m</code></pre>
+      </li>
+      <li>
+        <p>Create a topic declaratively and check that the Topic Operator marked it Ready:</p>
+<pre class="yaml" data-file="orders-topic.yaml"><code>apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: orders
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  partitions: 3
+  replicas: 1</code></pre>
+<pre class="shell"><code>kubectl apply -f orders-topic.yaml -n kafka
+kubectl -n kafka get kafkatopic orders</code></pre>
+      </li>
+      <li>
+        <p>Open a console consumer in one terminal and a console producer in another. Both run as throwaway Pods using the Strimzi Kafka image that matches your operator (<code>1.4.0-kafka-4.4.0</code> here):</p>
+<pre class="shell"><code># Terminal 2: consumer in group order-readers
+kubectl -n kafka run kafka-consumer -ti --image=quay.io/strimzi/kafka:1.4.0-kafka-4.4.0 --rm=true --restart=Never \
+  -- bin/kafka-console-consumer.sh --bootstrap-server my-cluster-kafka-bootstrap:9092 --topic orders --group order-readers
+
+# Terminal 1: producer; type a few lines, then Ctrl+C
+kubectl -n kafka run kafka-producer -ti --image=quay.io/strimzi/kafka:1.4.0-kafka-4.4.0 --rm=true --restart=Never \
+  -- bin/kafka-console-producer.sh --bootstrap-server my-cluster-kafka-bootstrap:9092 --topic orders</code></pre>
+        <p>Every line you type in terminal 1 appears in terminal 2.</p>
+      </li>
+      <li>
+        <p>Stop the consumer (Ctrl+C), produce a few more lines, then look at the consumer group. The <code>LAG</code> column is exactly what KEDA's Kafka scaler reads:</p>
+<pre class="shell"><code>kubectl -n kafka exec my-cluster-dual-role-0 -- bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group order-readers</code></pre>
+      </li>
+      <li>
+        <p>Change the topic through Kubernetes: raise <code>partitions</code> to 6 in <code>orders-topic.yaml</code>, apply it, and confirm Kafka picked it up:</p>
+<pre class="shell"><code>kubectl apply -f orders-topic.yaml -n kafka
+kubectl -n kafka exec my-cluster-dual-role-0 -- bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --describe --topic orders</code></pre>
+      </li>
+      <li>
+        <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name kafka-lab</code></pre>
+      </li>
+    </ol>
+  </div>
+
+  <h3 id="strimzi-when">When to use it, and alternatives</h3>
+  <p>Use Strimzi when you need Kafka itself (high-throughput ordered logs, long retention, Kafka Connect and stream processing) on Kubernetes you control, including on-premises and air-gapped clusters. Kafka is heavier than NATS: plan for dedicated nodes, fast disks, and the operational knowledge to size partitions. Alternatives: managed Kafka from your cloud provider, Confluent for Kubernetes (commercial operator), Redpanda's operator (Kafka API compatible), or <a href="#nats">NATS JetStream</a> when you need durable messaging but not the Kafka ecosystem.</p>
+</section>
+
+<section class="project">
+  <h2 id="cloudevents">CloudEvents</h2>
+  <p class="proj-meta"><span class="badge graduated">Graduated</span><span>Event format specification</span>
+    <a href="https://cloudevents.io">cloudevents.io</a><a href="https://github.com/cloudevents/spec">Source</a></p>
+  <p><strong>CloudEvents</strong> is a specification, not a server. It defines a small, common set of metadata for describing an event ("what happened, where, when, and which one") and exactly how to carry that metadata over HTTP, Kafka, NATS, AMQP, MQTT and WebSockets. Without it every team invents its own envelope and every router has to understand every payload. With it, a Knative Trigger, a Dapr subscription or an Argo Events sensor can route events it has never seen before by looking at <code>type</code> and <code>source</code> alone. The core specification is at version 1.0.2 and ships with official SDKs for Go, Java, JavaScript, Python, C#, Rust, PHP, Ruby and PowerShell.</p>
+
+  <h3 id="cloudevents-how">How it works with Kubernetes</h3>
+  <p>Every CloudEvent has <em>context attributes</em> and optional <em>data</em>:</p>
+  <table>
+    <thead><tr><th>Attribute</th><th>Required</th><th>Meaning and example</th></tr></thead>
+    <tbody>
+      <tr><td><code>specversion</code></td><td>Yes</td><td>Spec version, always <code>1.0</code> today</td></tr>
+      <tr><td><code>id</code></td><td>Yes</td><td>Unique per <code>source</code>; consumers use <code>source</code> + <code>id</code> to drop duplicates. <code>order-42</code></td></tr>
+      <tr><td><code>source</code></td><td>Yes</td><td>URI reference of the producer. <code>/shop/orders</code></td></tr>
+      <tr><td><code>type</code></td><td>Yes</td><td>What happened, reverse-DNS style, used for routing. <code>com.example.order.created</code></td></tr>
+      <tr><td><code>datacontenttype</code></td><td>No</td><td>Media type of <code>data</code>. <code>application/json</code></td></tr>
+      <tr><td><code>dataschema</code></td><td>No</td><td>URI of the schema <code>data</code> follows</td></tr>
+      <tr><td><code>subject</code></td><td>No</td><td>The thing the event is about, within the source. <code>order-42</code></td></tr>
+      <tr><td><code>time</code></td><td>No</td><td>When it happened, RFC 3339. <code>2026-12-14T10:00:00Z</code></td></tr>
+      <tr><td>extensions</td><td>No</td><td>Your own lower-case attributes, plus standard ones such as <code>traceparent</code> (distributed tracing) and <code>partitionkey</code></td></tr>
+    </tbody>
+  </table>
+  <p>Over HTTP there are two content modes. In <strong>binary mode</strong> the attributes become <code>ce-</code> headers and the body is the data, unchanged, so existing consumers that ignore the headers keep working. In <strong>structured mode</strong> the whole event, attributes and data, is one JSON document sent with <code>Content-Type: application/cloudevents+json</code>, which survives hops through systems that drop unknown headers. A batched mode (<code>application/cloudevents-batch+json</code>) carries an array of events.</p>
+
+  <figure class="fig framed">
+  <svg viewBox="0 0 720 270" role="img" aria-labelledby="ce-modes-title ce-modes-desc">
+    <title id="ce-modes-title">The same CloudEvent in binary and in structured HTTP mode</title>
+    <desc id="ce-modes-desc">Left: a binary-mode request with the attributes as ce- headers and only the order data in the body. Right: a structured-mode request with content type application/cloudevents+json and a JSON body containing the attributes and the data.</desc>
+    <rect class="k-panel" x="10" y="10" width="340" height="250" rx="10"/>
+    <text class="k-t k-t-b" x="24" y="36">Binary mode</text>
+    <text class="k-t-sm k-t-mono" x="24" y="62">POST /default/example-broker</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="24" y="82">ce-specversion: 1.0</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="24" y="100">ce-type: com.example.order.created</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="24" y="118">ce-source: /shop/orders</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="24" y="136">ce-id: order-42</text>
+    <text class="k-t-sm k-t-mono" x="24" y="154">content-type: application/json</text>
+    <path class="k-line k-dash" d="M24 168 H336"/>
+    <text class="k-t-sm k-t-mono k-t-ok" x="24" y="190">{"orderId": 42}</text>
+    <text class="k-t-sm" x="24" y="226">Attributes: ce-* HTTP headers</text>
+    <text class="k-t-sm" x="24" y="244">Body: the data, unchanged</text>
+    <rect class="k-panel" x="370" y="10" width="340" height="250" rx="10"/>
+    <text class="k-t k-t-b" x="384" y="36">Structured mode</text>
+    <text class="k-t-sm k-t-mono" x="384" y="62">POST /default/example-broker</text>
+    <text class="k-t-sm k-t-mono" x="384" y="82">content-type:</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="384" y="100">  application/cloudevents+json</text>
+    <path class="k-line k-dash" d="M384 114 H696"/>
+    <text class="k-t-sm k-t-mono k-t-helm" x="384" y="134">{ "specversion": "1.0",</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="384" y="150">  "type": "com.example.order.created",</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="384" y="166">  "source": "/shop/orders",</text>
+    <text class="k-t-sm k-t-mono k-t-helm" x="384" y="182">  "id": "order-42",</text>
+    <text class="k-t-sm k-t-mono k-t-ok" x="384" y="198">  "data": {"orderId": 42} }</text>
+    <text class="k-t-sm" x="384" y="226">Attributes and data: one JSON body</text>
+    <text class="k-t-sm" x="384" y="244">Content-Type marks it as a CloudEvent</text>
+  </svg>
+  <figcaption>Same event, two encodings. Blue text is CloudEvents metadata, green is the application's data. Receivers that use an SDK accept both.</figcaption>
+  </figure>
+
+  <p>Where you meet CloudEvents on Kubernetes:</p>
+  <ul>
+    <li><strong>Knative Eventing</strong> speaks nothing else: Brokers accept CloudEvents over HTTP, Triggers filter on their attributes, and every source emits them (see the <a href="#knative">Knative</a> section).</li>
+    <li><strong>Dapr</strong> wraps pub/sub messages in a CloudEvents envelope by default, so a Dapr app publishing to Kafka or Redis produces CloudEvents without extra code.</li>
+    <li><strong>Argo Events</strong> converts what its EventSources receive (webhooks, S3, Kafka, calendars) into CloudEvents before Sensors evaluate them.</li>
+    <li><strong>Kafka and NATS bindings</strong>: in Kafka binary mode the attributes travel as record headers prefixed <code>ce_</code>; the Knative Kafka Broker and many connectors use this.</li>
+    <li>Other CNCF tools, such as KEDA (its <code>CloudEventSource</code> resource emits scaling events) and Tekton (pipeline run notifications), can publish their own events as CloudEvents.</li>
+  </ul>
+
+  <h3 id="cloudevents-install">Install it on Kubernetes</h3>
+  <p>There is nothing to install in the cluster. You add an SDK to your application, or you send the right headers by hand. Current SDK versions: Python <code>cloudevents</code> 2.2.0 (a rewritten v2 API) and Go <code>sdk-go/v2</code> 2.16.2; check PyPI and <code>go list -m -versions</code> for newer ones.</p>
+<pre class="shell"><code># Python SDK (pin the version: the 2.x API differs from 1.x tutorials)
+pip install cloudevents==2.2.0
+
+# Go SDK
+go get github.com/cloudevents/sdk-go/v2@v2.16.2</code></pre>
+<pre class="shell"><code># Send a binary-mode CloudEvent with nothing but curl
+curl -i http://localhost:8080 \
+  -H "ce-specversion: 1.0" \
+  -H "ce-type: com.example.order.created" \
+  -H "ce-source: /shop/orders" \
+  -H "ce-id: order-42" \
+  -H "content-type: application/json" \
+  -d '{"orderId": 42}'</code></pre>
+
+  <h3 id="cloudevents-integrate">Integrate it with your workloads</h3>
+  <p>A producer in Python (SDK 2.x), sending the same event once in each mode:</p>
+<pre class="code" data-lang="Python"><code>import urllib.request
+from cloudevents.core.v1.event import CloudEvent
+from cloudevents.core.bindings.http import to_binary_event, to_structured_event
+
+SINK = "http://event-sink.ce-demo.svc.cluster.local"
+
+event = CloudEvent(
+    {
+        "type": "com.example.order.shipped",
+        "source": "/shop/warehouse",
+        "subject": "order-42",
+        "datacontenttype": "application/json",
+    },                                   # id and specversion are filled in for you
+    {"orderId": 42, "carrier": "DHL"},
+)
+
+for encode in (to_binary_event, to_structured_event):
+    message = encode(event)              # an HTTPMessage with .headers and .body
+    request = urllib.request.Request(SINK, data=message.body, headers=message.headers, method="POST")
+    with urllib.request.urlopen(request) as response:
+        print(encode.__name__, response.status)</code></pre>
+  <p>A consumer in Go with <code>sdk-go</code>. The SDK parses either mode and gives you typed accessors; running it as a Knative Service or behind a Trigger needs no other change:</p>
+<pre class="code" data-lang="Go"><code>package main
+
+import (
+	"context"
+	"log"
+
+	cloudevents "github.com/cloudevents/sdk-go/v2"
+)
+
+type Order struct {
+	OrderID int `json:"orderId"`
+}
+
+func receive(ctx context.Context, event cloudevents.Event) {
+	var order Order
+	if err := event.DataAs(&amp;order); err != nil {
+		log.Printf("bad data: %v", err)
+		return
+	}
+	log.Printf("type=%s source=%s id=%s order=%d",
+		event.Type(), event.Source(), event.ID(), order.OrderID)
+}
+
+func main() {
+	c, err := cloudevents.NewClientHTTP() // listens on :8080 by default
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Fatal(c.StartReceiver(context.Background(), receive))
+}</code></pre>
+  <p>The same event as a Kafka record in binary mode, for comparison:</p>
+<pre class="code" data-lang="text"><code>key:      order-42
+headers:  ce_specversion=1.0
+          ce_type=com.example.order.created
+          ce_source=/shop/orders
+          ce_id=order-42
+          content-type=application/json
+value:    {"orderId": 42}</code></pre>
+
+  <div class="mini-project">
+    <h3 id="cloudevents-project">Mini project: send CloudEvents with curl and the SDK, then through a Knative Broker</h3>
+    <p class="lab-goal">Goal: see exactly how the two HTTP modes look on the wire by sending events to a tiny event-display service, then send one through a Knative Broker and Trigger. Steps 1 to 5 run on any kind cluster in about 10 minutes; step 6 uses the <code>knative</code> cluster from the <a href="#knative-project">Knative mini project</a>.</p>
+    <ol class="steps">
+      <li>
+        <p>Create a cluster (or reuse one) and deploy the event display, a curl client and a Python client:</p>
+<pre class="shell"><code>kind create cluster --name ce-lab
+kubectl create namespace ce-demo</code></pre>
+<pre class="yaml" data-file="ce-demo.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-sink
+  namespace: ce-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: event-sink }
+  template:
+    metadata:
+      labels: { app: event-sink }
+    spec:
+      containers:
+        - name: sink
+          image: python:3.13-slim
+          ports:
+            - containerPort: 8080
+          command: ["python", "-u", "-c"]
+          args:
+            - |
+              import http.server, json
+              class Sink(http.server.BaseHTTPRequestHandler):
+                  def do_POST(self):
+                      body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                      ce = {k: v for k, v in self.headers.items() if k.lower().startswith("ce-")}
+                      print("content-type:", self.headers.get("Content-Type"))
+                      print("ce-* headers:", json.dumps(ce))
+                      print("body:", body.decode())
+                      self.send_response(202)
+                      self.end_headers()
+                  def log_message(self, *args):
+                      pass
+              http.server.HTTPServer(("", 8080), Sink).serve_forever()
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-sink
+  namespace: ce-demo
+spec:
+  selector: { app: event-sink }
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client
+  namespace: ce-demo
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.10.1
+      command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: py
+  namespace: ce-demo
+spec:
+  containers:
+    - name: python
+      image: python:3.13-slim
+      command: ["sleep", "3600"]</code></pre>
+<pre class="shell"><code>kubectl apply -f ce-demo.yaml
+kubectl -n ce-demo wait --for=condition=Ready pod --all --timeout=180s
+# Keep this running in a second terminal to see every event arrive
+kubectl -n ce-demo logs deploy/event-sink -f</code></pre>
+      </li>
+      <li>
+        <p>Send a binary-mode event. Attributes go in headers:</p>
+<pre class="shell"><code>kubectl -n ce-demo exec client -- curl -si http://event-sink \
+  -H "ce-specversion: 1.0" \
+  -H "ce-type: com.example.order.created" \
+  -H "ce-source: /shop/orders" \
+  -H "ce-id: order-42" \
+  -H "content-type: application/json" \
+  -d '{"orderId": 42, "total": 19.99}'</code></pre>
+<pre class="output"><code>content-type: application/json
+ce-* headers: {"ce-specversion": "1.0", "ce-type": "com.example.order.created", "ce-source": "/shop/orders", "ce-id": "order-42"}
+body: {"orderId": 42, "total": 19.99}</code></pre>
+      </li>
+      <li>
+        <p>Send the same event in structured mode. No <code>ce-</code> headers this time; everything is in the body:</p>
+<pre class="shell"><code>kubectl -n ce-demo exec client -- curl -si http://event-sink \
+  -H "content-type: application/cloudevents+json" \
+  -d '{"specversion": "1.0", "type": "com.example.order.created", "source": "/shop/orders", "id": "order-43", "datacontenttype": "application/json", "data": {"orderId": 43}}'</code></pre>
+<pre class="output"><code>content-type: application/cloudevents+json
+ce-* headers: {}
+body: {"specversion": "1.0", "type": "com.example.order.created", "source": "/shop/orders", "id": "order-43", "datacontenttype": "application/json", "data": {"orderId": 43}}</code></pre>
+      </li>
+      <li>
+        <p>Use the SDK instead of hand-written headers. Save the Python producer from the integrate section as <code>send.py</code>, copy it into the Python Pod and run it:</p>
+<pre class="shell"><code>kubectl -n ce-demo exec py -- pip install --quiet cloudevents==2.2.0
+kubectl cp send.py ce-demo/py:/tmp/send.py
+kubectl -n ce-demo exec py -- python /tmp/send.py</code></pre>
+        <p>The log terminal shows two events: one with <code>ce-</code> headers, one with a JSON envelope. Notice that the SDK filled in <code>id</code> and <code>specversion</code> for you.</p>
+      </li>
+      <li>
+        <p>Verify you can tell the modes apart: in the logs, binary-mode events have <code>content-type: application/json</code> and non-empty <code>ce-*</code> headers; structured-mode events have <code>content-type: application/cloudevents+json</code>. Then clean up this cluster:</p>
+<pre class="shell"><code>kind delete cluster --name ce-lab</code></pre>
+      </li>
+      <li>
+        <p>Through a Knative Broker (on the <code>knative</code> quickstart cluster with <code>event-sink</code> already deployed). Add a Trigger for your event type, then POST to the Broker's ingress from a throwaway curl Pod. The Broker answers <code>202 Accepted</code> and the Trigger delivers the event to the sink:</p>
+<pre class="yaml" data-file="orders-trigger.yaml"><code>apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: orders-to-sink
+  namespace: default
+spec:
+  broker: example-broker
+  filter:
+    attributes:
+      type: com.example.order.created
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-sink</code></pre>
+<pre class="shell"><code>kubectl config use-context kind-knative
+kubectl apply -f orders-trigger.yaml
+kubectl run ce-send --image=curlimages/curl:8.10.1 --restart=Never --rm -i -- \
+  -si http://broker-ingress.knative-eventing.svc.cluster.local/default/example-broker \
+  -H "ce-specversion: 1.0" -H "ce-type: com.example.order.created" \
+  -H "ce-source: /shop/orders" -H "ce-id: order-44" \
+  -H "content-type: application/json" -d '{"orderId": 44}'
+# The sink scales up from zero and prints the event
+kubectl logs -l serving.knative.dev/service=event-sink -c user-container --tail=5</code></pre>
+        <p>Send the same request with <code>ce-type: com.example.order.cancelled</code>: the Broker still returns 202, but no Trigger matches, so the sink never sees it.</p>
+      </li>
+    </ol>
+  </div>
+
+  <h3 id="cloudevents-when">When to use it, and alternatives</h3>
+  <p>Use CloudEvents for any event that crosses a team or system boundary, especially when a router (Knative, Dapr, Argo Events, a cloud event bus) sits in the middle. Keep the payload in <code>data</code> and keep attributes small and routable. It complements rather than replaces schema tools: describe your <code>data</code> with JSON Schema, Avro or Protobuf, and describe your event-driven APIs with AsyncAPI. The alternative is a home-grown envelope, which works until a second team or a generic router needs to understand it.</p>
+</section>
+
+<section class="project">
+  <h2 id="volcano">Volcano</h2>
+  <p class="proj-meta"><span class="badge incubating">Incubating</span><span>Batch and AI scheduling</span>
+    <a href="https://volcano.sh">volcano.sh</a><a href="https://github.com/volcano-sh/volcano">Source</a></p>
+  <p><strong>Volcano</strong> is a batch system for Kubernetes: a scheduler plus job management built for workloads that the default scheduler handles badly, such as distributed training (PyTorch, TensorFlow, MPI), Spark and Flink jobs, Ray clusters, genomics pipelines and HPC simulations. Its headline feature is <strong>gang scheduling</strong>: a job's Pods are placed all together or not at all. It adds <strong>queues</strong> with weights and limits so teams can share a cluster fairly, plus job lifecycle policies (restart the whole job when one Pod is evicted, for example). Kubeflow, Spark on Kubernetes, Argo Workflows and Ray can all hand their Pods to Volcano.</p>
+
+  <h3 id="volcano-how">How it works with Kubernetes</h3>
+  <p>The default scheduler looks at one Pod at a time. For a training job that needs 8 workers, it happily starts 5 and leaves 3 Pending; the 5 burn GPU hours waiting for peers that may never come. With two such jobs competing, each can grab part of the cluster and neither can finish: a scheduling deadlock. Volcano schedules the <em>group</em>.</p>
+  <dl class="terms">
+    <dt>volcano-scheduler</dt>
+    <dd>A second scheduler. Only Pods with <code>schedulerName: volcano</code> use it; everything else keeps using the default scheduler. Each cycle runs a list of <em>actions</em> (<code>enqueue, allocate, backfill</code> by default; <code>preempt</code> and <code>reclaim</code> are optional) and a list of <em>plugins</em> (<code>gang</code>, <code>priority</code>, <code>drf</code>, <code>proportion</code>, <code>predicates</code>, <code>nodeorder</code>, <code>binpack</code> and more), configured in the <code>volcano-scheduler-configmap</code>.</dd>
+    <dt>volcano-controllers and volcano-admission</dt>
+    <dd>Controllers manage the Job, Queue and PodGroup lifecycles; admission webhooks validate and default your objects.</dd>
+    <dt>Job (<code>batch.volcano.sh/v1alpha1</code>, short name <code>vcjob</code>)</dt>
+    <dd>A multi-task job (for example one <code>master</code> task and many <code>worker</code> tasks) with <code>minAvailable</code>, a target queue, lifecycle policies and plugins such as <code>env</code>, <code>svc</code> and <code>ssh</code> that wire the workers together.</dd>
+    <dt>PodGroup (<code>scheduling.volcano.sh/v1beta1</code>, short name <code>pg</code>)</dt>
+    <dd>The unit of gang scheduling: <code>minMember</code> Pods must fit at once. Phases go <code>Pending</code> (waiting for room) to <code>Inqueue</code> (admitted, Pods may be created) to <code>Running</code> and <code>Completed</code>. A vcjob creates its PodGroup for you.</dd>
+    <dt>Queue (<code>scheduling.volcano.sh/v1beta1</code>, cluster scoped)</dt>
+    <dd>Shares the cluster between teams. <code>weight</code> sets the fair share, <code>capability</code> caps total resources, <code>reclaimable</code> allows other queues to take back borrowed capacity. A <code>default</code> queue exists after install.</dd>
+  </dl>
+
+  <figure class="anim">
+  <figcaption class="anim-title">Why gang scheduling matters: two 3-worker jobs on a 4-CPU node</figcaption>
+  <svg viewBox="0 0 720 280" role="img" aria-labelledby="vc-gang-title">
+    <title id="vc-gang-title">The default scheduler deadlocks two jobs; Volcano places one job whole and queues the other</title>
+    <g data-hl="2-4">
+      <rect class="k-box" x="20" y="40" width="200" height="80" rx="8"/>
+      <text class="k-t k-t-b k-t-c" x="120" y="68">vcjob A</text>
+      <text class="k-t-sm k-t-c" x="120" y="88">3 workers x 1 CPU</text>
+      <text class="k-t-sm k-t-c k-t-mono" x="120" y="108" data-text="1:needs 3;2:2 of 3 running;3:3 of 3 running;4:Completed">needs 3</text>
+    </g>
+    <g data-hl="2,4">
+      <rect class="k-box" x="20" y="150" width="200" height="80" rx="8"/>
+      <text class="k-t k-t-b k-t-c" x="120" y="178">vcjob B</text>
+      <text class="k-t-sm k-t-c" x="120" y="198">3 workers x 1 CPU</text>
+      <text class="k-t-sm k-t-c k-t-mono" x="120" y="218" data-text="1:needs 3;2:2 of 3 running;3:Pending (gang);4:3 of 3 running">needs 3</text>
+    </g>
+    <path class="k-line" d="M220 80 H248" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M220 190 H248" marker-end="url(#k-arrow)"/>
+    <rect class="k-node" x="250" y="20" width="450" height="240" rx="10"/>
+    <text class="k-t-sm k-t-b" x="266" y="44">node: 4 CPU</text>
+    <text class="k-t-sm k-t-e" x="684" y="44" data-text="1:which scheduler?;2:default: Pod by Pod;3:Volcano: all or nothing;4:Volcano: all or nothing">which scheduler?</text>
+    <rect class="k-ghost" x="270" y="90" width="95" height="70" rx="8" data-cls="1:k-ghost;2:k-pod-bad;3:k-pod;4:k-pod-new"/>
+    <text class="k-t k-t-b k-t-c" x="317" y="130" data-text="1:free;2:A-0;3:A-0;4:B-0">free</text>
+    <rect class="k-ghost" x="375" y="90" width="95" height="70" rx="8" data-cls="1:k-ghost;2:k-pod-bad;3:k-pod;4:k-pod-new"/>
+    <text class="k-t k-t-b k-t-c" x="422" y="130" data-text="1:free;2:A-1;3:A-1;4:B-1">free</text>
+    <rect class="k-ghost" x="480" y="90" width="95" height="70" rx="8" data-cls="1:k-ghost;2:k-pod-bad;3:k-pod;4:k-pod-new"/>
+    <text class="k-t k-t-b k-t-c" x="527" y="130" data-text="1:free;2:B-0;3:A-2;4:B-2">free</text>
+    <rect class="k-ghost" x="585" y="90" width="95" height="70" rx="8" data-cls="1:k-ghost;2:k-pod-bad;3:k-ghost"/>
+    <text class="k-t k-t-b k-t-c" x="632" y="130" data-text="1:free;2:B-1;3:free">free</text>
+    <text class="k-t-sm k-t-c" x="475" y="225" data-text="1:Each job needs all 3 workers to make progress;2:Deadlock: 4 Pods hold the node, no job can start;3:A starts whole; B waits without holding CPU;4:A finished; B gets all 3 slots at once">Each job needs all 3 workers to make progress</text>
+  </svg>
+  <ol class="anim-steps">
+    <li>Two distributed jobs each need 3 workers of 1 CPU, and the workers only make progress when all 3 are up. The node has room for 4.</li>
+    <li>The default scheduler places Pods one by one, in arrival order. A gets 2 workers, B gets 2, and the node is full. Both jobs wait forever for their third worker while holding 4 CPUs: a deadlock.</li>
+    <li>Volcano's <code>gang</code> plugin admits a job only if <code>minAvailable</code> Pods fit together. A gets all 3 slots; B's PodGroup stays <code>Pending</code> and holds no resources.</li>
+    <li>When A completes and releases its CPUs, B fits as a whole and all 3 of its workers are bound in the same cycle.</li>
+  </ol>
+  </figure>
+
+  <h3 id="volcano-install">Install it on Kubernetes</h3>
+  <p>The chart version equals the Volcano version (1.16.1 at the time of writing; see the <a href="https://github.com/volcano-sh/volcano/releases">releases page</a> and avoid the <code>-alpha</code> charts that <code>helm search repo volcano-sh/volcano --versions</code> also lists).</p>
+<pre class="shell"><code>helm repo add volcano-sh https://volcano-sh.github.io/helm-charts
+helm repo update
+helm install volcano volcano-sh/volcano --namespace volcano-system --create-namespace --version 1.16.1
+
+# admission, controllers and scheduler Deployments
+kubectl get pods -n volcano-system
+# CRDs in the batch, scheduling, bus and flow groups
+kubectl get crd | grep volcano.sh
+# The default queue
+kubectl get queues.scheduling.volcano.sh</code></pre>
+<pre class="shell"><code># Alternative: the all-in-one manifest from a release tag
+kubectl apply -f https://raw.githubusercontent.com/volcano-sh/volcano/v1.16.1/installer/volcano-development.yaml
+
+# See which actions and plugins the scheduler runs
+kubectl -n volcano-system get configmap volcano-scheduler-configmap -o yaml</code></pre>
+
+  <h3 id="volcano-integrate">Integrate it with your workloads</h3>
+  <p>A platform team creates queues; a data team submits jobs into them:</p>
+<pre class="yaml" data-file="queue.yaml"><code>apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: research                # cluster scoped
+spec:
+  weight: 2                     # twice the share of a weight-1 queue when the cluster is busy
+  reclaimable: true             # others may reclaim capacity this queue borrowed
+  capability:                   # hard ceiling for everything in the queue
+    cpu: "64"
+    memory: 256Gi
+    nvidia.com/gpu: "8"</code></pre>
+<pre class="yaml" data-file="training-vcjob.yaml"><code>apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: resnet-train
+  namespace: ml
+spec:
+  schedulerName: volcano
+  queue: research
+  minAvailable: 5               # 1 master + 4 workers, or nothing
+  maxRetry: 3
+  plugins:
+    svc: []                     # headless Service and hostnames for every task
+    env: []                     # injects VC_TASK_INDEX into each Pod
+  policies:
+    - event: PodEvicted         # if any Pod is evicted, restart the whole job
+      action: RestartJob
+  tasks:
+    - name: master
+      replicas: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: master
+              image: ghcr.io/example/trainer:0.9.0
+              args: ["--role=master"]
+              resources:
+                requests: { cpu: "4", memory: 8Gi }
+    - name: worker
+      replicas: 4
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: ghcr.io/example/trainer:0.9.0
+              args: ["--role=worker"]
+              resources:
+                requests: { cpu: "8", memory: 16Gi }
+                limits: { nvidia.com/gpu: "1" }</code></pre>
+  <p>Workloads created by other controllers can be gang-scheduled too: create a PodGroup and point the Pods at it with an annotation and the Volcano scheduler name.</p>
+<pre class="yaml" data-file="podgroup.yaml"><code>apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: spark-pi
+  namespace: ml
+spec:
+  minMember: 3
+  queue: research
+---
+# In each Pod (or Pod template) of the group
+metadata:
+  annotations:
+    scheduling.k8s.io/group-name: spark-pi
+spec:
+  schedulerName: volcano</code></pre>
+
+  <div class="mini-project">
+    <h3 id="volcano-project">Mini project: a gang-scheduled job that waits until all Pods fit</h3>
+    <p class="lab-goal">Goal: submit a 3-Pod job into a queue that is too small for it, see that Volcano starts none of the Pods rather than some, then enlarge the queue and watch all three start together. Runs on a local kind cluster in about 10 minutes; give Docker at least 4 CPUs.</p>
+    <ol class="steps">
+      <li>
+        <p>Create a cluster and install Volcano:</p>
+<pre class="shell"><code>kind create cluster --name volcano-lab
+helm repo add volcano-sh https://volcano-sh.github.io/helm-charts
+helm install volcano volcano-sh/volcano --namespace volcano-system --create-namespace --version 1.16.1
+kubectl wait --for=condition=Available deployment --all -n volcano-system --timeout=300s</code></pre>
+      </li>
+      <li>
+        <p>Create a queue capped at 1 CPU, and a job whose 3 Pods need 500m each (1.5 CPU in total) with <code>minAvailable: 3</code>:</p>
+<pre class="yaml" data-file="gang-demo.yaml"><code>apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: small
+spec:
+  weight: 1
+  reclaimable: false
+  capability:
+    cpu: "1"
+---
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: allreduce
+  namespace: default
+spec:
+  schedulerName: volcano
+  queue: small
+  minAvailable: 3
+  plugins:
+    env: []
+  tasks:
+    - name: worker
+      replicas: 3
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo worker $VC_TASK_INDEX started at $(date +%T); sleep 120"]
+              resources:
+                requests:
+                  cpu: 500m</code></pre>
+<pre class="shell"><code>kubectl apply -f gang-demo.yaml
+kubectl get vcjob allreduce
+# The PodGroup stays Pending: 1.5 CPU does not fit in a 1 CPU queue
+kubectl get podgroups
+# No worker Pod is running (Volcano waits to create them until the group is admitted)
+kubectl get pods -l volcano.sh/job-name=allreduce
+kubectl describe podgroup | tail -n 5</code></pre>
+      </li>
+      <li>
+        <p>Raise the queue's capability to 2 CPUs. On its next cycle Volcano admits the group and all three Pods are created and bound together:</p>
+<pre class="shell"><code>kubectl patch queues.scheduling.volcano.sh small --type merge -p '{"spec":{"capability":{"cpu":"2"}}}'
+kubectl get pods -l volcano.sh/job-name=allreduce --watch</code></pre>
+      </li>
+      <li>
+        <p>Verify that the gang really started at the same moment and in the right queue:</p>
+<pre class="shell"><code># The three start times are within a second or two of each other
+kubectl logs -l volcano.sh/job-name=allreduce --prefix
+kubectl get podgroups
+kubectl get queues.scheduling.volcano.sh small -o yaml | grep -A6 "status:"</code></pre>
+      </li>
+      <li>
+        <p>Compare with the default scheduler: change <code>minAvailable</code> to 1 in a copy of the job (name it <code>partial</code>), shrink the queue back to <code>cpu: "1"</code>, and apply it. Now Volcano is allowed to start a partial job, and you will see some Pods Running and the rest Pending, which is exactly what gang scheduling prevents.</p>
+      </li>
+      <li>
+        <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name volcano-lab</code></pre>
+      </li>
+    </ol>
+  </div>
+
+  <h3 id="volcano-when">When to use it, and alternatives</h3>
+  <p>Use Volcano when several teams share a cluster for batch, HPC or AI training and you need gang scheduling, fair-share queues and job-level policies in one package. For simple run-to-completion work, a plain <a href="../modules/08-statefulsets-daemonsets-jobs.html#job">Kubernetes Job</a> is enough. Alternatives: <strong>Kueue</strong> (a Kubernetes SIG project for job queueing and quotas that works with the default scheduler), Apache <strong>YuniKorn</strong>, and the <strong>coscheduling</strong> plugin from scheduler-plugins. Upstream Kubernetes is also adding native gang scheduling through a new Workload API, alpha in recent releases; check your version's release notes before relying on it.</p>
+</section>
+
+<section class="project">
+  <h2 id="openkruise">OpenKruise</h2>
+  <p class="proj-meta"><span class="badge incubating">Incubating</span><span>Advanced workload management</span>
+    <a href="https://openkruise.io">openkruise.io</a><a href="https://github.com/openkruise/kruise">Source</a></p>
+  <p><strong>OpenKruise</strong> is a set of extended workload controllers that pick up where Deployment, StatefulSet, DaemonSet and Job stop. Its best-known trick is <strong>in-place update</strong>: change a container image and Kruise restarts only that container inside the existing Pod, keeping the Pod's name, IP, node and volumes. There is no rescheduling, no new IP to propagate, and the new image pull reuses cached layers, so rollouts of large fleets are much faster. It also offers sidecar management, partitioned and paused rollouts, and stronger disruption protection. It came out of Alibaba's large-scale e-commerce platform.</p>
+
+  <h3 id="openkruise-how">How it works with Kubernetes</h3>
+  <p>Kruise installs a <code>kruise-controller-manager</code> Deployment (controllers plus admission webhooks) and a <code>kruise-daemon</code> DaemonSet that talks to the container runtime on each node (for image pre-pulling and container restarts). Its resources, with the API versions served by release 1.9:</p>
+  <table>
+    <thead><tr><th>Kind</th><th>apiVersion</th><th>Replaces or adds</th></tr></thead>
+    <tbody>
+      <tr><td>CloneSet</td><td><code>apps.kruise.io/v1alpha1</code></td><td>A Deployment with in-place update, partition, pausing, chosen Pods to delete on scale-down, and optional PVC templates</td></tr>
+      <tr><td>Advanced StatefulSet</td><td><code>apps.kruise.io/v1beta1</code>, kind <code>StatefulSet</code></td><td>In-place update, parallel updates with <code>maxUnavailable</code>, skipped ordinals (<code>reserveOrdinals</code>)</td></tr>
+      <tr><td>Advanced DaemonSet</td><td><code>apps.kruise.io/v1beta1</code>, kind <code>DaemonSet</code></td><td>In-place update, node-selector-limited rollouts, partition and pausing</td></tr>
+      <tr><td>SidecarSet</td><td><code>apps.kruise.io/v1beta1</code></td><td>Injects sidecars into matching Pods at creation and upgrades their images in place, independently of the app</td></tr>
+      <tr><td>BroadcastJob</td><td><code>apps.kruise.io/v1beta1</code></td><td>Runs a Pod to completion on every node, like a DaemonSet that finishes</td></tr>
+      <tr><td>UnitedDeployment</td><td><code>apps.kruise.io/v1alpha1</code></td><td>Splits one workload across zones or node pools, each subset its own CloneSet, StatefulSet or Deployment</td></tr>
+      <tr><td>PodUnavailableBudget</td><td><code>policy.kruise.io/v1alpha1</code></td><td>Like a PodDisruptionBudget, but also guards deletion and in-place updates, not only evictions</td></tr>
+    </tbody>
+  </table>
+
+  <figure class="fig framed">
+  <svg viewBox="0 0 720 240" role="img" aria-labelledby="kruise-inplace-title kruise-inplace-desc">
+    <title id="kruise-inplace-title">Recreate update versus in-place update</title>
+    <desc id="kruise-inplace-desc">Left: a Deployment replaces Pod web-7d9c running nginx 1.27 with a new Pod web-x4kp running nginx 1.28 and a new IP. Right: a CloneSet keeps Pod app-k8x2p with the same IP and only swaps the image from nginx 1.27 to 1.28.</desc>
+    <rect class="k-panel" x="10" y="10" width="345" height="220" rx="10"/>
+    <text class="k-t k-t-b" x="24" y="36">Deployment: recreate</text>
+    <rect class="k-pod" x="30" y="60" width="130" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="95" y="88">web-7d9c</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="95" y="108">nginx:1.27</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="95" y="128">10.244.0.12</text>
+    <path class="k-line" d="M160 105 H198" marker-end="url(#k-arrow)"/>
+    <rect class="k-pod-new" x="200" y="60" width="135" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="267" y="88">web-x4kp</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="267" y="108">nginx:1.28</text>
+    <text class="k-t-sm k-t-c k-t-mono k-t-bad" x="267" y="128">10.244.0.19</text>
+    <text class="k-t-sm" x="24" y="180">New Pod: new name and IP, scheduled again,</text>
+    <text class="k-t-sm" x="24" y="198">full image pull, volumes attached again</text>
+    <rect class="k-panel" x="365" y="10" width="345" height="220" rx="10"/>
+    <text class="k-t k-t-b" x="379" y="36">CloneSet: in place</text>
+    <rect class="k-pod" x="385" y="60" width="130" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="450" y="88">app-k8x2p</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="450" y="108">nginx:1.27</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="450" y="128">10.244.0.14</text>
+    <path class="k-line-helm" d="M515 105 H553" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-pod-new" x="555" y="60" width="135" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="622" y="88">app-k8x2p</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="622" y="108">nginx:1.28</text>
+    <text class="k-t-sm k-t-c k-t-mono k-t-ok" x="622" y="128">10.244.0.14</text>
+    <text class="k-t-sm" x="379" y="180">Same Pod: same name, IP, node, volumes;</text>
+    <text class="k-t-sm" x="379" y="198">only the container restarts (RESTARTS 1)</text>
+  </svg>
+  <figcaption>Only image changes (and, with feature gates, CPU and memory changes) can be applied in place. Any other change to the Pod template falls back to recreating the Pod under <code>InPlaceIfPossible</code>.</figcaption>
+  </figure>
+
+  <h3 id="openkruise-install">Install it on Kubernetes</h3>
+  <p>Install with Helm (Helm 3.5 or newer). The chart version equals the Kruise version; 1.9.3 was the newest at the time of writing (check with <code>helm search repo openkruise/kruise --versions</code>).</p>
+<pre class="shell"><code>helm repo add openkruise https://openkruise.github.io/charts/
+helm repo update
+helm install kruise openkruise/kruise --version 1.9.3
+
+# Two controller-manager replicas and one kruise-daemon per node, in kruise-system
+kubectl get pods -n kruise-system
+kubectl get crd | grep kruise.io</code></pre>
+<pre class="shell"><code># Optional features are behind gates, for example pre-pulling the new image before an in-place update
+helm upgrade kruise openkruise/kruise --version 1.9.3 \
+  --set featureGates="PreDownloadImageForInPlaceUpdate=true"</code></pre>
+
+  <h3 id="openkruise-integrate">Integrate it with your workloads</h3>
+  <p>A CloneSet is a near drop-in for a Deployment. Change <code>apiVersion</code> and <code>kind</code>, then choose an update strategy:</p>
+<pre class="yaml" data-file="cloneset.yaml"><code>apiVersion: apps.kruise.io/v1alpha1
+kind: CloneSet
+metadata:
+  name: api
+  namespace: shop
+spec:
+  replicas: 10
+  selector:
+    matchLabels: { app: api }
+  template:
+    metadata:
+      labels: { app: api }
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/example/api:2.4.1
+  updateStrategy:
+    type: InPlaceIfPossible       # ReCreate (default) | InPlaceIfPossible | InPlaceOnly | OnDelete
+    partition: 8                  # keep 8 Pods on the old version: a 2-Pod canary
+    maxUnavailable: 20%
+    inPlaceUpdateStrategy:
+      gracePeriodSeconds: 10      # Pod is NotReady 10s before the restart, so endpoints drain
+  scaleStrategy:
+    podsToDelete: []              # name specific Pods to remove on scale-down</code></pre>
+  <p>Platform teams use SidecarSet to own sidecars centrally, and PodUnavailableBudget to protect critical apps from every kind of disruption:</p>
+<pre class="yaml" data-file="sidecarset-pub.yaml"><code>apiVersion: apps.kruise.io/v1beta1
+kind: SidecarSet
+metadata:
+  name: log-agent
+spec:
+  selector:
+    matchLabels:
+      logging: enabled            # every Pod with this label gets the sidecar
+  namespaceSelector:
+    matchLabels:
+      team: shop
+  updateStrategy:
+    type: RollingUpdate
+    maxUnavailable: 1             # upgrade the sidecar image in place, one Pod at a time
+  containers:
+    - name: fluent-bit
+      image: fluent/fluent-bit:3.1
+      volumeMounts:
+        - name: app-logs
+          mountPath: /var/log/app
+  volumes:
+    - name: app-logs
+      emptyDir: {}
+---
+apiVersion: policy.kruise.io/v1alpha1
+kind: PodUnavailableBudget
+metadata:
+  name: api-pub
+  namespace: shop
+spec:
+  targetRef:
+    apiVersion: apps.kruise.io/v1alpha1
+    kind: CloneSet
+    name: api
+  maxUnavailable: 1</code></pre>
+  <p>BroadcastJob runs a task once on every node (warming caches, cleaning disks), and UnitedDeployment spreads one app over zones:</p>
+<pre class="yaml" data-file="broadcastjob-ud.yaml"><code>apiVersion: apps.kruise.io/v1beta1
+kind: BroadcastJob
+metadata:
+  name: prune-images
+spec:
+  parallelism: 2                  # at most 2 nodes at a time
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: prune
+          image: busybox:1.36
+          command: ["sh", "-c", "echo pruning on $(hostname); sleep 5"]
+  completionPolicy:
+    type: Always
+    ttlSecondsAfterFinished: 600
+---
+apiVersion: apps.kruise.io/v1alpha1
+kind: UnitedDeployment
+metadata:
+  name: web
+spec:
+  replicas: 6
+  selector:
+    matchLabels: { app: web }
+  template:
+    cloneSetTemplate:             # each subset becomes a CloneSet
+      metadata:
+        labels: { app: web }
+      spec:
+        selector:
+          matchLabels: { app: web }
+        template:
+          metadata:
+            labels: { app: web }
+          spec:
+            containers:
+              - name: web
+                image: nginx:1.27
+  topology:
+    subsets:
+      - name: zone-a
+        nodeSelectorTerm:
+          matchExpressions:
+            - { key: topology.kubernetes.io/zone, operator: In, values: [zone-a] }
+        replicas: 4               # the rest goes to the last subset
+      - name: zone-b
+        nodeSelectorTerm:
+          matchExpressions:
+            - { key: topology.kubernetes.io/zone, operator: In, values: [zone-b] }</code></pre>
+
+  <div class="mini-project">
+    <h3 id="openkruise-project">Mini project: CloneSet in-place update versus Deployment recreate</h3>
+    <p class="lab-goal">Goal: update the same image in a Deployment and in a CloneSet and compare what happens to the Pods, then run a partitioned canary. Runs on a local kind cluster in about 15 minutes.</p>
+    <ol class="steps">
+      <li>
+        <p>Create a cluster and install Kruise:</p>
+<pre class="shell"><code>kind create cluster --name kruise-lab
+helm repo add openkruise https://openkruise.github.io/charts/
+helm install kruise openkruise/kruise --version 1.9.3
+kubectl wait --for=condition=Available deployment --all -n kruise-system --timeout=300s
+kubectl -n kruise-system rollout status daemonset/kruise-daemon</code></pre>
+      </li>
+      <li>
+        <p>Deploy the same three nginx Pods twice, once as a Deployment and once as a CloneSet:</p>
+<pre class="yaml" data-file="compare.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+---
+apiVersion: apps.kruise.io/v1alpha1
+kind: CloneSet
+metadata:
+  name: app
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: app }
+  template:
+    metadata:
+      labels: { app: app }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+  updateStrategy:
+    type: InPlaceIfPossible</code></pre>
+<pre class="shell"><code>kubectl apply -f compare.yaml
+kubectl rollout status deployment/web
+kubectl get cloneset app
+# Write down the names and IPs of all six Pods
+kubectl get pods -l 'app in (web,app)' -o wide</code></pre>
+      </li>
+      <li>
+        <p>Update both to <code>nginx:1.28</code>. <code>kubectl set image</code> only works for built-in kinds, so patch the CloneSet:</p>
+<pre class="shell"><code>kubectl set image deployment/web nginx=nginx:1.28
+kubectl patch cloneset app --type json \
+  -p '[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"nginx:1.28"}]'
+kubectl get pods -l 'app in (web,app)' -o wide --watch</code></pre>
+      </li>
+      <li>
+        <p>Verify the difference. The <code>web-*</code> Pods all have new names and IPs; the <code>app-*</code> Pods kept their names and IPs and show <code>RESTARTS 1</code>:</p>
+<pre class="shell"><code>kubectl get pods -l 'app in (web,app)' -o wide
+# The container's image changed inside the same Pod
+kubectl get pods -l app=app -o custom-columns=NAME:.metadata.name,IP:.status.podIP,IMAGE:.spec.containers[0].image,RESTARTS:.status.containerStatuses[0].restartCount
+# Kruise records the in-place update on each Pod
+kubectl get pod -l app=app -o jsonpath='{.items[0].metadata.annotations.apps\.kruise\.io/inplace-update-state}'; echo
+# Events: Kruise reports "Killing" and "Started" for the container, not a new Pod
+kubectl describe cloneset app | tail -n 10</code></pre>
+<pre class="output"><code>NAME        IP            IMAGE        RESTARTS
+app-4mzq7   10.244.0.14   nginx:1.28   1
+app-8kfnt   10.244.0.15   nginx:1.28   1
+app-tg2xv   10.244.0.16   nginx:1.28   1</code></pre>
+      </li>
+      <li>
+        <p>Canary with a partition: keep 2 of 3 Pods on the current image and update only one to <code>nginx:1.29</code>:</p>
+<pre class="shell"><code>kubectl patch cloneset app --type merge \
+  -p '{"spec":{"updateStrategy":{"partition":2},"template":{"spec":{"containers":[{"name":"nginx","image":"nginx:1.29"}]}}}}'
+# UPDATED should be 1 while DESIRED is 3
+kubectl get cloneset app
+kubectl get pods -l app=app -L controller-revision-hash
+# Happy with the canary? Release the rest
+kubectl patch cloneset app --type merge -p '{"spec":{"updateStrategy":{"partition":0}}}'</code></pre>
+      </li>
+      <li>
+        <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name kruise-lab</code></pre>
+      </li>
+    </ol>
+  </div>
+
+  <h3 id="openkruise-when">When to use it, and alternatives</h3>
+  <p>Use OpenKruise for large fleets where Pod recreation is expensive (big images, slow scheduling, IP-sensitive systems, local volumes), for central sidecar management, and when you need partitioned or zone-aware rollouts without a separate rollout tool. Its sister project <strong>Kruise Rollouts</strong> adds canary and blue-green traffic shifting on top. Alternatives: plain <a href="../modules/07-deployments.html">Deployments</a> with careful <code>maxSurge</code>/<code>maxUnavailable</code>, Argo Rollouts or Flagger for progressive delivery, and upstream in-place Pod resize for changing CPU and memory without a restart (stable in recent Kubernetes releases).</p>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>helm install keda kedacore/keda --namespace keda --create-namespace --version 2.21.1</code></td><td>Install KEDA.</td></tr>
+    <tr><td><code>kubectl get scaledobjects,scaledjobs -A</code></td><td>List KEDA-scaled workloads and whether their triggers are active.</td></tr>
+    <tr><td><code>kubectl describe scaledobject worker</code></td><td>See why KEDA is or is not scaling.</td></tr>
+    <tr><td><code>kubectl get hpa</code></td><td>Show the HPAs KEDA created (<code>keda-hpa-*</code>).</td></tr>
+    <tr><td><code>kn quickstart kind</code></td><td>Create a kind cluster with Knative Serving and Eventing.</td></tr>
+    <tr><td><code>kn service list</code></td><td>List Knative Services and their URLs.</td></tr>
+    <tr><td><code>kn revision list</code></td><td>List Revisions and their traffic share.</td></tr>
+    <tr><td><code>kn service update hello --traffic hello-v2=100</code></td><td>Move all traffic to one Revision.</td></tr>
+    <tr><td><code>kn broker list</code></td><td>List Brokers and their ingress URLs.</td></tr>
+    <tr><td><code>kn trigger list</code></td><td>List Triggers and their filters.</td></tr>
+    <tr><td><code>kubectl exec -n nats deploy/nats-box -- nats stream ls</code></td><td>List JetStream streams.</td></tr>
+    <tr><td><code>kubectl exec -n nats deploy/nats-box -- nats consumer info ORDERS worker</code></td><td>Show a consumer's pending and unacknowledged messages.</td></tr>
+    <tr><td><code>kubectl create -f 'https://strimzi.io/install/latest?namespace=kafka' -n kafka</code></td><td>Install the Strimzi operator.</td></tr>
+    <tr><td><code>kubectl wait kafka/my-cluster --for=condition=Ready --timeout=600s -n kafka</code></td><td>Wait for a Kafka cluster to be ready.</td></tr>
+    <tr><td><code>kubectl get kafka,kafkanodepool,kafkatopic,kafkauser -n kafka</code></td><td>List Strimzi resources.</td></tr>
+    <tr><td><code>kubectl get vcjob,podgroups -A</code></td><td>List Volcano jobs and their gang groups.</td></tr>
+    <tr><td><code>kubectl get queues.scheduling.volcano.sh</code></td><td>List Volcano queues.</td></tr>
+    <tr><td><code>helm install kruise openkruise/kruise --version 1.9.3</code></td><td>Install OpenKruise.</td></tr>
+    <tr><td><code>kubectl get cloneset</code></td><td>Show CloneSet desired, updated and ready counts.</td></tr>
+    <tr><td><code>kubectl get pods -L controller-revision-hash</code></td><td>See which revision each Pod is on during a partitioned rollout.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>KEDA scales on the backlog itself, not on CPU. It handles 0 to 1 itself and drives a normal HPA from 1 to N.</li>
+  <li>Knative Serving turns an image into a URL that scales to zero, with immutable Revisions and percentage-based traffic splitting; Knative Eventing routes CloudEvents through Brokers and Triggers.</li>
+  <li>NATS is light, fast messaging; JetStream adds the durability, replay and acknowledgements that work queues need. Strimzi brings full Kafka, managed through <code>kafka.strimzi.io/v1</code> resources and KRaft node pools.</li>
+  <li>CloudEvents is the shared envelope: four required attributes, binary or structured mode, and SDKs in most languages. Route on <code>type</code> and <code>source</code>, keep the payload in <code>data</code>.</li>
+  <li>Volcano schedules jobs as a gang through PodGroups and shares the cluster through Queues; it prevents half-started jobs and scheduling deadlocks.</li>
+  <li>OpenKruise updates images in place (same Pod, name and IP), adds partitioned rollouts, sidecar management and stronger disruption budgets.</li>
+  <li>Always pin versions: these projects move fast, and blog posts often show APIs (HTTPScaledObject, Strimzi <code>v1beta2</code>) that have since been replaced.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

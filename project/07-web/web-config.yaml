@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-nginx
+  namespace: notes
+  labels:
+    app.kubernetes.io/part-of: notes
+data:
+  default.conf: |
+    # nginx-unprivileged runs as a non-root user, so it listens on 8080, not 80.
+    server {
+        listen       8080;
+        server_name  _;
+        root         /usr/share/nginx/html;
+
+        # The single-page app: index.html and app.js
+        location / {
+            try_files $uri $uri/ =404;
+            add_header Cache-Control "no-store";
+        }
+
+        # Release metadata, mounted from its own versioned ConfigMap
+        location /release/ {
+            alias /usr/share/nginx/release/;
+            add_header Cache-Control "no-store";
+        }
+
+        # Everything under /api/ goes to the PostgREST Service named "api".
+        # The trailing slash strips the prefix: /api/notes becomes /notes.
+        location /api/ {
+            proxy_pass            http://api:3000/;
+            proxy_http_version    1.1;
+            proxy_set_header      Host $host;
+            proxy_set_header      X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_connect_timeout 2s;
+            proxy_read_timeout    10s;
+        }
+
+        # Probe endpoint: answered by nginx itself, never proxied or logged
+        location = /healthz {
+            access_log   off;
+            default_type text/plain;
+            return 200 "ok\n";
+        }
+    }
+
+    # Status page for the metrics sidecar, reachable only from inside the Pod
+    server {
+        listen 127.0.0.1:8081;
+        location = /stub_status {
+            stub_status;
+            access_log off;
+        }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-content
+  namespace: notes
+  labels:
+    app.kubernetes.io/part-of: notes
+data:
+  index.html: |
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Notes</title>
+      <style>
+        :root { --accent: #326ce5; }
+        body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+        header { border-bottom: 4px solid var(--accent); margin-bottom: 1rem; }
+        #banner { color: var(--accent); font-weight: bold; }
+        form { display: grid; gap: .5rem; margin-bottom: 1.5rem; }
+        input, textarea, button { font: inherit; padding: .5rem; }
+        button { background: var(--accent); color: #fff; border: 0; cursor: pointer; }
+        li { margin-bottom: .75rem; }
+        small { color: #666; }
+      </style>
+    </head>
+    <body>
+      <header>
+        <h1>Notes</h1>
+        <p id="banner">Loading release...</p>
+      </header>
+      <form id="new-note">
+        <input id="title" placeholder="Title" maxlength="200" required>
+        <textarea id="body" placeholder="Write something" rows="3"></textarea>
+        <button type="submit">Add note</button>
+      </form>
+      <p id="error" role="alert"></p>
+      <ul id="notes"></ul>
+      <script src="app.js"></script>
+    </body>
+    </html>
+  app.js: |
+    // Same origin as the page: nginx proxies /api/notes to PostgREST's /notes.
+    const list = document.getElementById('notes');
+    const error = document.getElementById('error');
+
+    async function loadRelease() {
+      const res = await fetch('/release/release.json');
+      const rel = await res.json();
+      document.documentElement.style.setProperty('--accent', rel.color);
+      document.getElementById('banner').textContent = rel.version + ': ' + rel.banner;
+    }
+
+    async function loadNotes() {
+      const res = await fetch('/api/notes?order=created_at.desc&limit=50');
+      if (!res.ok) throw new Error('GET /api/notes returned HTTP ' + res.status);
+      const notes = await res.json();
+      list.replaceChildren(...notes.map((n) => {
+        const li = document.createElement('li');
+        const title = document.createElement('strong');
+        title.textContent = n.title;
+        const when = document.createElement('small');
+        when.textContent = ' ' + new Date(n.created_at).toLocaleString();
+        const body = document.createElement('div');
+        body.textContent = n.body;
+        li.append(title, when, body);
+        return li;
+      }));
+    }
+
+    document.getElementById('new-note').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const title = document.getElementById('title');
+      const body = document.getElementById('body');
+      const res = await fetch('/api/notes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Prefer': 'return=minimal' },
+        body: JSON.stringify({ title: title.value, body: body.value })
+      });
+      if (!res.ok) { error.textContent = 'Could not save: HTTP ' + res.status; return; }
+      title.value = '';
+      body.value = '';
+      error.textContent = '';
+      await loadNotes();
+    });
+
+    loadRelease().catch((err) => { error.textContent = err.message; });
+    loadNotes().catch((err) => { error.textContent = err.message; });
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-release-v1
+  namespace: notes
+  labels:
+    app.kubernetes.io/part-of: notes
+immutable: true                  # versioned config: never edited, replaced by web-release-v2
+data:
+  release.json: |
+    {"version": "v1", "color": "#326ce5", "banner": "First release"}

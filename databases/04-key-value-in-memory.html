@@ -1,0 +1,1626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Key-value and in-memory databases | Databases | Field Guide</title>
+<meta name="description" content="Key-value and in-memory databases explained: the key-value model, Redis and Valkey data structures, persistence, Sentinel and Redis Cluster, the Redis licence change and its forks, Dragonfly, Memcached and Garnet, DynamoDB keys, indexes, capacity and single-table design, etcd, FoundationDB and embedded engines such as RocksDB, and key-value patterns for APIs and AI apps, with a hands-on Valkey, Redis and DynamoDB Local lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="databases" data-module="key-value-in-memory">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">04</p>
+  <h1>Key-value and in-memory databases</h1>
+  <p class="plate-lede">Learn how key-value stores trade query power for speed and scale, use Redis and Valkey data structures for sessions, carts, leaderboards, rate limits, idempotency keys and streams, design DynamoDB keys and single-table models around access patterns, and choose between in-memory servers, managed services, coordination stores and embedded engines.</p>
+</header>
+
+<p class="lede">Almost every production API leans on a key-value store somewhere: the cache in front of the database, the session store, the rate limiter, the idempotency keys that make retries safe, or, on AWS, DynamoDB as the main database. Key-value stores are the fastest and most scalable databases there are precisely because they promise so little: give a key, get a value. This module shows what that small promise buys you, what it costs, and which product fits which job.</p>
+
+<p>It follows <a href="03-distributed-sql.html">Distributed SQL and NewSQL</a>, which kept the full relational model and paid for it with coordination, and comes before <a href="05-document-wide-column.html">Document and wide-column databases</a>, which loosen the key-value model again. The System Design track already covers the ideas underneath: caching patterns in <a href="../system-design/06-caching.html">Caching</a>, the database families in <a href="../system-design/07-databases.html#key-value">Choosing a database</a>, and partitioning in <a href="../system-design/08-replication-sharding.html">Replication and sharding</a>. The examples use the shop: customers alice and bob, orders such as <code>ord_42</code>, carts, sessions, a points leaderboard, and the AI shopping assistant.</p>
+
+<h2 id="coat-check">A coat check, not a library</h2>
+
+<p>At a theatre coat check you hand over your coat and receive ticket 42. At the end of the evening you hand back ticket 42 and get your coat in seconds, however many hundreds of coats hang on the rails, because the ticket number says exactly which hook to go to. The attendant never looks in your pockets and cannot answer "which coats are blue?" or "every coat handed in after eight o'clock": the only question the coat check answers is "ticket 42, please". When the evening gets busy, the theatre opens a second counter for tickets 500 to 999, and the two counters never need to talk to each other.</p>
+
+<p>That is a <strong>key-value store</strong>. The ticket is the <strong>key</strong>, the coat is the <strong>value</strong>, the rails are memory or disk, and the second counter is a <strong>partition</strong> (also called a shard). The library from <a href="../system-design/07-databases.html#library">Choosing a database</a> can answer almost any question about its books; the coat check answers one question, but answers it faster than anyone and keeps answering it however big the theatre gets.</p>
+
+<dl class="terms">
+  <dt>Key</dt><dd>A unique name for one value, usually a short string such as <code>cart:alice</code> or <code>session:9f2c</code>. You choose it, and every later read must know it.</dd>
+  <dt>Value</dt><dd>The data stored under the key. In a plain key-value store it is an opaque blob of bytes; Redis gives values a type (string, hash, list, sorted set and more), and DynamoDB stores an item made of named attributes.</dd>
+  <dt>TTL</dt><dd>Time to live: an expiry set on a key, after which the store deletes it on its own. Sessions, caches, rate-limit counters and idempotency keys all rely on it.</dd>
+  <dt>Partition</dt><dd>A slice of the keyspace stored on one machine. The store hashes each key to pick its partition, so any client can work out where a key lives without asking anyone.</dd>
+  <dt>In-memory database</dt><dd>A database that serves every read and write from RAM (random-access memory) and uses disk, if at all, only for recovery. Redis, Valkey, Memcached and Dragonfly are in-memory; DynamoDB and etcd keep their data on disk.</dd>
+</dl>
+
+<h2 id="kv-model">The key-value model</h2>
+
+<p>The whole interface fits on a ticket: <code>get(key)</code>, <code>put(key, value)</code> and <code>delete(key)</code>. Real stores add a few extras that follow from the same idea: an expiry per key, an atomic increment, a conditional put ("only if the key does not exist yet"), and, in stores that keep keys sorted, a scan over a range of keys. There is no query language to parse, no planner choosing between plans, and no join.</p>
+
+<h3 id="why-fast">Why it is fast and easy to scale</h3>
+
+<ul>
+  <li><strong>One lookup per request.</strong> A hash table finds a key in constant time, O(1), however many keys there are. A sorted structure (a B-tree or an LSM-tree, see <a href="../system-design/07-databases.html#storage-engines">storage engines</a>) does it in O(log n). Either way the store touches one place, not a set of tables.</li>
+  <li><strong>Memory is close.</strong> An in-memory store reads RAM in about 100 nanoseconds, against roughly 100 microseconds for an SSD read and a few hundred microseconds for a network round trip in one data centre (orders of magnitude, from <a href="../system-design/02-estimation.html#latency-numbers">latency numbers</a>). Once the data is in RAM, the network is the slow part, which is why Redis answers in well under a millisecond.</li>
+  <li><strong>Keys spread themselves.</strong> Hash the key, take the result modulo the number of slots, and you know which machine holds it. No request needs two machines, so adding machines adds capacity almost linearly. <a href="../system-design/08-replication-sharding.html#consistent-hashing">Consistent hashing</a> and fixed slot maps keep the number of keys that move small when you add a machine.</li>
+</ul>
+
+<h3 id="what-you-give-up">What you give up</h3>
+
+<ul>
+  <li><strong>Ad hoc questions.</strong> "Every cart that holds product <code>p_7</code>" means reading every key. Anything you will ask later has to be designed into the keys now, or copied into a second structure you keep in step.</li>
+  <li><strong>Joins and relationships.</strong> The store does not know that <code>order:ord_42</code> belongs to <code>customer:alice</code>. If you need both, you make two lookups or you store a copy.</li>
+  <li><strong>Broad transactions.</strong> Most stores make one key, or one partition, atomic. Transactions across partitions are either missing, limited (DynamoDB transactions hold up to 100 items) or the product's main selling point (FoundationDB, TiKV).</li>
+  <li><strong>Schema help.</strong> Nothing checks that every cart has a customer or that a quantity is positive. The rules live in your code.</li>
+</ul>
+
+<h3 id="key-design">Designing keys</h3>
+
+<p>In a key-value store the key design <em>is</em> the schema. A few conventions make keys readable and safe:</p>
+
+<table>
+  <thead><tr><th>Key</th><th>Value</th><th>Expiry</th><th>Used for</th></tr></thead>
+  <tbody>
+    <tr><td><code>session:9f2c</code></td><td>JSON with the user ID and login time</td><td>30 minutes, renewed on activity</td><td>Web and mobile sessions</td></tr>
+    <tr><td><code>cart:alice</code></td><td>Hash: product ID to quantity</td><td>7 days</td><td>Shopping cart</td></tr>
+    <tr><td><code>product:p_7:v3</code></td><td>Product JSON</td><td>5 minutes</td><td>Cache entry with a version in the key</td></tr>
+    <tr><td><code>rl:alice:29956320</code></td><td>Counter</td><td>60 seconds</td><td>Rate limit for one minute window</td></tr>
+    <tr><td><code>idem:7c1e9a</code></td><td>Stored API response</td><td>24 hours</td><td>Idempotency key for a <code>POST</code></td></tr>
+    <tr><td><code>lb:spring</code></td><td>Sorted set: customer to points</td><td>none</td><td>Leaderboard for a promotion</td></tr>
+  </tbody>
+</table>
+
+<ul>
+  <li><strong>Namespace with colons:</strong> <code>type:id</code> or <code>type:id:field</code>. Tools group keys by prefix, and you can find a family of keys with <code>SCAN</code> and a pattern. Never run <code>KEYS *</code> in production: it walks every key in one blocking command.</li>
+  <li><strong>Put the access path in the key.</strong> If you look carts up by customer, the customer belongs in the key. If you also need carts by product, you need a second structure.</li>
+  <li><strong>Give temporary data a TTL</strong> when you write it, in the same command (<code>SET ... EX 1800</code>), so a crash between two commands cannot leave a key that lives for ever.</li>
+  <li><strong>Watch for hot and big keys.</strong> One key read by everyone, or one hash with millions of fields, lands on one machine and one thread. <a href="../system-design/06-caching.html#hot-keys">Hot keys</a> and <a href="../system-design/06-caching.html#big-keys">big keys</a> in the caching module show how to split them.</li>
+</ul>
+
+<h2 id="families">Five families of key-value store</h2>
+
+<p>"Key-value" covers products that look alike from the client and are built for very different jobs. Sort them by where the data lives and what they guarantee, and five families appear.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="fam-title fam-desc">
+  <title id="fam-title">Five families of key-value store share the same get, put and delete interface</title>
+  <desc id="fam-desc">A header shows the three verbs GET, PUT and DELETE on the key cart:alice. Below, five cards: in-memory stores such as Redis, Valkey, Dragonfly, Garnet, Memcached and KeyDB for caches, sessions, counters and queues; distributed stores on SSD such as DynamoDB, Cosmos DB for Table, Aerospike and Riak KV for any scale by key; coordination stores such as etcd, ZooKeeper and Consul for configuration, leaders, locks and discovery; transactional ordered stores FoundationDB and TiKV used as the base layer of other databases; and embedded engines such as RocksDB, LevelDB, LMDB, bbolt, BadgerDB and Pebble that run inside other databases.</desc>
+
+  <text class="k-t k-t-b" x="10" y="45">Same three verbs:</text>
+  <rect class="s-trust" x="158" y="26" width="118" height="28" rx="6"/>
+  <text class="k-t k-t-mono" x="168" y="45">GET cart:alice</text>
+  <rect class="s-trust" x="286" y="26" width="150" height="28" rx="6"/>
+  <text class="k-t k-t-mono" x="296" y="45">PUT cart:alice {…}</text>
+  <rect class="s-trust" x="446" y="26" width="140" height="28" rx="6"/>
+  <text class="k-t k-t-mono" x="456" y="45">DELETE cart:alice</text>
+  <text class="k-t-sm" x="600" y="45">engines differ</text>
+
+  <rect class="k-box" x="10" y="72" width="132" height="248" rx="10"/>
+  <use href="#i-chip" x="20" y="84" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="20" y="136">In-memory</text>
+  <text class="k-t-sm" x="20" y="154">data in RAM</text>
+  <text class="k-t-sm" x="20" y="186">Redis, Valkey</text>
+  <text class="k-t-sm" x="20" y="204">Dragonfly, Garnet</text>
+  <text class="k-t-sm" x="20" y="222">Memcached, KeyDB</text>
+  <text class="k-t-sm k-t-b" x="20" y="272">Best for</text>
+  <text class="k-t-sm" x="20" y="290">caches, sessions,</text>
+  <text class="k-t-sm" x="20" y="306">counters, queues</text>
+
+  <rect class="k-box" x="152" y="72" width="132" height="248" rx="10"/>
+  <use href="#i-shards" x="162" y="84" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="162" y="136">Distributed</text>
+  <text class="k-t-sm" x="162" y="154">SSD, many nodes</text>
+  <text class="k-t-sm" x="162" y="186">DynamoDB</text>
+  <text class="k-t-sm" x="162" y="204">Cosmos DB Table</text>
+  <text class="k-t-sm" x="162" y="222">Aerospike</text>
+  <text class="k-t-sm" x="162" y="240">Riak KV (history)</text>
+  <text class="k-t-sm k-t-b" x="162" y="272">Best for</text>
+  <text class="k-t-sm" x="162" y="290">any scale by key,</text>
+  <text class="k-t-sm" x="162" y="306">serverless APIs</text>
+
+  <rect class="k-box" x="294" y="72" width="132" height="248" rx="10"/>
+  <use href="#i-flag" x="304" y="84" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="304" y="136">Coordination</text>
+  <text class="k-t-sm" x="304" y="154">Raft, small data</text>
+  <text class="k-t-sm" x="304" y="186">etcd</text>
+  <text class="k-t-sm" x="304" y="204">ZooKeeper</text>
+  <text class="k-t-sm" x="304" y="222">Consul</text>
+  <text class="k-t-sm k-t-b" x="304" y="272">Best for</text>
+  <text class="k-t-sm" x="304" y="290">config, leaders,</text>
+  <text class="k-t-sm" x="304" y="306">locks, discovery</text>
+
+  <rect class="k-box" x="436" y="72" width="132" height="248" rx="10"/>
+  <use href="#i-db" x="446" y="84" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="446" y="136">Transactional</text>
+  <text class="k-t-sm" x="446" y="154">sorted, ACID</text>
+  <text class="k-t-sm" x="446" y="186">FoundationDB</text>
+  <text class="k-t-sm" x="446" y="204">TiKV</text>
+  <text class="k-t-sm k-t-b" x="446" y="272">Best for</text>
+  <text class="k-t-sm" x="446" y="290">the base layer of</text>
+  <text class="k-t-sm" x="446" y="306">other databases</text>
+
+  <rect class="k-box" x="578" y="72" width="132" height="248" rx="10"/>
+  <use href="#i-package" x="588" y="84" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="588" y="136">Embedded</text>
+  <text class="k-t-sm" x="588" y="154">in your process</text>
+  <text class="k-t-sm" x="588" y="186">RocksDB, LevelDB</text>
+  <text class="k-t-sm" x="588" y="204">LMDB, bbolt</text>
+  <text class="k-t-sm" x="588" y="222">BadgerDB, Pebble</text>
+  <text class="k-t-sm k-t-b" x="588" y="272">Best for</text>
+  <text class="k-t-sm" x="588" y="290">storage engines</text>
+  <text class="k-t-sm" x="588" y="306">inside databases</text>
+</svg>
+<figcaption>Every family answers "give me the value for this key", but they put the data in different places and promise different things: RAM and speed, SSD and limitless scale, consensus and correctness, multi-key ACID transactions, or a library linked into your own program with no server at all.</figcaption>
+</figure>
+
+<h3 id="in-memory-family">In-memory data structure servers</h3>
+
+<p>A server process that holds everything in RAM and answers over the network in well under a millisecond. <strong>Redis</strong> (2009) defined the family: values are typed data structures with atomic commands, and the server can snapshot or log to disk. <strong>Valkey</strong> is the Linux Foundation fork of Redis from 2024, <strong>Dragonfly</strong>, <strong>KeyDB</strong> and Microsoft's <strong>Garnet</strong> are newer engines that speak the same protocol, and <strong>Memcached</strong> (2003) is the minimal, cache-only ancestor. They are covered in detail below. Java-centric <em>in-memory data grids</em> such as Hazelcast and Apache Ignite belong nearby: they spread maps across a cluster of JVMs and run computations next to the data.</p>
+
+<h3 id="distributed-family">Distributed persistent stores</h3>
+
+<p>Data lives on SSDs across many machines, replicated for durability, and the store scales to any size by adding partitions. Amazon's 2007 <em>Dynamo</em> paper described a leaderless, always-writable key-value store built from consistent hashing, quorums and vector clocks, and inspired a generation of databases: <strong>Riak KV</strong> (Basho, which closed in 2017; the code lives on as an open-source community project), Project Voldemort and, partly, Cassandra. <strong>Amazon DynamoDB</strong> (2012) took the name but not the leaderless design: it is a fully managed service with a leader per partition, covered in depth <a href="#dynamodb">below</a>. <strong>Azure Cosmos DB for Table</strong> and the older Azure Table Storage store entities under a <code>PartitionKey</code> and <code>RowKey</code> (Cosmos DB as a whole belongs to <a href="05-document-wide-column.html">module 05</a>). <strong>Aerospike</strong> keeps its index in RAM and the data on SSD, which gives predictable sub-millisecond reads at very high rates; ad tech, fraud scoring and payments use it, and its community edition is AGPLv3 (GNU Affero General Public License version 3).</p>
+
+<h3 id="coordination-family">Coordination stores</h3>
+
+<p>Small, strongly consistent key-value stores whose job is to help other systems agree: which node is the leader, what the current configuration is, which instances of a service are alive. Every write goes through a consensus protocol (<a href="../system-design/09-consistency-consensus.html#raft">Raft</a> or a relative), so reads are linearizable and a minority of failed machines cannot cause a split brain. In exchange, all writes go through one leader and the whole dataset is small.</p>
+
+<ul>
+  <li><strong>etcd</strong> stores keys in a flat, sorted keyspace with multi-version concurrency control (every change gets a revision), <em>watches</em> that stream changes to clients, <em>leases</em> that expire keys when a client stops renewing them, and compare-and-swap transactions. It is the database behind every Kubernetes cluster (<a href="../modules/02-architecture.html#etcd">Kubernetes architecture</a>, <a href="../cncf/storage.html#etcd">etcd in the CNCF storage guide</a>). Its default storage quota is 2 GB and the suggested maximum is 8 GB: it is a store for configuration and coordination, not for application data.</li>
+  <li><strong>Apache ZooKeeper</strong> stores a tree of small nodes (<em>znodes</em>) replicated with its own ZAB protocol. It coordinated the Hadoop generation: HBase, Solr and, until Kafka 4.0 removed it in March 2025, Kafka.</li>
+  <li><strong>Consul</strong> from HashiCorp combines a Raft-replicated key-value store with service discovery and health checks. It moved to the Business Source License in 2023.</li>
+</ul>
+
+<p>With the <code>etcdctl</code> client, a configuration value, a watch and a lease look like this. The first command stores a value, the second streams every later change under the prefix, the third creates a 10-second lease, and the last writes a key attached to that lease (using the ID the third command printed), so the key vanishes if <code>api-7</code> stops renewing it:</p>
+
+<pre class="code" data-lang="etcdctl"><code>etcdctl put /shop/config/flash-sale on
+etcdctl watch --prefix /shop/config/
+etcdctl lease grant 10
+etcdctl put /shop/leader api-7 --lease=694d9b2c1e7f0a11</code></pre>
+
+<p>Use leader election and locks from etcd with the care described in <a href="../system-design/09-consistency-consensus.html#leases">leases</a> and <a href="../system-design/09-consistency-consensus.html#fencing">fencing</a>: a lease tells you who <em>should</em> be leader, not who still thinks it is.</p>
+
+<h3 id="ordered-family">Ordered, transactional key-value stores</h3>
+
+<p>These keep keys in sorted order across a cluster, so you can scan ranges, and run ACID transactions (atomic, consistent, isolated, durable: see <a href="../system-design/07-databases.html#acid">ACID</a>) across any keys on any machines. They are rarely used directly by applications; they are the foundation that higher-level databases are built on.</p>
+
+<ul>
+  <li><strong>FoundationDB</strong>, bought by Apple in 2015 and open-sourced under Apache 2.0 in 2018, offers strictly serializable transactions over an ordered keyspace and almost nothing else. Everything else (documents, records, indexes, queues) is built as a <em>layer</em> on top, such as Apple's Record Layer behind CloudKit; Snowflake keeps its metadata in it. It is famous for deterministic simulation testing, which replays thousands of simulated failures to find bugs before production does. Transactions are kept short by design: at most 5 seconds and 10 MB.</li>
+  <li><strong>TiKV</strong>, a CNCF graduated project written in Rust, splits the sorted keyspace into Raft-replicated regions and runs Percolator-style distributed transactions. It is the storage layer of TiDB (<a href="03-distributed-sql.html">module 03</a>) and can be used on its own as a raw or transactional key-value store (<a href="../cncf/storage.html#tikv">TiKV on Kubernetes</a>).</li>
+</ul>
+
+<h3 id="embedded-family">Embedded storage engines</h3>
+
+<p>An embedded engine is a library, not a server: your program links it and calls <code>get</code> and <code>put</code> as functions, with no network hop. Most databases you will meet in this track are built on one, so knowing them explains a lot about their behaviour.</p>
+
+<ul>
+  <li><strong>LevelDB</strong> (Google, 2011) is a compact <a href="../system-design/07-databases.html#lsm-tree">LSM-tree</a>: writes go to an in-memory table and a log, then to sorted files that are merged in the background.</li>
+  <li><strong>RocksDB</strong> is Meta's 2012 fork of LevelDB, tuned for SSDs and many cores, and the most widely embedded engine there is: TiKV, YugabyteDB, MyRocks (MySQL on RocksDB), Kafka Streams and Apache Flink state, Ceph's metadata and many more. Apache Kvrocks puts the Redis protocol on top of it, for Redis-style data larger than memory.</li>
+  <li><strong>Pebble</strong> is CockroachDB's Go rewrite of the RocksDB ideas, which replaced RocksDB inside CockroachDB in 2020. <strong>BadgerDB</strong> is a Go LSM-tree that stores large values in a separate log to cut write amplification; Dgraph uses it.</li>
+  <li><strong>LMDB</strong> (Lightning Memory-Mapped Database) is a copy-on-write B+tree read through a memory map: readers never block, there is one writer at a time, and it cannot be corrupted by a crash. OpenLDAP and Meilisearch use it.</li>
+  <li><strong>bbolt</strong> is etcd's maintained fork of BoltDB, a single-file B+tree for Go in the LMDB style. Every etcd server, and so every Kubernetes cluster, stores its data in it.</li>
+</ul>
+
+<p>The trade-off between LSM-trees (fast writes, compaction work) and B-trees (fast reads, in-place updates) is explained in <a href="../system-design/07-databases.html#storage-engines">storage engines</a>. Pick an embedded engine when you are building a database, a queue or a stateful service and want durable local storage without running a separate server; pick a server when several programs must share the data.</p>
+
+<h2 id="redis">Redis and Valkey: a server of data structures</h2>
+
+<p>Salvatore Sanfilippo wrote Redis (REmote DIctionary Server) in 2009 to keep a real-time analytics counter fast, and the idea that made it popular is simple: instead of storing opaque blobs, store <em>data structures</em> and give each one atomic commands. A cart is a hash you increment in place, a leaderboard is a sorted set you add points to, a queue is a list you push to and pop from. You change the value with one command instead of reading it, changing it in your code and writing it back, so two clients cannot overwrite each other's changes.</p>
+
+<p>Clients talk to the server over <strong>RESP</strong> (the REdis Serialization Protocol), a simple text-based protocol over TCP. Valkey, Dragonfly, KeyDB, Garnet, Kvrocks and Upstash all speak RESP, so the same client libraries and the same commands work against all of them. Everything in this section applies to Redis and Valkey alike; the <a href="#licence-forks">licence story</a> explains why there are two.</p>
+
+<h3 id="data-structures">The data structures</h3>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 430" role="img" aria-labelledby="ds-title ds-desc">
+  <title id="ds-title">Redis and Valkey data structures with the shop's keys</title>
+  <desc id="ds-desc">Six cards. String: session:9f2c holds a JSON value and views:p_7 holds the counter 1042. Hash: cart:alice maps p_7 to 2, p_9 to 1 and p_3 to 4. List: recent:alice holds p_9, p_7, p_3 and p_1 in order. Set: tags:p_7 holds kitchen, gift and blue. Sorted set: lb:spring holds alice 130, bob 120 and dan 100 ordered by score. Stream: orders:events holds the entries created, paid and shipped. A band below lists bitmaps, HyperLogLog and geo indexes, plus JSON, the query engine, time series, probabilistic types and vector sets, which are in core since Redis 8.</desc>
+
+  <rect class="k-box" x="10" y="10" width="220" height="156" rx="10"/>
+  <text class="k-t k-t-b" x="22" y="34">String</text>
+  <text class="k-t-sm k-t-e" x="218" y="34">up to 512 MB</text>
+  <rect class="s-trust" x="22" y="46" width="104" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="30" y="62">session:9f2c</text>
+  <path class="k-line" d="M126 58 H140" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="146" y="46" width="72" height="24" rx="4"/>
+  <text class="k-t k-t-mono k-t-c" x="182" y="62">{...}</text>
+  <rect class="s-trust" x="22" y="78" width="104" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="30" y="94">views:p_7</text>
+  <path class="k-line" d="M126 90 H140" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="146" y="78" width="72" height="24" rx="4"/>
+  <text class="k-t k-t-mono k-t-c" x="182" y="94">1042</text>
+  <text class="k-t-sm" x="22" y="134">INCR adds 1 atomically</text>
+  <text class="k-t-sm k-t-b" x="22" y="154">SET, GET, INCR, EXPIRE</text>
+
+  <rect class="k-box" x="250" y="10" width="220" height="156" rx="10"/>
+  <text class="k-t k-t-b" x="262" y="34">Hash</text>
+  <text class="k-t-sm k-t-e" x="458" y="34">fields in one key</text>
+  <rect class="s-trust" x="262" y="46" width="96" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="270" y="62">cart:alice</text>
+  <path class="k-line" d="M358 58 H370" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="376" y="46" width="82" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="386" y="62">p_7</text>
+  <text class="k-t k-t-mono k-t-e" x="448" y="62">2</text>
+  <rect class="k-store" x="376" y="74" width="82" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="386" y="90">p_9</text>
+  <text class="k-t k-t-mono k-t-e" x="448" y="90">1</text>
+  <rect class="k-store" x="376" y="102" width="82" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="386" y="118">p_3</text>
+  <text class="k-t k-t-mono k-t-e" x="448" y="118">4</text>
+  <text class="k-t-sm" x="262" y="94">field to value,</text>
+  <text class="k-t-sm" x="262" y="112">one per product</text>
+  <text class="k-t-sm k-t-b" x="262" y="154">HSET, HINCRBY, HGETALL</text>
+
+  <rect class="k-box" x="490" y="10" width="220" height="156" rx="10"/>
+  <text class="k-t k-t-b" x="502" y="34">List</text>
+  <text class="k-t-sm k-t-e" x="698" y="34">ordered, both ends</text>
+  <rect class="s-trust" x="502" y="46" width="112" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="510" y="62">recent:alice</text>
+  <rect class="k-store" x="518" y="82" width="40" height="24" rx="4"/>
+  <text class="k-t k-t-mono k-t-c" x="538" y="98">p_9</text>
+  <rect class="k-store" x="562" y="82" width="40" height="24" rx="4"/>
+  <text class="k-t k-t-mono k-t-c" x="582" y="98">p_7</text>
+  <rect class="k-store" x="606" y="82" width="40" height="24" rx="4"/>
+  <text class="k-t k-t-mono k-t-c" x="626" y="98">p_3</text>
+  <rect class="k-store" x="650" y="82" width="40" height="24" rx="4"/>
+  <text class="k-t k-t-mono k-t-c" x="670" y="98">p_1</text>
+  <path class="k-line-helm" d="M502 94 H514" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm" x="502" y="134">push at the head, trim to 20</text>
+  <text class="k-t-sm k-t-b" x="502" y="154">LPUSH, LRANGE, LTRIM, BRPOP</text>
+
+  <rect class="k-box" x="10" y="176" width="220" height="156" rx="10"/>
+  <text class="k-t k-t-b" x="22" y="200">Set</text>
+  <text class="k-t-sm k-t-e" x="218" y="200">unique members</text>
+  <rect class="s-trust" x="22" y="212" width="82" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="30" y="228">tags:p_7</text>
+  <rect class="s-good" x="22" y="246" width="64" height="24" rx="12"/>
+  <text class="k-t-sm k-t-c" x="54" y="262">kitchen</text>
+  <rect class="s-good" x="94" y="246" width="50" height="24" rx="12"/>
+  <text class="k-t-sm k-t-c" x="119" y="262">gift</text>
+  <rect class="s-good" x="152" y="246" width="50" height="24" rx="12"/>
+  <text class="k-t-sm k-t-c" x="177" y="262">blue</text>
+  <text class="k-t-sm" x="22" y="300">SINTER finds shared tags</text>
+  <text class="k-t-sm k-t-b" x="22" y="320">SADD, SISMEMBER, SINTER</text>
+
+  <rect class="k-box" x="250" y="176" width="220" height="156" rx="10"/>
+  <text class="k-t k-t-b" x="262" y="200">Sorted set</text>
+  <text class="k-t-sm k-t-e" x="458" y="200">ordered by score</text>
+  <rect class="s-trust" x="262" y="212" width="86" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="270" y="228">lb:spring</text>
+  <rect class="k-store" x="362" y="212" width="96" height="22" rx="4"/>
+  <text class="k-t-sm" x="370" y="227">alice</text>
+  <text class="k-t k-t-mono k-t-e" x="450" y="227">130</text>
+  <rect class="k-store" x="362" y="238" width="96" height="22" rx="4"/>
+  <text class="k-t-sm" x="370" y="253">bob</text>
+  <text class="k-t k-t-mono k-t-e" x="450" y="253">120</text>
+  <rect class="k-store" x="362" y="264" width="96" height="22" rx="4"/>
+  <text class="k-t-sm" x="370" y="279">dan</text>
+  <text class="k-t k-t-mono k-t-e" x="450" y="279">100</text>
+  <text class="k-t-sm" x="262" y="304">rank and range in O(log N)</text>
+  <text class="k-t-sm k-t-b" x="262" y="320">ZINCRBY, ZRANGE, ZRANK</text>
+
+  <rect class="k-box" x="490" y="176" width="220" height="156" rx="10"/>
+  <text class="k-t k-t-b" x="502" y="200">Stream</text>
+  <text class="k-t-sm k-t-e" x="698" y="200">append-only log</text>
+  <rect class="s-trust" x="502" y="212" width="112" height="24" rx="4"/>
+  <text class="k-t k-t-mono" x="510" y="228">orders:events</text>
+  <rect class="k-store" x="502" y="246" width="66" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="535" y="262">created</text>
+  <rect class="k-store" x="574" y="246" width="46" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="597" y="262">paid</text>
+  <rect class="k-store" x="626" y="246" width="66" height="24" rx="4"/>
+  <text class="k-t-sm k-t-c" x="659" y="262">shipped</text>
+  <text class="k-t-sm" x="502" y="300">consumer groups track acks</text>
+  <text class="k-t-sm k-t-b" x="502" y="320">XADD, XREADGROUP, XACK</text>
+
+  <rect class="k-box" x="10" y="344" width="700" height="80" rx="10"/>
+  <text class="k-t k-t-b" x="22" y="366">Also built in</text>
+  <rect class="s-trust" x="22" y="376" width="56" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="50" y="391">Bitmaps</text>
+  <rect class="s-trust" x="84" y="376" width="81" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="124.5" y="391">HyperLogLog</text>
+  <rect class="s-trust" x="171" y="376" width="36" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="189" y="391">Geo</text>
+  <rect class="s-warn" x="213" y="376" width="50" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="238" y="391">JSON *</text>
+  <rect class="s-warn" x="269" y="376" width="100" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="319" y="391">Query engine *</text>
+  <rect class="s-warn" x="375" y="376" width="94" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="422" y="391">Time series *</text>
+  <rect class="s-warn" x="475" y="376" width="107" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="528.5" y="391">Probabilistic *</text>
+  <rect class="s-warn" x="588" y="376" width="94" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="635" y="391">Vector sets *</text>
+  <text class="k-t-sm" x="22" y="414">* in core since Redis 8 (May 2025). Valkey offers JSON, Bloom filters and search as modules.</text>
+</svg>
+<figcaption>Each key holds one typed structure, and each type has its own atomic commands. Picking the right structure is most of the design work: the cart is a hash so one product's quantity changes without rewriting the whole cart, and the leaderboard is a sorted set so the ranking is always up to date.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Type</th><th>What it is</th><th>Shop example</th><th>Key commands and cost</th></tr></thead>
+  <tbody>
+    <tr><td>String</td><td>Bytes up to 512 MB: text, JSON, a serialised object or a number</td><td>Session JSON, cached product, view counter</td><td><code>SET</code> (with <code>EX</code>, <code>NX</code>, <code>XX</code>), <code>GET</code>, <code>INCR</code>, <code>INCRBY</code>: O(1)</td></tr>
+    <tr><td>Hash</td><td>A map of fields to values inside one key</td><td>alice's cart, a feature-flag table</td><td><code>HSET</code>, <code>HGET</code>, <code>HINCRBY</code>: O(1) per field; <code>HGETALL</code>: O(fields)</td></tr>
+    <tr><td>List</td><td>A sequence you push and pop at either end</td><td>Recently viewed products, a simple job queue</td><td><code>LPUSH</code>, <code>RPOP</code>, blocking <code>BRPOP</code>, <code>LMOVE</code>: O(1); <code>LRANGE</code>: O(items returned)</td></tr>
+    <tr><td>Set</td><td>Unique members, no order</td><td>Tags on a product, who liked a review</td><td><code>SADD</code>, <code>SISMEMBER</code>: O(1); <code>SINTER</code>, <code>SUNION</code></td></tr>
+    <tr><td>Sorted set</td><td>Unique members, each with a score, kept in score order</td><td>Leaderboards, best sellers, sliding-window rate limits, delayed jobs by time</td><td><code>ZADD</code>, <code>ZINCRBY</code>, <code>ZRANK</code>: O(log N); <code>ZRANGE</code>: O(log N + M)</td></tr>
+    <tr><td>Stream</td><td>An append-only log of entries with IDs, read by consumer groups</td><td>Order events for the email and warehouse workers</td><td><code>XADD</code>, <code>XREADGROUP</code>, <code>XACK</code>, <code>XAUTOCLAIM</code></td></tr>
+    <tr><td>Bitmap</td><td>A string addressed bit by bit</td><td>Which customers visited on each day</td><td><code>SETBIT</code>, <code>BITCOUNT</code></td></tr>
+    <tr><td>HyperLogLog</td><td>A fixed 12 KB counter of distinct items, about 0.81% standard error</td><td>Unique visitors per product page</td><td><code>PFADD</code>, <code>PFCOUNT</code>, <code>PFMERGE</code> (<a href="../system-design/15-scale-techniques.html#hyperloglog">how it works</a>)</td></tr>
+    <tr><td>Geo</td><td>Longitude and latitude stored as a geohash in a sorted set</td><td>Pickup points near a customer</td><td><code>GEOADD</code>, <code>GEOSEARCH</code> (<a href="../system-design/15-scale-techniques.html#geohash">geohash</a>)</td></tr>
+  </tbody>
+</table>
+
+<h3 id="redis-8">Redis 8: the modules move into core</h3>
+
+<p>For years the richer features shipped as separately licensed <em>modules</em>, bundled as Redis Stack: RedisJSON, RediSearch, RedisTimeSeries and RedisBloom. <strong>Redis 8, released in May 2025</strong>, folded them into the core server, so a plain Redis 8 now has:</p>
+
+<ul>
+  <li><strong>JSON</strong> documents you can read and update by path (<code>JSON.SET cart:alice $.items[0].qty 3</code>).</li>
+  <li>The <strong>Redis Query Engine</strong>: secondary indexes over hashes and JSON, full-text search, numeric and tag filters, aggregations, and vector similarity search (<code>FT.CREATE</code>, <code>FT.SEARCH</code>). With it, Redis answers some questions by value, not only by key.</li>
+  <li><strong>Time series</strong> with downsampling and retention rules, for metrics such as warehouse robot telemetry (dedicated time-series databases are in <a href="06-graph-time-series-search.html">module 06</a>).</li>
+  <li><strong>Probabilistic types</strong>: Bloom and cuckoo filters, count-min sketch, top-k and t-digest (<a href="../system-design/15-scale-techniques.html#bloom-filters">Bloom filters</a> and <a href="../system-design/15-scale-techniques.html#count-min-sketch">count-min sketch</a> are explained in System Design).</li>
+  <li><strong>Vector sets</strong>, a new native type for vector similarity written by Redis's creator, in beta at launch, alongside the Query Engine's vector indexes (<a href="09-vector-ai-databases.html">module 09</a> covers vector search).</li>
+</ul>
+
+<p>Valkey took a different route: the core stays small, and JSON, Bloom filters and vector search ship as separate BSD-licensed modules (<code>valkey-json</code>, <code>valkey-bloom</code> and <code>valkey-search</code>). If your design depends on any of these, check that the engine and managed service you choose actually include them.</p>
+
+<h3 id="single-threaded">One command at a time</h3>
+
+<p>Redis executes commands on a <strong>single main thread</strong>, one after another. That sounds like a weakness, and on a 64-core machine it partly is, but it is also why Redis is easy to reason about: <strong>every command is atomic</strong>. While <code>INCR views:p_7</code> runs, no other command can read or change anything, so a thousand clients incrementing the same counter never lose an update, and nobody needs a lock. Since Redis 6.0 (2020), optional <em>I/O threads</em> read requests from and write replies to the network in parallel, and Valkey 8.0 (September 2024) reworked that threading substantially; in both, the commands themselves still run one at a time.</p>
+
+<p>The flip side: one slow command stalls every client. Commands that walk a whole structure are O(N) and dangerous on big keys:</p>
+
+<ul>
+  <li><code>KEYS pattern</code> walks the whole keyspace: use <code>SCAN</code>, which returns a page of keys per call.</li>
+  <li><code>HGETALL</code>, <code>SMEMBERS</code> and <code>LRANGE 0 -1</code> on a structure with millions of members: use <code>HSCAN</code>, <code>SSCAN</code> or bounded ranges.</li>
+  <li><code>DEL</code> on a huge key frees all its memory on the main thread: <code>UNLINK</code> frees it in the background.</li>
+  <li>Long Lua scripts block the server for as long as they run.</li>
+</ul>
+
+<p><code>SLOWLOG GET</code> lists recent slow commands and <code>LATENCY DOCTOR</code> explains latency spikes. Because one shard uses one core for commands, you scale a Redis deployment by adding shards (<a href="#redis-cluster">Redis Cluster</a>) or by choosing a multi-threaded engine such as Dragonfly.</p>
+
+<h3 id="atomic-groups">Scripts, transactions and pipelines</h3>
+
+<p>When one command is not enough, there are four ways to send several, and they are easy to confuse:</p>
+
+<table>
+  <thead><tr><th>Mechanism</th><th>What it does</th><th>Atomic?</th><th>Use it for</th></tr></thead>
+  <tbody>
+    <tr><td>Pipelining</td><td>The client sends many commands without waiting for each reply, then reads all the replies</td><td>No: other clients' commands can interleave</td><td>Bulk loads and batches: cuts round trips from N to 1</td></tr>
+    <tr><td><code>MULTI</code> / <code>EXEC</code></td><td>Queues commands and runs them as one block with nothing interleaved</td><td>Yes, but no rollback: if one command fails at run time, the others still apply</td><td>Updating several keys together, such as a cart and its item count</td></tr>
+    <tr><td><code>WATCH</code> + <code>MULTI</code></td><td><code>EXEC</code> fails if a watched key changed since <code>WATCH</code>; the client retries</td><td>Yes, optimistic</td><td>Read, decide in code, then write (check-and-set)</td></tr>
+    <tr><td>Lua: <code>EVAL</code>, functions</td><td>Runs a script inside the server; nothing else runs until it finishes</td><td>Yes</td><td>Logic with conditions: token buckets, lock release, "decrement stock only if positive"</td></tr>
+  </tbody>
+</table>
+
+<p>Redis 7.0 (2022) added <strong>functions</strong> (<code>FUNCTION LOAD</code>, <code>FCALL</code>): named Lua libraries that are stored, replicated and persisted with the data, so every application calls the same version instead of shipping its own script text. Valkey keeps <code>redis.call</code> working in scripts and adds <code>server.call</code> as an alias. A script that only reserves stock when enough is left looks like this:</p>
+
+<pre class="code" data-lang="Lua"><code>-- KEYS[1] = stock:p_7, ARGV[1] = quantity wanted
+local left = tonumber(redis.call('GET', KEYS[1]) or '0')
+if left &lt; tonumber(ARGV[1]) then
+  return -1                                   -- not enough: change nothing
+end
+return redis.call('DECRBY', KEYS[1], ARGV[1])  -- reserve and return what is left</code></pre>
+
+<p>Inside Redis Cluster every key a script or <code>MULTI</code> block touches must live in the same hash slot, which is what <a href="#redis-cluster">hash tags</a> are for.</p>
+
+<h2 id="leaderboard">Sorted sets: a leaderboard in three commands</h2>
+
+<p>The shop runs a spring promotion: customers earn points for reviews and purchases, and the app shows the top players and "your rank". In a relational table this is an <code>ORDER BY points DESC</code> query plus a <code>COUNT(*)</code> for the rank, re-run on every page view. A sorted set keeps the ranking up to date as scores change. Internally it is a <strong>skip list</strong> (a sorted linked list with express lanes, explained in <a href="../system-design/15-scale-techniques.html#sorted-sets">skip lists and sorted sets</a>) plus a hash table from member to score, so finding a member, changing its score and asking its rank all take O(log N).</p>
+
+<figure class="anim" data-autoplay data-interval="3800">
+<figcaption class="anim-title">A points leaderboard with a sorted set</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="lb-title">
+  <title id="lb-title">Five shoppers in the sorted set lb:spring. alice gains 50 points and moves to first place, dan gains 40 and passes carol, the top three are read with ZREVRANGE, and carol's rank is read with ZREVRANK, all in logarithmic time</title>
+
+  <rect class="k-panel" x="10" y="10" width="330" height="280" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="36">Sorted set: lb:spring</text>
+  <text class="k-t k-t-b k-t-c" x="42" y="84">#1</text>
+  <text class="k-t k-t-b k-t-c" x="42" y="126">#2</text>
+  <text class="k-t k-t-b k-t-c" x="42" y="168">#3</text>
+  <text class="k-t k-t-b k-t-c" x="42" y="210" data-hl="5">#4</text>
+  <text class="k-t k-t-b k-t-c" x="42" y="252">#5</text>
+
+  <g data-pos="1:0,0;2:0,42" data-hl="4">
+    <rect class="k-box" x="64" y="62" width="262" height="34" rx="6"/>
+    <text class="k-t k-t-b" x="80" y="84">bob</text>
+    <text class="k-t k-t-mono k-t-e" x="312" y="84">120</text>
+  </g>
+  <g data-pos="1:0,0;2:0,42;3:0,84" data-hl="5">
+    <rect class="k-box" x="64" y="104" width="262" height="34" rx="6"/>
+    <text class="k-t k-t-b" x="80" y="126">carol</text>
+    <text class="k-t k-t-mono k-t-e" x="312" y="126">95</text>
+  </g>
+  <g data-pos="1:0,0;2:0,-84" data-hl="2,4">
+    <rect class="k-box" x="64" y="146" width="262" height="34" rx="6"/>
+    <text class="k-t k-t-b" x="80" y="168">alice</text>
+    <text class="k-t k-t-mono k-t-e" x="312" y="168" data-text="1:80;2:130">80</text>
+  </g>
+  <g data-pos="1:0,0;3:0,-42" data-hl="3,4">
+    <rect class="k-box" x="64" y="188" width="262" height="34" rx="6"/>
+    <text class="k-t k-t-b" x="80" y="210">dan</text>
+    <text class="k-t k-t-mono k-t-e" x="312" y="210" data-text="1:60;3:100">60</text>
+  </g>
+  <g>
+    <rect class="k-box" x="64" y="230" width="262" height="34" rx="6"/>
+    <text class="k-t k-t-b" x="80" y="252">erin</text>
+    <text class="k-t k-t-mono k-t-e" x="312" y="252">40</text>
+  </g>
+  <text class="k-t-sm" x="24" y="282">kept sorted by score, ties by member name</text>
+
+  <rect class="k-box" x="356" y="10" width="354" height="78" rx="8"/>
+  <text class="k-t-sm k-t-b" x="370" y="30">command</text>
+  <rect class="k-store" x="356" y="100" width="354" height="78" rx="8"/>
+  <text class="k-t-sm k-t-b" x="370" y="120">reply</text>
+  <rect class="s-trust" x="356" y="190" width="354" height="100" rx="8"/>
+
+  <g data-show="1">
+    <text class="k-t k-t-mono" x="370" y="52">ZADD lb:spring 120 bob 95 carol</text>
+    <text class="k-t k-t-mono" x="370" y="72">80 alice 60 dan 40 erin</text>
+    <text class="k-t k-t-mono" x="370" y="142">(integer) 5</text>
+    <text class="k-t-sm" x="370" y="162">five members added</text>
+    <text class="k-t-sm" x="370" y="212">A sorted set keeps each member with a score,</text>
+    <text class="k-t-sm" x="370" y="232">always in score order. Inside: a skip list for</text>
+    <text class="k-t-sm" x="370" y="252">the order plus a hash table from member to score.</text>
+    <text class="k-t-sm" x="370" y="272">Small sets are packed into one compact list.</text>
+  </g>
+  <g data-show="2">
+    <text class="k-t k-t-mono" x="370" y="52">ZINCRBY lb:spring 50 alice</text>
+    <text class="k-t k-t-mono" x="370" y="142">"130"</text>
+    <text class="k-t-sm" x="370" y="162">alice's new score</text>
+    <text class="k-t-sm" x="370" y="212">alice earns 50 points. Redis finds her through</text>
+    <text class="k-t-sm" x="370" y="232">the hash table, unlinks her from the skip list</text>
+    <text class="k-t-sm" x="370" y="252">and re-inserts her at 130: O(log N), however</text>
+    <text class="k-t-sm" x="370" y="272">many players there are.</text>
+  </g>
+  <g data-show="3">
+    <text class="k-t k-t-mono" x="370" y="52">ZINCRBY lb:spring 40 dan</text>
+    <text class="k-t k-t-mono" x="370" y="142">"100"</text>
+    <text class="k-t-sm" x="370" y="162">dan's new score</text>
+    <text class="k-t-sm" x="370" y="212">dan passes carol. Nothing else moves: there is</text>
+    <text class="k-t-sm" x="370" y="232">no re-sort of the whole set, only one unlink and</text>
+    <text class="k-t-sm" x="370" y="252">one insert. Two clients adding points at once</text>
+    <text class="k-t-sm" x="370" y="272">cannot lose an update: each command is atomic.</text>
+  </g>
+  <g data-show="4">
+    <text class="k-t k-t-mono" x="370" y="52">ZREVRANGE lb:spring 0 2 WITHSCORES</text>
+    <text class="k-t k-t-mono" x="370" y="142">alice 130, bob 120, dan 100</text>
+    <text class="k-t-sm" x="370" y="162">the top three, highest score first</text>
+    <text class="k-t-sm" x="370" y="212">Cost: O(log N + M), where M is the number of</text>
+    <text class="k-t-sm" x="370" y="232">rows returned, so a top-10 widget stays cheap</text>
+    <text class="k-t-sm" x="370" y="252">with a million players. Newer spelling, since</text>
+    <text class="k-t-sm" x="370" y="272">Redis 6.2: ZRANGE lb:spring 0 2 REV WITHSCORES</text>
+  </g>
+  <g data-show="5">
+    <text class="k-t k-t-mono" x="370" y="52">ZREVRANK lb:spring carol</text>
+    <text class="k-t k-t-mono" x="370" y="142">(integer) 3</text>
+    <text class="k-t-sm" x="370" y="162">ranks start at 0: carol is 4th</text>
+    <text class="k-t-sm" x="370" y="212">"What is my rank?" is one O(log N) call: the</text>
+    <text class="k-t-sm" x="370" y="232">skip list records how many members each of its</text>
+    <text class="k-t-sm" x="370" y="252">express links jumps over, so it counts while it</text>
+    <text class="k-t-sm" x="370" y="272">searches instead of walking every member.</text>
+  </g>
+  <g data-show="6">
+    <text class="k-t k-t-mono" x="370" y="52">SELECT count(*) FROM points</text>
+    <text class="k-t k-t-mono" x="370" y="72">WHERE score &gt; 95;</text>
+    <text class="k-t k-t-mono" x="370" y="142">3</text>
+    <text class="k-t-sm" x="370" y="162">the same rank in SQL, by counting rows</text>
+    <text class="k-t-sm" x="370" y="212">A relational table can do leaderboards: an index</text>
+    <text class="k-t-sm" x="370" y="232">on score finds the top 3 quickly. But a rank is a</text>
+    <text class="k-t-sm" x="370" y="252">count of everyone above you, which costs O(rank),</text>
+    <text class="k-t-sm" x="370" y="272">up to a million index entries per page view.</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><code>ZADD</code> creates the sorted set <code>lb:spring</code> with five members and their points. Redis keeps the members ordered by score at all times; small sets are stored as one compact list, larger ones as a skip list plus a hash table.</li>
+  <li>alice writes a review worth 50 points: <code>ZINCRBY lb:spring 50 alice</code> returns her new score, 130, and she moves to first place. The hash table finds her entry, and the skip list moves it in O(log N) steps.</li>
+  <li>dan earns 40 points and passes carol. Only dan's entry moves. Because each command runs alone on the main thread, two purchases crediting dan at the same moment both count: no lock, no lost update.</li>
+  <li>The home page widget asks for the top three with their scores: <code>ZREVRANGE lb:spring 0 2 WITHSCORES</code>. It costs O(log N + M) for M results. Since Redis 6.2 the preferred form is <code>ZRANGE ... REV</code>; the older command still works.</li>
+  <li>carol opens her profile and asks for her rank: <code>ZREVRANK</code> returns 3, counted from zero, so she is fourth. <code>ZSCORE lb:spring carol</code> returns her points. Both are O(log N), even with millions of players.</li>
+  <li>For comparison, the rank in SQL. An index on the score makes the top-3 query fast, but "how many players are above 95 points" has to count index entries, which grows with the rank. That is why games and promotions keep the live ranking in a sorted set and write final results to the relational database.</li>
+</ol>
+</figure>
+
+<p>Sorted sets do more than rank players: with a timestamp as the score they become a time index (delayed jobs that run "when the score is in the past", a sliding-window rate limiter that keeps one member per request), and with prices as scores they answer "products between 10 and 20 dollars" for a small, hot set. For huge leaderboards, keep a sorted set per region or per day and merge them with <code>ZUNIONSTORE</code>; one sorted set lives on one shard and one thread.</p>
+
+<h2 id="persistence-ha">Persistence, replication and clustering</h2>
+
+<p>An in-memory store loses everything when the process stops, unless it writes to disk. How much you can lose, how quickly you recover and how far you can grow are three separate settings: persistence, replication and sharding. The <a href="../system-design/06-caching.html#redis-persistence">caching module</a> summarises them for caches; here they matter because sessions, carts, rate limits and idempotency keys often live <em>only</em> in Redis.</p>
+
+<h3 id="rdb-aof">Snapshots and the append-only file</h3>
+
+<p>Think of a shop's stock count. Once a night you photograph every shelf (a snapshot), and during the day you also write every sale in a ledger (a log). After a fire you restore from the last photograph and replay the ledger. Redis offers both:</p>
+
+<ul>
+  <li><strong>RDB snapshots</strong> write the whole dataset to one compact file. Redis forks a child process that writes the file while the parent keeps serving; the operating system's copy-on-write shares unchanged memory pages, but every page written to during the snapshot is copied, so a busy server needs spare RAM. Restarts from RDB are fast. You lose every write since the last snapshot, by default taken after 3,600 seconds if at least one key changed, 300 seconds if 100 changed, or 60 seconds if 10,000 changed.</li>
+  <li><strong>The AOF</strong> (append-only file) logs every write command. <code>appendfsync everysec</code>, the usual choice, flushes the log to disk once a second, so a crash loses about a second of writes; <code>always</code> flushes before every reply and costs much more write throughput; <code>no</code> leaves flushing to the operating system. The AOF is rewritten in the background when it grows, and since Redis 7.0 it is a set of files (a base snapshot plus incremental logs). The AOF is off by default.</li>
+</ul>
+
+<table>
+  <thead><tr><th>Setting</th><th>Can lose on a crash</th><th>Cost</th><th>Use it for</th></tr></thead>
+  <tbody>
+    <tr><td>No persistence</td><td>Everything</td><td>None</td><td>A pure cache that can be rebuilt from the database</td></tr>
+    <tr><td>RDB only</td><td>Minutes of writes</td><td>Fork and memory spikes while saving</td><td>Caches that should restart warm, backups</td></tr>
+    <tr><td>AOF <code>everysec</code> (plus RDB)</td><td>About one second</td><td>Larger files, background rewrites</td><td>Sessions, carts, counters, idempotency keys</td></tr>
+    <tr><td>AOF <code>always</code></td><td>Nothing on that machine</td><td>Every write waits for the disk</td><td>Rarely worth it: replication loss is usually bigger</td></tr>
+  </tbody>
+</table>
+
+<h3 id="replication-sentinel">Replicas and Sentinel</h3>
+
+<p>A <strong>replica</strong> connects to its primary, loads a snapshot and then receives a stream of every write. Replication is <a href="../system-design/08-replication-sharding.html#sync-async">asynchronous</a>: the primary replies to the client before the replica has the write. Replicas can serve reads (slightly stale ones) and take over if the primary dies.</p>
+
+<p><strong>Redis Sentinel</strong> automates that takeover for a single primary. Run at least three Sentinel processes on separate machines; when enough of them (the <em>quorum</em>) agree the primary is unreachable, they elect a leader among themselves, which promotes the most up-to-date replica and tells the others to follow it. Clients ask Sentinel for the current primary's address rather than hard-coding it.</p>
+
+<div class="callout warn">
+  <strong>Persistence is not durability</strong>
+  <p>With asynchronous replication, a write that the old primary acknowledged but had not yet sent to the replica is simply gone after a failover, whatever <code>appendfsync</code> says: the AOF is on the dead machine. <code>WAIT 1 100</code> makes the client wait until one replica has the write (or 100 ms pass), and <code>WAITAOF</code> (Redis 7.2) until it is in an AOF; both narrow the window without closing it. If losing an acknowledged write is unacceptable, use a store with a replicated log: <strong>Amazon MemoryDB</strong> writes every change to a multi-AZ (availability zone) transaction log before acknowledging it, and DynamoDB, etcd and PostgreSQL replicate synchronously or by consensus.</p>
+</div>
+
+<h3 id="redis-cluster">Redis Cluster: 16,384 hash slots</h3>
+
+<p>One primary holds as much data as one machine's RAM and runs commands on one core. <strong>Redis Cluster</strong> spreads the keyspace over several primaries, each with its own replicas, and needs no proxy: clients connect straight to the right node. The keyspace is cut into <strong>16,384 hash slots</strong>; a key's slot is <code>CRC16(key) mod 16384</code>, and each primary owns a range of slots. This is the fixed-partition scheme from <a href="../system-design/08-replication-sharding.html#fixed-partitions">Replication and sharding</a>: adding a node moves some slots, not every key.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">How a key finds its node in Redis Cluster</figcaption>
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="slot-title">
+  <title id="slot-title">The client library hashes each key with CRC16, takes the result modulo 16384 to get a slot, and sends the command to the primary that owns that slot. A stale map produces a MOVED redirect, keys in different slots cannot be used together, hash tags force keys into one slot, and a replica takes over when its primary fails</title>
+
+  <rect class="k-panel" x="10" y="10" width="250" height="320" rx="10"/>
+  <text class="k-t-sm k-t-b" x="24" y="30">In the client library</text>
+  <rect class="k-box" x="24" y="40" width="222" height="40" rx="6"/>
+  <text class="k-t-sm" x="36" y="65">key</text>
+  <text class="k-t k-t-mono k-t-e" x="234" y="65" data-text="1:any key;2:cart:alice;3:orders:alice;4:2 keys, MGET;5:{user:alice}:cart;6:cart:alice">any key</text>
+  <path class="k-line" d="M135 80 V100" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="24" y="104" width="222" height="40" rx="6"/>
+  <text class="k-t-sm" x="36" y="129">CRC16</text>
+  <text class="k-t k-t-mono k-t-e" x="234" y="129" data-text="1:0 to 65535;2:63664;3:56003;4:63664, 56003;5:53641;6:63664">0 to 65535</text>
+  <path class="k-line" d="M135 144 V164" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="24" y="168" width="222" height="40" rx="6"/>
+  <text class="k-t-sm" x="36" y="193">mod 16384</text>
+  <text class="k-t k-t-mono k-t-e" x="234" y="193" data-text="1:0 to 16383;2:14512;3:6851;4:14512, 6851;5:4489;6:14512">0 to 16383</text>
+  <path class="k-line" d="M135 208 V228" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="24" y="232" width="222" height="40" rx="6"/>
+  <text class="k-t-sm" x="36" y="257">owner</text>
+  <text class="k-t k-t-mono k-t-e" x="234" y="257" data-text="1:slot map;2:node C;3:node B;4:C and B;5:node A;6:node C′">slot map</text>
+  <text class="k-t-sm" x="24" y="300">slot map cached, refreshed on MOVED</text>
+  <text class="k-t-sm" x="24" y="318">16,384 slots, CRC16 of the key</text>
+
+  <g data-show="1">
+    <text class="k-t k-t-b" x="284" y="34">The keyspace is cut into 16,384 hash slots</text>
+    <text class="k-t-sm" x="284" y="56">Each primary owns a range of slots and has an async replica.</text>
+    <text class="k-t-sm" x="284" y="78">The client library caches a map from slot to node.</text>
+  </g>
+  <g data-show="2">
+    <text class="k-t k-t-mono k-t-b" x="284" y="34">GET cart:alice</text>
+    <text class="k-t-sm" x="284" y="56">CRC16("cart:alice") = 63664, and 63664 mod 16384 = 14512.</text>
+    <text class="k-t-sm" x="284" y="78">Slot 14512 lies in C's range, so the client goes straight to C.</text>
+    <text class="k-t-sm" x="284" y="100">One network hop, no proxy and no central directory.</text>
+  </g>
+  <g data-show="3">
+    <text class="k-t k-t-mono k-t-b" x="284" y="34">GET orders:alice   (slot 6851)</text>
+    <text class="k-t-sm" x="284" y="56">With an out-of-date map the client asks A, which answers:</text>
+    <text class="k-t k-t-mono k-t-bad" x="284" y="78">MOVED 6851 10.0.0.2:6379</text>
+    <text class="k-t-sm" x="284" y="100">The client retries on B and refreshes its slot map.</text>
+  </g>
+  <g data-show="4">
+    <text class="k-t k-t-mono k-t-b" x="284" y="34">MGET cart:alice orders:alice</text>
+    <text class="k-t-sm k-t-bad" x="284" y="56">(error) CROSSSLOT Keys in request don't hash to the same slot</text>
+    <text class="k-t-sm" x="284" y="78">Slots 14512 and 6851 live on different nodes, so commands that</text>
+    <text class="k-t-sm" x="284" y="100">touch several keys (MGET, MULTI, Lua) are refused.</text>
+  </g>
+  <g data-show="5">
+    <text class="k-t k-t-mono k-t-b" x="284" y="34">{user:alice}:cart  {user:alice}:orders</text>
+    <text class="k-t-sm" x="284" y="56">A hash tag: only the text inside { } is hashed, here user:alice.</text>
+    <text class="k-t-sm" x="284" y="78">Both keys land in slot 4489 on A, so MGET, MULTI and Lua work.</text>
+    <text class="k-t-sm" x="284" y="100">Tag per user or per order, never one tag for everything.</text>
+  </g>
+  <g data-show="6">
+    <text class="k-t k-t-b k-t-bad" x="284" y="34">Primary C fails</text>
+    <text class="k-t-sm" x="284" y="56">The other primaries agree it is down and promote C′, which now</text>
+    <text class="k-t-sm" x="284" y="78">serves slots 10923–16383. Clients follow the MOVED replies.</text>
+    <text class="k-t-sm" x="284" y="100">Writes C acknowledged but had not yet copied to C′ are lost.</text>
+  </g>
+
+  <path class="k-line-helm" d="M246 252 H268 V158 H645 V172" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-bad" d="M246 252 H268 V158 H349 V172" marker-end="url(#k-arrow-bad)" data-show="3"/>
+  <path class="k-line-ok" d="M246 252 H276 V148 H497 V172" marker-end="url(#k-arrow-ok)" data-show="3"/>
+  <path class="k-line-bad" d="M246 252 H268 V158 H645 V172" marker-end="url(#k-arrow-bad)" data-show="4"/>
+  <path class="k-line-ok" d="M246 252 H268 V158 H349 V172" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <path class="k-line-helm" d="M246 252 H268 V322 H645 V308" marker-end="url(#k-arrow-helm)" data-show="6"/>
+
+  <rect class="k-pod" x="284" y="176" width="130" height="58" rx="8" data-hl="5"/>
+  <text class="k-t k-t-b k-t-c" x="349" y="199">Primary A</text>
+  <text class="k-t-sm k-t-c" x="349" y="220">slots 0–5460</text>
+  <rect class="k-pod" x="432" y="176" width="130" height="58" rx="8" data-hl="3"/>
+  <text class="k-t k-t-b k-t-c" x="497" y="199">Primary B</text>
+  <text class="k-t-sm k-t-c" x="497" y="220">slots 5461–10922</text>
+  <rect class="k-pod" x="580" y="176" width="130" height="58" rx="8" data-hl="2" data-cls="1:k-pod;6:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="645" y="199" data-text="1:Primary C;6:C is down">Primary C</text>
+  <text class="k-t-sm k-t-c" x="645" y="220" data-text="1:slots 10923–16383;6:unreachable">slots 10923–16383</text>
+
+  <path class="k-line k-dash" d="M349 234 V262" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm" x="357" y="253">async copy</text>
+  <path class="k-line k-dash" d="M497 234 V262" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M645 234 V262" marker-end="url(#k-arrow)" data-show="-5"/>
+
+  <rect class="k-box" x="284" y="266" width="130" height="36" rx="8"/>
+  <text class="k-t k-t-c" x="349" y="289">Replica A′</text>
+  <rect class="k-box" x="432" y="266" width="130" height="36" rx="8"/>
+  <text class="k-t k-t-c" x="497" y="289">Replica B′</text>
+  <rect class="k-box" x="580" y="266" width="130" height="36" rx="8" data-hl="6" data-cls="1:k-box;6:k-pod"/>
+  <text class="k-t k-t-c" x="645" y="289" data-text="1:Replica C′;6:Primary C′">Replica C′</text>
+</svg>
+<ol class="anim-steps">
+  <li>A three-primary cluster splits the 16,384 slots into three ranges, the default layout <code>redis-cli --cluster create</code> (or <code>valkey-cli</code>) produces. Each primary has a replica that copies its writes asynchronously. Cluster-aware client libraries fetch the slot map once and cache it.</li>
+  <li><code>GET cart:alice</code>: the client computes CRC16 of the key, 63664, and takes it modulo 16384 to get slot 14512. Slot 14512 belongs to primary C, so the request goes straight there. There is no proxy and no lookup service on the hot path.</li>
+  <li>Slots move when you add nodes or rebalance. A client with an old map sends <code>GET orders:alice</code> (slot 6851) to A, which replies <code>MOVED 6851</code> with B's address. The client retries on B and refreshes its map. During a migration in progress you may also see <code>ASK</code>, a one-off redirect for a single key.</li>
+  <li><code>MGET cart:alice orders:alice</code> needs two slots on two nodes, and the cluster refuses it with a <code>CROSSSLOT</code> error. The same rule applies to <code>MULTI</code>/<code>EXEC</code> blocks, Lua scripts and commands such as <code>SINTER</code> or <code>RENAME</code> across keys.</li>
+  <li>A <strong>hash tag</strong> fixes that: when a key contains <code>{...}</code>, only the text inside the braces is hashed. <code>{user:alice}:cart</code> and <code>{user:alice}:orders</code> both hash <code>user:alice</code> to slot 4489 on A, so they can be read and changed together. Tag by user, order or tenant; a single tag shared by every key would put the whole dataset in one slot.</li>
+  <li>Primary C crashes. The other primaries notice through the cluster bus (a gossip connection on the data port plus 10000), agree that C has failed, and C′ promotes itself with their votes; it now owns slots 10923–16383 and clients are redirected to it. Because replication was asynchronous, writes that C acknowledged but had not yet copied to C′ are lost.</li>
+</ol>
+</figure>
+
+<p>Two practical notes. Redis Cluster supports only database 0 (the <code>SELECT</code> command's numbered databases do not exist there in Redis), and client libraries must be cluster-aware; most popular ones are. Managed services hide the cluster bus and resharding behind a "number of shards" setting, but the slot rules above still apply to your keys.</p>
+
+<div class="callout danger">
+  <strong>Never expose Redis to the internet</strong>
+  <p>Redis and Valkey were designed for trusted networks, and scanners find open port 6379 within minutes; exposed servers have been wiped, held to ransom and used to plant SSH keys and crypto miners. Bind to a private network, require authentication with ACL users (Redis 6.0 and later), turn on TLS (<a href="../security/08-tls-https.html">TLS and HTTPS</a>), keep passwords in a secret store (<a href="../security/12-secrets-management.html">Secrets management</a>), and disable or rename dangerous commands such as <code>FLUSHALL</code>, <code>CONFIG</code> and <code>DEBUG</code> for application users.</p>
+</div>
+
+<h2 id="licence-forks">The licence story: Redis, Valkey and the alternatives</h2>
+
+<p>For fifteen years Redis was open source under the permissive BSD licence, and cloud providers sold it as a managed service. In <strong>March 2024</strong> Redis Ltd. announced that, starting with <strong>Redis 7.4</strong>, the source would be dual-licensed under the <strong>RSALv2</strong> (Redis Source Available License) and the <strong>SSPLv1</strong> (Server Side Public License). Both let you use Redis inside your own product; neither is an open-source licence by the Open Source Initiative's definition, and both are designed to stop others from selling Redis as a service without a commercial agreement.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 220" role="img" aria-labelledby="fork-title fork-desc">
+  <title id="fork-title">Redis and Valkey timeline</title>
+  <desc id="fork-desc">The Redis line starts in 2009 with Redis 1.0 under BSD. At version 7.2.4 a Valkey branch splits off. In March 2024 Redis 7.4 and later move to RSALv2 or SSPLv1, and in May 2025 Redis 8 adds AGPLv3 as an option. On the Valkey line, Valkey forks 7.2.4 under BSD in March 2024, releases 8.0 with threaded I/O in September 2024, and follows with 8.1 and 9.0.</desc>
+
+  <path class="k-line-helm" d="M30 80 H700"/>
+  <path class="k-line-ok" d="M250 80 C 280 80, 280 150, 310 150 H700"/>
+  <text class="k-t k-t-b k-t-e" x="700" y="102">Redis</text>
+  <text class="k-t k-t-b k-t-e" x="700" y="140">Valkey</text>
+
+  <circle class="s-trust" cx="60" cy="80" r="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="60" y="44">2009</text>
+  <text class="k-t-sm k-t-c" x="60" y="62">Redis 1.0, BSD</text>
+  <circle class="s-trust" cx="250" cy="80" r="7"/>
+  <text class="k-t-sm k-t-e" x="240" y="104">7.2.4, BSD</text>
+  <circle class="s-warn" cx="330" cy="80" r="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="330" y="44">March 2024</text>
+  <text class="k-t-sm k-t-c" x="330" y="62">7.4+: RSALv2 or SSPLv1</text>
+  <circle class="s-trust" cx="560" cy="80" r="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="560" y="44">May 2025</text>
+  <text class="k-t-sm k-t-c" x="560" y="62">Redis 8: AGPLv3 option too</text>
+
+  <circle class="s-good" cx="330" cy="150" r="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="330" y="174">March 2024</text>
+  <text class="k-t-sm k-t-c" x="330" y="190">Valkey forks 7.2.4, BSD</text>
+  <circle class="s-good" cx="490" cy="150" r="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="490" y="174">September 2024</text>
+  <text class="k-t-sm k-t-c" x="490" y="190">Valkey 8.0: threaded I/O</text>
+  <circle class="s-good" cx="640" cy="150" r="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="640" y="174">then</text>
+  <text class="k-t-sm k-t-c" x="640" y="190">8.1 and 9.0</text>
+
+  <text class="k-t-sm" x="10" y="214">Both lines speak RESP: clients, commands and most tools work with either.</text>
+</svg>
+<figcaption>One codebase, two lines since 2024. Redis changed licence and later added AGPLv3 as an open-source option; Valkey continued the BSD-licensed code under the Linux Foundation with the backing of the large cloud providers.</figcaption>
+</figure>
+
+<h3 id="valkey">Valkey</h3>
+
+<p>Within days, still in <strong>March 2024</strong>, the Linux Foundation launched <strong>Valkey</strong>, a fork of the last BSD release, Redis 7.2.4, backed by AWS, Google Cloud, Oracle, Ericsson, Snap and others, with many long-time Redis maintainers among its contributors. It stays under the BSD 3-clause licence. <strong>Valkey 8.0</strong> (September 2024) redesigned I/O threading so that reading, parsing and writing run on several threads while commands still execute one at a time, and added dual-channel replication and per-slot metrics. <strong>Valkey 8.1</strong> brought a more memory-efficient hash table, and <strong>Valkey 9.0</strong> followed with features such as atomic slot migration for resharding a cluster.</p>
+
+<p>Redis responded in <strong>May 2025</strong>: <strong>Redis 8</strong> added the <strong>AGPLv3</strong>, an OSI-approved open-source licence, as a third option next to RSALv2 and SSPLv1. The AGPL requires you to publish your changes to Redis if you offer a modified Redis to users over a network; using unmodified Redis behind your API is unaffected. So, as of late 2026:</p>
+
+<ul>
+  <li><strong>Redis 7.2 and earlier</strong>: BSD. <strong>Redis 7.4</strong>: RSALv2 or SSPLv1. <strong>Redis 8 and later</strong>: RSALv2, SSPLv1 or AGPLv3, your choice.</li>
+  <li><strong>Valkey</strong>: BSD, compatible with Redis 7.2 at the protocol, command and data-file level, and now evolving on its own. Code written for Redis 7.2 runs unchanged on either.</li>
+  <li>Features added to one after the fork (Redis 8's built-in Query Engine and vector sets, Valkey's slot migration) are not in the other. Pick based on the features and the managed service you need, not on the name.</li>
+</ul>
+
+<p>For most teams the practical difference is where they run it: AWS and Google Cloud steer new caches to Valkey, Azure and Redis Cloud run Redis, and self-hosted users choose by licence policy and features. The broader lesson about licence changes and vendor risk, which also hit Elasticsearch, MongoDB and HashiCorp's tools, is in <a href="01-database-landscape.html">The database landscape</a>.</p>
+
+<h3 id="alternatives">Dragonfly, KeyDB, Garnet, Memcached and Kvrocks</h3>
+
+<dl class="terms">
+  <dt>Dragonfly</dt><dd>A from-scratch engine in C++ (2022) with a multi-threaded, shared-nothing design: each thread owns a slice of the keyspace, so one large machine uses all its cores instead of needing a cluster of single-threaded shards. It speaks the Redis and Memcached protocols and snapshots without forking. It is source-available under the Business Source License 1.1, which forbids offering it as a competing managed database service; Dragonfly Cloud is the vendor's managed offering. Best for a big, busy cache on one node.</dd>
+  <dt>KeyDB</dt><dd>A multi-threaded fork of Redis with active-active replication, maintained by Snap since 2022. It works, but development is far slower than Valkey's, so new projects rarely choose it.</dd>
+  <dt>Garnet</dt><dd>Released by Microsoft Research in March 2024 under the MIT licence: a RESP-compatible server written in C# on .NET, built on the Tsavorite storage engine, with multi-threaded execution, cluster mode and tiered storage that can spill colder data to SSD. It covers most common commands rather than all of them. A good fit for .NET teams and for caches larger than memory.</dd>
+  <dt>Memcached</dt><dd>The original distributed cache (2003, BSD): multi-threaded, values are opaque byte strings up to 1 MB by default, no persistence, no replication and no data structures beyond strings and counters. Clients spread keys over servers with consistent hashing. Still the simplest, most predictable choice for a large blob cache; <a href="../system-design/06-caching.html#redis-memcached">Redis and Memcached</a> compares the two as caches.</dd>
+  <dt>Apache Kvrocks</dt><dd>The Redis protocol and data types stored on RocksDB, on disk. Slower than RAM but far cheaper per gigabyte, for Redis-style data that no longer fits in memory.</dd>
+</dl>
+
+<h3 id="managed-services">Managed Redis and Valkey services</h3>
+
+<table>
+  <thead><tr><th>Service</th><th>Engines</th><th>What makes it different</th></tr></thead>
+  <tbody>
+    <tr><td>Amazon ElastiCache</td><td>Valkey, Redis OSS, Memcached</td><td>Node-based clusters or ElastiCache Serverless (pay per data stored and per request unit). Valkey support arrived in October 2024 and is priced below Redis OSS. Optional data tiering keeps colder values on local SSD.</td></tr>
+    <tr><td>Amazon MemoryDB</td><td>Valkey, Redis OSS</td><td>Durable: every write goes to a multi-AZ transaction log before it is acknowledged, so it can be a primary database, with microsecond reads and single-digit millisecond writes.</td></tr>
+    <tr><td>Google Memorystore</td><td>Valkey, Redis, Redis Cluster, Memcached</td><td>Memorystore for Valkey is Google's lead offering for new deployments, with cluster mode and private networking.</td></tr>
+    <tr><td>Azure Managed Redis</td><td>Redis (Redis Enterprise software)</td><td>Microsoft's current Redis service, including JSON, search and active geo-replication. It replaces Azure Cache for Redis, whose tiers Microsoft has announced it will retire.</td></tr>
+    <tr><td>Redis Cloud</td><td>Redis</td><td>Redis Ltd.'s own service on AWS, Google Cloud and Azure: the newest Redis features first, active-active databases across regions, auto tiering to SSD.</td></tr>
+    <tr><td>Aiven, Dragonfly Cloud and others</td><td>Valkey, Dragonfly</td><td>Managed options across several clouds, useful when you want the same service everywhere.</td></tr>
+  </tbody>
+</table>
+
+<p><strong>Upstash</strong> is different enough to mention separately: a serverless, Redis-compatible database with a REST API and per-request pricing. Functions on Vercel, Netlify or Cloudflare Workers live for milliseconds and often cannot keep TCP connection pools, so they call Upstash over HTTPS instead; it also offers global read replicas near the edge. It is a common choice for rate limiting and sessions in serverless apps. Serverless and edge platforms are compared in <a href="08-serverless-edge-baas.html">Serverless, edge and backend-as-a-service</a>, which also covers edge key-value stores such as Cloudflare Workers KV.</p>
+
+<h2 id="dynamodb">Amazon DynamoDB</h2>
+
+<p>Picture a wall of filing cabinets. The <strong>partition key</strong> tells the clerk which drawer to open; inside the drawer, folders are filed in order by their tab, the <strong>sort key</strong>. "Everything in alice's drawer", "alice's folders from March" and "the one folder labelled ord_42" are all quick. "Every folder mentioning a blue mug, in any drawer" means opening every drawer in the building.</p>
+
+<p><strong>Amazon DynamoDB</strong>, launched in 2012, is a fully managed, serverless key-value and document database: no servers, versions or patches, storage that grows without limit, and single-digit millisecond latency at whatever request rate you configure or pay for. Amazon's retail site and many AWS services run on it, and it is the default database for serverless APIs built on AWS Lambda. Its data model is the filing cabinet above, and almost every design decision follows from it.</p>
+
+<h3 id="dynamo-keys">Tables, items and keys</h3>
+
+<dl class="terms">
+  <dt>Item</dt><dd>One record: a set of named attributes (string, number, binary, boolean, null, list, map, set), up to 400 KB. Items in one table do not need the same attributes.</dd>
+  <dt>Partition key</dt><dd>The attribute DynamoDB hashes to choose a storage partition. A table with only a partition key is a pure key-value table: <code>GetItem</code> by exact key.</dd>
+  <dt>Sort key</dt><dd>An optional second key part. Items with the same partition key form an <strong>item collection</strong>, stored together and sorted by the sort key, so one <code>Query</code> can read a range of them: equal, begins with, between, less than or greater than.</dd>
+  <dt>Partition</dt><dd>The unit of storage and throughput behind the scenes. Each partition stores up to about 10 GB and serves up to 3,000 read units and 1,000 write units per second; DynamoDB splits partitions as data and traffic grow.</dd>
+</dl>
+
+<p>There are only a few ways to read, and the difference between them is the most important thing to know about DynamoDB:</p>
+
+<ul>
+  <li><code>GetItem</code> (and <code>BatchGetItem</code>, up to 100 items): one item by its full key.</li>
+  <li><code>Query</code>: the items of one item collection, optionally narrowed by a sort-key condition, in sort order or reverse order, a page of up to 1 MB at a time. Fast and cheap: you pay for what you read.</li>
+  <li><code>Scan</code>: read every item in the table (or an index), one 1 MB page at a time. A <code>FilterExpression</code> removes items <em>after</em> they are read, so you pay for everything scanned. Fine for a nightly export, ruinous on a hot path.</li>
+</ul>
+
+<h3 id="dynamo-indexes">Secondary indexes</h3>
+
+<p>When an access pattern needs a different key, you add an index that re-keys the same items:</p>
+
+<table>
+  <thead><tr><th></th><th>Global secondary index (GSI)</th><th>Local secondary index (LSI)</th></tr></thead>
+  <tbody>
+    <tr><td>Key</td><td>Any partition key and sort key</td><td>Same partition key as the table, different sort key</td></tr>
+    <tr><td>When</td><td>Add or remove at any time; up to 20 per table by default</td><td>Only when the table is created; up to 5</td></tr>
+    <tr><td>Consistency</td><td>Eventually consistent only: updated asynchronously</td><td>Strongly consistent reads available</td></tr>
+    <tr><td>Capacity</td><td>Its own; an under-provisioned GSI throttles writes to the table</td><td>Shares the table's</td></tr>
+    <tr><td>Catch</td><td>Every write to a projected attribute is a second write</td><td>Limits each item collection to 10 GB</td></tr>
+  </tbody>
+</table>
+
+<p>Items that lack the index's key attributes are simply left out, which makes a <strong>sparse index</strong>: put a <code>GSI1PK</code> attribute only on orders that are pending, and the index holds exactly the pending orders. Prefer GSIs; LSIs are rarely worth their 10 GB limit.</p>
+
+<h3 id="dynamo-capacity">Capacity modes and hot partitions</h3>
+
+<p>DynamoDB measures work in units. A <strong>read capacity unit</strong> (RCU) is one strongly consistent read per second of an item up to 4 KB, or two eventually consistent reads; a <strong>write capacity unit</strong> (WCU) is one write per second of up to 1 KB. Transactions cost twice as much. You choose how to pay:</p>
+
+<ul>
+  <li><strong>On-demand</strong>: no planning; you pay per request (read and write request units), and the table absorbs sudden traffic by scaling partitions. The right default for new tables, spiky traffic and anything you cannot forecast.</li>
+  <li><strong>Provisioned</strong>: you set RCUs and WCUs per second (with auto scaling and reserved-capacity discounts), and pay per hour for them whether you use them or not. Cheaper for steady, predictable load; requests beyond the provisioned rate are throttled.</li>
+</ul>
+
+<p>Storage, backups, streams, global-table replication and DAX are billed separately in both modes; check the current pricing page rather than any number you remember. Whatever the mode, one partition key value lives in one partition and is bounded by that partition's limits. <strong>Adaptive capacity</strong> moves throughput towards busy partitions instantly and can even split a partition around a single hot item, but a single key written thousands of times per second (one flash-sale product's stock counter, one celebrity's like count) still throttles. Spread such keys by adding a suffix (<code>STOCK#p_7#3</code> of 10 shards) and summing on read; <a href="../system-design/08-replication-sharding.html#hot-partitions">hot partitions</a> explains the pattern.</p>
+
+<h3 id="dynamo-consistency">Consistency, conditions and transactions</h3>
+
+<ul>
+  <li><strong>Reads are eventually consistent by default</strong>: a read may miss a write from a moment ago. Pass <code>ConsistentRead=True</code> on <code>GetItem</code> or <code>Query</code> against the table or an LSI to read the latest committed value, at twice the read cost. GSIs and global-table replicas in other Regions are always eventually consistent (except in the multi-Region strong consistency mode below).</li>
+  <li><strong>Condition expressions</strong> make a write happen only if the item is in the expected state: <code>attribute_not_exists(PK)</code> creates only if new (DynamoDB's version of Redis's <code>SET NX</code>), <code>version = :expected</code> implements optimistic locking, <code>stock &gt;= :qty</code> stops overselling. The check and the write are atomic.</li>
+  <li><strong>Transactions</strong>: <code>TransactWriteItems</code> and <code>TransactGetItems</code> group up to 100 actions across items and tables in one account and Region, all or nothing with serializable isolation. Placing <code>ord_42</code> can write the order, decrement stock with a condition, and claim the idempotency key in one call.</li>
+</ul>
+
+<h3 id="dynamo-streams-ttl">TTL and Streams</h3>
+
+<p><strong>Time to live</strong>: choose a Number attribute such as <code>expires_at</code> holding an epoch time in seconds, and DynamoDB deletes expired items in the background, typically within a few days of expiry, without charging write capacity. Until then expired items still appear in reads, so filter on <code>expires_at</code> when exactness matters. Sessions, carts, idempotency records and old events all use it.</p>
+
+<p><strong>DynamoDB Streams</strong> record every item change (the new image, the old image, or both), in order per item, and keep them for 24 hours. A Lambda function subscribed to the stream can update a search index, send the "order shipped" email, or maintain an aggregate, which is <a href="../system-design/12-distributed-data-patterns.html#cdc">change data capture</a> built in. For longer retention or many consumers, stream to Kinesis Data Streams instead; for analytics, export the table to S3 or use the zero-ETL integrations with Amazon OpenSearch Service and Redshift rather than scanning the live table (<a href="07-analytics-olap.html">module 07</a>).</p>
+
+<h3 id="global-tables">Global tables, DAX and PartiQL</h3>
+
+<ul>
+  <li><strong>Global tables</strong> replicate a table to several AWS Regions, every replica accepting writes. By default replication is asynchronous, usually within a second, and concurrent writes to the same item in two Regions are resolved by <a href="../system-design/09-consistency-consensus.html#lww">last writer wins</a>. In 2025 AWS added a <strong>multi-Region strong consistency</strong> mode, in which a write is replicated synchronously before it is acknowledged, so a strongly consistent read in any participating Region sees it; the price is higher write latency and a restricted set of Region combinations.</li>
+  <li><strong>DAX</strong> (DynamoDB Accelerator) is a managed, write-through, in-memory cache cluster with a DynamoDB-compatible client: cached reads take microseconds instead of milliseconds. It serves only eventually consistent reads, so it suits read-heavy, hot-item workloads; for anything else, an ElastiCache or Valkey cache with <a href="../system-design/06-caching.html#cache-aside">cache-aside</a> gives you more control.</li>
+  <li><strong>PartiQL</strong> is a SQL-compatible syntax for DynamoDB: <code>SELECT * FROM shop WHERE PK = 'CUSTOMER#alice'</code>. It is only syntax: a <code>SELECT</code> without a partition-key condition silently becomes a full Scan.</li>
+</ul>
+
+<p>DynamoDB's API also exists outside AWS: DynamoDB Local (used in the lab) for development, and ScyllaDB's <em>Alternator</em> interface, a DynamoDB-compatible API on ScyllaDB that you can run anywhere (<a href="05-document-wide-column.html">module 05</a> covers ScyllaDB and Cassandra, whose partition-and-clustering-key model is the closest relative of DynamoDB's).</p>
+
+<h3 id="single-table">Single-table design</h3>
+
+<p>In a relational database you model entities and let queries join them. In DynamoDB there are no joins, so you start from the other end: list every <strong>access pattern</strong> the application needs, then design keys so that each one is a single <code>GetItem</code> or <code>Query</code>. Because related items must share a partition key to be read together, they usually live in <em>one table</em> with generic key names (<code>PK</code>, <code>SK</code>, <code>GSI1PK</code>, <code>GSI1SK</code>) and typed values such as <code>CUSTOMER#alice</code>. This is <strong>single-table design</strong>, the same idea as <a href="../system-design/07-databases.html#access-patterns">modelling around access patterns</a> taken to its conclusion. The shop's orders service needs three patterns, and the lab builds exactly this table.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">The shop's orders in one DynamoDB table</figcaption>
+<svg viewBox="0 0 720 410" role="img" aria-labelledby="stab-title">
+  <title id="stab-title">One table holds customer profiles, orders and order items. Partition keys group items into collections sorted by sort key. Three access patterns are each answered by one Query: alice's orders newest first, the items of ord_42, and pending orders through a global secondary index. A Scan reads every item instead</title>
+
+  <g data-show="1">
+    <text class="k-t k-t-b" x="20" y="22">List the access patterns first, then design the keys</text>
+    <text class="k-t-sm" x="20" y="40">1. alice's orders, newest first     2. the items of ord_42     3. every pending order, oldest first</text>
+  </g>
+  <g data-show="2">
+    <text class="k-t k-t-b" x="20" y="22">PK picks the item collection, SK sorts the items inside it</text>
+    <text class="k-t-sm" x="20" y="40">Each PK is hashed to a partition. Items with the same PK are stored together, sorted by SK.</text>
+  </g>
+  <g data-show="3">
+    <text class="k-t k-t-mono k-t-b" x="20" y="22">Query  PK = CUSTOMER#alice  AND begins_with(SK, "ORDER#")</text>
+    <text class="k-t-sm" x="20" y="40">Pattern 1, with ScanIndexForward=false: ord_57, then ord_42. 2 items read, 2 returned.</text>
+  </g>
+  <g data-show="4">
+    <text class="k-t k-t-mono k-t-b" x="20" y="22">Query  PK = ORDER#ord_42</text>
+    <text class="k-t-sm" x="20" y="40">Pattern 2: one partition holds the order's items, already grouped. 2 read, 2 returned.</text>
+  </g>
+  <g data-show="5">
+    <text class="k-t k-t-mono k-t-b" x="20" y="22">Query  index GSI1  GSI1PK = STATUS#PENDING</text>
+    <text class="k-t-sm" x="20" y="40">Pattern 3: the GSI re-keys the same items by status: ord_51 (bob), then ord_57 (alice).</text>
+  </g>
+  <g data-show="6">
+    <text class="k-t k-t-b k-t-bad" x="20" y="22">Scan: the request you should never need on a hot path</text>
+    <text class="k-t-sm" x="20" y="40">A Scan filtered on status reads all 7 items and pays for 7 to return 2. Add a key or an index instead.</text>
+  </g>
+
+  <text class="k-t-sm k-t-b" x="28" y="66">PK (partition key)</text>
+  <text class="k-t-sm k-t-b" x="184" y="66">SK (sort key)</text>
+  <text class="k-t-sm k-t-b" x="402" y="66">other attributes</text>
+
+  <rect class="s-trust" x="20" y="78" width="150" height="82" rx="6" data-hl="2"/>
+  <text class="k-t k-t-mono k-t-c" x="95" y="123">CUSTOMER#alice</text>
+  <rect class="s-trust" x="20" y="162" width="150" height="54" rx="6" data-hl="2"/>
+  <text class="k-t k-t-mono k-t-c" x="95" y="193">CUSTOMER#bob</text>
+  <rect class="s-trust" x="20" y="218" width="150" height="54" rx="6" data-hl="2"/>
+  <text class="k-t k-t-mono k-t-c" x="95" y="249">ORDER#ord_42</text>
+
+  <g data-hl="3">
+    <rect class="k-store" x="174" y="78" width="214" height="26" rx="4" data-cls="1:k-store;6:k-pod-bad"/>
+    <rect class="k-box" x="392" y="78" width="308" height="26" rx="4"/>
+    <text class="k-t k-t-mono" x="184" y="95">ORDER#2026-03-01#ord_42</text>
+    <text class="k-t-sm" x="402" y="95">status SHIPPED · GSI1PK STATUS#SHIPPED</text>
+  </g>
+  <g data-hl="3,5">
+    <rect class="k-store" x="174" y="106" width="214" height="26" rx="4" data-cls="1:k-store;6:k-pod-bad"/>
+    <rect class="k-box" x="392" y="106" width="308" height="26" rx="4"/>
+    <text class="k-t k-t-mono" x="184" y="123">ORDER#2026-03-09#ord_57</text>
+    <text class="k-t-sm" x="402" y="123">status PENDING · GSI1PK STATUS#PENDING</text>
+  </g>
+  <g>
+    <rect class="k-store" x="174" y="134" width="214" height="26" rx="4" data-cls="1:k-store;6:k-pod-bad"/>
+    <rect class="k-box" x="392" y="134" width="308" height="26" rx="4"/>
+    <text class="k-t k-t-mono" x="184" y="151">PROFILE</text>
+    <text class="k-t-sm" x="402" y="151">email alice@shop.example</text>
+  </g>
+  <g data-hl="5">
+    <rect class="k-store" x="174" y="162" width="214" height="26" rx="4" data-cls="1:k-store;6:k-pod-bad"/>
+    <rect class="k-box" x="392" y="162" width="308" height="26" rx="4"/>
+    <text class="k-t k-t-mono" x="184" y="179">ORDER#2026-03-05#ord_51</text>
+    <text class="k-t-sm" x="402" y="179">status PENDING · GSI1PK STATUS#PENDING</text>
+  </g>
+  <g>
+    <rect class="k-store" x="174" y="190" width="214" height="26" rx="4" data-cls="1:k-store;6:k-pod-bad"/>
+    <rect class="k-box" x="392" y="190" width="308" height="26" rx="4"/>
+    <text class="k-t k-t-mono" x="184" y="207">PROFILE</text>
+    <text class="k-t-sm" x="402" y="207">email bob@shop.example</text>
+  </g>
+  <g data-hl="4">
+    <rect class="k-store" x="174" y="218" width="214" height="26" rx="4" data-cls="1:k-store;6:k-pod-bad"/>
+    <rect class="k-box" x="392" y="218" width="308" height="26" rx="4"/>
+    <text class="k-t k-t-mono" x="184" y="235">ITEM#p_7</text>
+    <text class="k-t-sm" x="402" y="235">qty 2 · price_cents 1200</text>
+  </g>
+  <g data-hl="4">
+    <rect class="k-store" x="174" y="246" width="214" height="26" rx="4" data-cls="1:k-store;6:k-pod-bad"/>
+    <rect class="k-box" x="392" y="246" width="308" height="26" rx="4"/>
+    <text class="k-t k-t-mono" x="184" y="263">ITEM#p_9</text>
+    <text class="k-t-sm" x="402" y="263">qty 1 · price_cents 1200</text>
+  </g>
+
+  <g data-show="-4">
+    <rect class="k-ghost" x="20" y="290" width="680" height="110" rx="8"/>
+    <text class="k-t-sm k-t-c" x="360" y="349">pattern 3 needs a different key: an index appears in step 5</text>
+  </g>
+  <g data-show="5-">
+    <text class="k-t k-t-b" x="20" y="296">GSI1: the same orders, keyed by status</text>
+    <text class="k-t-sm k-t-b" x="28" y="314">GSI1PK</text>
+    <text class="k-t-sm k-t-b" x="184" y="314">GSI1SK</text>
+    <text class="k-t-sm k-t-b" x="402" y="314">copied from the table</text>
+    <rect class="s-good" x="20" y="320" width="150" height="54" rx="6" data-hl="5"/>
+    <text class="k-t k-t-mono k-t-c" x="95" y="351">STATUS#PENDING</text>
+    <rect class="s-good" x="20" y="376" width="150" height="26" rx="6"/>
+    <text class="k-t k-t-mono k-t-c" x="95" y="393">STATUS#SHIPPED</text>
+    <g data-hl="5">
+      <rect class="k-store" x="174" y="320" width="214" height="26" rx="4"/>
+      <rect class="k-box" x="392" y="320" width="308" height="26" rx="4"/>
+      <text class="k-t k-t-mono" x="184" y="337">2026-03-05#ord_51</text>
+      <text class="k-t-sm" x="402" y="337">PK CUSTOMER#bob, status PENDING</text>
+    </g>
+    <g data-hl="5">
+      <rect class="k-store" x="174" y="348" width="214" height="26" rx="4"/>
+      <rect class="k-box" x="392" y="348" width="308" height="26" rx="4"/>
+      <text class="k-t k-t-mono" x="184" y="365">2026-03-09#ord_57</text>
+      <text class="k-t-sm" x="402" y="365">PK CUSTOMER#alice, status PENDING</text>
+    </g>
+    <g>
+      <rect class="k-store" x="174" y="376" width="214" height="26" rx="4"/>
+      <rect class="k-box" x="392" y="376" width="308" height="26" rx="4"/>
+      <text class="k-t k-t-mono" x="184" y="393">2026-03-01#ord_42</text>
+      <text class="k-t-sm" x="402" y="393">PK CUSTOMER#alice, status SHIPPED</text>
+    </g>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Single-table design starts with a list, not a diagram: the orders page needs alice's orders newest first, the order page needs the items of <code>ord_42</code>, and the warehouse needs every pending order oldest first. Each must become one request that reads only what it returns.</li>
+  <li>The table holds three kinds of item. The partition key groups them into <strong>item collections</strong>: everything about alice under <code>CUSTOMER#alice</code>, bob under <code>CUSTOMER#bob</code>, and the order's line items under <code>ORDER#ord_42</code>. Within a collection items are sorted by sort key, so the date inside <code>ORDER#2026-03-01#ord_42</code> sorts orders by time, and <code>PROFILE</code> sorts after every <code>ORDER#</code> key.</li>
+  <li>Pattern 1 is a <code>Query</code> on alice's partition with <code>begins_with(SK, "ORDER#")</code> and <code>ScanIndexForward=false</code> for newest first. It reads exactly two items and skips her profile. Add <code>Limit=10</code> for a page and pass the returned <code>LastEvaluatedKey</code> to get the next one.</li>
+  <li>Pattern 2 is a <code>Query</code> on <code>PK = ORDER#ord_42</code>: the items were written under the order's key so that they come back together. The order header lives in alice's collection, where pattern 1 needs it; real designs often copy a few fields both ways rather than read twice.</li>
+  <li>Pattern 3 needs a key the table does not have, so a <strong>global secondary index</strong> re-keys orders by <code>GSI1PK = STATUS#PENDING</code> and <code>GSI1SK</code> = date and order ID. Profiles and items have no <code>GSI1PK</code>, so the index is sparse and small. When an order ships, updating its <code>GSI1PK</code> moves it between index partitions automatically, a moment later (GSIs are eventually consistent).</li>
+  <li>Without the index, the only way to find pending orders is a <code>Scan</code> with a filter: it reads all seven items, charges for all seven and returns two. At 500,000 orders a day, that is the difference between a request that costs a few read units and one that reads the whole table. Treat a Scan on a request path as a design bug.</li>
+</ol>
+</figure>
+
+<p>The same design in code, using the boto3 SDK for Python (the lab runs a complete version):</p>
+
+<pre class="code" data-lang="python"><code>from boto3.dynamodb.conditions import Key
+
+# Pattern 1: alice's ten most recent orders
+table.query(KeyConditionExpression=Key("PK").eq("CUSTOMER#alice")
+            &amp; Key("SK").begins_with("ORDER#"),
+            ScanIndexForward=False, Limit=10)
+
+# Pattern 3: pending orders, oldest first, from the sparse index
+table.query(IndexName="GSI1",
+            KeyConditionExpression=Key("GSI1PK").eq("STATUS#PENDING"))</code></pre>
+
+<h3 id="single-table-limits">When single-table design hurts</h3>
+
+<p>Single-table design gives predictable, low latency at any scale, and fewer round trips than one table per entity. It also has real costs, which is why the usual advice today is to keep items that are read together in one table, rather than forcing every entity of a system into one:</p>
+
+<ul>
+  <li><strong>New access patterns are migrations.</strong> A question nobody planned for ("orders over 100 dollars that contain a mug") needs a new index, a backfill of new attributes, or a Scan. Teams whose questions change every sprint spend their time reshaping keys.</li>
+  <li><strong>Analytics and reporting do not fit.</strong> Sums, group-bys and ad hoc filters across the whole table belong in a warehouse fed by an export or a stream (<a href="07-analytics-olap.html">module 07</a>), not in the operational table.</li>
+  <li><strong>The table is hard to read.</strong> Generic <code>PK</code> and <code>SK</code> columns mixing four entity types confuse newcomers and generic tools; you need written documentation of every key pattern.</li>
+  <li><strong>Separate tables are sometimes better</strong>: different capacity, backup, TTL, stream consumers or access control per entity, or entities that are never read together.</li>
+</ul>
+
+<p>If your data is relational and your questions keep changing, a relational database (<a href="02-relational-databases.html">module 02</a>) or a serverless PostgreSQL (<a href="08-serverless-edge-baas.html">module 08</a>) usually serves you better. DynamoDB shines when the access patterns are known, the scale or the spikiness is large, and you want no servers to run.</p>
+
+<h2 id="api-patterns">Key-value patterns for APIs</h2>
+
+<p>Behind <code>api.shop.example</code>, a relational database is the system of record for customers, orders and stock. A Redis or Valkey deployment next to it does a dozen small jobs that would be slow, awkward or expensive in the database. Each is a few commands; the craft is in the details.</p>
+
+<table>
+  <thead><tr><th>Job</th><th>Structure and commands</th><th>The detail that matters</th></tr></thead>
+  <tbody>
+    <tr><td>Cache</td><td>String or hash, <code>GET</code> / <code>SET ... EX</code></td><td>TTL on every entry; invalidate on write; protect against stampedes</td></tr>
+    <tr><td>Sessions</td><td>String or hash, <code>SET session:ID ... EX 1800</code></td><td>Sliding expiry with <code>GETEX</code> or <code>EXPIRE</code>; persistence on</td></tr>
+    <tr><td>Carts</td><td>Hash per customer, <code>HINCRBY</code>, <code>HDEL</code></td><td>Copy into the database at checkout; expire abandoned carts</td></tr>
+    <tr><td>Rate limits</td><td>Counter with <code>INCR</code> + <code>EXPIRE</code>, or a Lua token bucket</td><td>Make the check and the expiry atomic</td></tr>
+    <tr><td>Idempotency keys</td><td><code>SET idem:KEY ... NX EX 86400</code></td><td>Claim first, store the response, replay on retry</td></tr>
+    <tr><td>Locks</td><td><code>SET lock:NAME TOKEN NX PX 30000</code></td><td>Release only your own lock; add fencing for correctness</td></tr>
+    <tr><td>Queues and events</td><td>Lists (<code>LMOVE</code>, <code>BRPOP</code>) or streams with consumer groups</td><td>Acknowledge after processing; reclaim stuck messages</td></tr>
+    <tr><td>Leaderboards, best sellers</td><td>Sorted set, <code>ZINCRBY</code>, <code>ZRANGE</code></td><td>One sorted set per board and period</td></tr>
+    <tr><td>Feature flags</td><td>Hash <code>flags</code>, <code>HGET</code></td><td>Cache in process for a few seconds</td></tr>
+    <tr><td>Nearby stores</td><td>Geo, <code>GEOSEARCH</code></td><td>Fine for thousands of points; PostGIS for real GIS work</td></tr>
+  </tbody>
+</table>
+
+<h3 id="cache-sessions-carts">Caches, sessions and carts</h3>
+
+<p><strong>Caching</strong> has its own module: <a href="../system-design/06-caching.html#cache-aside">cache-aside</a> (read the cache, fall back to the database, fill the cache with a TTL, delete on write), the <a href="../system-design/06-caching.html#stampede">stampede</a> that happens when a hot key expires, <a href="../system-design/06-caching.html#invalidation">invalidation</a> strategies and the <a href="../system-design/06-caching.html#redis-eviction">eviction policies</a>. One rule to carry over: a cache instance uses an eviction policy such as <code>allkeys-lru</code>, and data you cannot lose (sessions, carts, idempotency keys) belongs in an instance with <code>maxmemory-policy noeviction</code>, so a full server refuses writes loudly instead of silently deleting a customer's cart. Many teams run two deployments for exactly that reason.</p>
+
+<p><strong>Sessions</strong> are why stateless API servers can scale horizontally: any server can handle any request because the session lives in the shared store. Store the session under a long random ID (the cookie value), set an expiry, and slide it forward on activity with <code>GETEX session:9f2c EX 1800</code>, which reads and renews in one command. <strong>Carts</strong> fit a hash per customer: <code>HINCRBY cart:alice p_7 1</code> changes one line without rewriting the cart, and <code>EXPIRE cart:alice 604800</code> forgets abandoned carts after a week. Redis 7.4 added expiry on individual hash fields (<code>HEXPIRE</code>), useful for "hold this item for 15 minutes" reservations inside one cart.</p>
+
+<h3 id="rate-limits">Rate limits</h3>
+
+<p>A fixed-window limiter allows, say, 5 requests per minute per user. Increment a counter named after the user and the window, and make sure the counter expires:</p>
+
+<pre class="code" data-lang="Redis"><code>INCR rl:alice:29956320
+EXPIRE rl:alice:29956320 60 NX</code></pre>
+
+<p>The number in the key is the current minute (Unix time divided by 60), so each minute gets a fresh counter. <code>INCR</code> returns 1, 2, 3 and so on within the minute, and <code>EXPIRE ... NX</code> (Redis 7.0 and later) sets the expiry only if the key has none yet.</p>
+
+<p>If the counter exceeds the limit, the API returns <code>429 Too Many Requests</code> with a <code>Retry-After</code> header. Sent as two separate commands there is a gap: if the client dies after <code>INCR</code> on a key that never receives an <code>EXPIRE</code>, alice is blocked for ever. Run both in <code>MULTI</code>/<code>EXEC</code>, a pipeline with <code>NX</code> as above (every request retries the expiry), or a Lua script. Token buckets, sliding windows and their behaviour at window edges are taught in <a href="../system-design/13-resilience-patterns.html#rate-limiting">Resilience patterns</a>, with Redis-backed <a href="../system-design/13-resilience-patterns.html#distributed-rate-limiting">distributed rate limiting</a>; in Redis a token bucket is a short Lua script that stores <code>tokens</code> and <code>last_refill</code> in a hash and updates both atomically. HTTP-level advice (which limits, which headers) is in <a href="../apis/05-reliability-performance.html#rate-limiting">API reliability</a>.</p>
+
+<h3 id="idempotency-keys">Idempotency keys</h3>
+
+<p>Mobile networks drop responses. If alice taps "Place order", the order is created, and the response is lost, her app retries, and without protection she pays twice. The fix, taught from the API side in <a href="../apis/05-reliability-performance.html#idempotency-keys">Idempotency keys</a>, is for the client to send a unique key with each logical operation (the IETF <code>Idempotency-Key</code> header is still a draft) and for the server to remember the result per key. A key-value store with an atomic "set if absent" and an expiry is the natural place to remember it.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Making POST /v1/orders safe to retry</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="idem-title">
+  <title id="idem-title">The orders API claims an idempotency key with SET NX EX, creates the order, stores the response under the key, replays it when the client retries, rejects a concurrent duplicate with 409, and lets the key expire after 24 hours</title>
+
+  <text class="k-t-sm k-t-c" x="46" y="106">alice's app</text>
+  <use href="#i-phone" x="24" y="112" width="44" height="44" class="i-helm"/>
+  <path class="k-line-helm" d="M72 130 H214" marker-end="url(#k-arrow-helm)" data-show="1-5"/>
+  <text class="k-t-sm" x="82" y="122" data-text="1:POST, key 7c1e9a;4:retry, key 7c1e9a;5:POST, key 9b44f0" data-show="1-5">POST, key 7c1e9a</text>
+  <path class="k-line-bad" d="M214 152 H72" marker-end="url(#k-arrow-bad)" data-show="3"/>
+  <use href="#i-cross" x="128" y="142" width="20" height="20" class="i-bad" data-show="3"/>
+  <text class="k-t-sm k-t-bad" x="82" y="176" data-show="3">201, never arrives</text>
+  <path class="k-line-ok" d="M214 152 H72" marker-end="url(#k-arrow-ok)" data-show="4"/>
+  <text class="k-t-sm k-t-ok" x="82" y="176" data-show="4">201 ord_42, replayed</text>
+  <text class="k-t-sm" x="82" y="176" data-show="5">waiting for ord_43</text>
+
+  <g data-show="5">
+    <text class="k-t-sm k-t-c" x="46" y="206">double tap</text>
+    <use href="#i-phone" x="24" y="212" width="44" height="44" class="i-helm"/>
+    <path class="k-line-helm" d="M72 228 H214" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm" x="82" y="220">same key 9b44f0</text>
+    <path class="k-line-bad" d="M214 250 H72" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t-sm k-t-bad" x="82" y="268">409 Conflict</text>
+  </g>
+
+  <rect class="k-pod" x="218" y="96" width="132" height="170" rx="10"/>
+  <use href="#i-server" x="266" y="110" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="284" y="170">orders API</text>
+  <text class="k-t-sm k-t-c" x="284" y="192" data-text="1:claims the key;2:creates ord_42;3:saves the reply;4:replays the reply;5:rejects the copy;6:key expired">claims the key</text>
+  <text class="k-t-sm k-t-c" x="284" y="210" data-text="1:SET NX succeeds;2:in PostgreSQL;3:then responds;4:no new order;5:409 to request 2;6:after 24 hours">SET NX succeeds</text>
+
+  <path class="k-line" d="M350 130 H440 V72 H476" marker-end="url(#k-arrow)" data-cls="1:k-line-helm;2:k-line;3:k-line-helm;6:k-line"/>
+  <text class="k-t-sm" x="356" y="122" data-text="1:SET NX;2:;3:SET XX;4:SET NX, GET;6:">SET NX</text>
+  <path class="k-line" d="M350 219 H476" marker-end="url(#k-arrow)" data-cls="1:k-line;2:k-line-helm;3:k-line;5:k-line-helm;6:k-line"/>
+  <text class="k-t-sm" x="356" y="211" data-text="1:;2:INSERT;3:;5:INSERT;6:"></text>
+
+  <rect class="k-svc" x="480" y="20" width="220" height="104" rx="10" data-hl="1,3,4,5"/>
+  <use href="#i-key" x="492" y="32" width="30" height="30"/>
+  <text class="k-t k-t-b" x="532" y="52">Valkey or Redis</text>
+  <text class="k-t k-t-mono" x="494" y="86" data-text="1:idem:7c1e9a;5:idem:9b44f0;6:idem:7c1e9a">idem:7c1e9a</text>
+  <text class="k-t-sm" x="494" y="108" data-text="1:in-progress, TTL 24 h;3:201 ord_42, TTL 24 h;5:in-progress (request 1);6:gone: the TTL ran out">in-progress, TTL 24 h</text>
+
+  <rect class="k-store" x="480" y="172" width="220" height="94" rx="10" data-hl="2,5"/>
+  <use href="#i-db" x="492" y="184" width="30" height="30"/>
+  <text class="k-t k-t-b" x="532" y="204">PostgreSQL</text>
+  <text class="k-t-sm" x="494" y="246" data-text="1:latest order: ord_41;2:ord_42 inserted;4:still one ord_42;5:inserting ord_43;6:ord_42 and ord_43">latest order: ord_41</text>
+
+  <rect class="k-box" x="20" y="284" width="680" height="34" rx="6"/>
+  <text class="k-t k-t-mono" x="32" y="305" data-show="1">SET idem:7c1e9a in-progress NX EX 86400  →  OK  (the key was free)</text>
+  <text class="k-t k-t-mono" x="32" y="305" data-show="2">INSERT INTO orders (id, customer_id, ...) VALUES ('ord_42', ...)</text>
+  <text class="k-t k-t-mono" x="32" y="305" data-show="3">SET idem:7c1e9a '{"status":201,"order":"ord_42"}' XX KEEPTTL  →  OK</text>
+  <text class="k-t k-t-mono" x="32" y="305" data-show="4">SET ... NX  →  (nil)     GET idem:7c1e9a  →  the stored 201 reply</text>
+  <text class="k-t k-t-mono" x="32" y="305" data-show="5">SET idem:9b44f0 in-progress NX EX 86400  →  (nil)   GET  →  in-progress</text>
+  <text class="k-t k-t-mono" x="32" y="305" data-show="6">TTL idem:7c1e9a  →  (integer) -2     the key no longer exists</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice taps "Place order". Her app generates a random idempotency key (a UUID in practice, shortened to <code>7c1e9a</code> here) and sends it with <code>POST /v1/orders</code>. The API first <em>claims</em> the key: <code>SET idem:7c1e9a in-progress NX EX 86400</code>. <code>NX</code> means "only if the key does not exist", and the check and the write are one atomic command, so exactly one request can win. Redis replies <code>OK</code>.</li>
+  <li>Having won the claim, the API does the real work: it inserts <code>ord_42</code> in PostgreSQL, the system of record. Nothing about the order itself is stored in Redis.</li>
+  <li>The API overwrites the claim with the response it is about to send, <code>SET ... XX KEEPTTL</code> (<code>XX</code>: only if the key exists; <code>KEEPTTL</code>: keep the 24-hour expiry), and replies <code>201 Created</code>. The response is lost on the way: alice's phone switched from Wi-Fi to mobile data.</li>
+  <li>The app retries with the <em>same</em> key. This time <code>SET ... NX</code> returns <code>(nil)</code>: the key exists. The API reads it, finds a stored response rather than <code>in-progress</code>, and returns the same <code>201</code> with <code>ord_42</code>. No second order, no second charge.</li>
+  <li>Another day, a double tap sends two requests with key <code>9b44f0</code> a few milliseconds apart. The first claims the key and starts creating <code>ord_43</code>. The second's <code>SET NX</code> fails and its <code>GET</code> finds <code>in-progress</code>, so the API answers <code>409 Conflict</code> and the app retries later, when the stored response will be there.</li>
+  <li>After 86,400 seconds the key expires by itself, so the store holds only a day of keys. Two refinements: store a hash of the request body with the key and reject a reused key with a different body (<code>422</code>), and if the work fails, delete the claim so a retry can run again. For stronger durability, keep the key in the database: a unique constraint in PostgreSQL, or a conditional put in DynamoDB.</li>
+</ol>
+</figure>
+
+<p>The same pattern protects message consumers that may see a message twice: record the message ID with <code>SET NX</code> before processing (<a href="../system-design/12-distributed-data-patterns.html#idempotent-consumers">idempotent consumers</a>). Which store should hold the keys? Redis or Valkey is fast and simple, but an acknowledged key can vanish in a failover; DynamoDB with <code>attribute_not_exists</code> and a TTL attribute is durable; and writing the key in the same database transaction as the order is the strongest of all, because the key and the order can never disagree.</p>
+
+<h3 id="locks">Distributed locks</h3>
+
+<p>A lock in Redis is a key with a unique token and an expiry: <code>SET lock:restock-p_7 a8f3 NX PX 30000</code> succeeds for one client only, and the 30-second expiry frees the lock if the holder crashes. Release it only if you still hold it, comparing the token in a Lua script so the check and the delete are atomic:</p>
+
+<pre class="code" data-lang="Lua"><code>if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])   -- still ours: release it
+end
+return 0                              -- expired and taken by someone else: leave it</code></pre>
+
+<p>That is good enough for <strong>efficiency</strong> locks, where the worst case of two holders is duplicate work: two servers rebuilding the same cache entry. It is <strong>not</strong> safe for <strong>correctness</strong> locks: a garbage-collection pause or a slow network can outlast the expiry, so two clients both believe they hold the lock, and an asynchronous failover can hand the lock to a second client while the first still holds it. The multi-node Redlock algorithm does not remove the timing assumptions. For correctness, use a fencing token checked by the resource, or a consensus store such as etcd; <a href="../system-design/09-consistency-consensus.html#distributed-locks">Distributed locks</a> and <a href="../system-design/09-consistency-consensus.html#fencing">fencing</a> explain why.</p>
+
+<h3 id="queues-streams">Queues and streams</h3>
+
+<ul>
+  <li><strong>A list as a queue.</strong> Producers <code>LPUSH</code> jobs; workers block on <code>BRPOP</code>. Simple, but a worker that crashes after popping loses the job. <code>LMOVE</code> (or the blocking <code>BLMOVE</code>) moves each job atomically to a per-worker "processing" list, which a janitor can requeue. Libraries such as Sidekiq, BullMQ, Celery and RQ are built on these primitives.</li>
+  <li><strong>A stream with consumer groups.</strong> <code>XADD orders:events * type paid order ord_42</code> appends an entry with a time-based ID. Each <em>consumer group</em> (the emailer, the warehouse) gets every entry once, shared among its consumers with <code>XREADGROUP</code>; entries stay <em>pending</em> until a consumer sends <code>XACK</code>, and <code>XAUTOCLAIM</code> hands entries stuck with a dead consumer to a live one. Cap the stream with <code>MAXLEN</code> or <code>MINID</code>, because it lives in memory. The lab walks through it.</li>
+</ul>
+
+<p>Streams give you Kafka-like consumer groups with almost no setup, for moderate volumes on one shard. When you need days of retention, replay at high volume or partitioned ordering across many machines, use a log designed for it (<a href="../system-design/10-messaging-streaming.html#kafka">Kafka</a> and the <a href="../system-design/10-messaging-streaming.html#consumer-groups">consumer group model</a>).</p>
+
+<h3 id="pubsub-flags-geo">Pub/sub, flags, counting and geo</h3>
+
+<ul>
+  <li><strong>Pub/sub</strong> (<code>PUBLISH</code>, <code>SUBSCRIBE</code>) delivers a message to whoever is subscribed <em>right now</em> and keeps nothing: a disconnected subscriber misses it. Good for "invalidate your local cache" signals and live notifications to connected WebSocket servers; use streams when messages must not be lost. Redis 7.0 added sharded pub/sub (<code>SPUBLISH</code>) so channels scale across a cluster.</li>
+  <li><strong>Feature flags</strong> in a hash (<code>HSET flags new-checkout on</code>) are read by every API server; cache them in process for a few seconds so a flag check costs nothing.</li>
+  <li><strong>Counting</strong>: <code>INCR</code> for views and likes (flush to the database periodically, the write-back pattern from <a href="../system-design/06-caching.html#write-back">caching</a>), HyperLogLog for unique visitors, bitmaps for "active on each day of the month".</li>
+  <li><strong>Geo</strong>: <code>GEOADD pickup -0.1276 51.5072 london-1</code>, then <code>GEOSEARCH pickup FROMLONLAT -0.12 51.50 BYRADIUS 5 km ASC</code> lists pickup points within 5 km, nearest first.</li>
+</ul>
+
+<div class="callout tip">
+  <strong>For APIs</strong>
+  <p>A relational database stays the system of record; put Valkey or Redis next to it for caching, sessions, carts, rate limits, idempotency keys and short-lived queues, with persistence on and <code>noeviction</code> for anything that is not a cache. Choose DynamoDB as the primary database for a serverless API on AWS when the access patterns are known up front and you want no servers to run. <a href="10-choosing-a-database.html#for-apis">Choosing a database for APIs</a> puts these choices together.</p>
+</div>
+
+<h3 id="ai-patterns">Patterns for AI apps</h3>
+
+<p>The shop's AI shopping assistant answers questions from product descriptions and reviews with a large language model (LLM). Model calls are slow and priced per token, so the in-memory store earns its place here too:</p>
+
+<ul>
+  <li><strong>Semantic caching.</strong> Exact-match caching rarely hits, because people phrase the same question differently. A semantic cache stores each answered question's <em>embedding</em> (a vector of numbers representing its meaning) with the answer; a new question is embedded and searched against the cache, and if a stored question is similar enough, its answer is returned without calling the model. Redis 8's Query Engine and vector sets, Valkey's search module and libraries such as RedisVL implement this. Scope the cache per tenant and language, set a TTL, and tune the similarity threshold carefully: "is this mug dishwasher safe?" and "is this mug microwave safe?" are close in meaning and have different answers.</li>
+  <li><strong>Conversation memory.</strong> Keep the recent turns of each chat in a list with an expiry (<code>RPUSH chat:9f2c:turns ...</code>, <code>LTRIM chat:9f2c:turns -20 -1</code>, <code>EXPIRE chat:9f2c:turns 3600</code>), so any API server can continue the conversation. Long-term memory, summaries and retrieval over documents belong in a vector or document store.</li>
+  <li><strong>Token budgets and rate limits.</strong> The same counters as API rate limits, counting tokens instead of requests: <code>INCRBY tokens:alice:2026-12-16 1834</code>, to cap each user's daily model spend.</li>
+  <li><strong>Vector search and feature stores.</strong> Redis can serve vector similarity search for small and medium collections in memory, and online feature stores such as Feast commonly use Redis or DynamoDB to serve features to models with low latency.</li>
+</ul>
+
+<div class="callout tip">
+  <strong>For AI apps</strong>
+  <p>Use an in-memory store for the hot, short-lived parts of an AI application: semantic caches, session memory, token budgets and rate limits. Keep embeddings of your whole catalogue and long-term agent memory in a vector-capable database sized for it (<a href="09-vector-ai-databases.html">Databases for AI</a>), and see <a href="10-choosing-a-database.html#for-ai-apps">Choosing a database for AI apps</a> for complete designs.</p>
+</div>
+
+<h2 id="when-not">When a key-value store should not be your only store</h2>
+
+<p>The coat check is a terrible library. Reach for something else, or add something else, when:</p>
+
+<ul>
+  <li><strong>You need questions you cannot list in advance.</strong> Customer support searching orders by email fragment, finance asking for refunds by month and region: that is SQL (<a href="02-relational-databases.html">module 02</a>) or a search engine (<a href="06-graph-time-series-search.html">module 06</a>).</li>
+  <li><strong>The data is relational and must stay consistent.</strong> Orders, payments and stock with constraints between them belong in a database that enforces the constraints in transactions, not in application code that writes several keys.</li>
+  <li><strong>You need analytics.</strong> Aggregates over millions of items are scans; stream or export the data to a column store (<a href="07-analytics-olap.html">module 07</a>).</li>
+  <li><strong>The dataset is large and mostly cold.</strong> RAM costs many times more per gigabyte than SSD, and Redis adds dozens of bytes of overhead per key on top of the data. 500 GB of order history read once a month does not belong in memory; DynamoDB, a relational database or Kvrocks on SSD does it far more cheaply.</li>
+  <li><strong>You assumed "persistent" means "durable".</strong> An in-memory store with RDB snapshots can lose minutes; with AOF <code>everysec</code>, about a second; with asynchronous replicas, whatever the replica had not received at failover; and with an eviction policy, anything at all when memory fills. Know which of these your design tolerates before you store the only copy of anything.</li>
+</ul>
+
+<h2 id="products-compared">Products compared</h2>
+
+<table>
+  <thead><tr><th>Product</th><th>Model / engine</th><th>Licence</th><th>Delivery</th><th>Best for</th></tr></thead>
+  <tbody>
+    <tr><td>Redis</td><td>In-memory data structures; single-threaded commands with I/O threads; RDB and AOF; Cluster; JSON, Query Engine and vector sets in core since 8.0</td><td>RSALv2, SSPLv1 or AGPLv3 (8.0+); BSD up to 7.2</td><td>Self-hosted, Redis Cloud, Azure Managed Redis</td><td>Caches, sessions, rate limits, leaderboards, queues; search and vectors in one server</td></tr>
+    <tr><td>Valkey</td><td>Fork of Redis 7.2.4; threaded I/O since 8.0; modules for JSON, Bloom and search</td><td>BSD 3-clause</td><td>Self-hosted, ElastiCache, MemoryDB, Memorystore, Aiven</td><td>The open-source default for new Redis-style deployments, especially on AWS and Google Cloud</td></tr>
+    <tr><td>Dragonfly</td><td>Multi-threaded shared-nothing engine; Redis and Memcached protocols</td><td>BSL 1.1</td><td>Self-hosted, Dragonfly Cloud</td><td>One large multi-core node instead of a cluster</td></tr>
+    <tr><td>KeyDB</td><td>Multi-threaded Redis fork, active-active replication</td><td>BSD 3-clause</td><td>Self-hosted</td><td>Existing deployments; little new development</td></tr>
+    <tr><td>Memcached</td><td>Multi-threaded in-memory cache of byte strings</td><td>BSD 3-clause</td><td>Self-hosted, ElastiCache, Memorystore</td><td>Simple, very large blob caches</td></tr>
+    <tr><td>Garnet</td><td>RESP server in C# on the Tsavorite engine; tiered storage to SSD</td><td>MIT</td><td>Self-hosted</td><td>.NET shops; caches bigger than RAM</td></tr>
+    <tr><td>Apache Kvrocks</td><td>Redis protocol on RocksDB, on disk</td><td>Apache 2.0</td><td>Self-hosted</td><td>Redis-style data too large for memory</td></tr>
+    <tr><td>Upstash</td><td>Serverless Redis-compatible store with an HTTP API</td><td>Proprietary service</td><td>Serverless</td><td>Edge and serverless functions (<a href="08-serverless-edge-baas.html">module 08</a>)</td></tr>
+    <tr><td>Amazon DynamoDB</td><td>Managed, partitioned key-value and document store; partition and sort keys, GSIs, streams</td><td>Proprietary service</td><td>Serverless (AWS)</td><td>Primary database for serverless APIs with known access patterns, at any scale</td></tr>
+    <tr><td>Cosmos DB for Table</td><td><code>PartitionKey</code> and <code>RowKey</code> entities</td><td>Proprietary service</td><td>Managed (Azure)</td><td>Azure Table Storage workloads that need more scale or global distribution</td></tr>
+    <tr><td>Aerospike</td><td>Index in RAM, data on SSD; strong consistency mode</td><td>AGPLv3 community, commercial enterprise</td><td>Self-hosted, managed cloud</td><td>Ad tech, fraud scoring, very high read rates on large data</td></tr>
+    <tr><td>etcd</td><td>Raft-replicated MVCC store on bbolt; watches and leases</td><td>Apache 2.0</td><td>Self-hosted, inside Kubernetes</td><td>Configuration, service discovery, leader election, Kubernetes state</td></tr>
+    <tr><td>ZooKeeper</td><td>ZAB-replicated tree of znodes</td><td>Apache 2.0</td><td>Self-hosted</td><td>Coordination for HBase, Solr and older Hadoop-era systems</td></tr>
+    <tr><td>Consul</td><td>Raft key-value store plus service discovery</td><td>BSL 1.1 (since 2023)</td><td>Self-hosted, HashiCorp Cloud</td><td>Service discovery and configuration with HashiCorp tools</td></tr>
+    <tr><td>FoundationDB</td><td>Ordered, distributed, strictly serializable ACID key-value store</td><td>Apache 2.0</td><td>Self-hosted</td><td>Building databases and services on a transactional base layer</td></tr>
+    <tr><td>TiKV</td><td>Ordered key-value store in Raft regions with distributed transactions, on RocksDB</td><td>Apache 2.0</td><td>Self-hosted, TiDB Cloud</td><td>Storage for TiDB; large transactional key-value workloads</td></tr>
+    <tr><td>RocksDB</td><td>Embedded LSM-tree</td><td>Apache 2.0 or GPLv2</td><td>Embedded</td><td>Storage engine for write-heavy databases and stream processors</td></tr>
+    <tr><td>LevelDB, Pebble, BadgerDB</td><td>Embedded LSM-trees (C++, Go, Go)</td><td>BSD, BSD, Apache 2.0</td><td>Embedded</td><td>Small C++ programs; Go databases (CockroachDB, Dgraph)</td></tr>
+    <tr><td>LMDB, bbolt</td><td>Embedded copy-on-write B+trees</td><td>OpenLDAP licence, MIT</td><td>Embedded</td><td>Read-heavy, crash-safe local storage; etcd's engine</td></tr>
+    <tr><td>Riak KV</td><td>Dynamo-style leaderless store</td><td>Apache 2.0</td><td>Self-hosted</td><td>Mostly history: the Dynamo ideas in a product; few new projects</td></tr>
+  </tbody>
+</table>
+
+<h2 id="best-fit">Best fit</h2>
+
+<div class="grid-2">
+  <div class="panel"><h4>Cache in front of PostgreSQL</h4><p>Valkey or Redis, managed (ElastiCache, Memorystore, Azure Managed Redis) or self-hosted, with an LRU or LFU eviction policy. Memcached if you only need a huge, simple blob cache; Dragonfly if one big node beats a cluster for you.</p></div>
+  <div class="panel"><h4>Sessions, carts, rate limits and idempotency keys</h4><p>Valkey or Redis with AOF <code>everysec</code>, a replica and <code>noeviction</code>. On a serverless AWS stack, DynamoDB with a TTL attribute; at the edge, Upstash.</p></div>
+  <div class="panel"><h4>Primary database for a serverless API on AWS</h4><p>DynamoDB with single-table design for known access patterns, Streams for side effects, on-demand capacity to start. Pick PostgreSQL instead if the questions keep changing.</p></div>
+  <div class="panel"><h4>Leaderboards, counters and live rankings</h4><p>Sorted sets in Redis or Valkey, one per board and period, with final results written to the relational database.</p></div>
+  <div class="panel"><h4>An in-memory primary database</h4><p>Amazon MemoryDB, which logs every write durably across zones before acknowledging it. Plain Redis or Valkey only if losing the last second of writes in a failover is acceptable.</p></div>
+  <div class="panel"><h4>Configuration, leader election, discovery</h4><p>etcd (you already run it if you run Kubernetes), Consul with the HashiCorp stack, ZooKeeper where existing systems need it. Never application data.</p></div>
+  <div class="panel"><h4>Building a database or stateful service</h4><p>RocksDB or Pebble for write-heavy engines, LMDB or bbolt for read-heavy ones; FoundationDB or TiKV when you need a distributed transactional base layer.</p></div>
+  <div class="panel"><h4>AI assistant: semantic cache and chat memory</h4><p>Redis 8 with the Query Engine or vector sets, or Valkey with the search module, for the hot path; a vector database or PostgreSQL with pgvector for the full catalogue (<a href="09-vector-ai-databases.html">module 09</a>).</p></div>
+  <div class="panel"><h4>Very high read rates on terabytes</h4><p>Aerospike, which keeps only its index in RAM, or DynamoDB with DAX; both avoid paying for the whole dataset in memory.</p></div>
+  <div class="panel"><h4>A .NET team or a cache bigger than RAM</h4><p>Garnet, which runs on .NET and tiers to SSD; Kvrocks for Redis data types on disk.</p></div>
+</div>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th></tr></thead>
+  <tbody>
+    <tr><td>Key-value model</td><td>Constant-time lookups, easy partitioning, near-linear scale-out</td><td>No ad hoc queries or joins; keys designed up front</td></tr>
+    <tr><td>In-memory store</td><td>Sub-millisecond latency, rich atomic data structures</td><td>RAM cost; durability depends on settings; one core per shard for commands</td></tr>
+    <tr><td>RDB snapshots</td><td>Compact backups, fast restarts</td><td>Minutes of writes lost on a crash; fork memory spikes</td></tr>
+    <tr><td>AOF <code>everysec</code></td><td>About one second of loss at most on that machine</td><td>Bigger files and background rewrites</td></tr>
+    <tr><td>Async replicas and Sentinel</td><td>Automatic failover, read scaling</td><td>Acknowledged writes can be lost at failover</td></tr>
+    <tr><td>Redis Cluster</td><td>More memory and more cores, no proxy</td><td>Multi-key commands only within one slot; cluster-aware clients</td></tr>
+    <tr><td>Valkey instead of Redis</td><td>BSD licence, broad cloud support</td><td>Features added to Redis after 7.2 differ</td></tr>
+    <tr><td>Multi-threaded engines (Dragonfly, Garnet)</td><td>More throughput per node, simpler topology</td><td>Licence terms or partial command coverage</td></tr>
+    <tr><td>DynamoDB</td><td>Serverless, any scale, predictable latency</td><td>Access patterns fixed in keys; Scans are expensive; AWS only</td></tr>
+    <tr><td>Single-table design</td><td>Every pattern is one Query, fewer round trips</td><td>Rigid, hard to read, poor for analytics and new questions</td></tr>
+    <tr><td>Global secondary index</td><td>A new access pattern on the same items</td><td>Extra write cost; eventually consistent</td></tr>
+    <tr><td>Coordination store (etcd)</td><td>Linearizable reads, watches, leases</td><td>Small data, modest write rate, consensus latency</td></tr>
+    <tr><td>Embedded engine</td><td>No network hop, no server to run</td><td>One process owns the data; you build replication yourself</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: Valkey patterns, Redis compatibility and DynamoDB single-table design</h2>
+<p class="lab-goal">Goal: run Valkey 8.1 in Docker and use it as the shop's key-value store: a session with a TTL, a cart hash, a leaderboard, an idempotency key, a fixed-window rate limiter and a stream with a consumer group. Then start Redis 7.4 next to it and show that both speak the same protocol, and finally build the single-table design from this module in DynamoDB Local with Python. You need Docker, <code>curl</code> and Python 3.10 or later; the AWS CLI is optional. It takes about 30 minutes. IDs, timestamps and patch versions in your output will differ from the samples.</p>
+<ol class="steps">
+<li>
+<p>Create the lab network (if it already exists from another lab, Docker says so and you can carry on) and start Valkey 8.1 on port 6379. The loop repeats until the server answers <code>PONG</code>.</p>
+<pre class="shell"><code>docker network create dblab
+docker run -d --name valkey --network dblab -p 6379:6379 valkey/valkey:8.1
+until docker exec valkey valkey-cli ping; do sleep 1; done</code></pre>
+<pre class="output"><code>PONG</code></pre>
+<p>If port 6379 is taken by a local Redis, change <code>-p 6379:6379</code> to <code>-p 6381:6379</code>: every command in this lab runs <code>valkey-cli</code> inside the container, so the host port does not matter.</p>
+</li>
+<li>
+<p>Strings with expiry. <code>valkey-cli</code> reads one command per line from standard input; <code>--no-raw</code> keeps the familiar interactive formatting (<code>(integer)</code>, <code>(nil)</code>, quoted strings) even though the output is not a terminal. Store alice's session for 30 minutes, a banner for 5 seconds, and count two product views:</p>
+<pre class="shell"><code>docker exec -i valkey valkey-cli --no-raw &lt;&lt;'EOF'
+SET session:9f2c '{"user":"alice"}' EX 1800
+GET session:9f2c
+TTL session:9f2c
+SET banner:spring "20% off mugs" EX 5
+INCR views:p_7
+INCR views:p_7
+EOF</code></pre>
+<pre class="output"><code>OK
+"{\"user\":\"alice\"}"
+(integer) 1800
+OK
+(integer) 1
+(integer) 2</code></pre>
+<p>Wait six seconds and the banner is gone, deleted by the server without any clean-up job:</p>
+<pre class="shell"><code>sleep 6
+docker exec valkey valkey-cli --no-raw GET banner:spring</code></pre>
+<pre class="output"><code>(nil)</code></pre>
+</li>
+<li>
+<p>A cart as a hash. Add two products, add one more mug, remove one product, add another, read the cart and expire it after a week. Each change touches one field; nothing reads and rewrites the whole cart.</p>
+<pre class="shell"><code>docker exec -i valkey valkey-cli --no-raw &lt;&lt;'EOF'
+HSET cart:alice p_7 2 p_9 1
+HINCRBY cart:alice p_7 1
+HDEL cart:alice p_9
+HSET cart:alice p_3 1
+HGETALL cart:alice
+EXPIRE cart:alice 604800
+EOF</code></pre>
+<pre class="output"><code>(integer) 2
+(integer) 3
+(integer) 1
+(integer) 1
+1) "p_7"
+2) "3"
+3) "p_3"
+4) "1"
+(integer) 1</code></pre>
+</li>
+<li>
+<p>The leaderboard from the walkthrough: create it, give alice 50 points and dan 40, read the top three, and ask for carol's rank and score.</p>
+<pre class="shell"><code>docker exec -i valkey valkey-cli --no-raw &lt;&lt;'EOF'
+ZADD lb:spring 120 bob 95 carol 80 alice 60 dan 40 erin
+ZINCRBY lb:spring 50 alice
+ZINCRBY lb:spring 40 dan
+ZREVRANGE lb:spring 0 2 WITHSCORES
+ZREVRANK lb:spring carol
+ZSCORE lb:spring carol
+EOF</code></pre>
+<pre class="output"><code>(integer) 5
+"130"
+"100"
+1) "alice"
+2) "130"
+3) "bob"
+4) "120"
+5) "dan"
+6) "100"
+(integer) 3
+"95"</code></pre>
+<p>carol's rank is 3 counted from zero, so she is fourth. <code>ZRANGE lb:spring 0 2 REV WITHSCORES</code> gives the same top three with the newer syntax.</p>
+</li>
+<li>
+<p>An idempotency key. Claim it, replace the claim with the stored response, then play the retry: the second <code>SET ... NX</code> returns <code>(nil)</code> because the key exists, and <code>GET</code> returns the response to replay.</p>
+<pre class="shell"><code>docker exec -i valkey valkey-cli --no-raw &lt;&lt;'EOF'
+SET idem:7c1e9a in-progress NX EX 86400
+SET idem:7c1e9a '{"status":201,"order":"ord_42"}' XX KEEPTTL
+SET idem:7c1e9a in-progress NX EX 86400
+GET idem:7c1e9a
+TTL idem:7c1e9a
+EOF</code></pre>
+<pre class="output"><code>OK
+OK
+(nil)
+"{\"status\":201,\"order\":\"ord_42\"}"
+(integer) 86400</code></pre>
+</li>
+<li>
+<p>A fixed-window rate limiter: 5 requests per 60 seconds for alice. The loop sends 8 requests. Without <code>--no-raw</code>, <code>valkey-cli</code> prints bare values when its output is captured, so <code>INCR</code> returns a plain number the shell can compare. <code>EXPIRE ... NX</code> sets the 60-second window only on the first request and is harmlessly repeated on the others.</p>
+<pre class="shell"><code>for i in 1 2 3 4 5 6 7 8; do
+  n=$(docker exec valkey valkey-cli INCR rl:alice)
+  docker exec valkey valkey-cli EXPIRE rl:alice 60 NX &gt; /dev/null
+  if [ "$n" -le 5 ]; then echo "request $i: allowed ($n of 5)"; else echo "request $i: 429 Too Many Requests ($n of 5)"; fi
+done
+docker exec valkey valkey-cli TTL rl:alice</code></pre>
+<pre class="output"><code>request 1: allowed (1 of 5)
+request 2: allowed (2 of 5)
+request 3: allowed (3 of 5)
+request 4: allowed (4 of 5)
+request 5: allowed (5 of 5)
+request 6: 429 Too Many Requests (6 of 5)
+request 7: 429 Too Many Requests (7 of 5)
+request 8: 429 Too Many Requests (8 of 5)
+57</code></pre>
+<p>Run the loop again within the minute and every request is rejected; after the TTL runs out the counter starts again at 1. Here the window starts at alice's first request; production limiters usually put the window number in the key (<code>rl:alice:29956320</code>), as shown earlier in this module.</p>
+</li>
+<li>
+<p>A stream with a consumer group. Create the group <code>emailer</code> (and the stream, with <code>MKSTREAM</code>) reading only new entries (<code>$</code>), then append two order events. The shell keeps each entry's ID in a variable, so run the rest of this step in the same terminal. The quotes around <code>$</code> and <code>*</code> stop the shell from interpreting them.</p>
+<pre class="shell"><code>docker exec valkey valkey-cli XGROUP CREATE orders:events emailer '$' MKSTREAM
+id1=$(docker exec valkey valkey-cli XADD orders:events '*' type created order ord_42)
+id2=$(docker exec valkey valkey-cli XADD orders:events '*' type paid order ord_42)
+echo "$id1 $id2"</code></pre>
+<pre class="output"><code>OK
+1797390000123-0 1797390000456-0</code></pre>
+<p>Each ID is the server's time in milliseconds and a sequence number. Now read as consumer <code>worker-1</code>. The special ID <code>&gt;</code> means "entries never delivered to this group", and it must be quoted, or the shell would treat it as a redirect.</p>
+<pre class="shell"><code>docker exec valkey valkey-cli --no-raw XREADGROUP GROUP emailer worker-1 COUNT 10 STREAMS orders:events '&gt;'</code></pre>
+<pre class="output"><code>1) 1) "orders:events"
+   2) 1) 1) "1797390000123-0"
+         2) 1) "type"
+            2) "created"
+            3) "order"
+            4) "ord_42"
+      2) 1) "1797390000456-0"
+         2) 1) "type"
+            2) "paid"
+            3) "order"
+            4) "ord_42"</code></pre>
+<p>Both entries are now <em>pending</em>: delivered to <code>worker-1</code> but not acknowledged. Acknowledge the first one, as a worker would after sending its email, and look at the pending summary before and after:</p>
+<pre class="shell"><code>docker exec valkey valkey-cli --no-raw XPENDING orders:events emailer
+docker exec valkey valkey-cli --no-raw XACK orders:events emailer "$id1"
+docker exec valkey valkey-cli --no-raw XPENDING orders:events emailer</code></pre>
+<pre class="output"><code>1) (integer) 2
+2) "1797390000123-0"
+3) "1797390000456-0"
+4) 1) 1) "worker-1"
+      2) "2"
+(integer) 1
+1) (integer) 1
+2) "1797390000456-0"
+3) "1797390000456-0"
+4) 1) 1) "worker-1"
+      2) "1"</code></pre>
+<p>If <code>worker-1</code> crashed now, another consumer could take over the unacknowledged entry with <code>XAUTOCLAIM orders:events emailer worker-2 60000 0</code> once it has been idle for 60 seconds.</p>
+</li>
+<li>
+<p>Start Redis 7.4 on port 6380 and show that the two servers speak the same protocol: Valkey's client writes to Redis, and Redis's client reads the leaderboard from Valkey over the lab network.</p>
+<pre class="shell"><code>docker run -d --name redis --network dblab -p 6380:6379 redis:7.4
+until docker exec redis redis-cli ping; do sleep 1; done
+docker exec valkey valkey-cli -h redis SET greeting "hello from valkey-cli"
+docker exec redis redis-cli GET greeting
+docker exec redis redis-cli -h valkey ZREVRANGE lb:spring 0 2 WITHSCORES</code></pre>
+<pre class="output"><code>PONG
+OK
+hello from valkey-cli
+alice
+130
+bob
+120
+dan
+100</code></pre>
+<p>Now compare what each server says about itself. Valkey still reports <code>redis_version:7.2.4</code>, the release it forked from, so that clients and tools that check the version keep working, and adds its own name and version:</p>
+<pre class="shell"><code>docker exec valkey valkey-cli INFO server | grep -E '^(redis_version|server_name|valkey_version):'
+docker exec redis redis-cli INFO server | grep -E '^(redis_version|server_name):'</code></pre>
+<pre class="output"><code>redis_version:7.2.4
+server_name:valkey
+valkey_version:8.1.4
+redis_version:7.4.6</code></pre>
+<p>Any Redis client library on your laptop can connect to <code>localhost:6379</code> (Valkey) or <code>localhost:6380</code> (Redis) without changes.</p>
+</li>
+<li>
+<p>Start DynamoDB Local on port 8000 and wait until it answers HTTP. It keeps its tables in memory, so they disappear when the container is removed.</p>
+<pre class="shell"><code>docker run -d --name dynamodb --network dblab -p 8000:8000 amazon/dynamodb-local:2.5.3
+until curl -s -o /dev/null http://localhost:8000; do sleep 1; done</code></pre>
+</li>
+<li>
+<p>Create a working folder with a Python virtual environment and install the AWS SDK for Python, boto3, pinned to one version. On Debian or Ubuntu you may need the <code>python3-venv</code> package first.</p>
+<pre class="shell"><code>mkdir -p kv-lab
+python3 -m venv kv-lab/venv
+kv-lab/venv/bin/pip install boto3==1.35.81</code></pre>
+</li>
+<li>
+<p>Write the script. It creates the <code>shop</code> table with generic <code>PK</code> and <code>SK</code> keys and the <code>GSI1</code> index, loads the seven items from the single-table walkthrough, answers the three access patterns with <code>Query</code>, compares them with a <code>Scan</code>, and finally tries the same conditional put twice. DynamoDB Local accepts any credentials made of letters and digits, so the script passes dummy ones.</p>
+<pre class="shell"><code>cat &gt; kv-lab/shop_dynamo.py &lt;&lt;'EOF'
+import boto3
+from boto3.dynamodb.conditions import Attr, Key
+
+# DynamoDB Local accepts any credentials made of letters and digits.
+db = boto3.resource("dynamodb", endpoint_url="http://localhost:8000",
+                    region_name="us-east-1",
+                    aws_access_key_id="local", aws_secret_access_key="local")
+
+# Start clean, so the script can be run twice.
+if "shop" in db.meta.client.list_tables()["TableNames"]:
+    db.Table("shop").delete()
+    db.Table("shop").wait_until_not_exists()
+
+# One table with generic key names and one global secondary index.
+table = db.create_table(
+    TableName="shop",
+    BillingMode="PAY_PER_REQUEST",
+    KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"},
+               {"AttributeName": "SK", "KeyType": "RANGE"}],
+    AttributeDefinitions=[{"AttributeName": a, "AttributeType": "S"}
+                          for a in ("PK", "SK", "GSI1PK", "GSI1SK")],
+    GlobalSecondaryIndexes=[{
+        "IndexName": "GSI1",
+        "KeySchema": [{"AttributeName": "GSI1PK", "KeyType": "HASH"},
+                      {"AttributeName": "GSI1SK", "KeyType": "RANGE"}],
+        "Projection": {"ProjectionType": "ALL"}}])
+table.wait_until_exists()
+
+# Customers, their orders and the items of ord_42, all in one table.
+items = [
+    {"PK": "CUSTOMER#alice", "SK": "PROFILE", "email": "alice@shop.example"},
+    {"PK": "CUSTOMER#alice", "SK": "ORDER#2026-03-01#ord_42", "status": "SHIPPED",
+     "GSI1PK": "STATUS#SHIPPED", "GSI1SK": "2026-03-01#ord_42"},
+    {"PK": "CUSTOMER#alice", "SK": "ORDER#2026-03-09#ord_57", "status": "PENDING",
+     "GSI1PK": "STATUS#PENDING", "GSI1SK": "2026-03-09#ord_57"},
+    {"PK": "CUSTOMER#bob", "SK": "PROFILE", "email": "bob@shop.example"},
+    {"PK": "CUSTOMER#bob", "SK": "ORDER#2026-03-05#ord_51", "status": "PENDING",
+     "GSI1PK": "STATUS#PENDING", "GSI1SK": "2026-03-05#ord_51"},
+    {"PK": "ORDER#ord_42", "SK": "ITEM#p_7", "qty": 2},
+    {"PK": "ORDER#ord_42", "SK": "ITEM#p_9", "qty": 1},
+]
+with table.batch_writer() as batch:
+    for item in items:
+        batch.put_item(Item=item)
+
+
+def show(title, resp):
+    print(f"{title}: {resp['Count']} returned, {resp['ScannedCount']} read")
+    for it in resp["Items"]:
+        extra = it.get("status") or (f"qty {it['qty']}" if "qty" in it else "")
+        print(f"   {it['PK']:&lt;15} {it['SK']:&lt;24} {extra}")
+
+
+# Access pattern 1: alice's orders, newest first (one partition, a prefix).
+show("alice's orders", table.query(
+    KeyConditionExpression=Key("PK").eq("CUSTOMER#alice")
+    &amp; Key("SK").begins_with("ORDER#"),
+    ScanIndexForward=False))
+
+# Access pattern 2: the items of ord_42 (one partition).
+show("items of ord_42", table.query(
+    KeyConditionExpression=Key("PK").eq("ORDER#ord_42")))
+
+# Access pattern 3: pending orders, oldest first (the GSI).
+show("pending orders", table.query(
+    IndexName="GSI1",
+    KeyConditionExpression=Key("GSI1PK").eq("STATUS#PENDING")))
+
+# The same question as a Scan: it reads every item in the table.
+show("scan for pending", table.scan(
+    FilterExpression=Attr("status").eq("PENDING")))
+
+# A conditional write, DynamoDB's answer to SET NX: the retry is refused.
+for attempt in (1, 2):
+    try:
+        table.put_item(
+            Item={"PK": "IDEM#7c1e9a", "SK": "IDEM", "order": "ord_57"},
+            ConditionExpression="attribute_not_exists(PK)")
+        print(f"put attempt {attempt}: stored")
+    except db.meta.client.exceptions.ConditionalCheckFailedException:
+        print(f"put attempt {attempt}: rejected, the key already exists")
+EOF</code></pre>
+</li>
+<li>
+<p>Run it. Compare the <code>read</code> counts: each <code>Query</code> reads only the items it returns, while the <code>Scan</code> reads all seven items to return two (the order of a Scan's results depends on how the partition keys hash, so yours may differ). The conditional put succeeds once and is refused the second time, exactly like <code>SET NX</code>.</p>
+<pre class="shell"><code>kv-lab/venv/bin/python kv-lab/shop_dynamo.py</code></pre>
+<pre class="output"><code>alice's orders: 2 returned, 2 read
+   CUSTOMER#alice  ORDER#2026-03-09#ord_57  PENDING
+   CUSTOMER#alice  ORDER#2026-03-01#ord_42  SHIPPED
+items of ord_42: 2 returned, 2 read
+   ORDER#ord_42    ITEM#p_7                 qty 2
+   ORDER#ord_42    ITEM#p_9                 qty 1
+pending orders: 2 returned, 2 read
+   CUSTOMER#bob    ORDER#2026-03-05#ord_51  PENDING
+   CUSTOMER#alice  ORDER#2026-03-09#ord_57  PENDING
+scan for pending: 2 returned, 7 read
+   CUSTOMER#alice  ORDER#2026-03-09#ord_57  PENDING
+   CUSTOMER#bob    ORDER#2026-03-05#ord_51  PENDING
+put attempt 1: stored
+put attempt 2: rejected, the key already exists</code></pre>
+</li>
+<li>
+<p>Optional, if you have the AWS CLI version 2 installed: run access pattern 3 from the command line. The environment variables give the CLI the same dummy credentials and a Region for this one command.</p>
+<pre class="shell"><code>AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_DEFAULT_REGION=us-east-1 \
+  aws dynamodb query --endpoint-url http://localhost:8000 --table-name shop \
+  --index-name GSI1 --key-condition-expression "GSI1PK = :s" \
+  --expression-attribute-values '{":s": {"S": "STATUS#PENDING"}}' \
+  --query "Items[].SK.S" --output text</code></pre>
+<pre class="output"><code>ORDER#2026-03-05#ord_51	ORDER#2026-03-09#ord_57</code></pre>
+</li>
+<li>
+<p>Clean up: remove the three containers, the network and the working folder. If another lab's containers still use <code>dblab</code>, Docker refuses to remove the network; remove it when you finish that lab.</p>
+<pre class="shell"><code>docker rm -f valkey redis dynamodb
+docker network rm dblab
+rm -rf kv-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create dblab</code></td><td>Create the shared network for the Databases labs.</td></tr>
+    <tr><td><code>docker run -d --name valkey --network dblab -p 6379:6379 valkey/valkey:8.1</code></td><td>Start Valkey 8.1 on port 6379.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli ping</code></td><td>Check that the server is up: it answers <code>PONG</code>.</td></tr>
+    <tr><td><code>docker exec -i valkey valkey-cli --no-raw</code></td><td>Run commands from standard input, one per line, with interactive-style output.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli SET session:9f2c '{"user":"alice"}' EX 1800</code></td><td>Store a value that expires after 30 minutes.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli TTL session:9f2c</code></td><td>Seconds left before a key expires (-1: no expiry, -2: no key).</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli HINCRBY cart:alice p_7 1</code></td><td>Change one field of a hash atomically.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli ZINCRBY lb:spring 50 alice</code></td><td>Add points to a sorted-set member and re-rank it.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli ZREVRANGE lb:spring 0 2 WITHSCORES</code></td><td>Top three members, highest score first.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli ZREVRANK lb:spring carol</code></td><td>A member's rank from the top, counted from zero.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli SET idem:7c1e9a in-progress NX EX 86400</code></td><td>Claim an idempotency key only if nobody has it yet.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli INCR rl:alice</code></td><td>Increment a rate-limit counter and return the new count.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli EXPIRE rl:alice 60 NX</code></td><td>Set an expiry only if the key has none yet.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli XGROUP CREATE orders:events emailer '$' MKSTREAM</code></td><td>Create a stream and a consumer group that reads new entries.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli XADD orders:events '*' type paid order ord_42</code></td><td>Append an entry to a stream with a server-generated ID.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli XREADGROUP GROUP emailer worker-1 COUNT 10 STREAMS orders:events '&gt;'</code></td><td>Read new entries as one consumer of a group.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli XPENDING orders:events emailer</code></td><td>Summarise entries delivered but not yet acknowledged.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli XACK orders:events emailer "$id1"</code></td><td>Acknowledge a processed entry.</td></tr>
+    <tr><td><code>docker run -d --name redis --network dblab -p 6380:6379 redis:7.4</code></td><td>Start Redis 7.4 on port 6380.</td></tr>
+    <tr><td><code>docker exec redis redis-cli -h valkey ZREVRANGE lb:spring 0 2 WITHSCORES</code></td><td>Use the Redis client against the Valkey server.</td></tr>
+    <tr><td><code>docker exec valkey valkey-cli INFO server</code></td><td>Show the server's name, version, mode and uptime.</td></tr>
+    <tr><td><code>docker run -d --name dynamodb --network dblab -p 8000:8000 amazon/dynamodb-local:2.5.3</code></td><td>Start DynamoDB Local on port 8000, in memory.</td></tr>
+    <tr><td><code>kv-lab/venv/bin/pip install boto3==1.35.81</code></td><td>Install the AWS SDK for Python in the lab's virtual environment.</td></tr>
+    <tr><td><code>kv-lab/venv/bin/python kv-lab/shop_dynamo.py</code></td><td>Create the single table, load it and run the access patterns.</td></tr>
+    <tr><td><code>aws dynamodb query --endpoint-url http://localhost:8000 --table-name shop --index-name GSI1 --key-condition-expression "GSI1PK = :s" --expression-attribute-values '{":s": {"S": "STATUS#PENDING"}}'</code></td><td>Query a global secondary index with the AWS CLI (needs credentials and a Region set).</td></tr>
+    <tr><td><code>docker rm -f valkey redis dynamodb</code></td><td>Stop and remove the lab containers.</td></tr>
+    <tr><td><code>docker network rm dblab</code></td><td>Remove the lab network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Two API servers count product views by running GET views:p_7, adding 1 in their own code and SET-ing the result back. At 1,000 views a second the count comes out far too low. Why, and what single command fixes it without a lock?</summary>
+  <div><p>Both servers can read the same value, say 41, add 1 and both write 42: one view is lost each time their read-modify-write cycles overlap, which at 1,000 a second is constantly. <code>INCR views:p_7</code> does the read, the addition and the write inside the server as one command, and because Redis and Valkey execute commands one at a time, no other command can run in between. No lock is needed.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>In Redis Cluster, a MULTI block that updates cart:alice and orders:alice fails with a CROSSSLOT error. Why, and how do you fix it without giving up the cluster?</summary>
+  <div><p>The two keys hash to different slots (14512 and 6851), owned by different primaries, and a transaction, script or multi-key command must stay within one slot. Rename the keys with a hash tag so only the shared part is hashed: <code>{user:alice}:cart</code> and <code>{user:alice}:orders</code> both hash <code>user:alice</code> into one slot. Tag by user, order or tenant; a tag shared by many keys piles them all onto one slot and one node.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Sessions live in Redis with appendfsync everysec, one asynchronous replica and Sentinel. The primary's machine dies. Which sessions can be lost, and what would you change if that is not acceptable?</summary>
+  <div><p>Sentinel promotes the replica, which has every write it had received; writes the primary acknowledged but had not yet sent are lost. The AOF does not help because it is on the dead machine. In practice that is the last fraction of a second: a few logins or session renewals, which users repair by logging in again. If even that is unacceptable, wait for a replica with <code>WAIT</code> on important writes (narrowing the window), or use a store that replicates before acknowledging, such as Amazon MemoryDB or DynamoDB.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A product manager asks for "every order over 100 dollars placed last week, across all customers" from the DynamoDB single table. What are your options?</summary>
+  <div><p>No key answers it: orders are grouped by customer and indexed by status, not by date and amount. A <code>Scan</code> with a filter works once but reads, and bills, the whole table. If the question is recurring and operational, add a GSI keyed for it (for example <code>GSI2PK = ORDERDATE#2026-03-02</code> with the total in the sort key) and backfill it. If it is analytics, export the table to S3 or use a zero-ETL integration and ask the warehouse; reporting questions do not belong in the operational table.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why does the idempotency pattern claim the key with SET ... NX EX 86400 rather than running GET, checking for nil, then SET? And what should the API do when a retry finds the value in-progress?</summary>
+  <div><p><code>GET</code> then <code>SET</code> leaves a gap: two requests with the same key can both see nil and both create an order. <code>SET NX</code> checks and writes in one atomic command, so exactly one request wins, and <code>EX</code> attaches the expiry in the same command so no key lives for ever. A request that finds <code>in-progress</code> is a concurrent duplicate whose original has not finished; answer <code>409 Conflict</code> (or ask the client to retry after a short delay) rather than doing the work again, and replay the stored response once it is there.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A rate limiter runs INCR rl:KEY and, if the result is 1, EXPIRE rl:KEY 60, as two separate calls. Once in a while a user is blocked permanently. What happened?</summary>
+  <div><p>The server crashed, timed out or was redeployed between <code>INCR</code> returning 1 and the <code>EXPIRE</code> call, so the counter was created without an expiry. Every later <code>INCR</code> returns more than 1, the code never tries <code>EXPIRE</code> again, and the counter only grows. Make the pair atomic (<code>MULTI</code>/<code>EXEC</code> or a Lua script), or send <code>EXPIRE ... NX</code> on every request so any later request repairs a missing expiry, as the lab does.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your company wants to launch a hosted caching service for its own customers. How do the Redis licences and Valkey affect that plan?</summary>
+  <div><p>Redis 7.4 and later under RSALv2 or SSPLv1 are designed to prevent exactly this: offering Redis as a managed service without a commercial agreement (SSPL would require publishing the source of your whole service stack). Redis 8's AGPLv3 option allows it, but obliges you to publish your changes to Redis to the users of the service. Valkey, under BSD, allows it with no such obligations, which is why the large cloud providers back it. Redis 7.2 and earlier remain BSD but receive no new features.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>When would you store a piece of state in etcd rather than in Redis, and when would that be a mistake?</summary>
+  <div><p>Use etcd for small, critical coordination state where correctness matters more than speed: which instance is the leader (with leases), cluster configuration that many services watch for changes, service discovery. Every write goes through Raft, so reads are linearizable and a failover never loses an acknowledged write. It would be a mistake for application data or high-rate writes: etcd's default quota is 2 GB, every write waits for a quorum of disks, and a busy application could starve whatever else depends on it, such as Kubernetes.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>A key-value store answers one question, "the value for this key", in constant time and spreads keys across machines by hashing them; you pay with no ad hoc queries, no joins and keys designed up front.</li>
+  <li>Five families share the interface: in-memory servers (Redis, Valkey, Dragonfly, Memcached, Garnet), distributed persistent stores (DynamoDB, Aerospike), coordination stores (etcd, ZooKeeper, Consul), transactional ordered stores (FoundationDB, TiKV) and embedded engines (RocksDB, LMDB, bbolt).</li>
+  <li>Redis and Valkey store typed data structures with atomic commands, executed one at a time, so <code>INCR</code>, <code>HINCRBY</code> and <code>ZINCRBY</code> need no locks; avoid O(N) commands on big keys, and use Lua or <code>MULTI</code> for multi-step changes.</li>
+  <li>Persistence settings decide what a crash loses: RDB minutes, AOF <code>everysec</code> about a second, and asynchronous replication whatever a failover misses; use MemoryDB or a consensus-backed store when acknowledged writes must survive.</li>
+  <li>Redis Cluster maps keys to 16,384 slots with CRC16; multi-key operations need hash tags such as <code>{user:alice}</code> to keep keys in one slot.</li>
+  <li>Redis moved to RSALv2 and SSPLv1 with 7.4 in 2024 and added AGPLv3 with Redis 8 in May 2025; Valkey continues the BSD code under the Linux Foundation and is offered as a managed service by AWS and Google Cloud.</li>
+  <li>DynamoDB is a serverless key-value and document store: partition keys pick item collections, sort keys order them, GSIs add access patterns, and Query is cheap while Scan reads everything.</li>
+  <li>Single-table design turns each known access pattern into one Query; it is rigid for new questions and wrong for analytics, which belong in a warehouse.</li>
+  <li>For APIs, keep the system of record relational and use a key-value store for caches, sessions, carts, rate limits, idempotency keys, leaderboards and streams, with <code>noeviction</code> and persistence for anything that is not a cache.</li>
+  <li>For AI apps, an in-memory store holds semantic caches, chat memory and token budgets; whole-catalogue embeddings and long-term memory belong in a vector-capable database.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

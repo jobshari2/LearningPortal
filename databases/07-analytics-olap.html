@@ -1,0 +1,1402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analytical databases, warehouses and lakehouses | Databases | Field Guide</title>
+<meta name="description" content="Analytical databases explained: column stores, compression, zone maps and vectorised execution, cloud warehouses (Snowflake, BigQuery, Redshift, Microsoft Fabric, Databricks SQL), lakehouses and open table formats (Apache Iceberg, Delta Lake, Hudi, DuckLake), real-time OLAP (ClickHouse, Pinot, Druid, StarRocks, Tinybird), DuckDB and MotherDuck, HTAP and change data capture, with a hands-on DuckDB and ClickHouse lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="databases" data-module="analytics-olap">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">07</p>
+  <h1>Analytical databases, warehouses and lakehouses</h1>
+  <p class="plate-lede">Learn why column stores answer analytical questions orders of magnitude faster than row stores, how cloud warehouses, lakehouses and real-time OLAP engines differ, which product fits BI, dashboards, observability, data science and AI, and how to feed them from your transactional database.</p>
+</header>
+
+<p class="lede">Sooner or later someone asks the shop a question no customer ever does: revenue per category on Black Friday, the conversion rate of every campaign this year, the p99 latency of checkout per country. These questions read millions or billions of rows but only a few columns, and the database that runs the shop is built for the opposite. Analytical databases are a family of their own, with their own storage layout, their own products and their own ways of going wrong.</p>
+
+<p>The <a href="../system-design/07-databases.html#oltp-olap">System Design track</a> introduced row and column storage in a few paragraphs, and sketched <a href="../system-design/07-databases.html#warehouses-lakes">warehouses and lakes</a> in a list. This module goes all the way down: how a column store reads, compresses and skips data, the cloud warehouses, the open table formats that turned data lakes into lakehouses, the real-time engines behind user-facing dashboards, DuckDB on a laptop, and the pipelines that copy data out of PostgreSQL. It follows <a href="06-graph-time-series-search.html">Graph, time-series and search databases</a>, which covers the time-series engines that overlap with some of these products. The examples use the shop from the rest of the guide: customers alice and bob, orders such as <code>ord_42</code>, and an analytics dashboard that the finance team and the merchants both use.</p>
+
+<h2 id="one-column">Run your finger down one column</h2>
+
+<p>Imagine a spreadsheet with ten million rows, one per order, and seven columns: order number, customer, day, category, status, number of items and total. Your manager asks for the total revenue on 27 November. You would not read every row from left to right, noting each customer's name on the way. You would find the day column, run your finger down it to the right dates, and add up the numbers in the total column on those rows. Two columns out of seven, and only the stretch of rows for that day.</p>
+
+<p>A <strong>row store</strong> cannot do that, because it keeps each row's values together on disk: to look at one column it must read all of them. A <strong>column store</strong> keeps each column together, so it can read just the columns a query names. That single decision, plus the tricks it makes possible (compression, skipping blocks, processing values in batches, spreading the work over many machines), is what every product in this module is built on.</p>
+
+<h2 id="oltp-vs-olap">OLTP and OLAP, briefly</h2>
+
+<p><strong>Online transaction processing</strong> (OLTP) is the live shop: fetch order <code>ord_42</code>, take a mug off the stock count, thousands of small reads and writes a second, each touching a handful of whole rows, inside transactions (<a href="../system-design/07-databases.html#acid">ACID</a>). <strong>Online analytical processing</strong> (OLAP) is the finance team and the dashboards: a few queries a second, each scanning millions of rows but only a few columns, almost never updating anything. <a href="01-database-landscape.html">The database landscape</a> places both in the wider map; the table below is the short version.</p>
+
+<table>
+  <thead><tr><th></th><th>OLTP (system of record)</th><th>OLAP (analytics)</th></tr></thead>
+  <tbody>
+    <tr><td>Typical query</td><td>Fetch or change one order</td><td>Sum, count or average over millions of orders</td></tr>
+    <tr><td>Rows per query</td><td>1 to a few hundred, found by index</td><td>Millions to billions, mostly scanned</td></tr>
+    <tr><td>Columns per query</td><td>All of them (the whole row)</td><td>A few out of tens or hundreds</td></tr>
+    <tr><td>Writes</td><td>Many small inserts and updates, transactional</td><td>Batches or streams of appends; updates are rare and expensive</td></tr>
+    <tr><td>Latency target</td><td>Milliseconds</td><td>Milliseconds for dashboards, seconds to minutes for reports</td></tr>
+    <tr><td>Storage layout</td><td>Row store, B-tree indexes</td><td>Column store, compression, zone maps</td></tr>
+    <tr><td>Examples</td><td>PostgreSQL, MySQL, SQL Server, DynamoDB</td><td>ClickHouse, Snowflake, BigQuery, Redshift, DuckDB</td></tr>
+  </tbody>
+</table>
+
+<p>The rest of this module is about the right-hand column. A third option, <strong>HTAP</strong> (hybrid transactional and analytical processing), tries to be both at once; it has <a href="#htap">its own section</a> near the end.</p>
+
+<h2 id="column-stores">Why column stores win for analytics</h2>
+
+<p>Here is the shop's Black Friday question in SQL, run against the same ten million orders stored both ways. Step through it to see where the time goes.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">One analytical query on a row store and on a column store</figcaption>
+<svg viewBox="0 0 720 420" role="img" aria-labelledby="scan-title">
+  <title id="scan-title">The same revenue-per-category query reads every column of every page in a row store, but only three column files in a column store, then only the block whose day range can match, and aggregates it in vectors</title>
+  <defs>
+    <g id="scan-row">
+      <rect class="k-store" x="0" y="0" width="17" height="14"/>
+      <rect class="k-store" x="19" y="0" width="17" height="14"/>
+      <rect class="s-trust" x="38" y="0" width="17" height="14"/>
+      <rect class="s-trust" x="57" y="0" width="17" height="14"/>
+      <rect class="k-store" x="76" y="0" width="17" height="14"/>
+      <rect class="k-store" x="95" y="0" width="17" height="14"/>
+      <rect class="s-trust" x="114" y="0" width="17" height="14"/>
+    </g>
+  </defs>
+
+  <text class="k-t-mono k-t-c" x="360" y="24">SELECT category, SUM(total) FROM orders WHERE day = '2026-11-27' GROUP BY category</text>
+
+  <rect class="k-panel" x="10" y="38" width="700" height="140" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="60">Row store</text>
+  <text class="k-t-sm" x="104" y="60">PostgreSQL, MySQL: whole rows on each page</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-e" x="696" y="60" data-text="1:;2:reads 7 of 7 columns in 4 of 4 pages"></text>
+  <g data-hl="2">
+    <rect class="k-box" x="24" y="72" width="152" height="92" rx="6"/>
+    <text class="k-t-sm" x="34" y="89">page 1</text>
+    <use href="#scan-row" x="34" y="98"/>
+    <use href="#scan-row" x="34" y="118"/>
+    <use href="#scan-row" x="34" y="138"/>
+  </g>
+  <g data-hl="2">
+    <rect class="k-box" x="196" y="72" width="152" height="92" rx="6"/>
+    <text class="k-t-sm" x="206" y="89">page 2</text>
+    <use href="#scan-row" x="206" y="98"/>
+    <use href="#scan-row" x="206" y="118"/>
+    <use href="#scan-row" x="206" y="138"/>
+  </g>
+  <g data-hl="2">
+    <rect class="k-box" x="368" y="72" width="152" height="92" rx="6"/>
+    <text class="k-t-sm" x="378" y="89">page 3</text>
+    <use href="#scan-row" x="378" y="98"/>
+    <use href="#scan-row" x="378" y="118"/>
+    <use href="#scan-row" x="378" y="138"/>
+  </g>
+  <g data-hl="2">
+    <rect class="k-box" x="540" y="72" width="152" height="92" rx="6"/>
+    <text class="k-t-sm" x="550" y="89">page 4</text>
+    <use href="#scan-row" x="550" y="98"/>
+    <use href="#scan-row" x="550" y="118"/>
+    <use href="#scan-row" x="550" y="138"/>
+  </g>
+
+  <rect class="k-panel" x="10" y="190" width="700" height="220" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="212">Column store</text>
+  <text class="k-t-sm" x="126" y="212">ClickHouse, Parquet, Snowflake: one file per column</text>
+  <text class="k-t-sm k-t-b k-t-ok k-t-e" x="696" y="212" data-text="1:;3:reads 3 of 7 column files;4:reads 3 of 28 column blocks"></text>
+  <text class="k-t-sm k-t-e" x="80" y="240" data-text="1:blocks;4:day range">blocks</text>
+  <text class="k-t-sm k-t-c" x="132" y="240" data-text="1:block 1;4:Jan to Mar">block 1</text>
+  <text class="k-t-sm k-t-c" x="224" y="240" data-text="1:block 2;4:Apr to Jun">block 2</text>
+  <text class="k-t-sm k-t-c" x="316" y="240" data-text="1:block 3;4:Jul to Sep">block 3</text>
+  <text class="k-t-sm k-t-c k-t-b" x="408" y="240" data-text="1:block 4;4:Oct to Dec">block 4</text>
+
+  <text class="k-t-sm k-t-e" x="80" y="259">id</text>
+  <g class="k-store" data-cls="1:k-store;3:k-ghost">
+    <rect x="90" y="248" width="84" height="14"/><rect x="182" y="248" width="84" height="14"/><rect x="274" y="248" width="84" height="14"/><rect x="366" y="248" width="84" height="14"/>
+  </g>
+  <text class="k-t-sm k-t-e" x="80" y="279">customer</text>
+  <g class="k-store" data-cls="1:k-store;3:k-ghost">
+    <rect x="90" y="268" width="84" height="14"/><rect x="182" y="268" width="84" height="14"/><rect x="274" y="268" width="84" height="14"/><rect x="366" y="268" width="84" height="14"/>
+  </g>
+  <text class="k-t-sm k-t-b k-t-e" x="80" y="299">day</text>
+  <g class="s-trust" data-cls="1:s-trust;4:k-ghost">
+    <rect x="90" y="288" width="84" height="14"/><rect x="182" y="288" width="84" height="14"/><rect x="274" y="288" width="84" height="14"/>
+  </g>
+  <rect class="s-trust" x="366" y="288" width="84" height="14" data-cls="1:s-trust;4:s-good" data-hl="4"/>
+  <text class="k-t-sm k-t-b k-t-e" x="80" y="319">category</text>
+  <g class="s-trust" data-cls="1:s-trust;4:k-ghost">
+    <rect x="90" y="308" width="84" height="14"/><rect x="182" y="308" width="84" height="14"/><rect x="274" y="308" width="84" height="14"/>
+  </g>
+  <rect class="s-trust" x="366" y="308" width="84" height="14" data-cls="1:s-trust;4:s-good" data-hl="4"/>
+  <text class="k-t-sm k-t-e" x="80" y="339">status</text>
+  <g class="k-store" data-cls="1:k-store;3:k-ghost">
+    <rect x="90" y="328" width="84" height="14"/><rect x="182" y="328" width="84" height="14"/><rect x="274" y="328" width="84" height="14"/><rect x="366" y="328" width="84" height="14"/>
+  </g>
+  <text class="k-t-sm k-t-e" x="80" y="359">items</text>
+  <g class="k-store" data-cls="1:k-store;3:k-ghost">
+    <rect x="90" y="348" width="84" height="14"/><rect x="182" y="348" width="84" height="14"/><rect x="274" y="348" width="84" height="14"/><rect x="366" y="348" width="84" height="14"/>
+  </g>
+  <text class="k-t-sm k-t-b k-t-e" x="80" y="379">total</text>
+  <g class="s-trust" data-cls="1:s-trust;4:k-ghost">
+    <rect x="90" y="368" width="84" height="14"/><rect x="182" y="368" width="84" height="14"/><rect x="274" y="368" width="84" height="14"/>
+  </g>
+  <rect class="s-trust" x="366" y="368" width="84" height="14" data-cls="1:s-trust;4:s-good" data-hl="4"/>
+
+  <path class="k-line-helm k-flow" d="M454 328 H474" marker-end="url(#k-arrow-helm)" data-show="5-"/>
+  <rect class="k-ghost" x="480" y="240" width="220" height="160" rx="8" data-cls="1:k-ghost;5:k-box"/>
+  <text class="k-t k-t-b" x="494" y="263">hash aggregate</text>
+  <text class="k-t-sm" x="494" y="283" data-show="5-">vectors of 2,048 values</text>
+  <text class="k-t-sm" x="494" y="301" data-show="5-">one running SUM per category</text>
+  <g data-show="6">
+    <text class="k-t-mono" x="494" y="329">fashion</text>
+    <text class="k-t-mono k-t-e" x="686" y="329">373,242.53</text>
+    <text class="k-t-mono" x="494" y="349">books</text>
+    <text class="k-t-mono k-t-e" x="686" y="349">369,516.07</text>
+    <text class="k-t-mono" x="494" y="369">kitchen</text>
+    <text class="k-t-mono k-t-e" x="686" y="369">365,189.05</text>
+  </g>
+  <text class="k-t-sm" x="494" y="389" data-show="6">and 5 more categories</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The question.</strong> The finance dashboard wants revenue per category on Black Friday, 27 November 2026. The same 10 million orders are stored two ways. The query needs only the blue columns: <code>day</code>, <code>category</code> and <code>total</code>, three of the seven.</li>
+  <li><strong>Row store: whole rows, every page.</strong> Each page (8 KB in PostgreSQL) holds complete rows, so getting three values out of a row means reading all seven. Without an index on <code>day</code>, the database reads every page of the table. Even with one, every page it touches carries four columns it throws away. Perfect for "fetch <code>ord_42</code>", wasteful for "sum one column over a day of orders".</li>
+  <li><strong>Column store: only the columns you name.</strong> Each column lives in its own file, or its own chunk of a file, so the engine opens <code>day</code>, <code>category</code> and <code>total</code> and never touches the other four. Real analytical tables often have 50 to 200 columns; reading 3 of 100 columns reads about 3 percent of the table before any other trick.</li>
+  <li><strong>Zone maps skip blocks.</strong> Each column is split into blocks (a granule in ClickHouse, a row group in Parquet, a micro-partition in Snowflake), and the engine keeps every block's minimum and maximum value. Only block 4's day range can contain 27 November, so blocks 1 to 3 are skipped without being read. This works because the rows are sorted by day.</li>
+  <li><strong>Vectorised aggregation.</strong> The surviving block is decompressed and processed in batches, called <em>vectors</em>, of about 2,048 values: compare each <code>day</code>, then add each matching <code>total</code> into a hash table keyed by <code>category</code>. Tight loops over arrays of one type keep the CPU caches full and use SIMD instructions; many cores take different blocks and merge their partial sums at the end.</li>
+  <li><strong>The answer.</strong> Eight rows come back. In this module's <a href="#lab">lab</a>, DuckDB answers exactly this question over 10 million orders stored in Parquet in a few milliseconds, reading 1 of 82 row groups.</li>
+</ol>
+</figure>
+
+<h3 id="read-less">Read only the columns you need</h3>
+
+<p>Disk, network and memory bandwidth are what analytical queries spend, so the first rule is to move fewer bytes. A column store writes each column as its own sequence of values. A query that names three columns reads three sequences; the rest of the table might as well not exist. This is why <code>SELECT *</code> is an anti-pattern in a warehouse in a way it never is in PostgreSQL: on BigQuery's on-demand pricing you pay for every column you name, and on every engine you wait for them.</p>
+
+<p>The price is paid on the way in. A new row must be split across all the column files, so inserting one order means touching seven files instead of one page. Column stores therefore load data in <strong>batches</strong> (thousands to millions of rows at a time) or buffer a stream into batches, and they make updating a single row expensive. That is the trade at the heart of the family, and it is why you will always have a row store for the live shop and a column store next to it.</p>
+
+<h3 id="compression">Compression: similar values side by side</h3>
+
+<p>A column holds values of one type and usually a narrow range: eight category names repeated millions of times, dates that increase, prices between 5 and 205. Values like that compress far better than a row that mixes a customer name, a date and a price. Column stores layer several light encodings, chosen per block, and then a general-purpose codec on top:</p>
+
+<dl class="terms">
+  <dt>Dictionary encoding</dt><dd>Store each distinct value once and replace the values with small integer codes. Eight categories need 3 bits per row instead of a string. ClickHouse exposes it as the <code>LowCardinality(String)</code> type; Parquet and most warehouses apply it automatically.</dd>
+  <dt>Run-length encoding (RLE)</dt><dd>Store a value once with the number of times it repeats. A <code>day</code> column sorted by date becomes 365 runs for a year of orders.</dd>
+  <dt>Delta encoding</dt><dd>Store the difference from the previous value. Increasing IDs and timestamps become small numbers (<code>+1</code>, <code>+3</code>), which then pack into few bits. Delta-of-delta (ClickHouse's <code>DoubleDelta</code>) and XOR-based float encodings (<code>Gorilla</code>) suit regular timestamps and slowly changing metrics.</dd>
+  <dt>Bit-packing</dt><dd>Use only as many bits as the largest value needs: codes 0 to 7 fit in 3 bits, not 32.</dd>
+  <dt>General-purpose codec</dt><dd>LZ4 (fast, ClickHouse's default), Snappy (Parquet's traditional default) or ZSTD (smaller files for a little more CPU) squeeze whatever pattern is left.</dd>
+</dl>
+
+<p>Compression ratios of 5 to 10 times are common on real analytical data, and sorted, low-cardinality columns can shrink by a hundred times or more, while random IDs barely shrink at all. Smaller data is not only cheaper to store: it is faster to scan, because the CPU decompresses faster than the disk or network can deliver uncompressed bytes. Some engines go further and filter or aggregate dictionary codes and runs without decompressing them.</p>
+
+<h3 id="data-skipping">Zone maps: skip blocks without reading them</h3>
+
+<p>Think of a filing cabinet whose drawers are labelled "January to March", "April to June" and so on. To find a November invoice you open one drawer, not four. A <strong>zone map</strong> (also called a min/max index or block statistics) is that label: for every block of rows, the engine stores the minimum and maximum of each column, which costs a few bytes. A filter such as <code>day = '2026-11-27'</code> is checked against the labels first, and blocks that cannot match are never read. It has many names: <em>data skipping</em> in ClickHouse, <em>pruning</em> of micro-partitions in Snowflake, row-group <em>statistics</em> in Parquet, <em>zone maps</em> in Redshift and Oracle.</p>
+
+<p>Zone maps only help when the values in each block are close together, which means the table must be <strong>sorted or clustered</strong> by the columns you filter on. That is why the most important design decision for an analytical table is its sort order: <code>ORDER BY (day, category)</code> in ClickHouse, the sort key in Redshift, partitioning and clustering in BigQuery, clustering keys in Snowflake, liquid clustering or Z-ordering in Databricks. Sort by what most queries filter on, coarsest first.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="skip-title skip-desc">
+  <title id="skip-title">Zone maps skip blocks only when data is sorted, and similar values compress well</title>
+  <desc id="skip-desc">Left: four blocks of a table sorted by day each record a narrow day range, so a filter on 27 November reads one block and skips three; with customer_id in random order every block spans 1 to 100000, so a filter on customer 4242 must read all four. Right: dictionary encoding replaces repeated strings with codes, run-length encoding stores a repeated date once with a count, delta encoding stores gaps between increasing IDs, and bit-packing stores small codes in 3 bits each.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="340" height="320" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="36">Data skipping with zone maps</text>
+  <text class="k-t-sm" x="24" y="64">day = '2026-11-27', data sorted by day</text>
+  <rect class="k-ghost" x="24" y="74" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="61" y="94">01-01</text>
+  <text class="k-t-mono k-t-c" x="61" y="112">03-31</text>
+  <rect class="k-ghost" x="102" y="74" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="139" y="94">04-01</text>
+  <text class="k-t-mono k-t-c" x="139" y="112">06-30</text>
+  <rect class="k-ghost" x="180" y="74" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="217" y="94">07-01</text>
+  <text class="k-t-mono k-t-c" x="217" y="112">09-30</text>
+  <rect class="s-good" x="258" y="74" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="295" y="94">10-01</text>
+  <text class="k-t-mono k-t-c" x="295" y="112">12-31</text>
+  <text class="k-t-sm k-t-c" x="61" y="140">skip</text>
+  <text class="k-t-sm k-t-c" x="139" y="140">skip</text>
+  <text class="k-t-sm k-t-c" x="217" y="140">skip</text>
+  <text class="k-t-sm k-t-b k-t-ok k-t-c" x="295" y="140">read</text>
+
+  <text class="k-t-sm" x="24" y="176">customer_id = 4242, random order</text>
+  <rect class="s-bad" x="24" y="186" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="61" y="206">1</text>
+  <text class="k-t-mono k-t-c" x="61" y="224">100000</text>
+  <rect class="s-bad" x="102" y="186" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="139" y="206">1</text>
+  <text class="k-t-mono k-t-c" x="139" y="224">100000</text>
+  <rect class="s-bad" x="180" y="186" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="217" y="206">1</text>
+  <text class="k-t-mono k-t-c" x="217" y="224">100000</text>
+  <rect class="s-bad" x="258" y="186" width="74" height="48" rx="6"/>
+  <text class="k-t-mono k-t-c" x="295" y="206">1</text>
+  <text class="k-t-mono k-t-c" x="295" y="224">100000</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="61" y="252">read</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="139" y="252">read</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="217" y="252">read</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="295" y="252">read</text>
+  <text class="k-t-sm" x="24" y="286">Skipping works only when rows are</text>
+  <text class="k-t-sm" x="24" y="304">sorted or clustered by the filtered column.</text>
+
+  <rect class="k-panel" x="360" y="10" width="350" height="320" rx="10"/>
+  <text class="k-t k-t-b" x="374" y="36">Compression: similar values together</text>
+
+  <text class="k-t k-t-b" x="374" y="66">Dictionary</text>
+  <text class="k-t-sm" x="468" y="66">repeated strings become codes</text>
+  <rect class="k-store" x="374" y="74" width="160" height="28" rx="4"/>
+  <text class="k-t-mono" x="384" y="93">tech toys tech toys</text>
+  <path class="k-line" d="M536 88 H552" marker-end="url(#k-arrow)"/>
+  <rect class="s-good" x="558" y="74" width="138" height="28" rx="4"/>
+  <text class="k-t-mono" x="568" y="93">0 1 0 1</text>
+
+  <text class="k-t k-t-b" x="374" y="130">Run-length</text>
+  <text class="k-t-sm" x="468" y="130">store a value once per run</text>
+  <rect class="k-store" x="374" y="138" width="160" height="28" rx="4"/>
+  <text class="k-t-mono" x="384" y="157">11-27 11-27 11-27</text>
+  <path class="k-line" d="M536 152 H552" marker-end="url(#k-arrow)"/>
+  <rect class="s-good" x="558" y="138" width="138" height="28" rx="4"/>
+  <text class="k-t-mono" x="568" y="157">11-27 × 27,398</text>
+
+  <text class="k-t k-t-b" x="374" y="194">Delta</text>
+  <text class="k-t-sm" x="468" y="194">store the gaps, not values</text>
+  <rect class="k-store" x="374" y="202" width="160" height="28" rx="4"/>
+  <text class="k-t-mono" x="384" y="221">1001 1002 1003 1005</text>
+  <path class="k-line" d="M536 216 H552" marker-end="url(#k-arrow)"/>
+  <rect class="s-good" x="558" y="202" width="138" height="28" rx="4"/>
+  <text class="k-t-mono" x="568" y="221">1001 +1 +1 +2</text>
+
+  <text class="k-t k-t-b" x="374" y="258">Bit-packing</text>
+  <text class="k-t-sm" x="468" y="258">small numbers, few bits</text>
+  <rect class="k-store" x="374" y="266" width="160" height="28" rx="4"/>
+  <text class="k-t-mono" x="384" y="285">codes 0 to 7, int32</text>
+  <path class="k-line" d="M536 280 H552" marker-end="url(#k-arrow)"/>
+  <rect class="s-good" x="558" y="266" width="138" height="28" rx="4"/>
+  <text class="k-t-mono" x="568" y="285">3 bits each</text>
+  <text class="k-t-sm" x="374" y="318">then LZ4 or ZSTD compresses each block</text>
+</svg>
+<figcaption>Left: a block's minimum and maximum let the engine prove that it cannot contain the value you filter on, so it is never read; that only works for a column the data is sorted or clustered by. Right: the encodings that make columns small. In the lab, the sorted <code>day</code> column of a Parquet file shrinks from 40 MB to about 10 KB, while the random <code>customer_id</code> column does not shrink at all.</figcaption>
+</figure>
+
+<p>When a filter column cannot be the sort key, engines offer secondary tricks: ClickHouse <strong>data-skipping indexes</strong> (per-block sets, min/max or Bloom filters on another column; <a href="../system-design/15-scale-techniques.html#bloom-filters">Bloom filters</a> are explained in the System Design track), Snowflake's search optimisation service, BigQuery search indexes, and <strong>projections</strong> or materialised views that store a second copy sorted another way.</p>
+
+<h3 id="vectorised">Vectorised execution</h3>
+
+<p>A traditional row-at-a-time engine calls a function per row per operator: fetch the next row, test the filter, add to the sum, and again for the next row. The overhead of those calls dwarfs the actual arithmetic. A <strong>vectorised</strong> engine passes batches of values between operators instead: DuckDB uses vectors of 2,048 values, ClickHouse processes blocks of up to tens of thousands of rows. Each operator runs a tight loop over a plain array of one type, which compilers turn into SIMD (single instruction, multiple data) instructions that compare or add 8 or 16 values at once, with the data already in CPU cache.</p>
+
+<p>Engines also use <strong>late materialisation</strong>: evaluate the filter on <code>day</code> first, and only then fetch <code>category</code> and <code>total</code> for the rows that survived. Some engines (Snowflake, Databricks Photon, ClickHouse, DuckDB, Velox-based engines) mix vectorisation with just-in-time compilation of hot expressions. You never configure any of this, but it explains why a laptop running DuckDB can aggregate tens of millions of rows a second per core.</p>
+
+<h3 id="mpp">Massively parallel processing</h3>
+
+<p>When one machine is not enough, <strong>massively parallel processing</strong> (MPP) splits the table across many nodes, each holding a slice. A query is sent to every node, each scans and pre-aggregates its own slice in parallel, and a coordinator merges the small partial results: eight partial sums per node, not millions of rows. Aggregations scale almost linearly this way.</p>
+
+<p>Joins are harder. Joining orders to customers needs matching rows on the same node, so the engine either <strong>broadcasts</strong> the small table to every node or <strong>shuffles</strong> both tables across the network by the join key. Distribution keys (Redshift's <code>DISTKEY</code>, a ClickHouse sharding key, a Druid or Pinot partition) let you put related rows together up front; how to choose a partition key and avoid hot spots is taught in <a href="../system-design/08-replication-sharding.html">Replication and sharding</a>. Redshift, Synapse, Teradata, Greenplum, Vertica, StarRocks, Doris and distributed ClickHouse are classic MPP designs; Snowflake, BigQuery and Databricks do the same work on compute that is separate from storage, as <a href="#storage-compute">the next section</a> shows.</p>
+
+<h3 id="column-store-limits">What column stores are bad at</h3>
+
+<ul>
+  <li><strong>Fetching one whole row.</strong> "Show me order <code>ord_42</code>" means a lookup in every column file. Fine occasionally, wrong as the main workload.</li>
+  <li><strong>Small, frequent writes.</strong> Each insert creates new column blocks or files. One insert per API request into ClickHouse ends in its "too many parts" error; one per second into an Iceberg table ends in millions of tiny files. Batch writes, or buffer them through a queue such as Kafka (<a href="../system-design/10-messaging-streaming.html#kafka">the Kafka model</a>).</li>
+  <li><strong>Updates and deletes.</strong> Changing one value means rewriting a block or recording a delete marker and merging later. Most engines support <code>UPDATE</code> and <code>DELETE</code> now, but they are batch operations, not the way you run a shopping cart.</li>
+  <li><strong>Strict, many-statement transactions and constraints.</strong> Most analytical engines do not enforce foreign keys or unique keys, and some accept a primary key only as a sort or deduplication hint. Snowflake, for example, records primary and foreign key constraints but enforces only <code>NOT NULL</code>.</li>
+  <li><strong>Very high concurrency, for warehouses.</strong> A cloud warehouse is happy with dozens of concurrent analysts; thousands of dashboard users clicking at once need a real-time OLAP engine or a cache in front.</li>
+</ul>
+
+<h3 id="analytics-modelling">Modelling for analytics: stars, wide tables and rollups</h3>
+
+<p>Operational schemas are normalised (<a href="../system-design/07-databases.html#data-modelling">Data modelling</a>); analytical schemas usually are not. The classic shape is the <strong>star schema</strong>: one large <em>fact table</em> of events (order lines, page views, payments) with foreign keys to small <em>dimension tables</em> (customers, products, dates, stores) that carry descriptive attributes. Dimensions change slowly, and keeping their history (a customer moved from Leeds to Lyon) is the problem of <em>slowly changing dimensions</em>. Real-time engines often go further and <strong>denormalise into one wide table</strong>, copying the product category and customer country onto every order row, because joins at query time are what they do least well.</p>
+
+<p>The other lever is <strong>pre-aggregation</strong>: keep a small table of daily revenue per category, updated as orders arrive, and answer dashboards from that instead of the raw orders. Materialised views in ClickHouse, Snowflake, BigQuery and Redshift, rollups at ingestion in Druid, and Pinot's star-tree index are all versions of this idea; you build one in the lab.</p>
+
+<h2 id="warehouses">Cloud data warehouses</h2>
+
+<p>A <strong>data warehouse</strong> is the database where an organisation keeps cleaned, integrated history for reporting and analysis: every order, payment, refund and campaign, often years of it, loaded from the operational systems. For decades warehouses were appliances: Teradata, Oracle Exadata, IBM Netezza, an on-premises cluster sized for the busiest day of the year. The cloud warehouses that replaced them share one idea, separating storage from compute, and differ in how far they take it.</p>
+
+<h3 id="storage-compute">Separating storage from compute</h3>
+
+<p>Think of a public library and its reading rooms. The books (the data) live in one stacks building. A school class, a research group and a book club each get their own reading room (compute), sized for their needs, opened when they arrive and locked when they leave. Nobody queues behind another group, and the library never buys a second copy of a book because two rooms want it.</p>
+
+<p>In a classic MPP database each node owns a slice of the data on its own disks, so adding compute means redistributing data, and a cluster big enough for month-end reporting sits idle the rest of the month. Cloud warehouses keep one copy of the data in <a href="../system-design/07-databases.html#object-storage">object storage</a> (Amazon S3, Google Cloud Storage, Azure Blob Storage), which is cheap and effectively unlimited, and run queries on separate compute clusters that cache hot data on local SSDs. Compute can start in seconds, grow or shrink, run several clusters on the same data, and stop when idle.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="sep-title sep-desc">
+  <title id="sep-title">A cloud warehouse keeps one copy of the data in object storage and runs independent compute clusters over it</title>
+  <desc id="sep-desc">Nightly ELT jobs, BI dashboards and notebooks send queries to a cloud services layer that holds metadata, the optimiser, security and transactions. It dispatches them to three separate compute clusters: a large ETL warehouse that runs nightly, a BI warehouse that scales out to three clusters, and a data science warehouse that is paused when idle. All three read the same compressed columnar files in object storage. A side panel lists the names each product uses for the same idea.</desc>
+
+  <use href="#i-gear" x="30" y="16" width="28" height="28" class="i-helm"/>
+  <text class="k-t-sm" x="64" y="35">nightly ELT</text>
+  <use href="#i-chart" x="180" y="16" width="28" height="28" class="i-helm"/>
+  <text class="k-t-sm" x="214" y="35">BI dashboards</text>
+  <use href="#i-code" x="330" y="16" width="28" height="28" class="i-helm"/>
+  <text class="k-t-sm" x="364" y="35">notebooks</text>
+  <path class="k-line" d="M90 50 V68" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M240 50 V68" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M390 50 V68" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-cp" x="20" y="72" width="440" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c" x="240" y="93">cloud services: metadata, optimiser, security, transactions</text>
+  <path class="k-line" d="M90 106 V118" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M240 106 V118" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M390 106 V118" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-node" x="20" y="122" width="140" height="80" rx="8"/>
+  <text class="k-t k-t-b" x="32" y="142">ETL warehouse</text>
+  <use href="#i-server" x="32" y="150" width="22" height="22" class="i-helm"/>
+  <use href="#i-server" x="58" y="150" width="22" height="22" class="i-helm"/>
+  <use href="#i-server" x="84" y="150" width="22" height="22" class="i-helm"/>
+  <use href="#i-server" x="110" y="150" width="22" height="22" class="i-helm"/>
+  <text class="k-t-sm" x="32" y="192">large, nightly</text>
+
+  <rect class="k-node" x="170" y="122" width="140" height="80" rx="8"/>
+  <text class="k-t k-t-b" x="182" y="142">BI warehouse</text>
+  <use href="#i-server" x="182" y="150" width="22" height="22" class="i-helm"/>
+  <use href="#i-server" x="208" y="150" width="22" height="22" class="i-helm"/>
+  <use href="#i-server" x="234" y="150" width="22" height="22" class="i-mute"/>
+  <use href="#i-server" x="260" y="150" width="22" height="22" class="i-mute"/>
+  <text class="k-t-sm" x="182" y="192">scales out to 3</text>
+
+  <rect class="k-ghost" x="320" y="122" width="140" height="80" rx="8"/>
+  <text class="k-t k-t-b" x="332" y="142">Data science</text>
+  <use href="#i-server" x="332" y="150" width="22" height="22" class="i-mute"/>
+  <use href="#i-server" x="358" y="150" width="22" height="22" class="i-mute"/>
+  <text class="k-t-sm" x="332" y="192">paused when idle</text>
+
+  <path class="k-line" d="M90 202 V226"/>
+  <path class="k-line" d="M240 202 V226"/>
+  <path class="k-line k-dash" d="M390 202 V226"/>
+
+  <rect class="k-store" x="20" y="226" width="440" height="88" rx="8"/>
+  <use href="#i-cloud" x="32" y="236" width="30" height="30"/>
+  <text class="k-t k-t-b" x="70" y="256">object storage</text>
+  <text class="k-t-sm" x="70" y="274">one copy of every table, compressed columnar files</text>
+  <use href="#i-columns" x="70" y="284" width="20" height="20" class="i-helm"/>
+  <use href="#i-columns" x="96" y="284" width="20" height="20" class="i-helm"/>
+  <use href="#i-columns" x="122" y="284" width="20" height="20" class="i-helm"/>
+  <use href="#i-columns" x="148" y="284" width="20" height="20" class="i-helm"/>
+  <use href="#i-columns" x="174" y="284" width="20" height="20" class="i-helm"/>
+  <use href="#i-columns" x="200" y="284" width="20" height="20" class="i-helm"/>
+  <use href="#i-columns" x="226" y="284" width="20" height="20" class="i-helm"/>
+  <use href="#i-columns" x="252" y="284" width="20" height="20" class="i-helm"/>
+
+  <rect class="k-panel" x="480" y="14" width="230" height="300" rx="10"/>
+  <text class="k-t k-t-b" x="494" y="38">Same idea, five names</text>
+  <text class="k-t k-t-b" x="494" y="66">Snowflake</text>
+  <text class="k-t-sm" x="494" y="82">virtual warehouses, per second</text>
+  <text class="k-t k-t-b" x="494" y="112">BigQuery</text>
+  <text class="k-t-sm" x="494" y="128">slots, on demand or reserved</text>
+  <text class="k-t k-t-b" x="494" y="158">Amazon Redshift</text>
+  <text class="k-t-sm" x="494" y="174">RA3 nodes or Serverless RPUs</text>
+  <text class="k-t k-t-b" x="494" y="204">Databricks SQL</text>
+  <text class="k-t-sm" x="494" y="220">SQL warehouses over Delta</text>
+  <text class="k-t k-t-b" x="494" y="250">Microsoft Fabric</text>
+  <text class="k-t-sm" x="494" y="266">capacity units over OneLake</text>
+  <text class="k-t-sm k-t-b" x="494" y="298">pay for each separately</text>
+</svg>
+<figcaption>Storage and compute, separated. Each workload gets its own compute, sized and scheduled for it, so the nightly load never slows the CEO's dashboard. All of them read the same files, and the services layer keeps the catalogue, plans queries and makes commits atomic. Every cloud warehouse follows this shape under a different name.</figcaption>
+</figure>
+
+<p>The consequences shape how you use a cloud warehouse. Workloads are isolated by giving each its own compute. Cost follows usage, so an idle warehouse costs only storage, and a forgotten one that never suspends costs a lot. Copying data for a test environment can be free, because a clone just points at the same immutable files. And the first query after compute starts is slower, because its local cache is cold.</p>
+
+<h3 id="snowflake">Snowflake</h3>
+
+<p>Snowflake, launched in 2014 and available on AWS, Azure and Google Cloud, made the separated design mainstream. Tables are stored as compressed, immutable <strong>micro-partitions</strong> in object storage, each with min/max metadata for pruning. Compute runs in <strong>virtual warehouses</strong> (sizes from X-Small upwards, each step doubling the resources) that auto-suspend when idle and resume on the next query; a <em>multi-cluster</em> warehouse adds identical clusters when queries start queuing. A cloud services layer handles metadata, optimisation, security and transactions.</p>
+
+<ul>
+  <li><strong>Zero-copy cloning</strong>: <code>CREATE TABLE orders_test CLONE orders</code> (or a whole database) is instant and uses no extra storage until either copy changes.</li>
+  <li><strong>Time Travel</strong>: query or restore a table as it was earlier, for one day by default and up to 90 days on higher editions.</li>
+  <li><strong>Data sharing</strong>: give another Snowflake account live, read-only access to your tables without copying them; the Marketplace sells and shares datasets this way.</li>
+  <li><strong>Snowpark</strong>: DataFrame APIs for Python, Java and Scala whose code runs inside Snowflake's compute, plus containers for custom services.</li>
+  <li><strong>Cortex AI</strong>: large language model functions callable from SQL (summarise, classify, extract, complete), a vector data type with similarity functions, Cortex Search for retrieval and Cortex Analyst for questions in plain English.</li>
+  <li><strong>Apache Iceberg tables</strong>: Snowflake can store tables in the open Iceberg format in your own bucket, with Snowflake or an external catalog in charge; it created the Polaris catalog described <a href="#catalogs">below</a>.</li>
+</ul>
+
+<p>Snowflake is proprietary and managed-only, billed in credits for each second a warehouse runs (with a one-minute minimum each time it starts) plus storage. Best for: a company-wide warehouse for BI and data sharing with little operations work. In 2025 it also moved into transactional databases by acquiring Crunchy Data, the PostgreSQL company (June 2025).</p>
+
+<h3 id="bigquery">Google BigQuery</h3>
+
+<p>BigQuery, generally available since 2011 and built on Google's Dremel engine, is <strong>serverless</strong>: there are no clusters or warehouses to size. You load or stream data into tables (stored in Google's columnar Capacitor format) and send SQL; Google schedules the work on a shared pool of compute measured in <strong>slots</strong> (units of CPU and memory). You pay either <em>on demand</em>, per byte of data your queries scan, or for <em>capacity</em>, a reserved or autoscaled number of slots bought through BigQuery editions.</p>
+
+<ul>
+  <li><strong>Partitioning and clustering</strong> decide how much a query scans, and therefore what an on-demand query costs: partition the shop's orders by day, cluster by category.</li>
+  <li><strong>BigQuery ML</strong>: <code>CREATE MODEL</code> trains regression, classification, clustering and forecasting models in SQL, and remote models call Vertex AI and Gemini from SQL.</li>
+  <li><strong>Vector search</strong>: an <code>ARRAY&lt;FLOAT64&gt;</code> embedding column, <code>CREATE VECTOR INDEX</code> and the <code>VECTOR_SEARCH</code> function, so retrieval can run next to the warehouse data.</li>
+  <li><strong>BigLake and Omni</strong>: query Iceberg tables and other files in Cloud Storage, and data in AWS or Azure, with BigQuery's engine and governance.</li>
+  <li><strong>Streaming</strong>: the Storage Write API makes rows queryable seconds after they are written.</li>
+</ul>
+
+<p>Best for: teams on Google Cloud who want zero infrastructure, spiky or unpredictable query loads, and analytics next to Google's AI services. Watch out for on-demand queries that scan whole unpartitioned tables: set per-user or per-project quotas on bytes scanned.</p>
+
+<h3 id="redshift">Amazon Redshift</h3>
+
+<p>Redshift, launched in 2012, began as a classic MPP cluster: a leader node plans the query, compute nodes split into slices scan their share, tables are spread by a <strong>distribution style</strong> (<code>KEY</code>, <code>EVEN</code>, <code>ALL</code> or <code>AUTO</code>) and ordered by a <strong>sort key</strong> that feeds its zone maps. It has moved steadily towards the separated design:</p>
+
+<ul>
+  <li><strong>RA3 nodes and Redshift Managed Storage</strong> (2019) keep the data in S3 with a local SSD cache, so storage and compute scale separately. Older DC2 nodes keep data on local disks.</li>
+  <li><strong>Redshift Serverless</strong> (2022) removes clusters altogether and bills Redshift Processing Units (RPUs) per second of use.</li>
+  <li><strong>Zero-ETL integrations</strong> replicate Aurora MySQL, Aurora PostgreSQL, RDS for MySQL and DynamoDB tables into Redshift within seconds, without a pipeline for you to run (generally available in 2023 and 2024). This is managed change data capture, the pattern <a href="#cdc-into-olap">described below</a>.</li>
+  <li><strong>Data sharing</strong> between clusters and accounts, <strong>Spectrum</strong> and Iceberg support for querying S3 directly, <strong>concurrency scaling</strong> for bursts, and <strong>Redshift ML</strong> through SageMaker.</li>
+</ul>
+
+<p>Best for: organisations on AWS, especially with operational data in Aurora or DynamoDB that the zero-ETL integrations can feed. Its PostgreSQL-flavoured SQL dialect feels familiar, though it is a different engine with different limits.</p>
+
+<h3 id="fabric">Microsoft Fabric</h3>
+
+<p>Microsoft Fabric, generally available since November 2023, is a software-as-a-service analytics platform rather than a single database. Everything is stored once in <strong>OneLake</strong>, one logical lake per organisation built on Azure Data Lake Storage, with tables in the open <strong>Delta Lake</strong> format. On top sit several engines that read the same tables: the <strong>Fabric Data Warehouse</strong> (T-SQL, multi-table transactions), lakehouses for Spark, <strong>Real-Time Intelligence</strong> with Eventhouse (the Kusto engine from Azure Data Explorer, strong for logs and telemetry), Data Factory pipelines, and Power BI, whose <em>Direct Lake</em> mode reads OneLake tables without importing them. <strong>Shortcuts</strong> point at data in S3, Google Cloud Storage or other accounts without copying it, and <strong>mirroring</strong> replicates databases such as Azure SQL Database, Cosmos DB and Snowflake into OneLake.</p>
+
+<p>Fabric is the successor path for <strong>Azure Synapse Analytics</strong>: Synapse remains supported, but Microsoft directs new analytics investment to Fabric and provides migration tooling from Synapse dedicated SQL pools to the Fabric Data Warehouse. Fabric is billed as capacity (capacity units) shared by all its engines. Best for: organisations standardised on Microsoft 365, Azure and Power BI that want one governed platform.</p>
+
+<h3 id="databricks-sql">Databricks SQL</h3>
+
+<p>Databricks, founded by the creators of Apache Spark, coined the word <strong>lakehouse</strong>: keep all data in open files in your own cloud storage, and put warehouse features on top. Tables are in <strong>Delta Lake</strong> format, governed by <strong>Unity Catalog</strong> (permissions, lineage, audit), and <strong>Databricks SQL</strong> provides SQL warehouses (including serverless ones) running <strong>Photon</strong>, a vectorised C++ engine. Liquid clustering and predictive optimisation handle file layout, and Delta's UniForm feature writes Iceberg metadata alongside Delta's so Iceberg engines can read the same tables.</p>
+
+<p>The same platform runs Spark data engineering, streaming, machine learning (MLflow, Mosaic AI, vector search, model serving) and AI/BI dashboards with Genie for questions in plain English. Databricks bought Tabular, the company founded by Apache Iceberg's creators, in June 2024, and Neon, the serverless PostgreSQL company (<a href="08-serverless-edge-baas.html">module 08</a>), in May 2025, which became its Lakebase transactional service. Best for: organisations whose analytics, data engineering and machine learning share one platform and want their data in open formats.</p>
+
+<h3 id="warehouse-billing">How warehouses bill you</h3>
+
+<p>Prices change often, so learn the models instead. <strong>Compute time</strong>: you pay while a warehouse or cluster runs (Snowflake credits, Databricks units, Redshift node-hours or Serverless RPU-hours); idle compute should suspend. <strong>Bytes scanned</strong>: BigQuery on-demand charges for data read, so column pruning and partitioning save money directly. <strong>Capacity</strong>: a reservation of slots, capacity units or nodes for a fixed price, good for steady loads. <strong>Storage</strong> is billed separately everywhere, cheaply, plus whatever Time Travel and fail-safe copies retain. Two habits keep bills sane: set auto-suspend and resource monitors or quotas from day one, and look at the most expensive queries every week.</p>
+
+<h2 id="lakehouses">Lakehouses and open table formats</h2>
+
+<p>A <strong>data lake</strong> is files in object storage, usually Parquet, that many engines can read. It is cheap and open but, on its own, not a database: there are no transactions (a reader can see half of a write), no safe concurrent writers, no schema rules, and "the table" is whatever files happen to be in a folder. A <strong>lakehouse</strong> adds a <strong>table format</strong>: a metadata layer that turns a set of files into a table with ACID commits, a schema and a history, so warehouses and other engines can share one copy of the data without locking it into one vendor.</p>
+
+<h3 id="parquet">Parquet, the file underneath</h3>
+
+<p>Apache Parquet, created in 2013, is the columnar file format almost everything reads and writes. A file is split into <strong>row groups</strong> (DuckDB writes 122,880 rows per group by default; other writers target around 128 MB); inside each row group, every column is a <strong>column chunk</strong> of compressed, encoded <strong>pages</strong>. The <strong>footer</strong> holds the schema and, for every column chunk, statistics such as min, max and null count: the zone maps that let a reader skip row groups. Apache ORC is a similar format from the Hadoop world. <strong>Apache Arrow</strong> is the matching <em>in-memory</em> columnar format: DuckDB, Polars, pandas, DataFusion and many drivers hand data to each other as Arrow buffers without copying or converting it.</p>
+
+<h3 id="table-formats">What a table format adds</h3>
+
+<p>Picture a photo album whose photos are glued in and never changed. When you add photos, you write a new contents page that lists every photo now in the album and staple it to the front. Anyone holding an older contents page still sees the album as it was. That is how Iceberg and Delta Lake work: data files are immutable, every commit writes new metadata listing the current files, and a commit becomes visible by swapping one pointer.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Commits, time travel and compaction in an open table format</figcaption>
+<svg viewBox="0 0 720 360" role="img" aria-labelledby="iceberg-title">
+  <title id="iceberg-title">An ingest job writes a Parquet file, commits a new snapshot by swapping the catalog pointer, an analyst keeps reading the old snapshot, small files are compacted into one and old snapshots expire so unreferenced files are deleted</title>
+
+  <use href="#i-gear" x="34" y="14" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="52" y="64">ingest job</text>
+  <path class="k-line-helm" d="M76 32 H296" marker-end="url(#k-arrow-helm)" data-show="3,5,6"/>
+  <text class="k-t-sm k-t-b k-t-helm k-t-c" x="186" y="24" data-show="3,5,6" data-text="1:commit;3:commit: swap 1 to 2;5:commit: swap 2 to 3;6:commit: swap 3 to 4">commit</text>
+
+  <rect class="k-cp" x="300" y="12" width="220" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="410" y="34">catalog</text>
+  <text class="k-t-mono k-t-c" x="410" y="56" data-text="1:orders → snapshot 1;3:orders → snapshot 2;5:orders → snapshot 3;6:orders → snapshot 4">orders → snapshot 1</text>
+
+  <use href="#i-user" x="640" y="12" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="658" y="62">analyst</text>
+  <text class="k-t-sm k-t-b k-t-helm k-t-c" x="658" y="80" data-show="4">reads snapshot 1</text>
+
+  <path class="k-line-helm" d="M330 68 C330 92, 180 86, 180 106" marker-end="url(#k-arrow-helm)" data-show="1-2"/>
+  <path class="k-line-helm" d="M380 68 C380 92, 330 86, 330 106" marker-end="url(#k-arrow-helm)" data-show="3-4"/>
+  <path class="k-line-helm" d="M450 68 C450 92, 480 86, 480 106" marker-end="url(#k-arrow-helm)" data-show="5"/>
+  <path class="k-line-helm" d="M500 68 C500 92, 630 86, 630 106" marker-end="url(#k-arrow-helm)" data-show="6-"/>
+
+  <rect class="s-trust" x="110" y="110" width="140" height="66" rx="8" data-cls="1:s-trust;3:k-box;7:k-ghost" data-hl="4"/>
+  <text class="k-t k-t-b" x="122" y="131" data-text="1:snapshot 1;7:snap 1 expired">snapshot 1</text>
+  <text class="k-t-mono" x="122" y="153">f1 f2</text>
+  <g data-show="3-">
+    <rect class="s-trust" x="260" y="110" width="140" height="66" rx="8" data-cls="1:s-trust;5:k-box;7:k-ghost"/>
+    <text class="k-t k-t-b" x="272" y="131" data-text="1:snapshot 2;7:snap 2 expired">snapshot 2</text>
+    <text class="k-t-mono" x="272" y="153">f1 f2 f3</text>
+  </g>
+  <g data-show="5-">
+    <rect class="s-trust" x="410" y="110" width="140" height="66" rx="8" data-cls="1:s-trust;6:k-box;7:k-ghost"/>
+    <text class="k-t k-t-b" x="422" y="131" data-text="1:snapshot 3;7:snap 3 expired">snapshot 3</text>
+    <text class="k-t-mono" x="422" y="153">f1 f2 f3</text>
+    <text class="k-t-mono" x="422" y="169">f4 f5 f6</text>
+  </g>
+  <g data-show="6-">
+    <rect class="s-trust" x="560" y="110" width="140" height="66" rx="8"/>
+    <text class="k-t k-t-b" x="572" y="131">snapshot 4</text>
+    <text class="k-t-mono" x="572" y="153">f1 f2 f7</text>
+  </g>
+
+  <rect class="k-panel" x="96" y="200" width="614" height="146" rx="10"/>
+  <use href="#i-cloud" x="110" y="208" width="28" height="28"/>
+  <text class="k-t k-t-b" x="146" y="228">object storage</text>
+  <text class="k-t-sm" x="262" y="228">immutable Parquet files</text>
+
+  <path class="k-line-helm" d="M52 72 V264 H278 V282" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-helm" d="M52 72 V264 H369 V282" marker-end="url(#k-arrow-helm)" data-show="5"/>
+  <path class="k-line-ok" d="M256 282 V276 H426 V282" data-show="6"/>
+  <path class="k-line-ok" d="M341 276 C341 256, 510 256, 510 282" marker-end="url(#k-arrow-ok)" data-show="6"/>
+  <text class="k-t-sm k-t-b k-t-ok k-t-c" x="425" y="250" data-show="6">compaction</text>
+
+  <rect class="k-store" x="110" y="286" width="64" height="36" rx="5" data-hl="4"/>
+  <text class="k-t-mono k-t-c" x="142" y="309">f1</text>
+  <rect class="k-store" x="182" y="286" width="64" height="36" rx="5" data-hl="4"/>
+  <text class="k-t-mono k-t-c" x="214" y="309">f2</text>
+  <g data-show="2-">
+    <rect class="k-pod-new" x="254" y="286" width="48" height="36" rx="5" data-cls="1:k-pod-new;3:k-store;7:k-ghost"/>
+    <text class="k-t-mono k-t-c" x="278" y="309">f3</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-store" x="310" y="286" width="34" height="36" rx="5" data-cls="1:k-store;7:k-ghost"/>
+    <text class="k-t-mono k-t-c" x="327" y="309">f4</text>
+    <rect class="k-store" x="352" y="286" width="34" height="36" rx="5" data-cls="1:k-store;7:k-ghost"/>
+    <text class="k-t-mono k-t-c" x="369" y="309">f5</text>
+    <rect class="k-store" x="394" y="286" width="34" height="36" rx="5" data-cls="1:k-store;7:k-ghost"/>
+    <text class="k-t-mono k-t-c" x="411" y="309">f6</text>
+  </g>
+  <g data-show="6-">
+    <rect class="s-good" x="470" y="286" width="80" height="36" rx="5"/>
+    <text class="k-t-mono k-t-c" x="510" y="309">f7</text>
+  </g>
+  <text class="k-t-sm k-t-helm k-t-c" x="278" y="340" data-show="2">new, not yet visible</text>
+  <text class="k-t-sm k-t-c" x="369" y="340" data-show="5">many small files</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="369" y="340" data-show="7">deleted after expiry</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>A table is files plus metadata.</strong> The shop's <code>orders</code> table in the lake is two Parquet files, f1 and f2. Snapshot 1 is a metadata file that lists them, with each file's row count and per-column min/max values. The <strong>catalog</strong> holds one pointer per table: its current metadata. Every reader starts there.</li>
+  <li><strong>Write data files first.</strong> The ingest job writes Black Friday's orders into a new file, f3. Nobody can see it yet, because no snapshot lists it: a crash now leaves only an orphan file that a cleanup job removes later.</li>
+  <li><strong>Commit by swapping one pointer.</strong> The job writes snapshot 2 (f1, f2, f3) and asks the catalog to move the pointer from 1 to 2 only if it still points at 1. That compare-and-swap is the whole transaction. If another writer committed first, this one rebuilds its snapshot on top of the new one and retries (optimistic concurrency). Queries that start now see f3.</li>
+  <li><strong>Readers keep their snapshot.</strong> The analyst's long report started on snapshot 1, so it keeps reading f1 and f2, consistently and without locks, while commits continue. You can also ask for history on purpose, which is called <strong>time travel</strong>: <code>FOR VERSION AS OF</code> or <code>FOR TIMESTAMP AS OF</code> in Trino, <code>VERSION AS OF</code> or <code>TIMESTAMP AS OF</code> in Spark SQL.</li>
+  <li><strong>Streaming makes small files.</strong> A streaming job commits every minute, each time adding small files (f4, f5, f6) and a new snapshot. Every query now opens more files and reads more metadata. Thousands of tiny files is the classic lakehouse slowdown.</li>
+  <li><strong>Compaction rewrites small files.</strong> A maintenance job reads f3 to f6 and writes the same rows as one large, well-sorted file, f7, then commits snapshot 4 (f1, f2, f7). No data changed, but queries now open three files instead of six. Iceberg calls this <code>rewrite_data_files</code>; Delta Lake calls it <code>OPTIMIZE</code>.</li>
+  <li><strong>Expire old snapshots.</strong> Time travel needs old files, so nothing is deleted until you expire snapshots older than a retention period (<code>expire_snapshots</code> in Iceberg, <code>VACUUM</code> in Delta Lake). Files that no live snapshot lists, f3 to f6, are then deleted. Managed services such as Amazon S3 Tables run compaction and expiry for you.</li>
+</ol>
+</figure>
+
+<p>Because the pointer swap is atomic, a table format gives you <strong>ACID commits</strong> on object storage, which has no transactions of its own. The same metadata enables the other features that make a lake behave like a database:</p>
+
+<ul>
+  <li><strong>Schema evolution</strong>: add, drop, rename or widen columns without rewriting files. Iceberg tracks columns by ID, so a renamed column still maps to the right data.</li>
+  <li><strong>Partitioning without pain</strong>: Iceberg's <em>hidden partitioning</em> derives partitions from a column (<code>days(created_at)</code>, <code>bucket(16, customer_id)</code>), so queries filter on the column itself, and the partition scheme can change later without rewriting old data.</li>
+  <li><strong>Row-level changes</strong>: <code>UPDATE</code>, <code>DELETE</code> and <code>MERGE</code> either rewrite affected files (<em>copy-on-write</em>, fast reads) or write small delete files or deletion vectors that readers apply (<em>merge-on-read</em>, fast writes), until compaction folds them in.</li>
+  <li><strong>File-level statistics</strong> in the metadata let engines skip whole files before opening them, on top of Parquet's row-group statistics.</li>
+</ul>
+
+<h3 id="iceberg-delta-hudi">Iceberg, Delta Lake and Hudi</h3>
+
+<table>
+  <thead><tr><th></th><th>Apache Iceberg</th><th>Delta Lake</th><th>Apache Hudi</th></tr></thead>
+  <tbody>
+    <tr><td>Origin</td><td>Netflix, Apache project since 2018</td><td>Databricks, open-sourced in 2019, Linux Foundation project</td><td>Uber, Apache project since 2019</td></tr>
+    <tr><td>Metadata</td><td>Metadata file, manifest lists and manifests; a catalog holds the current pointer</td><td><code>_delta_log</code> folder of numbered JSON commits plus Parquet checkpoints</td><td>A timeline of commits, with indexes that map record keys to files</td></tr>
+    <tr><td>Strengths</td><td>Engine-neutral; hidden partitioning and partition evolution; the widest support across vendors</td><td>Deep Spark and Databricks integration; deletion vectors; liquid clustering; UniForm writes Iceberg metadata too</td><td>Built for upserts and incremental processing from change streams; merge-on-read tables</td></tr>
+    <tr><td>Read and write support</td><td>Spark, Trino, Flink, Snowflake, BigQuery, Redshift, Athena, Databricks, DuckDB, ClickHouse, StarRocks and more</td><td>Databricks, Spark, Fabric, Trino, DuckDB, Polars and the Rust <code>delta-rs</code> library</td><td>Spark, Flink, Trino, Presto, Athena, Redshift Spectrum</td></tr>
+  </tbody>
+</table>
+
+<p>By 2026 Iceberg is the common ground: Snowflake, Google, AWS, Microsoft, Databricks, ClickHouse and DuckDB all read it, and Databricks' purchase of Tabular in June 2024 put Iceberg's creators inside the company behind Delta Lake. Iceberg's format version 3, adopted in 2025, adds deletion vectors, a <code>variant</code> type for semi-structured data and row lineage. Delta Lake remains the native format of Databricks and Microsoft Fabric, and Apache XTable translates metadata between the three formats so one set of files can be read as any of them. If you are starting fresh and want the most engines to read your data, choose Iceberg; if your platform is Databricks or Fabric, Delta is the native choice and UniForm or shortcuts cover Iceberg readers.</p>
+
+<h3 id="catalogs">Catalogs</h3>
+
+<p>Every table format needs a <strong>catalog</strong>: the service that maps a table name to its current metadata, performs the atomic swap at commit, and increasingly enforces who may read what. The Iceberg <strong>REST catalog</strong> protocol lets any engine talk to any catalog, which has made the catalog the new point of control.</p>
+
+<ul>
+  <li><strong>Apache Polaris</strong>: an Iceberg REST catalog that Snowflake open-sourced and donated to the Apache Software Foundation in 2024; Snowflake Open Catalog is the managed version.</li>
+  <li><strong>Unity Catalog</strong>: Databricks' catalog for tables, files, models and functions, open-sourced in June 2024 under the Linux Foundation's AI and Data foundation, with Iceberg REST access to Delta tables.</li>
+  <li><strong>AWS Glue Data Catalog</strong>, which Athena, EMR and Redshift use, and <strong>Amazon S3 Tables</strong>, launched in December 2024: S3 <em>table buckets</em> with built-in Iceberg support, automatic compaction and snapshot expiry, and an Iceberg REST endpoint.</li>
+  <li>Others: Google's BigLake metastore, Project Nessie (Git-like branches and tags for tables), Lakekeeper, Apache Gravitino, and the older Hive Metastore that many lakes still run.</li>
+</ul>
+
+<h3 id="ducklake">DuckLake</h3>
+
+<p>In May 2025 the DuckDB team proposed a different design called <strong>DuckLake</strong>. Their argument: Iceberg and Delta keep metadata in files on object storage, then add a catalog database anyway for the atomic swap, so why not keep <em>all</em> the metadata (snapshots, file lists, statistics, schema changes) in an ordinary SQL database? DuckLake stores data as Parquet files in object storage and metadata in PostgreSQL, MySQL, SQLite or DuckDB. A commit is one SQL transaction, many small commits are cheap, and the catalog can be queried with SQL. It is an open format under the MIT licence, used from DuckDB through the <code>ducklake</code> extension, and MotherDuck offers it as a managed service. It is younger and supported by far fewer engines than Iceberg; consider it when DuckDB is your main engine and many small writes make file-based metadata slow.</p>
+
+<h3 id="lake-engines">Engines that query the lake</h3>
+
+<p>One copy of the data, many engines: that is the point of an open lakehouse. <strong>Trino</strong> (and its commercial distribution Starburst) and <strong>Presto</strong> run distributed SQL over lake tables and federate other databases; <strong>Amazon Athena</strong> is serverless Trino-based SQL over S3, billed per byte scanned. <strong>Apache Spark</strong> does large batch transformations and machine learning; <strong>Apache Flink</strong> writes streams into Iceberg and Hudi tables. <strong>Dremio</strong> adds a lakehouse query engine with caching. The cloud warehouses (Snowflake, BigQuery, Redshift, Databricks, Fabric), StarRocks and ClickHouse read Iceberg too, and DuckDB reads Iceberg and Delta tables directly from a laptop. The usual split is "the lake is the source of truth, each team brings the engine that suits it".</p>
+
+<h2 id="real-time-olap">Real-time OLAP for user-facing analytics</h2>
+
+<p>A stadium scoreboard and the season's statistics book both report on the same games. The book is compiled overnight for a few analysts and can take its time. The scoreboard must update within seconds of every goal and be readable by fifty thousand people at once. Cloud warehouses are the statistics book. <strong>Real-time OLAP</strong> engines are the scoreboard: they ingest events within seconds, answer typical queries in tens to hundreds of milliseconds, and serve thousands of concurrent queries, which is what you need when the people running queries are your customers rather than your analysts.</p>
+
+<p>For the shop, that means the merchant dashboard ("my sales in the last hour, by product"), live order counts during the flash sale, per-customer API usage, and the observability data behind every service. They get their speed from the same column-store tricks, plus a few of their own: data sorted and indexed for the expected filters, pre-aggregation at ingest, and a design that keeps whole queries on one node when it can.</p>
+
+<h3 id="clickhouse">ClickHouse</h3>
+
+<p>ClickHouse started at Yandex to power Yandex.Metrica, a web analytics service, and was open-sourced under the Apache 2.0 licence in 2016; ClickHouse, Inc. was formed in 2021 and runs ClickHouse Cloud. It is a single, fast binary that runs on a laptop, a server or a cluster, and it has become the default engine for user-facing analytics and for observability data. Its core is the <strong>MergeTree</strong> table engine, which works much like the <a href="../system-design/07-databases.html#lsm-tree">LSM-trees</a> of the System Design track, applied to columns:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="mt-title mt-desc">
+  <title id="mt-title">ClickHouse MergeTree: inserts create sorted parts that merge in the background, and a sparse primary index selects granules</title>
+  <desc id="mt-desc">Left: three inserts each create a sorted, immutable part of one million rows; a background merge combines them into one part of three million rows. Right: inside a part sorted by day and category, the primary index holds one entry per granule of 8,192 rows. For the filter day equals 27 November, the index shows that only granules 1 to 3 can contain matching rows, so only those granules of the day, category and total columns are read.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="290" height="310" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="34">Inserts create parts</text>
+  <text class="k-t-sm" x="24" y="52">each part: sorted, immutable, compressed</text>
+  <rect class="k-box" x="24" y="66" width="80" height="50" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="64" y="87">part 1</text>
+  <text class="k-t-sm k-t-c" x="64" y="105">1M rows</text>
+  <rect class="k-box" x="116" y="66" width="80" height="50" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="156" y="87">part 2</text>
+  <text class="k-t-sm k-t-c" x="156" y="105">1M rows</text>
+  <rect class="k-box" x="208" y="66" width="80" height="50" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="248" y="87">part 3</text>
+  <text class="k-t-sm k-t-c" x="248" y="105">1M rows</text>
+  <path class="k-line" d="M64 116 V132 H248 V116 M156 116 V132"/>
+  <path class="k-line-helm" d="M156 132 V184" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-b k-t-helm" x="166" y="162">background merge</text>
+  <rect class="k-pod" x="64" y="188" width="184" height="50" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="156" y="209">part 1_3</text>
+  <text class="k-t-sm k-t-c" x="156" y="227">3M rows, one sorted run</text>
+  <text class="k-t-sm" x="24" y="272">an INSERT per order: too many parts</text>
+  <text class="k-t-sm" x="24" y="290">batch inserts, or use async_insert</text>
+
+  <rect class="k-panel" x="310" y="10" width="400" height="310" rx="10"/>
+  <text class="k-t k-t-b" x="324" y="34">Inside a part: sparse primary index</text>
+  <text class="k-t-sm" x="324" y="52">ORDER BY (day, category), one mark per 8,192 rows</text>
+  <text class="k-t-sm k-t-b k-t-c" x="399" y="74">primary.idx</text>
+  <text class="k-t-sm k-t-b k-t-c" x="523" y="74">day</text>
+  <text class="k-t-sm k-t-b k-t-c" x="591" y="74">category</text>
+  <text class="k-t-sm k-t-b k-t-c" x="659" y="74">total</text>
+
+  <rect class="k-box" x="324" y="82" width="150" height="24" rx="4"/>
+  <text class="k-t-sm" x="334" y="98">g0</text>
+  <text class="k-t-mono" x="360" y="98">11-26 kitchen</text>
+  <rect class="k-ghost" x="494" y="82" width="58" height="24"/>
+  <rect class="k-ghost" x="562" y="82" width="58" height="24"/>
+  <rect class="k-ghost" x="630" y="82" width="58" height="24"/>
+
+  <rect class="s-trust" x="324" y="112" width="150" height="24" rx="4"/>
+  <text class="k-t-sm" x="334" y="128">g1</text>
+  <text class="k-t-mono" x="360" y="128">11-26 toys</text>
+  <rect class="s-good" x="494" y="112" width="58" height="24"/>
+  <rect class="s-good" x="562" y="112" width="58" height="24"/>
+  <rect class="s-good" x="630" y="112" width="58" height="24"/>
+
+  <rect class="s-trust" x="324" y="142" width="150" height="24" rx="4"/>
+  <text class="k-t-sm" x="334" y="158">g2</text>
+  <text class="k-t-mono" x="360" y="158">11-27 books</text>
+  <rect class="s-good" x="494" y="142" width="58" height="24"/>
+  <rect class="s-good" x="562" y="142" width="58" height="24"/>
+  <rect class="s-good" x="630" y="142" width="58" height="24"/>
+
+  <rect class="s-trust" x="324" y="172" width="150" height="24" rx="4"/>
+  <text class="k-t-sm" x="334" y="188">g3</text>
+  <text class="k-t-mono" x="360" y="188">11-27 tech</text>
+  <rect class="s-good" x="494" y="172" width="58" height="24"/>
+  <rect class="s-good" x="562" y="172" width="58" height="24"/>
+  <rect class="s-good" x="630" y="172" width="58" height="24"/>
+
+  <rect class="k-box" x="324" y="202" width="150" height="24" rx="4"/>
+  <text class="k-t-sm" x="334" y="218">g4</text>
+  <text class="k-t-mono" x="360" y="218">11-28 fashion</text>
+  <rect class="k-ghost" x="494" y="202" width="58" height="24"/>
+  <rect class="k-ghost" x="562" y="202" width="58" height="24"/>
+  <rect class="k-ghost" x="630" y="202" width="58" height="24"/>
+
+  <rect class="k-box" x="324" y="232" width="150" height="24" rx="4"/>
+  <text class="k-t-sm" x="334" y="248">g5</text>
+  <text class="k-t-mono" x="360" y="248">11-28 toys</text>
+  <rect class="k-ghost" x="494" y="232" width="58" height="24"/>
+  <rect class="k-ghost" x="562" y="232" width="58" height="24"/>
+  <rect class="k-ghost" x="630" y="232" width="58" height="24"/>
+
+  <text class="k-t-mono" x="324" y="282">WHERE day = '2026-11-27'</text>
+  <text class="k-t-sm" x="324" y="302">reads granules g1 to g3, skips g0, g4 and g5</text>
+</svg>
+<figcaption>Left: every <code>INSERT</code> writes a new sorted, immutable <em>part</em>, and background merges combine parts, much like LSM compaction. Right: the primary index is <em>sparse</em>, holding the sorting key of the first row of each granule. A binary search over those marks finds the granules that can hold 27 November: g1 (it starts on 26 November but may end on the 27th), g2 and g3. Only those granules of the three needed columns are read.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Parts and merges.</strong> Each insert writes a new <em>part</em>: a folder with one compressed file per column, sorted by the table's <code>ORDER BY</code> key. Background merges combine small parts into bigger ones. Inserts must therefore be batched (thousands of rows or more at a time); for many small writers, <code>async_insert</code> lets the server buffer them.</li>
+  <li><strong>Sparse primary index.</strong> The primary index holds one entry (a <em>mark</em>) per <strong>granule</strong> of 8,192 rows by default, small enough to stay in memory even for trillions of rows. It is not unique and does not find single rows: it finds the granules to read. Put low-cardinality columns you always filter on first, such as <code>(tenant_id, day, category)</code>.</li>
+  <li><strong>Specialised engines.</strong> <code>ReplacingMergeTree</code> keeps the latest version of each sorting key at merge time (used for CDC and upserts, <a href="#updates-in-olap">below</a>); <code>SummingMergeTree</code> and <code>AggregatingMergeTree</code> roll rows up as they merge; <code>Replicated*</code> variants replicate through ClickHouse Keeper, its Raft-based coordination service, and <code>Distributed</code> tables fan queries out over shards.</li>
+  <li><strong>Materialised views are insert triggers.</strong> When a block of rows is inserted into a table, each materialised view runs its <code>SELECT</code> over just that block and inserts the result into a target table, so a daily-revenue rollup stays current at no query-time cost. Refreshable materialised views recompute a whole query on a schedule instead.</li>
+  <li><strong>Many ways in.</strong> Table functions read Parquet, CSV and JSON from S3 (<code>s3()</code>), Iceberg and Delta tables, and live PostgreSQL or MySQL tables; table engines consume Kafka; the HTTP interface on port 8123 and the native protocol on port 9000 serve clients. Approximate functions such as <code>uniq</code> (count distinct, in the spirit of <a href="../system-design/15-scale-techniques.html#hyperloglog">HyperLogLog</a>) and <code>quantile</code> trade a little accuracy for a lot of speed.</li>
+</ul>
+
+<p>ClickHouse Cloud separates storage and compute with a <code>SharedMergeTree</code> engine on object storage. ClickHouse, Inc. bought PeerDB in July 2024 to offer PostgreSQL change data capture into ClickHouse (ClickPipes), and HyperDX in 2025, which it packages with ClickHouse and OpenTelemetry as the ClickStack observability stack. Products you may know run on ClickHouse: PostHog (product analytics), Sentry (error tracking), Plausible (web analytics) and Langfuse (LLM observability) among them. Also offered as a managed service by Altinity, Aiven and others. Weak spots: single-row updates and deletes are possible but heavy, large joins need care (put the big table on the left and the small one on the right, or denormalise), and there are no multi-statement transactions. Best for: user-facing dashboards and analytics APIs, logs, metrics and traces, product analytics, and anything that aggregates billions of events with sub-second latency.</p>
+
+<h3 id="pinot">Apache Pinot</h3>
+
+<p>Pinot was built at LinkedIn, where it serves user-facing features such as "Who viewed your profile", and is used at Uber for restaurant and operations dashboards; it is an Apache project under the Apache 2.0 licence, and StarTree offers it as a managed cloud. Pinot is designed for <strong>very high query rates on fresh data</strong>: <em>real-time tables</em> consume Kafka or Kinesis directly, so events are queryable seconds after they happen, while <em>offline tables</em> load batches, and hybrid tables combine both. Distinctive features are <strong>upserts</strong> on real-time tables (full or partial, keyed by a primary key, so the latest status of each order wins) and the <strong>star-tree index</strong>, which pre-aggregates chosen combinations of dimensions so that "sales by city and category" reads a few pre-computed nodes instead of millions of rows. It also has inverted, sorted, range, JSON, text and geospatial indexes, and a multi-stage query engine for joins. Best for: analytics shown to millions of end users, with strict latency targets and data that must reflect changes within seconds.</p>
+
+<h3 id="druid">Apache Druid</h3>
+
+<p>Druid was created at Metamarkets in 2011 to explore advertising data interactively, and is an Apache project (Apache 2.0), with Imply as the main commercial vendor. Data is organised into immutable, time-partitioned <strong>segments</strong>, with bitmap indexes on dimensions and optional <strong>rollup at ingestion</strong>: rows with the same dimensions in the same minute are summed into one, which can shrink event data dramatically. Segments live in deep storage (S3, HDFS) and are cached on historical nodes; streaming ingestion reads Kafka or Kinesis. A multi-stage query engine added SQL-based batch ingestion and better joins. Best for: time-based slicing and dicing of event streams, such as ad tech, clickstreams and network telemetry, where queries almost always filter on time.</p>
+
+<h3 id="starrocks-doris">StarRocks and Apache Doris</h3>
+
+<p>Apache Doris began at Baidu and became a top-level Apache project; <strong>StarRocks</strong> started in 2020 as a fork of Doris, was rewritten heavily, and is now a Linux Foundation project. Both are Apache 2.0, both speak the MySQL wire protocol, and both are vectorised MPP databases with cost-based optimisers. Their difference from ClickHouse, Pinot and Druid is <strong>joins</strong>: they execute multi-table star-schema queries well, so you can keep dimension tables separate instead of flattening everything into one wide table. They add primary-key tables for real-time upserts, materialised views with automatic query rewrite, a shared-data mode on object storage, and can query Iceberg, Hudi, Delta and Hive tables in place, which makes StarRocks a popular lakehouse query engine. CelerData sells StarRocks and VeloDB sells Doris as managed services. Best for: real-time dashboards over normalised, joined data, and fast SQL over a lakehouse.</p>
+
+<h3 id="tinybird">Tinybird</h3>
+
+<p>Tinybird is a managed platform built on ClickHouse that targets application developers rather than data teams. You stream events in (an HTTP events API, Kafka, files in S3, or change data capture), write SQL transformations called <em>pipes</em>, and publish any pipe as a <strong>REST API endpoint</strong> with query parameters and access tokens, versioned with a command-line tool and Git. "Sales per hour for merchant X between two dates" becomes <code>GET /v0/pipes/merchant_sales.json?merchant=acme&amp;from=...</code>, without writing or hosting an API server. It is proprietary and managed-only. Best for: analytics APIs, in-product dashboards and usage-based billing endpoints built by a small team.</p>
+
+<h3 id="rockset">Rockset: a vendor-risk lesson</h3>
+
+<p>Rockset was a managed real-time search and analytics database built on RocksDB, popular for user-facing analytics over JSON. OpenAI acquired the company in June 2024 to use its technology internally, and the public service was shut down later that year, leaving customers a few months to migrate. Nothing was wrong with the product; it simply stopped being for sale. <a href="01-database-landscape.html">The database landscape</a> discusses vendor risk in general. For analytics the defence is cheap: keep the raw events in your own object storage in an open format (Parquet or Iceberg), keep transformations in SQL you control, prefer engines that have an open-source or multi-vendor option, and know how long a migration would take.</p>
+
+<h2 id="embedded-analytics">Embedded and single-node analytics</h2>
+
+<p>SQLite proved that a database does not have to be a server: it can be a library inside your program that reads a local file. The same idea for analytics turned out to cover a surprising share of real work. A modern laptop has many cores, tens of gigabytes of memory and a fast SSD, and most analytical datasets are smaller than people assume. Many teams' "big data" fits on one machine.</p>
+
+<h3 id="duckdb">DuckDB</h3>
+
+<p>DuckDB is an <strong>in-process</strong> analytical database: "SQLite for analytics". It was created at CWI in Amsterdam, the research institute where much column-store research began, first released in 2019, reached 1.0 in June 2024, has shipped long-term-support releases since 2025, and published 2.0 in late 2026. It is MIT licensed, with its intellectual property held by the non-profit DuckDB Foundation and development led by DuckDB Labs. You <code>pip install duckdb</code> (or download one binary) and get a columnar, vectorised engine with a rich SQL dialect, all your cores and the ability to process data larger than memory by spilling to disk.</p>
+
+<ul>
+  <li><strong>Query files where they are.</strong> <code>SELECT ... FROM 'orders/*.parquet'</code> works on local files and, with the <code>httpfs</code> extension, on S3, Google Cloud Storage, Azure and HTTPS. CSV and JSON are read with automatic type detection, and extensions read Iceberg and Delta tables, PostgreSQL, MySQL and SQLite databases, and spreadsheets.</li>
+  <li><strong>Runs anywhere.</strong> In Python and R notebooks (zero-copy exchange with pandas, Polars and Arrow), inside applications in Java, Node.js, Go and Rust, as a command-line tool, in CI pipelines for testing data transformations, as an adapter for dbt (<code>dbt-duckdb</code>), and in the browser through <strong>DuckDB-Wasm</strong>, which BI-as-code tools and data apps use to run SQL client-side.</li>
+  <li><strong>Its own file format</strong>: a single <code>.duckdb</code> file with ACID transactions, like SQLite. One process can write to it at a time; many processes can open it read-only.</li>
+</ul>
+
+<p>DuckDB is not a server for many concurrent users or many writers, and not a replacement for a warehouse shared by a whole company. Best for: data science and exploration, local development and testing, data pipelines on one machine, embedded analytics inside an application, and querying Parquet and Iceberg data without standing up a cluster. You use it in the lab.</p>
+
+<h3 id="motherduck">MotherDuck</h3>
+
+<p>MotherDuck is a serverless cloud service for DuckDB, founded in 2022 and generally available since June 2024. Connecting with <code>ATTACH 'md:'</code> gives a local DuckDB access to databases stored in MotherDuck, and <strong>hybrid execution</strong> splits a query so that the part touching local files runs on your laptop and the part touching cloud data runs in MotherDuck, moving only what it must. Each user gets isolated compute that scales to zero, databases can be shared, and it hosts DuckLake catalogs. It is proprietary, billed for compute time and storage. Best for: teams that like DuckDB and want shared, persistent data and a cloud warehouse without warehouse-scale operations; it suits small and mid-sized analytics and per-customer analytics in SaaS products.</p>
+
+<h3 id="other-embedded">chDB, Polars and Apache DataFusion</h3>
+
+<ul>
+  <li><strong>chDB</strong> is ClickHouse's engine as an in-process library (mainly for Python), with ClickHouse's SQL dialect and functions; ClickHouse, Inc. has backed it since 2024.</li>
+  <li><strong>Polars</strong> is a DataFrame library written in Rust with a lazy query optimiser, multi-threaded execution and streaming over larger-than-memory data; it is a faster alternative to pandas rather than a database, and reads Parquet, Delta and Iceberg.</li>
+  <li><strong>Apache DataFusion</strong>, a top-level Apache project since 2024, is a query engine toolkit in Rust built on Arrow. You do not usually use it directly: it is the engine inside InfluxDB 3 (<a href="06-graph-time-series-search.html">module 06</a>), several streaming and lakehouse products, and Spark accelerators.</li>
+</ul>
+
+<h3 id="postgres-analytics">Analytics inside PostgreSQL</h3>
+
+<p>If your data lives in PostgreSQL (<a href="02-relational-databases.html">module 02</a>), several projects bring column-store speed to it without a second database:</p>
+
+<ul>
+  <li><strong>pg_duckdb</strong> embeds DuckDB's engine in PostgreSQL, developed by DuckDB Labs with MotherDuck and Hydra. Analytical queries over PostgreSQL tables, or over Parquet and Iceberg files in object storage, run in DuckDB's vectorised engine from an ordinary SQL session.</li>
+  <li><strong>Citus columnar</strong> is a table access method (<code>CREATE TABLE ... USING columnar</code>) that stores a table compressed by column with min/max skipping; best for append-mostly data such as old order history.</li>
+  <li><strong>Hydra</strong> began as a columnar storage fork of Citus columnar and went on to co-create pg_duckdb. <strong>pg_mooncake</strong> takes a similar path, keeping columnstore copies of tables in Iceberg or Delta format.</li>
+  <li><strong>AlloyDB's columnar engine</strong> on Google Cloud keeps selected columns in an in-memory column store that the planner uses automatically for analytical queries, while the row store serves transactions.</li>
+  <li>TimescaleDB's columnar compression for time-series tables is covered in <a href="06-graph-time-series-search.html">module 06</a>.</li>
+</ul>
+
+<p>These are good for moderate analytics close to the data, such as an admin dashboard or a weekly report. Heavy analytics still competes with customer traffic for the same CPU, memory and disk, so a replica or a separate engine is safer as load grows.</p>
+
+<h2 id="htap">HTAP: one database for both?</h2>
+
+<p><strong>Hybrid transactional and analytical processing</strong> (HTAP) keeps one database but stores the data twice inside it: rows for transactions, columns for analytics, kept consistent by the engine. The promise is fresh analytics with no pipeline to build or monitor.</p>
+
+<ul>
+  <li><strong>TiDB with TiFlash</strong>: TiDB (<a href="03-distributed-sql.html">Distributed SQL</a>) stores rows in TiKV; TiFlash nodes keep columnar replicas fed through the Raft log as non-voting learners, and the optimiser routes analytical queries to them. Reads stay consistent with recent writes.</li>
+  <li><strong>SingleStore</strong> (formerly MemSQL) combines an in-memory row store and an on-disk column store in one distributed SQL database that speaks the MySQL protocol.</li>
+  <li><strong>Oracle Database In-Memory</strong> keeps chosen tables in a dual format: the normal row format plus an in-memory column store, kept transactionally consistent. <strong>MySQL HeatWave</strong> attaches an in-memory analytics accelerator to MySQL.</li>
+  <li><strong>AlloyDB</strong>'s columnar engine and <strong>SQL Server's columnstore indexes</strong> do the same inside PostgreSQL-compatible and Microsoft databases; SAP HANA is columnar for both workloads.</li>
+</ul>
+
+<p>HTAP works well when the analytical load is moderate and freshness matters, such as an operations dashboard on live orders. The limits are resource contention (isolated hardware for the columnar replicas helps), analytical features and scale behind dedicated engines, and the fact that analytics usually wants data from many systems, not one. The warehouse vendors are approaching from the other side: Snowflake's hybrid tables, and the PostgreSQL services that Databricks and Snowflake bought in 2025. For most teams in 2026 the pragmatic design is still a transactional database plus a pipeline into an analytical one.</p>
+
+<h2 id="pipelines">Getting data out of OLTP</h2>
+
+<p>Running analytics on the primary database is the first thing everyone tries and the first thing to stop. One heavy report fills the cache with cold pages, holds old row versions alive, competes for CPU and slows every checkout. A read replica postpones the problem; it still has a row layout and still has to apply every write. The lasting answer is to copy changes to an analytical store continuously.</p>
+
+<h3 id="cdc-into-olap">Change data capture into an analytical store</h3>
+
+<p><strong>Change data capture</strong> (CDC) reads the database's own log of committed changes (PostgreSQL's write-ahead log, MySQL's binlog) and turns each insert, update and delete into an event, in commit order. The System Design track explains how it works, how it relates to the transactional outbox and what goes wrong (<a href="../system-design/12-distributed-data-patterns.html#cdc">Change data capture</a>, <a href="../system-design/12-distributed-data-patterns.html#transactional-outbox">transactional outbox</a>, <a href="../system-design/12-distributed-data-patterns.html#cdc-pitfalls">CDC pitfalls</a>). Here is the analytics view: the shop's orders flowing from PostgreSQL into ClickHouse for the merchant dashboard.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Orders flowing from PostgreSQL to ClickHouse through change data capture</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="cdc-olap-title">
+  <title id="cdc-olap-title">The orders API commits ord_42 in PostgreSQL, a CDC tool reads the write-ahead log and appends rows to a ClickHouse ReplacingMergeTree table that feeds a dashboard; an update arrives as a second row version that FINAL or a merge resolves</title>
+
+  <use href="#i-server" x="24" y="14" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm" x="68" y="37">orders API</text>
+  <path class="k-line" d="M42 54 V86" marker-end="url(#k-arrow)" data-show="1,5"/>
+
+  <rect class="k-store" x="20" y="90" width="170" height="150" rx="10"/>
+  <use href="#i-db" x="32" y="100" width="28" height="28"/>
+  <text class="k-t k-t-b" x="68" y="119">PostgreSQL</text>
+  <text class="k-t-sm" x="34" y="148">orders row</text>
+  <text class="k-t-mono" x="34" y="168" data-hl="1,5" data-text="1:ord_42 paid;5:ord_42 shipped">ord_42 paid</text>
+  <rect class="k-box" x="32" y="188" width="146" height="38" rx="6" data-hl="1,5"/>
+  <use href="#i-log" x="40" y="197" width="20" height="20"/>
+  <text class="k-t-mono" x="66" y="212" data-text="1:INSERT ord_42;5:UPDATE ord_42">INSERT ord_42</text>
+
+  <path class="k-line-helm k-flow" d="M178 207 H226" marker-end="url(#k-arrow-helm)" data-show="2-"/>
+  <rect class="k-box" x="230" y="170" width="150" height="74" rx="10" data-hl="2,5"/>
+  <use href="#i-sync" x="242" y="180" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="276" y="198">CDC</text>
+  <text class="k-t-sm" x="242" y="230">PeerDB or Debezium</text>
+
+  <path class="k-line-helm" d="M380 207 H416" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+  <rect class="k-store" x="420" y="90" width="170" height="150" rx="10"/>
+  <use href="#i-columns" x="432" y="100" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="468" y="119">ClickHouse</text>
+  <text class="k-t-sm" x="432" y="146">ReplacingMergeTree</text>
+  <text class="k-t-mono" x="432" y="172" data-cls="6:k-t-bad" data-text="1:;3:ord_42 paid v1;6:v1 merged away"></text>
+  <text class="k-t-mono" x="432" y="192" data-hl="5" data-text="1:;5:ord_42 shipped v2"></text>
+  <text class="k-t-sm k-t-helm" x="432" y="222" data-show="3-">a few seconds behind</text>
+
+  <path class="k-line-ok" d="M592 160 H630" marker-end="url(#k-arrow-ok)" data-show="4-"/>
+  <use href="#i-chart" x="636" y="138" width="44" height="44" class="i-mute" data-cls="1:i-mute;4:i-ok"/>
+  <text class="k-t-sm k-t-c" x="658" y="200">dashboard</text>
+  <text class="k-t-sm k-t-b k-t-ok k-t-c" x="658" y="218" data-show="6">1 row per order</text>
+
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="284" data-text="1:PostgreSQL commits the order: the system of record;2:CDC reads committed changes from the WAL, in order;3:Rows are appended to ClickHouse in batches;4:Dashboards query ClickHouse, never the primary;5:An update arrives as a new row with a higher version;6:FINAL or argMax returns the latest version">PostgreSQL commits the order: the system of record</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Commit in the system of record.</strong> alice checks out and the orders API inserts <code>ord_42</code> with status <code>paid</code> in PostgreSQL. The commit writes a record to the write-ahead log (WAL). Nothing in the checkout path knows about analytics.</li>
+  <li><strong>Read the log.</strong> A CDC tool holds a logical replication slot on PostgreSQL and reads committed changes from the WAL in commit order. <strong>PeerDB</strong> (part of ClickHouse since 2024, and the engine behind ClickPipes) and <strong>Debezium</strong> are the common choices; Fivetran, Airbyte, AWS DMS, Google Datastream and Estuary also do this, and Redshift's zero-ETL integrations hide it entirely.</li>
+  <li><strong>Append to ClickHouse.</strong> Changes are batched every few seconds and appended to an <code>orders</code> table using <code>ReplacingMergeTree</code>, with a version column taken from the log position. The analytical copy is typically seconds behind the primary.</li>
+  <li><strong>Serve the dashboard from the copy.</strong> The merchant dashboard and the finance reports query ClickHouse. The PostgreSQL primary never sees an analytical query, so a heavy report cannot slow a checkout. A materialised view can keep per-day totals as rows arrive.</li>
+  <li><strong>Updates become new rows.</strong> <code>ord_42</code> ships, and PostgreSQL updates the row in place. A column store does not update in place, so CDC appends a second row with a higher version: for a while the table holds both versions. A naive <code>count()</code> now counts <code>ord_42</code> twice.</li>
+  <li><strong>Read the latest version.</strong> Queries ask for one row per key with <code>SELECT ... FROM orders FINAL</code> or <code>argMax(status, _version)</code> grouped by order. Background merges eventually drop v1 for good, but queries must not depend on when that happens.</li>
+</ol>
+</figure>
+
+<h3 id="updates-in-olap">Updates and deletes in an append-only engine</h3>
+
+<p>Step 5 is the trap that catches most teams. Every analytical engine has a way to resolve versions, and you have to use it deliberately:</p>
+
+<ul>
+  <li><strong>Version columns.</strong> ClickHouse's <code>ReplacingMergeTree(_version)</code> keeps the row with the highest version per sorting key at merge time, and an <code>is_deleted</code> column turns deletes into tombstones. Use <code>FINAL</code> (much cheaper than it used to be) or <code>argMax</code> at query time for exact results.</li>
+  <li><strong>Upsert tables.</strong> Pinot real-time upserts, StarRocks and Doris primary-key tables, and Hudi or Iceberg <code>MERGE</code> keep one current row per key at write time, which makes reads simpler and writes more expensive.</li>
+  <li><strong>Materialised views and mutable rows.</strong> An insert-triggered view sees every version as a new insert, so a sum over CDC rows double-counts updated orders. Aggregate after deduplication, use engines built for signed changes (<code>CollapsingMergeTree</code>), or aggregate only immutable facts such as order lines and payments.</li>
+  <li><strong>Deletes for privacy.</strong> A customer's right to erasure means deleting rows that may sit in thousands of immutable files and in time-travel history. Plan the mechanism (lightweight deletes, <code>MERGE</code> plus snapshot expiry, or keeping personal data in a separate, small table) before the request arrives.</li>
+</ul>
+
+<h3 id="elt-dbt">ELT and dbt</h3>
+
+<p>Getting raw data into the warehouse is half the job; turning it into trustworthy tables is the other half. The old order was ETL (extract, transform, load): transform data in a separate tool before loading. Cheap, elastic warehouse compute flipped it to <strong>ELT</strong>: load raw data first, then transform it with SQL inside the warehouse. <strong>dbt</strong> (data build tool) is the standard way to do that: each model is a <code>SELECT</code> statement in a file, dbt works out the dependency graph between models, builds them as tables or views in order, and runs tests (not null, unique, accepted values, relationships) on the results. Because transformations become version-controlled SQL with code review, tests and documentation, data teams call the practice <em>analytics engineering</em>. Orchestrators such as Airflow and Dagster schedule the loads and the dbt runs; streaming systems (<a href="../system-design/10-messaging-streaming.html#stream-processing">stream processing</a>) such as Flink, or streaming databases such as Materialize and RisingWave, keep SQL results continuously up to date when batch is too slow.</p>
+
+<h3 id="semantic-layers">Semantic layers</h3>
+
+<p>When the dashboard says revenue was 2.1 million and the finance report says 2.3 million, the usual cause is two definitions of "revenue": with or without refunds, tax or cancelled orders. A <strong>semantic layer</strong> defines each metric once, with its joins, filters and dimensions, and every tool asks the layer instead of writing its own SQL. Examples are the dbt Semantic Layer (MetricFlow), Cube, Looker's LookML and the semantic models in Power BI and Fabric. Semantic layers matter more with AI: a model that writes SQL against well-defined metrics answers far more reliably than one guessing at raw tables.</p>
+
+<h2 id="apis-ai">Analytics for APIs and AI apps</h2>
+
+<p>Analytical databases are not only for internal reports. Two of the fastest-growing uses are serving analytics through APIs and storing the data that AI applications learn from and produce.</p>
+
+<div class="callout tip">
+  <strong>For APIs</strong>
+  <p>Use a real-time OLAP engine when the API itself returns analytics: a merchant's sales over time, a customer's usage this month, leaderboards over large histories. ClickHouse (through its HTTP interface or a thin service), Pinot and Tinybird's published endpoints answer these in milliseconds under high concurrency, where the same <code>GROUP BY</code> on PostgreSQL would slow the shop. They are also the right home for <strong>API usage metering</strong>: write one event per request (consumer, endpoint, status, latency, units) through a queue, aggregate per customer per minute with a materialised view, and feed billing, quotas and the <a href="../apis/10-api-best-practices.html#api-analytics">API analytics</a> that product teams want. Keep the hot counters that enforce rate limits in Redis or Valkey (<a href="04-key-value-in-memory.html">module 04</a>); keep the history in the column store. More in <a href="10-choosing-a-database.html#for-apis">Choosing a database: APIs</a>.</p>
+</div>
+
+<div class="callout tip">
+  <strong>For AI apps</strong>
+  <p>The warehouse or lakehouse is where AI applications get their <strong>training data and features</strong>: cleaned history, labels and point-in-time correct feature tables (feature stores are covered in <a href="09-vector-ai-databases.html">module 09</a>). Warehouses now run AI next to the data: <strong>vector search</strong> in BigQuery (<code>VECTOR_SEARCH</code>), Snowflake (a <code>VECTOR</code> type and Cortex Search), ClickHouse (distance functions and an HNSW-based vector index) and DuckDB (the <code>vss</code> extension), and LLM functions callable from SQL in Snowflake Cortex, BigQuery and Databricks, plus text-to-SQL assistants such as Cortex Analyst and Genie. In the other direction, <strong>LLM observability</strong> is an analytics workload: every prompt, response, token count, latency, cost and evaluation score is an event, and tools such as Langfuse store these traces in ClickHouse. For the shop's AI shopping assistant: product and review embeddings in a vector store, conversation traces and evaluations in ClickHouse, training and evaluation sets in the lakehouse. More in <a href="10-choosing-a-database.html#for-ai-apps">Choosing a database: AI apps</a>.</p>
+</div>
+
+<div class="callout warn">
+  <strong>Text-to-SQL needs guard rails</strong>
+  <p>Letting an AI agent query the warehouse is powerful and risky: a wrong join silently returns a confident wrong number, and an unbounded query can scan terabytes. Give agents a read-only role on curated tables or a semantic layer, set per-query byte or time limits, and log every query. Safe database access for agents, including MCP servers, is covered in <a href="09-vector-ai-databases.html">module 09</a>.</p>
+</div>
+
+<h2 id="comparison">Products compared</h2>
+
+<table>
+  <thead><tr><th>Product</th><th>Model / engine</th><th>Licence</th><th>Delivery</th><th>Best for</th></tr></thead>
+  <tbody>
+    <tr><td>Snowflake</td><td>Cloud warehouse: micro-partitions in object storage, virtual warehouses</td><td>Proprietary</td><td>Managed on AWS, Azure, Google Cloud</td><td>Company-wide BI, data sharing, low-operations warehouse</td></tr>
+    <tr><td>Google BigQuery</td><td>Serverless warehouse on the Dremel engine, compute in slots</td><td>Proprietary</td><td>Serverless (Google Cloud)</td><td>Zero-infrastructure analytics, spiky loads, ML in SQL</td></tr>
+    <tr><td>Amazon Redshift</td><td>MPP warehouse with RA3 managed storage, or Serverless</td><td>Proprietary</td><td>Managed, serverless (AWS)</td><td>AWS shops, zero-ETL from Aurora and DynamoDB</td></tr>
+    <tr><td>Microsoft Fabric</td><td>SaaS platform: Delta tables in OneLake, T-SQL warehouse, Spark, Kusto</td><td>Proprietary</td><td>SaaS capacity (Azure)</td><td>Microsoft and Power BI organisations, Synapse successor</td></tr>
+    <tr><td>Databricks SQL</td><td>Lakehouse: Delta Lake, Unity Catalog, Photon engine</td><td>Proprietary, on open formats</td><td>Managed, serverless</td><td>Analytics, data engineering and ML on one platform</td></tr>
+    <tr><td>ClickHouse</td><td>Real-time OLAP, MergeTree column store</td><td>Apache 2.0</td><td>Self-hosted, ClickHouse Cloud, other vendors</td><td>User-facing analytics, observability, event data</td></tr>
+    <tr><td>Apache Pinot</td><td>Real-time OLAP, segments, star-tree index, upserts</td><td>Apache 2.0</td><td>Self-hosted, StarTree Cloud</td><td>Very high query rates on fresh data for end users</td></tr>
+    <tr><td>Apache Druid</td><td>Real-time OLAP, time-partitioned segments, rollup</td><td>Apache 2.0</td><td>Self-hosted, Imply</td><td>Time-sliced event analytics, ad tech, telemetry</td></tr>
+    <tr><td>StarRocks / Apache Doris</td><td>Vectorised MPP with strong joins, MySQL protocol</td><td>Apache 2.0</td><td>Self-hosted, CelerData, VeloDB</td><td>Real-time dashboards over joined data, lakehouse queries</td></tr>
+    <tr><td>Trino / Amazon Athena</td><td>Distributed SQL engine over lake tables</td><td>Apache 2.0 (Trino), proprietary (Athena)</td><td>Self-hosted, Starburst, serverless Athena</td><td>Ad hoc SQL over Iceberg and other lake tables</td></tr>
+    <tr><td>DuckDB</td><td>In-process, columnar, vectorised</td><td>MIT</td><td>Embedded</td><td>Notebooks, local pipelines, embedded analytics, Parquet</td></tr>
+    <tr><td>MotherDuck</td><td>Serverless DuckDB with hybrid execution</td><td>Proprietary</td><td>Serverless</td><td>Small and mid-sized team warehouses, per-tenant analytics</td></tr>
+    <tr><td>Tinybird</td><td>Managed ClickHouse that publishes SQL as REST endpoints</td><td>Proprietary</td><td>Managed</td><td>Analytics APIs and in-product dashboards</td></tr>
+    <tr><td>TiDB with TiFlash</td><td>HTAP distributed SQL: row store plus columnar replicas</td><td>Apache 2.0</td><td>Self-hosted, TiDB Cloud</td><td>Fresh analytics on transactional data without a pipeline</td></tr>
+  </tbody>
+</table>
+
+<p>The <a href="catalog.html">database catalog</a> lists more analytical engines, including Teradata, Vertica, Firebolt, Exasol and Kylin, with the same columns.</p>
+
+<h2 id="best-fit">Best fit by scenario</h2>
+
+<div class="grid-2">
+  <div class="panel"><h4>BI and reporting</h4><p>The warehouse in your cloud: Snowflake, BigQuery, Redshift, Fabric or Databricks SQL. Load with CDC or ELT tools, model with dbt, define metrics in a semantic layer.</p></div>
+  <div class="panel"><h4>User-facing dashboards</h4><p>ClickHouse, Pinot or StarRocks, with a sorting key per tenant and pre-aggregation. Tinybird when a small team wants the API without running anything.</p></div>
+  <div class="panel"><h4>Product analytics</h4><p>An events table in ClickHouse sorted by project, event and time (the PostHog design), or a warehouse behind a product analytics tool.</p></div>
+  <div class="panel"><h4>Observability</h4><p>Logs and traces in ClickHouse (ClickStack) or Fabric Eventhouse; metrics in a time-series engine (<a href="06-graph-time-series-search.html">module 06</a>). Watch label cardinality (<a href="../system-design/14-observability-operations.html#cardinality">why it matters</a>).</p></div>
+  <div class="panel"><h4>Ad tech and clickstreams</h4><p>Druid or Pinot with rollup at ingestion, or ClickHouse with materialised views: huge event rates, queries always sliced by time.</p></div>
+  <div class="panel"><h4>Data science</h4><p>DuckDB or Polars on a laptop over Parquet; Databricks or BigQuery for shared, larger work; the lakehouse as the one source of training data.</p></div>
+  <div class="panel"><h4>Embedded analytics</h4><p>DuckDB in-process or in the browser with DuckDB-Wasm, chDB, or MotherDuck for per-customer analytics inside a SaaS product.</p></div>
+  <div class="panel"><h4>The shop</h4><p>PostgreSQL as the system of record, PeerDB into ClickHouse for the merchant dashboard and API usage, a nightly Iceberg copy in S3 for finance in the warehouse, and DuckDB for analysts.</p></div>
+</div>
+
+<h2 id="mistakes">Common mistakes</h2>
+
+<ul>
+  <li><strong>Reporting on the primary.</strong> One heavy query slows every customer. Use a replica at least, a separate analytical store properly.</li>
+  <li><strong>Choosing the sort key last.</strong> In ClickHouse, Redshift, BigQuery and Iceberg the sort or cluster key decides what can be skipped. Design it from the top queries, and put a tenant ID first in multi-tenant tables.</li>
+  <li><strong>Row-at-a-time writes.</strong> One insert per event creates too many parts or too many small files. Batch, buffer or use the engine's async insert.</li>
+  <li><strong>Treating CDC rows as facts.</strong> Updates arrive as new versions; deduplicate before you count.</li>
+  <li><strong>No cost guard rails.</strong> A warehouse that never suspends or an unpartitioned scan on a per-byte plan can cost more in a weekend than the team budgeted for a month. Set auto-suspend, quotas and alerts on day one.</li>
+  <li><strong>Data only a vendor can read.</strong> Keep raw data in open formats in storage you control, so changing engines is a migration, not a rescue.</li>
+</ul>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th></tr></thead>
+  <tbody>
+    <tr><td>Column store</td><td>Reads only the needed columns, high compression, block skipping</td><td>Slow single-row reads, writes and updates; data must arrive in batches</td></tr>
+    <tr><td>Sort or cluster key</td><td>Zone maps skip most blocks for matching filters</td><td>Helps only the filters you chose; changing it rewrites the table</td></tr>
+    <tr><td>Cloud warehouse</td><td>Elastic, isolated compute, little to operate, SQL for everyone</td><td>Usage-based bills need guard rails; seconds rather than milliseconds; proprietary engine</td></tr>
+    <tr><td>Lakehouse with an open table format</td><td>One copy of data for many engines, ACID commits, time travel, no lock-in</td><td>Catalog, compaction and snapshot expiry to run; more moving parts</td></tr>
+    <tr><td>Real-time OLAP engine</td><td>Sub-second queries at high concurrency on data seconds old</td><td>Sort keys, batching and version handling to design; joins are weaker (except StarRocks and Doris)</td></tr>
+    <tr><td>Embedded engine (DuckDB)</td><td>No server; fast analytics on local or remote files</td><td>One writer and one machine; not a shared service</td></tr>
+    <tr><td>HTAP database</td><td>Fresh analytics with no pipeline</td><td>Shared resources; less analytical depth; sees only its own data</td></tr>
+    <tr><td>CDC into an analytical store</td><td>Primary isolated from analytics; seconds of lag</td><td>A pipeline and replication slot to monitor; updates become versions</td></tr>
+    <tr><td>Pre-aggregation</td><td>Dashboards read thousands of rows instead of billions</td><td>Answers only the questions you planned; double counting with mutable rows</td></tr>
+    <tr><td>Managed proprietary service</td><td>Fastest start, least operations</td><td>Vendor risk, pricing changes and exit cost</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: DuckDB on a laptop, then ClickHouse 24.8</h2>
+<p class="lab-goal">Goal: generate 10 million synthetic orders with DuckDB, compare Parquet with CSV, watch zone maps and compression at work, and time the same <code>GROUP BY</code> in DuckDB and SQLite. Then load the same orders into ClickHouse 24.8, see its sparse index skip granules, measure compression per column and keep daily revenue in a materialised view. You need Python 3.9 to 3.14, the <code>sqlite3</code> shell, Docker, <code>curl</code> and about 2 GB of free disk. It takes about 30 minutes. Timings depend on your machine; the ratios are what matter.</p>
+<ol class="steps">
+<li>
+<p><strong>Part 1: DuckDB.</strong> Create a working folder and a virtual environment, and install DuckDB.</p>
+<pre class="shell"><code>mkdir -p olap-lab
+cd olap-lab
+python3 -m venv .venv
+source .venv/bin/activate
+pip install duckdb==1.4.5
+python -c "import duckdb; print(duckdb.__version__)"</code></pre>
+<pre class="output"><code>1.4.5</code></pre>
+<p>DuckDB 1.4.5 ships wheels for Python 3.9 to 3.14. Later releases also run these scripts, but file sizes and encodings can differ, because each release improves the Parquet writer. Do not name a script <code>inspect.py</code> or after any other standard module, or Python imports your file instead.</p>
+</li>
+<li>
+<p>Generate the orders. The <code>range()</code> table function produces the numbers 0 to 9,999,999, and <code>hash()</code> turns each into stable pseudo-random customers, categories, statuses and totals: 27,398 orders for every day of 2026. The script writes the table as CSV, as Parquet with DuckDB's default Snappy compression, and as Parquet with ZSTD.</p>
+<pre class="shell"><code>cat &gt; make_orders.py &lt;&lt;'EOF'
+import os
+import duckdb
+
+con = duckdb.connect()
+# 10 million synthetic orders: 27,398 a day for every day of 2026
+con.sql("""
+CREATE TABLE orders AS
+SELECT
+  i + 1 AS id,
+  CAST(hash(i) % 100000 + 1 AS INTEGER) AS customer_id,
+  DATE '2026-01-01' + CAST(i // 27398 AS INTEGER) AS day,
+  ['kitchen', 'garden', 'toys', 'books', 'tech', 'fashion', 'sports', 'beauty']
+    [CAST(hash(i + 1) % 8 + 1 AS INTEGER)] AS category,
+  ['paid', 'shipped', 'delivered', 'cancelled']
+    [CAST(hash(i + 2) % 4 + 1 AS INTEGER)] AS status,
+  CAST(hash(i + 3) % 5 + 1 AS TINYINT) AS items,
+  CAST(5 + (hash(i + 4) % 20000) / 100 AS DECIMAL(10, 2)) AS total
+FROM range(10000000) t(i)
+""")
+con.sql("COPY orders TO 'orders.csv' (HEADER)")
+con.sql("COPY orders TO 'orders.parquet' (FORMAT parquet)")
+con.sql("COPY orders TO 'orders_zstd.parquet' (FORMAT parquet, COMPRESSION zstd)")
+# every tenth order, for the SQLite comparison in step 7
+con.sql("COPY (SELECT * FROM orders WHERE id % 10 = 0) TO 'orders_1m.csv' (HEADER)")
+for name in ("orders.csv", "orders.parquet", "orders_zstd.parquet", "orders_1m.csv"):
+    print(f"{name:20} {os.path.getsize(name) / 1e6:7.1f} MB")
+con.sql("SELECT * FROM orders LIMIT 3").show()
+EOF
+python make_orders.py</code></pre>
+<pre class="output"><code>orders.csv             481.5 MB
+orders.parquet         120.8 MB
+orders_zstd.parquet     71.9 MB
+orders_1m.csv           48.2 MB
+┌───────┬─────────────┬────────────┬──────────┬───────────┬───────┬───────────────┐
+│  id   │ customer_id │    day     │ category │  status   │ items │     total     │
+├───────┼─────────────┼────────────┼──────────┼───────────┼───────┼───────────────┤
+│     1 │           1 │ 2026-01-01 │ kitchen  │ delivered │     3 │        115.36 │
+│     2 │       58353 │ 2026-01-01 │ toys     │ delivered │     2 │         11.92 │
+│     3 │       78835 │ 2026-01-01 │ sports   │ paid      │     3 │        186.37 │
+└───────┴─────────────┴────────────┴──────────┴───────────┴───────┴───────────────┘</code></pre>
+<p>Generating 10 million rows takes about a second. The same data is a quarter of the size as Parquet, and about a seventh with ZSTD, and unlike CSV it carries column types and statistics.</p>
+</li>
+<li>
+<p>Ask the Black Friday question of both files. Each query runs once to warm up and once timed.</p>
+<pre class="shell"><code>cat &gt; query.py &lt;&lt;'EOF'
+import time
+import duckdb
+
+con = duckdb.connect()
+sql = """
+SELECT category, sum(total) AS revenue, count(*) AS orders
+FROM '{source}'
+WHERE day = DATE '2026-11-27'
+GROUP BY category
+ORDER BY revenue DESC
+"""
+for source in ("orders.csv", "orders.parquet"):
+    con.sql(sql.format(source=source)).fetchall()
+    start = time.perf_counter()
+    con.sql(sql.format(source=source)).fetchall()
+    print(f"{source:15} {(time.perf_counter() - start) * 1000:7.1f} ms")
+con.sql(sql.format(source="orders.parquet")).show()
+EOF
+python query.py</code></pre>
+<pre class="output"><code>orders.csv        158.2 ms
+orders.parquet      2.1 ms
+┌──────────┬───────────────┬────────┐
+│ category │    revenue    │ orders │
+│ varchar  │ decimal(38,2) │ int64  │
+├──────────┼───────────────┼────────┤
+│ fashion  │     373242.53 │   3514 │
+│ books    │     369516.07 │   3476 │
+│ kitchen  │     365189.05 │   3466 │
+│ ...      │           ... │    ... │
+└──────────┴───────────────┴────────┘</code></pre>
+<p>The CSV must be parsed in full, every column of every row. The Parquet file is read by column, and only where the day can match: about 75 times faster here.</p>
+</li>
+<li>
+<p>See the plan. <code>EXPLAIN ANALYZE</code> runs the query and shows each operator with the rows it produced.</p>
+<pre class="shell"><code>python - &lt;&lt;'EOF'
+import duckdb
+
+plan = duckdb.sql("""
+EXPLAIN ANALYZE
+SELECT category, sum(total) AS revenue
+FROM 'orders.parquet'
+WHERE day = DATE '2026-11-27'
+GROUP BY category
+""").fetchall()
+print(plan[0][1])
+EOF</code></pre>
+<pre class="output"><code>││              Total Time: 0.0177s             ││
+...
+│       HASH_GROUP_BY       │
+│    ────────────────────   │
+│         Groups: #0        │
+│    Aggregates: sum(#1)    │
+│                           │
+│           8 rows          │
+...
+│         TABLE_SCAN        │
+│    ────────────────────   │
+│         Function:         │
+│        PARQUET_SCAN       │
+│                           │
+│        Projections:       │
+│          category         │
+│           total           │
+│                           │
+│          Filters:         │
+│   day='2026-11-27'::DATE  │
+│                           │
+│    Total Files Read: 1    │
+│                           │
+│        27,398 rows        │</code></pre>
+<p>The filter is pushed down into the Parquet scan, only <code>category</code> and <code>total</code> are projected out of it, and just 27,398 of 10 million rows ever leave the scan.</p>
+</li>
+<li>
+<p>Look at the zone maps. Parquet's footer stores the minimum and maximum of every column in every row group, and DuckDB's <code>parquet_metadata()</code> function shows them.</p>
+<pre class="shell"><code>cat &gt; zone_maps.py &lt;&lt;'EOF'
+import duckdb
+
+con = duckdb.connect()
+# Each Parquet row group stores the min and max of every column
+con.sql("""
+SELECT row_group_id, row_group_num_rows, stats_min, stats_max
+FROM parquet_metadata('orders.parquet')
+WHERE path_in_schema = 'day'
+ORDER BY row_group_id
+LIMIT 3
+""").show()
+# Row groups whose min/max range could hold the value we filter on
+con.sql("""
+SELECT path_in_schema AS filter_column,
+       count(*) AS row_groups,
+       count(*) FILTER (WHERE
+         (path_in_schema = 'day'
+            AND '2026-11-27' BETWEEN stats_min AND stats_max)
+         OR (path_in_schema = 'customer_id'
+            AND 4242 BETWEEN TRY_CAST(stats_min AS INTEGER) AND TRY_CAST(stats_max AS INTEGER))
+       ) AS must_read
+FROM parquet_metadata('orders.parquet')
+WHERE path_in_schema IN ('day', 'customer_id')
+GROUP BY path_in_schema
+ORDER BY path_in_schema DESC
+""").show()
+EOF
+python zone_maps.py</code></pre>
+<pre class="output"><code>│ row_group_id │ row_group_num_rows │ stats_min  │ stats_max  │
+├──────────────┼────────────────────┼────────────┼────────────┤
+│            0 │             122880 │ 2026-01-01 │ 2026-01-05 │
+│            1 │             122880 │ 2026-01-05 │ 2026-01-09 │
+│            2 │             122880 │ 2026-01-09 │ 2026-01-14 │
+
+│ filter_column │ row_groups │ must_read │
+├───────────────┼────────────┼───────────┤
+│ day           │         82 │         1 │
+│ customer_id   │         82 │        82 │</code></pre>
+<p>Because rows were generated in day order, each row group covers four or five days, and a filter on one day must read 1 of 82 row groups. Customer IDs are random, so every row group spans almost 1 to 100,000 and a filter on <code>customer_id = 4242</code> can skip nothing.</p>
+</li>
+<li>
+<p>Measure each column from the same metadata. Stored plainly, every value takes 4 or 8 bytes: 40 MB for <code>day</code> and 80 MB for <code>id</code>. The <code>encoding</code> column shows what DuckDB chose instead, and <code>stored_mb</code> is the size on disk after Snappy.</p>
+<pre class="shell"><code>cat &gt; columns.py &lt;&lt;'EOF'
+import duckdb
+
+duckdb.sql("""
+SELECT path_in_schema AS column_name,
+       any_value(encodings) AS encoding,
+       round(sum(total_compressed_size) / 1e6, 2) AS stored_mb
+FROM parquet_metadata('orders.parquet')
+GROUP BY path_in_schema
+ORDER BY stored_mb, column_name
+""").show()
+EOF
+python columns.py</code></pre>
+<pre class="output"><code>│ column_name │     encoding     │ stored_mb │
+├─────────────┼──────────────────┼───────────┤
+│ day         │ PLAIN_DICTIONARY │      0.01 │
+│ items       │ PLAIN_DICTIONARY │       3.8 │
+│ status      │ PLAIN_DICTIONARY │       3.8 │
+│ category    │ PLAIN_DICTIONARY │      5.05 │
+│ total       │ PLAIN_DICTIONARY │     25.43 │
+│ customer_id │ PLAIN            │      40.0 │
+│ id          │ PLAIN            │     40.02 │</code></pre>
+<p>The sorted <code>day</code> column holds four or five distinct values per row group in long runs, so its dictionary codes run-length encode to about 10 KB: 40 MB down to almost nothing. <code>items</code>, <code>status</code> and <code>category</code> have a handful of values each, so each row costs a few bits. <code>id</code> halves under Snappy because neighbouring numbers share their high bytes, and random customer IDs do not shrink at all. Sort order and the number of distinct values drive compression as well as skipping.</p>
+</li>
+<li>
+<p>Now time a full <code>GROUP BY</code> (revenue per category for the whole year) in SQLite, a row store, on the one-million-row sample. <code>.import</code> with <code>--skip 1</code> needs <code>sqlite3</code> 3.32 or later.</p>
+<pre class="shell"><code>sqlite3 shop.db &lt;&lt;'SQL'
+CREATE TABLE orders (id INTEGER, customer_id INTEGER, day TEXT, category TEXT, status TEXT, items INTEGER, total REAL);
+.import --csv --skip 1 orders_1m.csv orders
+.timer on
+SELECT category, round(sum(total), 2) AS revenue, count(*) AS orders
+FROM orders GROUP BY category ORDER BY revenue DESC;
+SQL</code></pre>
+<pre class="output"><code>fashion|13174705.88|125384
+toys|13152415.97|125338
+...
+garden|13046022.48|124557
+Run Time: real 0.209514 user 0.170195 sys 0.031166</code></pre>
+<p>Then the same query in DuckDB, on the same sample and on all 10 million rows:</p>
+<pre class="shell"><code>cat &gt; compare.py &lt;&lt;'EOF'
+import time
+import duckdb
+
+con = duckdb.connect()
+con.sql("CREATE TABLE sample AS SELECT * FROM read_csv('orders_1m.csv')")
+con.sql("CREATE TABLE orders AS SELECT * FROM 'orders.parquet'")
+sql = """
+SELECT category, round(sum(total), 2) AS revenue, count(*) AS orders
+FROM {table} GROUP BY category ORDER BY revenue DESC
+"""
+for table in ("sample", "orders"):
+    con.sql(sql.format(table=table)).fetchall()
+    start = time.perf_counter()
+    rows = con.sql(sql.format(table=table)).fetchall()
+    ms = (time.perf_counter() - start) * 1000
+    print(f"{table:7} {sum(r[2] for r in rows):>10,} rows {ms:7.1f} ms   top: {rows[0][0]} {rows[0][1]}")
+EOF
+python compare.py</code></pre>
+<pre class="output"><code>sample   1,000,000 rows     2.2 ms   top: fashion 13174705.88
+orders  10,000,000 rows     9.1 ms   top: sports 131420204.59</code></pre>
+<p>On one laptop, SQLite needed about 200 ms for a million rows and DuckDB about 2 ms, the same answer roughly 100 times faster, and DuckDB did ten times the rows in about 9 ms. SQLite is an excellent transactional database; whole-column aggregation is simply not what a row store is built for.</p>
+</li>
+<li>
+<p><strong>Part 2: ClickHouse.</strong> Create the lab network (Docker says so if it already exists) and start ClickHouse 24.8 with a <code>lab</code> user. Port 8123 is the HTTP interface and 9000 the native protocol. The loop waits until <code>/ping</code> answers.</p>
+<pre class="shell"><code>docker network create dblab
+docker run -d --name ch --network dblab -p 8123:8123 -p 9000:9000 \
+  --ulimit nofile=262144:262144 \
+  -e CLICKHOUSE_USER=lab -e CLICKHOUSE_PASSWORD=labpass \
+  clickhouse/clickhouse-server:24.8
+until curl -s http://localhost:8123/ping; do sleep 1; done</code></pre>
+<pre class="output"><code>Ok.</code></pre>
+</li>
+<li>
+<p>Create a MergeTree table sorted by <code>(day, category)</code> and generate the same kind of orders with the <code>numbers()</code> table function and <code>cityHash64</code>. The values differ from DuckDB's because the hash function differs; the shape is the same.</p>
+<pre class="shell"><code>docker exec -i ch clickhouse-client --user lab --password labpass --multiquery &lt;&lt;'SQL'
+CREATE DATABASE IF NOT EXISTS shop;
+CREATE TABLE shop.orders
+(
+    id          UInt64,
+    customer_id UInt32,
+    day         Date,
+    category    LowCardinality(String),
+    status      LowCardinality(String),
+    items       UInt8,
+    total       Decimal(10, 2)
+)
+ENGINE = MergeTree
+ORDER BY (day, category);
+INSERT INTO shop.orders
+SELECT
+    number + 1,
+    toUInt32(cityHash64(number) % 100000 + 1),
+    toDate('2026-01-01') + intDiv(number, 27398),
+    ['kitchen', 'garden', 'toys', 'books', 'tech', 'fashion', 'sports', 'beauty'][cityHash64(number, 1) % 8 + 1],
+    ['paid', 'shipped', 'delivered', 'cancelled'][cityHash64(number, 2) % 4 + 1],
+    toUInt8(cityHash64(number, 3) % 5 + 1),
+    toDecimal64(500 + cityHash64(number, 4) % 20000, 2) / 100
+FROM numbers(10000000);
+SELECT count() FROM shop.orders;
+SQL</code></pre>
+<pre class="output"><code>10000000</code></pre>
+</li>
+<li>
+<p>Merge the parts into one with <code>OPTIMIZE ... FINAL</code>, then ask ClickHouse how it would run the Black Friday query, and run it.</p>
+<pre class="shell"><code>docker exec -i ch clickhouse-client --user lab --password labpass --multiquery &lt;&lt;'SQL'
+OPTIMIZE TABLE shop.orders FINAL;
+EXPLAIN indexes = 1
+SELECT category, sum(total) FROM shop.orders
+WHERE day = '2026-11-27' GROUP BY category;
+SELECT category, sum(total) AS revenue, count() AS orders
+FROM shop.orders WHERE day = '2026-11-27'
+GROUP BY category ORDER BY revenue DESC
+FORMAT PrettyCompactMonoBlock;
+SQL</code></pre>
+<p>In the <code>PrimaryKey</code> section of the plan, look for lines like these (trimmed; the layout varies a little between versions):</p>
+<pre class="output"><code>          PrimaryKey
+            Keys:
+              day
+            ...
+            Parts: 1/1
+            Granules: 5/1221</code></pre>
+<p>10 million rows in granules of 8,192 make 1,221 granules; the sparse index picks the 5 that can hold 27 November, so ClickHouse reads about 40,000 rows instead of 10 million. The result is eight rows, one per category, each with roughly 3,400 orders.</p>
+</li>
+<li>
+<p>Measure the table and each column. <code>system.parts</code> lists the parts on disk and <code>system.columns</code> the compressed and uncompressed size of every column.</p>
+<pre class="shell"><code>docker exec -i ch clickhouse-client --user lab --password labpass --multiquery &lt;&lt;'SQL'
+SELECT count() AS parts, sum(rows) AS rows,
+       formatReadableSize(sum(data_compressed_bytes)) AS on_disk,
+       formatReadableSize(sum(data_uncompressed_bytes)) AS uncompressed
+FROM system.parts
+WHERE database = 'shop' AND table = 'orders' AND active
+FORMAT PrettyCompactMonoBlock;
+SELECT name, type, formatReadableSize(data_compressed_bytes) AS on_disk,
+       round(data_uncompressed_bytes / data_compressed_bytes, 1) AS ratio
+FROM system.columns
+WHERE database = 'shop' AND table = 'orders'
+ORDER BY ratio DESC
+FORMAT PrettyCompactMonoBlock;
+SQL</code></pre>
+<p>Expect one active part of 10,000,000 rows. <code>day</code> and <code>category</code>, the sorting key, compress by far the most because they form long runs of identical values; columns that look random to LZ4, such as <code>customer_id</code> and <code>total</code>, compress the least.</p>
+</li>
+<li>
+<p>Help the <code>id</code> column with a codec. Within each day and category the IDs increase, so storing the differences (<code>Delta</code>) and compressing them with ZSTD should shrink it. The <code>OPTIMIZE</code> rewrites the part with the new codec.</p>
+<pre class="shell"><code>docker exec -i ch clickhouse-client --user lab --password labpass --multiquery &lt;&lt;'SQL'
+ALTER TABLE shop.orders MODIFY COLUMN id UInt64 CODEC(Delta, ZSTD);
+OPTIMIZE TABLE shop.orders FINAL;
+SELECT name, compression_codec, formatReadableSize(data_compressed_bytes) AS on_disk,
+       round(data_uncompressed_bytes / data_compressed_bytes, 1) AS ratio
+FROM system.columns
+WHERE database = 'shop' AND table = 'orders' AND name = 'id'
+FORMAT PrettyCompactMonoBlock;
+SQL</code></pre>
+<p>Compare the ratio with the previous step: the same numbers should now take noticeably less space. Choosing codecs per column is routine tuning on large ClickHouse tables.</p>
+</li>
+<li>
+<p>Keep daily revenue up to date with a materialised view. The view only sees rows inserted after it exists, so the script backfills the existing orders once, then inserts one new kitchen order for Black Friday and compares the rollup with the raw table.</p>
+<pre class="shell"><code>docker exec -i ch clickhouse-client --user lab --password labpass --multiquery &lt;&lt;'SQL'
+CREATE TABLE shop.daily_revenue
+(
+    day      Date,
+    category LowCardinality(String),
+    revenue  Decimal(18, 2),
+    orders   UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY (day, category);
+CREATE MATERIALIZED VIEW shop.daily_revenue_mv TO shop.daily_revenue AS
+SELECT day, category, sum(total) AS revenue, count() AS orders
+FROM shop.orders
+GROUP BY day, category;
+INSERT INTO shop.daily_revenue
+SELECT day, category, sum(total), count()
+FROM shop.orders
+GROUP BY day, category;
+INSERT INTO shop.orders VALUES (10000001, 42, '2026-11-27', 'kitchen', 'paid', 2, 24.00);
+SELECT count() AS rollup_rows FROM shop.daily_revenue;
+SELECT 'orders table' AS source, sum(total) AS revenue, count() AS orders
+FROM shop.orders WHERE day = '2026-11-27' AND category = 'kitchen'
+UNION ALL
+SELECT 'rollup', sum(revenue), sum(orders)
+FROM shop.daily_revenue WHERE day = '2026-11-27' AND category = 'kitchen'
+FORMAT PrettyCompactMonoBlock;
+SQL</code></pre>
+<p>The rollup has 2,921 rows: 365 days times 8 categories from the backfill, plus one row the view wrote for the new order (or 2,920 if a background merge has already summed it into its group). The two result lines match, including the extra order. That is why rollup queries always use <code>sum()</code> with <code>GROUP BY</code>: merges happen when they happen.</p>
+</li>
+<li>
+<p>Query the rollup over HTTP, the way an analytics API would.</p>
+<pre class="shell"><code>curl -s -u lab:labpass 'http://localhost:8123/' --data-binary "SELECT category, sum(revenue) AS revenue, sum(orders) AS orders FROM shop.daily_revenue WHERE day = '2026-11-27' GROUP BY category ORDER BY revenue DESC LIMIT 3 FORMAT JSONEachRow"</code></pre>
+<p>You get three JSON objects, one per line. ClickHouse quotes 64-bit integers such as <code>orders</code> in JSON by default, because JavaScript numbers cannot hold every 64-bit value exactly. Optional: open an interactive client with <code>docker exec -it ch clickhouse-client --user lab --password labpass</code> and leave with <code>exit</code>.</p>
+</li>
+<li>
+<p>Clean up: remove the container with its data volume, the network (Docker refuses while another lab's containers still use it), the virtual environment and the files.</p>
+<pre class="shell"><code>docker rm -f -v ch
+docker network rm dblab
+deactivate
+cd ..
+rm -rf olap-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 -m venv .venv</code></td><td>Create a virtual environment for the lab's Python packages.</td></tr>
+    <tr><td><code>pip install duckdb==1.4.5</code></td><td>Install the pinned DuckDB Python package.</td></tr>
+    <tr><td><code>python query.py</code></td><td>Run the CSV versus Parquet timing script.</td></tr>
+    <tr><td><code>sqlite3 shop.db</code></td><td>Open the SQLite comparison database in the interactive shell.</td></tr>
+    <tr><td><code>docker network create dblab</code></td><td>Create the shared network for the Databases labs.</td></tr>
+    <tr><td><code>docker run -d --name ch --network dblab -p 8123:8123 -p 9000:9000 --ulimit nofile=262144:262144 -e CLICKHOUSE_USER=lab -e CLICKHOUSE_PASSWORD=labpass clickhouse/clickhouse-server:24.8</code></td><td>Start ClickHouse 24.8 with a <code>lab</code> user.</td></tr>
+    <tr><td><code>curl -s http://localhost:8123/ping</code></td><td>Check that the ClickHouse HTTP interface is up.</td></tr>
+    <tr><td><code>docker exec -it ch clickhouse-client --user lab --password labpass</code></td><td>Open an interactive ClickHouse SQL client.</td></tr>
+    <tr><td><code>docker exec ch clickhouse-client --user lab --password labpass --query "OPTIMIZE TABLE shop.orders FINAL"</code></td><td>Merge a table's parts now instead of waiting for background merges.</td></tr>
+    <tr><td><code>docker exec ch clickhouse-client --user lab --password labpass --query "EXPLAIN indexes = 1 SELECT count() FROM shop.orders WHERE day = '2026-11-27'"</code></td><td>Show how many parts and granules the primary index selects.</td></tr>
+    <tr><td><code>docker exec ch clickhouse-client --user lab --password labpass --query "SELECT name, data_compressed_bytes, data_uncompressed_bytes FROM system.columns WHERE table = 'orders'"</code></td><td>Show compressed and uncompressed size per column.</td></tr>
+    <tr><td><code>curl -s -u lab:labpass 'http://localhost:8123/' --data-binary "SELECT count() FROM shop.orders"</code></td><td>Run a query through the HTTP interface.</td></tr>
+    <tr><td><code>docker rm -f -v ch</code></td><td>Remove the ClickHouse container and its data volume.</td></tr>
+    <tr><td><code>docker network rm dblab</code></td><td>Remove the lab network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Give three reasons the Black Friday revenue query is faster on a column store than on a row store holding the same orders.</summary>
+  <div><p>It reads only the three columns it names instead of all seven; it skips blocks whose min/max <code>day</code> range excludes 27 November (zone maps), which works because the data is sorted by day; and the columns it does read are small because similar values compress well, then they are processed in vectors with SIMD across many cores. Each alone gives a large factor, and they multiply.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Merchants filter the orders table by customer_id, and the zone maps do not help. Why, and what are two fixes?</summary>
+  <div><p>The table is sorted by day, so every block contains customers from 1 to 100,000 and no block can be ruled out, exactly as step 5 of the lab showed. Fixes: put the column in the sort key where most queries filter on it (a merchant or tenant ID first in a multi-tenant table); add a secondary skipping structure (a ClickHouse Bloom filter or set index, Snowflake search optimisation); or keep a second copy sorted by customer as a projection or materialised view.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The orders API inserts every order into ClickHouse as it is placed, and during the flash sale ClickHouse starts rejecting inserts with "too many parts". What is happening and how do you fix it?</summary>
+  <div><p>Every insert creates a new part, and background merges cannot keep up with thousands of tiny parts a second, so ClickHouse refuses new inserts to protect itself. Batch the writes: buffer through Kafka or a queue and insert thousands of rows at a time, or turn on <code>async_insert</code> so the server batches for you. The same rule applies to Iceberg and Delta tables, where tiny commits create tiny files that need compaction.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>An analyst's report is reading an Iceberg table when an ingest job commits new orders. What does the report see, and how does the commit stay atomic on object storage?</summary>
+  <div><p>The report keeps reading the snapshot it started with, so it sees none of the new orders and never half of them. The ingest job first writes new data files, then writes new metadata listing all current files, then swaps the catalog's pointer from the old metadata to the new one with a compare-and-swap. If another writer committed first, the swap fails and the job retries on top of the newer snapshot. Object storage itself has no transactions; the single atomic pointer swap in the catalog provides them.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Pick an engine for each: a dashboard for 50,000 merchants with sub-second response; monthly finance reporting that joins data from six systems; a data scientist exploring 20 GB of Parquet on a laptop; storing every prompt and response of the AI shopping assistant.</summary>
+  <div><p>Merchant dashboard: a real-time OLAP engine such as ClickHouse or Pinot (or Tinybird), with the merchant ID first in the sort key and pre-aggregated rollups. Finance reporting: a cloud warehouse (Snowflake, BigQuery, Redshift, Fabric or Databricks SQL) fed by ELT and modelled with dbt. The data scientist: DuckDB or Polars reading the Parquet files directly. LLM traces: an append-heavy analytical store such as ClickHouse, as Langfuse uses, sorted by project and time.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>After CDC from PostgreSQL into ClickHouse, the dashboard shows two rows for ord_42 and revenue is slightly too high. Why, and how do you get correct numbers?</summary>
+  <div><p>The order was updated in PostgreSQL, and CDC delivered the update as a new row with a higher version, because ClickHouse does not update in place. Until a background merge of the <code>ReplacingMergeTree</code> removes the old version, both rows exist. Query with <code>FINAL</code> or take the latest version per key with <code>argMax(..., _version)</code>, and do not build sum-style materialised views directly on mutable CDC rows.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your team depends on a managed analytics service. What lesson does Rockset's shutdown teach, and what would you put in place?</summary>
+  <div><p>A healthy product can disappear when its company is acquired: Rockset's service closed within months of OpenAI buying the company in June 2024. Keep the raw events in your own object storage in an open format such as Parquet or Iceberg, keep transformations in portable SQL (dbt), prefer engines with an open-source or multi-vendor option, and know roughly how long a migration would take before you need one.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Analytical queries read many rows and few columns; column stores read only those columns, compress them heavily, skip blocks by min/max and process values in vectors across many cores.</li>
+  <li>The sort or cluster key is the most important design choice for an analytical table: it decides what zone maps can skip and how well columns compress.</li>
+  <li>Column stores pay on writes: batch inserts, treat updates as new versions, and never use one as the shop's system of record.</li>
+  <li>Cloud warehouses (Snowflake, BigQuery, Redshift, Fabric, Databricks SQL) separate storage from compute so each workload gets its own; bills follow usage, so set guard rails early.</li>
+  <li>Open table formats (Iceberg, Delta Lake, Hudi, and DuckLake's database-backed design) give Parquet files ACID commits, schema evolution and time travel; the catalog is the new point of control.</li>
+  <li>Real-time OLAP engines (ClickHouse, Pinot, Druid, StarRocks, Doris, Tinybird) serve fresh analytics to thousands of users in milliseconds; ClickHouse is the common default for dashboards, APIs and observability.</li>
+  <li>DuckDB brings column-store speed to a laptop, a notebook, a CI job or a browser; MotherDuck and pg_duckdb take it to the cloud and into PostgreSQL.</li>
+  <li>HTAP removes the pipeline for moderate analytics; most teams still use CDC from PostgreSQL or MySQL into an analytical store and resolve versions explicitly.</li>
+  <li>For APIs, analytical engines serve usage metering and analytics endpoints; for AI apps they hold training data, features, vector search next to the data and LLM traces.</li>
+  <li>Keep raw data in open formats in storage you control: vendors change, are acquired and shut down.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

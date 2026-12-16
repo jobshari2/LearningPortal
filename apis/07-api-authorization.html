@@ -1,0 +1,1394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API authorization | APIs | Field Guide</title>
+<meta name="description" content="API authorization for API builders: authentication versus authorization, coarse checks at the gateway and fine checks in the service and database, scopes versus roles versus permissions, RBAC, ABAC and ReBAC, object, property and function level authorization (BOLA), multi-tenancy, policy engines such as OPA and Cedar, token exchange, testing and auditing, with an OPA lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="apis" data-module="api-authorization">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">07</p>
+  <h1>API authorization</h1>
+  <p class="plate-lede">Decide what each caller may do: scopes, roles and claims, checks at the gateway, in the service and in the database, object-level rules that stop one customer reading another's data, policy engines and multi-tenancy.</p>
+</header>
+
+<p class="lede">Knowing who is calling is only half the job. The other half is deciding whether this caller may perform this action on this particular object, on every request, without exception. It is the half that APIs get wrong most often: three of the top five risks in the OWASP API Security Top 10 2023 are authorization failures, and the first, Broken Object Level Authorization (<code>API1:2023</code>), is simply "the API forgot to check whose data it was returning".</p>
+
+<p>This module is the API builder's view. It assumes you can already authenticate callers and validate their tokens, as covered in <a href="06-api-authentication.html">API authentication</a>. The general theory of access control models, least privilege and policy as code lives in the Security track's <a href="../security/04-authorization.html">Authorization and access control</a>, and the attacks in <a href="../security/11-api-security.html">API security</a>; you will be pointed there instead of reading it twice. Here you learn where each check belongs in an API, how scopes, roles and object ownership fit together, and how to write, run, test and audit the rules.</p>
+
+<h2 id="authn-vs-authz">Authentication is not authorization</h2>
+
+<p>Think of a hotel. At the front desk you show your passport and the receptionist confirms who you are: that is <strong>authentication</strong>. Then you get a key card. The card opens room 412, the gym and the lift to your floor, until checkout on Thursday. It does not open room 414, even though the person in 414 was authenticated by the same receptionist with the same care. Deciding which doors the card opens is <strong>authorization</strong>, and the lock on each door checks it every time you tap.</p>
+
+<p>APIs work the same way. Authentication produces a <em>principal</em>, a verified answer to "who is this?", such as "alice, using shop-web". Authorization takes that principal and asks a different question on every request: <em>may this principal perform this action on this resource, right now?</em> Notice the three parts. A rule that only looks at the principal ("alice is a customer") or only at the action ("customers may read orders") cannot tell whether alice may read <em>order ord_43</em>, which belongs to bob.</p>
+
+<table>
+  <thead><tr><th></th><th>Authentication (authn)</th><th>Authorization (authz)</th></tr></thead>
+  <tbody>
+    <tr><td>Question</td><td>Who are you?</td><td>What may you do, to which object?</td></tr>
+    <tr><td>Input</td><td>A credential: token, key, certificate, signature</td><td>The principal, the action, the resource and context such as time, tenant or network</td></tr>
+    <tr><td>Hotel</td><td>Passport check at the front desk</td><td>The key card and the lock on each door</td></tr>
+    <tr><td>Failure status</td><td><code>401 Unauthorized</code>, with <code>WWW-Authenticate</code></td><td><code>403 Forbidden</code>, or <code>404 Not Found</code> to hide that the object exists</td></tr>
+    <tr><td>How often</td><td>Once per request, usually in shared middleware</td><td>Per request <em>and</em> per object, often deep in business logic</td></tr>
+    <tr><td>Typical bug</td><td>Accepting a token without checking its audience</td><td>Returning any order whose ID the caller guesses</td></tr>
+  </tbody>
+</table>
+
+<p>Two consequences shape the rest of this module. First, a valid token is never permission by itself: it tells you who is calling and what the user delegated, not which records they may touch. Second, authentication can be done once, in one place, by a library; authorization cannot. It depends on your data and your business rules, so some of it always lives in your code. The Security track covers the distinction in more depth in <a href="../security/04-authorization.html#authn-vs-authz">Authentication versus authorization</a>.</p>
+
+<h2 id="three-layers">Three layers of checks</h2>
+
+<p>An office building checks access more than once. The turnstile in the lobby lets in anyone with a valid staff badge. The door to the finance floor only opens for finance staff. The filing cabinet with salary records has its own lock. Each check uses what is known at that point, and a mistake at one layer is caught by the next.</p>
+
+<p>An API request passes three similar layers. The <strong>gateway</strong> knows the token and the route. The <strong>service</strong> knows the business rules and can load the object. The <strong>database</strong> knows which rows exist and, with row-level security, can refuse to return rows that belong to someone else. Watch a request for somebody else's order pass through all three:</p>
+
+<figure class="anim" data-autoplay data-interval="3800">
+<figcaption class="anim-title">One request, three layers: gateway, service and database</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="layers-title">
+  <title id="layers-title">alice asks for order ord_43, which belongs to bob. The gateway passes her valid token and scope, the service allows customers to read orders but sees that ord_43 is not hers and answers 404, and row-level security in the database would also return no rows if that check were missing.</title>
+
+  <text class="k-t-sm k-t-b" x="16" y="28">Request</text>
+  <text class="k-t-sm k-t-mono" x="16" y="48">GET /v1/orders/ord_43</text>
+  <text class="k-t-sm" x="16" y="66">ord_43 belongs to bob</text>
+
+  <rect class="k-box" x="16" y="110" width="130" height="80" rx="10" data-hl="1"/>
+  <use href="#i-user" class="i-helm" x="28" y="120" width="32" height="32"/>
+  <text class="k-t k-t-b" x="68" y="141">alice</text>
+  <text class="k-t-sm" x="68" y="157">customer</text>
+  <text class="k-t-sm" x="28" y="178">token: orders:read</text>
+  <path class="k-line-helm" d="M146 150 H184" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-box" x="186" y="80" width="150" height="150" rx="10" data-hl="2,6"/>
+  <use href="#i-gateway" class="i-helm" x="198" y="90" width="30" height="30"/>
+  <text class="k-t k-t-b" x="236" y="104">gateway</text>
+  <text class="k-t-sm" x="236" y="119">layer 1</text>
+  <use href="#i-check" class="i-ok" x="198" y="134" width="18" height="18" data-show="2-"/>
+  <text class="k-t-sm" x="222" y="147">token valid</text>
+  <use href="#i-check" class="i-ok" x="198" y="158" width="18" height="18" data-show="2-"/>
+  <text class="k-t-sm" x="222" y="171">scope orders:read</text>
+  <text class="k-t-sm" x="198" y="214">cannot see owners</text>
+
+  <path class="k-line-helm" d="M336 150 H374" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+
+  <rect class="k-box" x="376" y="80" width="170" height="150" rx="10" data-hl="3-4,6"/>
+  <use href="#i-server" class="i-helm" x="388" y="90" width="30" height="30"/>
+  <text class="k-t k-t-b" x="426" y="104">orders service</text>
+  <text class="k-t-sm" x="426" y="119">layer 2</text>
+  <use href="#i-check" class="i-ok" x="388" y="134" width="18" height="18" data-show="3-"/>
+  <text class="k-t-sm" x="412" y="147">customers may read</text>
+  <use href="#i-cross" class="i-bad" x="388" y="158" width="18" height="18" data-show="4-"/>
+  <text class="k-t-sm" x="412" y="171">owner of ord_43?</text>
+  <text class="k-t-sm k-t-b k-t-bad" x="412" y="190" data-show="4-">bob, so 404</text>
+  <text class="k-t-sm" x="388" y="214">business rules</text>
+
+  <path class="k-line k-dash" d="M546 150 H584" marker-end="url(#k-arrow)" data-show="5-"/>
+
+  <rect class="k-store" x="586" y="80" width="118" height="150" rx="10" data-hl="5-6"/>
+  <use href="#i-db" class="i-helm" x="598" y="90" width="30" height="30"/>
+  <text class="k-t k-t-b" x="634" y="104">database</text>
+  <text class="k-t-sm" x="634" y="119">layer 3</text>
+  <text class="k-t-sm" x="598" y="147">row-level</text>
+  <text class="k-t-sm" x="598" y="163">security on</text>
+  <text class="k-t-sm" x="598" y="179">owner, tenant</text>
+  <use href="#i-check" class="i-ok" x="598" y="186" width="18" height="18" data-show="5-"/>
+  <text class="k-t-sm k-t-b" x="620" y="199" data-show="5-">0 rows</text>
+  <text class="k-t-sm" x="598" y="214">last line</text>
+
+  <text class="k-t k-t-c" x="360" y="268" data-text="1:alice's token is genuine. May she see bob's order?;2:Gateway: valid token and the right scope for the route. Pass.;3:Service: customers may call read order. Pass.;4:Service: ord_43 belongs to bob, not alice. 404 Not Found.;5:Had that check been forgotten, row-level security returns 0 rows.;6:Each layer checks what it can see. Together they fail safe.">alice's token is genuine. May she see bob's order?</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice is signed in to <code>shop-web</code>, and her access token is genuine: right issuer, right audience, not expired, scope <code>orders:read</code>. She asks for <code>ord_43</code>, which belongs to bob. Authentication has already succeeded; every question from here on is authorization.</li>
+  <li><strong>Layer 1, the gateway</strong>, validates the token and checks that the route <code>GET /v1/orders/{id}</code> requires <code>orders:read</code>, which the token has. It passes the request on. It cannot do more: it has never heard of <code>ord_43</code> or its owner.</li>
+  <li><strong>Layer 2, the service</strong>, applies <em>function-level</em> rules first: may a customer call "read order" at all? Yes.</li>
+  <li>Then <em>object-level</em> rules: the service loads <code>ord_43</code>, sees that its owner is bob, and answers <code>404 Not Found</code>, so alice cannot even learn that the order exists. This is the check that prevents BOLA, and only code that can see the object can make it.</li>
+  <li><strong>Layer 3, the database</strong>, is the safety net. With row-level security, the service's query runs with alice's identity attached, and the database returns zero rows for orders that are not hers. If a developer forgets the object-level check on a new endpoint, the data still does not leak.</li>
+  <li>Each layer checks what it can see. The gateway rejects junk cheaply and consistently, the service enforces the business rules, and the database guards the rows. No single layer is enough on its own.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Layer</th><th>Knows</th><th>Good at</th><th>Cannot do</th></tr></thead>
+  <tbody>
+    <tr><td>Gateway (<a href="08-api-gateways.html">API gateways</a>)</td><td>Token claims, route, method, client, IP, rate</td><td>Rejecting bad tokens and missing scopes, deny-by-default routing, uniform behaviour across services</td><td>Object ownership, business state ("only unshipped orders can be cancelled")</td></tr>
+    <tr><td>Service</td><td>Everything the gateway knows, plus the object and business rules</td><td>Function-level, object-level and property-level decisions</td><td>Protect data that another code path reads without the check</td></tr>
+    <tr><td>Database</td><td>Rows, the session's user or tenant</td><td>Tenant and owner isolation as a backstop (row-level security)</td><td>Business rules that depend on roles, scopes or workflow state</td></tr>
+  </tbody>
+</table>
+
+<p>A useful rule of thumb: <strong>coarse at the edge, fine at the core</strong>. The gateway decides whether a request may reach a service at all; the service decides what happens to the particular objects it touches. Never rely only on the gateway, because services are also reached by other routes: internal callers, queues, batch jobs, a second gateway, a developer's port-forward. The Security track discusses the same trade-off in <a href="../security/04-authorization.html#decision-points">Where authorization decisions happen</a>.</p>
+
+<h2 id="vocabulary">Scopes, roles, permissions and claims</h2>
+
+<p>Four words are used loosely and mean different things. Mixing them up is the root of many authorization bugs, so pin them down first.</p>
+
+<dl class="terms">
+  <dt>Scope</dt>
+  <dd>What a user (or an administrator) allowed a <em>client application</em> to do on their behalf, such as <code>orders:read</code>. Scopes come from OAuth 2.0 (RFC 6749) and appear in the token's <code>scope</code> claim. They limit the app, not the user: a scope never grants a user more than they already had.</dd>
+  <dt>Role</dt>
+  <dd>A named job function that bundles permissions, such as <code>customer</code>, <code>support</code> or <code>admin</code>. Roles describe the <em>user</em> (or a service), whatever app they use.</dd>
+  <dt>Permission</dt>
+  <dd>The right to perform one action on one kind of resource, such as "read order" or "refund payment". Roles map to permissions; policies may add conditions ("only your own orders").</dd>
+  <dt>Claim</dt>
+  <dd>A statement inside a token, such as <code>sub</code>, <code>scope</code>, <code>roles</code> or <code>tenant</code>. Claims are the evidence your policy reads. They are only as trustworthy as the token's signature and issuer, and only as fresh as the token's issue time.</dd>
+</dl>
+
+<p>Here is the key idea. When alice uses <code>shop-web</code>, what can actually happen is the <strong>intersection</strong> of two sets: what alice is permitted to do, and what she delegated to <code>shop-web</code>. Neither set alone is enough.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">Effective access is where permissions and scopes overlap</figcaption>
+<svg viewBox="0 0 720 336" role="img" aria-labelledby="venn-title">
+  <title id="venn-title">Two overlapping circles. The left circle is what alice may do: read and update her own orders. The right circle is what shop-web's token allows: reading orders, with no owner named. The overlap, reading alice's own orders, is what a request can actually do.</title>
+
+  <text class="k-t k-t-b k-t-c" x="225" y="28">alice's permissions</text>
+  <text class="k-t-sm k-t-c" x="225" y="46">what she may do</text>
+  <text class="k-t k-t-b k-t-c" x="495" y="28" data-show="2-">shop-web's scopes</text>
+  <text class="k-t-sm k-t-c" x="495" y="46" data-show="2-">what the app was given</text>
+
+  <circle class="s-trust" cx="290" cy="185" r="115"/>
+  <circle class="s-warn" cx="430" cy="185" r="115" data-show="2-"/>
+  <circle class="k-line-helm k-dash" cx="290" cy="185" r="115" data-show="2-"/>
+  <path class="s-good" d="M360 93.8 A115 115 0 0 1 360 276.2 A115 115 0 0 1 360 93.8 Z" data-show="3-" data-hl="3"/>
+
+  <text class="k-t-sm k-t-b k-t-c" x="245" y="168">update her</text>
+  <text class="k-t-sm k-t-b k-t-c" x="245" y="184">own orders</text>
+  <text class="k-t-sm k-t-c" x="245" y="206" data-show="2-">token lacks</text>
+  <text class="k-t-sm k-t-c" x="245" y="220" data-show="2-">orders:write</text>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="166">read</text>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="182">her own</text>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="198">orders</text>
+
+  <g data-show="2-">
+    <text class="k-t-sm k-t-b k-t-c" x="475" y="168">read other</text>
+    <text class="k-t-sm k-t-b k-t-c" x="475" y="184">people's orders</text>
+    <text class="k-t-sm k-t-c" x="475" y="206">the scope names</text>
+    <text class="k-t-sm k-t-c" x="475" y="220">no owner</text>
+  </g>
+  <use href="#i-check" class="i-ok" x="351" y="208" width="18" height="18" data-show="3-"/>
+
+  <text class="k-t k-t-c" x="360" y="326" data-text="1:Permissions: what alice may do, from her role and ownership.;2:Scopes: what alice let shop-web do on her behalf.;3:Effective access is the overlap: both must say yes.;4:Read her order: 200. Update it: 403. Read bob's: 404.">Permissions: what alice may do, from her role and ownership.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Permissions</strong> come from who alice is: her role <code>customer</code> lets her read and update orders, and the ownership rule limits that to her own orders. Your API works these out from its own data and policy, not from the app.</li>
+  <li><strong>Scopes</strong> come from what alice granted <code>shop-web</code> when she signed in: here only <code>orders:read</code>. The scope says what <em>kind</em> of operation the app may attempt. It does not name any owner, so on its own it would cover reading other people's orders too.</li>
+  <li>A request can do only what is in <strong>both</strong> sets: reading alice's own orders. The scope stops the app from doing everything alice could; alice's permissions stop the scope from reaching other people's data.</li>
+  <li>So <code>GET</code> on her order succeeds; <code>PATCH</code> on it fails with <code>403</code> and <code>insufficient_scope</code>, because the app was not given <code>orders:write</code> even though alice may update her orders; and <code>GET</code> on bob's order fails with <code>404</code>, because the scope never meant "any order".</li>
+</ol>
+</figure>
+
+<p>Two classic mistakes follow directly from the picture. Treating a scope as permission ("the token has <code>orders:read</code>, so return the order") ignores the left circle and gives you BOLA. Treating a role as enough ("alice is a customer, so she may update her orders") ignores the right circle and lets a read-only app write. Check both, every time.</p>
+
+<p>Machine callers fit the same picture. For a client credentials token, such as <code>acme-logistics</code>' from the previous module, there is no user: the client itself is the principal. Its scopes say which operations it may attempt, and your own data says which objects it may touch, for example only orders that were handed to acme for delivery.</p>
+
+<h3 id="claims-freshness">Claims are a snapshot</h3>
+
+<p>Roles and group memberships copied into a token are what was true when the token was issued. If an administrator removes bob's <code>support</code> role at 10:00, a token issued at 09:58 still says <code>support</code> until it expires. Keep access tokens short-lived (5 to 15 minutes), and for sensitive or fast-changing permissions look them up in your own database or policy engine at request time instead of trusting a claim. A good split: put stable, coarse facts (<code>sub</code>, tenant, scopes) in the token, and keep fine-grained, changeable facts (ownership, team membership, account status) on the server.</p>
+
+<div class="callout warn">
+  <p><strong>Only trust claims from tokens you validated.</strong> Never authorize on a value the client can set directly: a <code>role</code> query parameter, a <code>X-User-Role</code> header, a <code>tenantId</code> in the request body, or the unverified payload of a JWT. If your gateway forwards identity in headers, it must strip any incoming copies first, as described in <a href="06-api-authentication.html#where-to-authenticate">Where to authenticate</a>.</p>
+</div>
+
+<h3 id="jwt-playground">Try it: read the claims a policy uses</h3>
+
+<p>The token below is the kind <code>shop-web</code> receives for alice: issuer, subject, audience, the client that asked for it, the scopes she granted, a role and a tenant. It is signed with HS256 and the playground's demo secret (<code>field-guide-demo-secret</code>) so you can edit it in the browser; real providers sign access tokens with an asymmetric key. Look at which claim answers each question your policy will ask: <em>who</em> (<code>sub</code>), <em>through which app</em> (<code>client_id</code>), <em>which operations</em> (<code>scope</code>), <em>which job</em> (<code>roles</code>) and <em>which customer organisation</em> (<code>tenant</code>). Then change <code>roles</code> to <code>["admin"]</code> and watch the signature check fail: a client cannot promote itself, which is exactly why your policy may only read claims from a verified token.</p>
+
+<div class="play" data-play="jwt" data-token="eyJhbGciOiJIUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJpc3MiOiJodHRwczovL2lkLnNob3AuZXhhbXBsZS9yZWFsbXMvc2hvcCIsInN1YiI6ImFsaWNlIiwiYXVkIjoib3JkZXJzLWFwaSIsImNsaWVudF9pZCI6InNob3Atd2ViIiwic2NvcGUiOiJvcGVuaWQgb3JkZXJzOnJlYWQiLCJyb2xlcyI6WyJjdXN0b21lciJdLCJ0ZW5hbnQiOiJzaG9wLXVrIiwiaWF0IjoxNzk3MzIwMDgxLCJleHAiOjIxMTI4NTMyODEsImp0aSI6IjljMmU3MWQ0In0.cg_4h36mtU9gWjL8E77pcMtG0VCb0cVZqe8CEDzzCuo"></div>
+
+<p>Two details are worth noticing. The scope includes <code>openid</code>, an OpenID Connect scope that asks for an ID token and means nothing to your API; ignore scopes you do not own. And the claim name for roles is not standardised: Keycloak puts realm roles under <code>realm_access.roles</code>, other providers use <code>roles</code>, <code>groups</code> or a namespaced custom claim. Map whatever your provider emits into one internal shape in a single place, so the rest of your code never parses tokens.</p>
+
+<h2 id="designing-scopes">Designing scopes</h2>
+
+<p>Scopes are the menu a user sees on a consent screen ("shop-web wants to: view your orders"). Like a menu, they should be short, stable and understandable. A good scope describes a kind of access to a kind of resource, so the conventional shape is <code>resource:action</code>:</p>
+
+<table>
+  <thead><tr><th>Do</th><th>Why</th><th>Avoid</th></tr></thead>
+  <tbody>
+    <tr><td><code>orders:read</code>, <code>orders:write</code></td><td>Coarse, stable, readable on a consent screen</td><td>One scope per endpoint (<code>get_order</code>, <code>list_orders</code>, ...): dozens of scopes nobody can reason about</td></tr>
+    <tr><td>A separate scope for dangerous capabilities, such as refunds</td><td>A client that only reads orders should never be able to move money</td><td>Folding refunds into <code>orders:write</code> because "it is an order thing"</td></tr>
+    <tr><td>Scopes about the <em>app's</em> access</td><td>The same user may grant different apps different scopes</td><td>Scopes that mirror user roles (<code>admin</code>, <code>support</code>): roles belong to users and live in your policy</td></tr>
+    <tr><td>Object rules in your policy</td><td>Ownership changes; tokens do not</td><td>Object IDs in scopes (<code>orders:ord_42:read</code>): tokens grow and go stale</td></tr>
+    <tr><td>An audience per API (<code>aud: orders-api</code>)</td><td>A token for the orders API is useless against billing</td><td>Global scopes such as <code>read</code> that every API accepts</td></tr>
+  </tbody>
+</table>
+
+<p>Map every route to the scope it needs, deny routes that are not in the map, and document the mapping in your contract. In OpenAPI the <code>security</code> requirement of each operation lists its scopes, which lets gateways, documentation and tests share one source of truth (see <a href="04-openapi-versioning.html">OpenAPI contracts and versioning</a>):</p>
+
+<pre class="code" data-lang="OpenAPI 3.1 (YAML)"><code>components:
+  securitySchemes:
+    shopAuth:
+      type: oauth2
+      flows:
+        authorizationCode:
+          authorizationUrl: https://id.shop.example/realms/shop/protocol/openid-connect/auth
+          tokenUrl: https://id.shop.example/realms/shop/protocol/openid-connect/token
+          scopes:
+            orders:read: View your orders
+            orders:write: Change your orders
+paths:
+  /orders/{orderId}:
+    get:
+      security:
+        - shopAuth: [orders:read]
+    patch:
+      security:
+        - shopAuth: [orders:write]
+    delete:
+      security:
+        - shopAuth: [orders:write]   # and the admin role, enforced by policy</code></pre>
+
+<p>In code, the scope check is a small, boring piece of middleware or a decorator applied to every handler. Make it deny by default: a handler without a declared scope should fail at start-up or in a test, not silently allow everything.</p>
+
+<pre class="code" data-lang="Python"><code>ROUTE_SCOPES = {
+    ("GET", "/v1/orders/{id}"): "orders:read",
+    ("PATCH", "/v1/orders/{id}"): "orders:write",
+    ("DELETE", "/v1/orders/{id}"): "orders:write",
+}
+
+def required_scope(method, route):
+    try:
+        return ROUTE_SCOPES[(method, route)]
+    except KeyError:
+        raise PermissionError(f"no scope declared for {method} {route}")  # deny by default
+
+def check_scope(claims, method, route):
+    needed = required_scope(method, route)
+    if needed not in claims.get("scope", "").split():
+        return 403, f'Bearer error="insufficient_scope", scope="{needed}"'
+    return None</code></pre>
+
+<p>Two related standards are worth knowing. <strong>Resource indicators</strong> (RFC 8707) let a client name the API it wants a token for, so the authorization server can set <code>aud</code> correctly when one client calls several APIs. <strong>Rich Authorization Requests</strong> (RAR, RFC 9396) replace flat scope strings with a structured <code>authorization_details</code> object, for cases a scope cannot express, such as "pay at most 45 euros to this merchant, once". Reach for RAR only when scopes genuinely cannot carry the meaning; most APIs never need it.</p>
+
+<h2 id="models">RBAC, ABAC and ReBAC</h2>
+
+<p>Once you know where checks happen, you need a way to express the rules. Three models cover nearly every API, and real systems usually combine them. The Security track explains each in depth (<a href="../security/04-authorization.html#rbac">RBAC</a>, <a href="../security/04-authorization.html#abac">ABAC</a>, <a href="../security/04-authorization.html#rebac">ReBAC</a>); here is how they look in the orders API.</p>
+
+<h3 id="rbac">Role-based access control</h3>
+
+<p>Role-based access control (RBAC) is the staff rota on the wall: cashiers can open the till, supervisors can also void a sale, managers can also open the safe. You assign people to roles and roles to permissions. For the shop it looks like this:</p>
+
+<table>
+  <thead><tr><th>Permission</th><th><code>customer</code></th><th><code>support</code></th><th><code>admin</code></th></tr></thead>
+  <tbody>
+    <tr><td>Read an order</td><td>Own orders only</td><td>Any order</td><td>Any order</td></tr>
+    <tr><td>Change the delivery note</td><td>Own orders only</td><td>No</td><td>No</td></tr>
+    <tr><td>Delete an order</td><td>No</td><td>No</td><td>Yes</td></tr>
+  </tbody>
+</table>
+
+<p>RBAC is easy to explain, review and audit, and it is the right default for function-level rules ("who may call delete?"). Its weakness shows in the first row: "own orders only" is not a role at all, it is a condition on the object. Teams that try to express everything with roles end up with <em>role explosion</em>: <code>support-uk-weekday</code>, <code>support-de-refunds-under-50</code> and hundreds more.</p>
+
+<h3 id="abac">Attribute-based access control</h3>
+
+<p>Attribute-based access control (ABAC) decides from attributes of the subject, the action, the resource and the environment. It is the bouncer's rule "over 18, on the guest list, before midnight". Ownership is the most common attribute rule in APIs (<code>order.owner == subject.id</code>), and others follow naturally: support staff may read orders only in their own region, refunds above 50 euros need a supervisor, nothing may change an order once it has shipped. ABAC handles these without inventing roles, at the cost of rules that are harder to review at a glance, so write them as code you can test (see <a href="#pep-pdp">policy engines</a> below).</p>
+
+<h3 id="rebac">Relationship-based access control</h3>
+
+<p>Relationship-based access control (ReBAC) decides from a graph of relationships: "carol may view this order because the order belongs to the Acme Ltd business account and carol is a member of that account". It is how shared documents work: access flows through folders, teams and organisations. When your rules start to say "member of", "shared with" or "parent of", ReBAC fits better than attributes. Systems inspired by Google's Zanzibar paper, such as OpenFGA (see <a href="../cncf/security-policy.html#openfga">OpenFGA in the CNCF track</a>) and SpiceDB, store the relationships and answer "may X do Y to Z?" quickly. A model for business accounts in the OpenFGA modelling language looks like this:</p>
+
+<pre class="code" data-lang="OpenFGA DSL (model.fga)"><code>model
+  schema 1.1
+
+type user
+
+type account
+  relations
+    define owner: [user]
+    define member: [user] or owner
+
+type order
+  relations
+    define account: [account]
+    define viewer: member from account
+    define editor: owner from account</code></pre>
+
+<p>The service writes relationship facts as they happen ("<code>order:ord_77</code> belongs to <code>account:acme-ltd</code>", "<code>user:carol</code> is a member of <code>account:acme-ltd</code>") and asks a check such as "is <code>user:carol</code> a <code>viewer</code> of <code>order:ord_77</code>?". Removing carol from the account removes her access to every order in it at once.</p>
+
+<table>
+  <thead><tr><th>Model</th><th>Decides from</th><th>Good for</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>RBAC</td><td>The caller's roles</td><td>Function-level rules, admin areas, simple products</td><td>Role explosion; cannot express ownership alone</td></tr>
+    <tr><td>ABAC</td><td>Attributes of caller, object, action and environment</td><td>Ownership, tenants, regions, amounts, object state</td><td>Rules scattered through code; needs tests and a policy engine to stay sane</td></tr>
+    <tr><td>ReBAC</td><td>Relationships between users, groups and objects</td><td>Sharing, teams, organisations, nested resources</td><td>A second store to keep in sync with your database</td></tr>
+  </tbody>
+</table>
+
+<p>Most APIs end up with RBAC for "which functions", ABAC for "which objects and when", and ReBAC only when sharing becomes a feature. Whichever you choose, keep the rules in one place per service, not spread across handlers. The Security track's <a href="../security/04-authorization.html#which-model">Which model when</a> has a longer comparison.</p>
+
+<h2 id="bola">Object level: broken object level authorization</h2>
+
+<p>Imagine a cloakroom where the attendant hands over whichever coat matches the number you say, without asking for your ticket. Anyone can walk off with any coat by guessing numbers. That is <strong>Broken Object Level Authorization</strong> (BOLA, <code>API1:2023</code>), the most common and most damaging API flaw. It is also called IDOR, insecure direct object reference. The API authenticates the caller properly and then forgets to check that the object named in the request belongs to them.</p>
+
+<p>The bug usually looks innocent:</p>
+
+<pre class="code" data-lang="Python (vulnerable)"><code>def get_order(principal, order_id):
+    # Any authenticated caller can read any order whose ID they know or guess.
+    order = db.fetch_one("SELECT * FROM orders WHERE id = %s", (order_id,))
+    if order is None:
+        raise NotFound()
+    return order</code></pre>
+
+<p>There are two good fixes, and robust APIs use both. Scope the query to the principal, so other people's objects are never even loaded, and ask the policy when the rule is richer than ownership:</p>
+
+<pre class="code" data-lang="Python (fixed)"><code>def get_order(principal, order_id):
+    if "support" in principal.roles or "admin" in principal.roles:
+        order = db.fetch_one("SELECT * FROM orders WHERE id = %s", (order_id,))
+    else:
+        # Customers can only ever load their own orders.
+        order = db.fetch_one(
+            "SELECT * FROM orders WHERE id = %s AND customer_id = %s",
+            (order_id, principal.user_id),
+        )
+    if order is None:
+        raise NotFound()          # missing and not-yours look identical
+    return order</code></pre>
+
+<p>BOLA hides wherever an identifier comes from the client. Check each of these:</p>
+
+<ul>
+  <li><strong>Path and query parameters</strong>: <code>/v1/orders/ord_43</code>, <code>?customer_id=bob</code>.</li>
+  <li><strong>Nested routes</strong>: in <code>/v1/customers/bob/orders</code>, check that the caller may act for <code>bob</code>, then that each order belongs to <code>bob</code>.</li>
+  <li><strong>Request bodies</strong>: <code>{"order_id": "ord_43"}</code> in a refund request, or an array of IDs in a batch endpoint, where every element needs the check.</li>
+  <li><strong>Other styles</strong>: a GraphQL <code>node(id:)</code> lookup, a gRPC request message, a WebSocket subscription to <code>orders/ord_43</code>, a file download, an export job that runs later in a worker.</li>
+</ul>
+
+<p>Unguessable IDs (UUIDs or random strings such as <code>ord_7Qm2...</code>) make enumeration harder, but they are not authorization: IDs leak through URLs, logs, emails, browser history and screenshots. Always check. The attacker's side of BOLA, with more examples, is in <a href="../security/11-api-security.html#bola">API security</a>.</p>
+
+<h3 id="not-found-or-forbidden">404 or 403?</h3>
+
+<p>When alice asks for bob's order, which status should she get? HTTP allows either. <code>403 Forbidden</code> says "this exists, and you may not have it", which confirms to an attacker that <code>ord_43</code> is a real order. RFC 9110 explicitly allows a server that wants to hide a forbidden resource to answer <code>404 Not Found</code> instead. A simple rule works well:</p>
+
+<ul>
+  <li><strong>404</strong> when the caller may not even know the object exists: bob asking for alice's order. Return exactly the same body, headers and, as far as practical, timing as for an order that really does not exist.</li>
+  <li><strong>403</strong> when the caller can see the object but may not perform this action on it: alice trying to <code>DELETE</code> her own order, or a read-only app trying to <code>PATCH</code> it.</li>
+  <li>On <strong>list</strong> endpoints, filter instead of failing: <code>GET /v1/orders</code> returns only the caller's orders, and a filter such as <code>?customer_id=bob</code> from alice returns an empty list or a 403, never bob's data.</li>
+</ul>
+
+<p>Keep error messages generic for the client ("Not Found"), and put the real reason ("customers may only use their own orders") in your logs. The lab at the end of this module implements exactly this split.</p>
+
+<h2 id="property-level">Property level: what fields a caller may see and change</h2>
+
+<p>A bank teller can see your balance but not your PIN, and can update your address but not your credit limit. Access is granted per object <em>and</em> per field. Broken Object Property Level Authorization (<code>API3:2023</code>) covers both directions:</p>
+
+<ul>
+  <li><strong>Excessive data exposure</strong>: the API returns the whole database row and trusts the client to hide fields. A customer's app receives <code>fraud_score</code> and <code>internal_notes</code>, or a support agent receives full payment details.</li>
+  <li><strong>Mass assignment</strong>: the API copies every field of the request body onto the object. alice sends <code>{"delivery_note": "leave at door", "status": "refunded", "total": "0.01"}</code> and two of those three changes should never happen.</li>
+</ul>
+
+<p>The fix in both directions is an explicit allow-list per role, never a deny-list, so a new column is hidden and read-only until someone decides otherwise:</p>
+
+<pre class="code" data-lang="Python"><code>READABLE = {
+    "customer": {"id", "status", "total", "items", "delivery_note"},
+    "support":  {"id", "status", "total", "items", "delivery_note", "customer_id", "shipping_address"},
+}
+WRITABLE = {
+    "customer": {"delivery_note"},
+    "support":  set(),
+}
+
+def present(order, role):
+    """Return only the fields this role may see."""
+    return {name: value for name, value in order.items() if name in READABLE[role]}
+
+def apply_changes(order, changes, role):
+    blocked = sorted(set(changes) - WRITABLE[role])
+    if blocked:
+        # Reject rather than silently ignore, so client bugs surface early.
+        raise Unprocessable({"title": "Field is read-only or unknown", "fields": blocked})
+    order.update(changes)</code></pre>
+
+<p>Separate request and response schemas in your OpenAPI contract (for example <code>OrderUpdate</code> with only <code>delivery_note</code>) make the allow-list visible to reviewers and let a gateway or framework reject unknown fields before your code runs. In GraphQL, where every field is individually selectable, put authorization in the field resolvers or a schema directive, not only on the top-level query.</p>
+
+<h2 id="function-level">Function level: who may call which operation</h2>
+
+<p>In a restaurant, any customer may order food, but only the manager may open the till. If the till has no lock and is simply "in the back where customers do not go", it is not protected. Broken Function Level Authorization (<code>API5:2023</code>) is the API version: an administrative or privileged operation that checks the caller is authenticated but not that they hold the right role.</p>
+
+<p>Typical forms:</p>
+
+<ul>
+  <li><strong>Hidden but open</strong>: <code>POST /v1/admin/orders/ord_42/refund</code> is not in the app's menu, so nobody added a role check. Attackers read your JavaScript bundle and mobile app too.</li>
+  <li><strong>Method confusion</strong>: <code>GET /v1/orders/{id}</code> is protected, but <code>DELETE</code> on the same path falls through to a handler with no check, or a framework's catch-all accepts any method.</li>
+  <li><strong>Path tricks</strong>: the gateway protects <code>/v1/admin</code> but the service also answers <code>/v1/Admin</code>, <code>/v1/admin/</code> or <code>/v1/./admin</code>. Normalise paths once, at the edge, and match routes the same way everywhere.</li>
+  <li><strong>Forgotten versions and internal routes</strong>: <code>/v0/</code> still deployed without the newer checks, or an internal operations endpoint exposed through the public gateway.</li>
+</ul>
+
+<p>The defence is a single route table in which every method and route declares the role or permission it requires, enforced by shared middleware, with deny as the default for anything not listed. Then add a test that enumerates every route the framework knows (or every operation in the OpenAPI document) and fails if one has no rule. That test catches the endpoint a colleague adds next month. More detail is in <a href="../security/04-authorization.html#function-level">Missing function-level checks</a>.</p>
+
+<h2 id="multi-tenancy">Multi-tenancy</h2>
+
+<p>A self-storage building rents units to many customers. They share the building, the lift and the security guard, but each unit has its own lock, and the guard never opens unit 12 for the tenant of unit 14. A multi-tenant API is the same: one deployment, one database, many customer organisations (<strong>tenants</strong>), and an absolute rule that one tenant's data never reaches another. Suppose the shop platform hosts two shops, <code>shop-uk</code> and <code>shop-de</code>, from the same orders API.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 256" role="img" aria-labelledby="tenant-title tenant-desc">
+  <title id="tenant-title">Tenant isolation from token to row</title>
+  <desc id="tenant-desc">alice belongs to tenant shop-uk and hans to tenant shop-de, as stated in their validated tokens. The shared orders API takes the tenant only from the token and sets it on the database session. Row-level security in the shared orders table then shows alice only the shop-uk rows; the shop-de rows are invisible to her.</desc>
+
+  <rect class="k-box" x="16" y="30" width="170" height="60" rx="8"/>
+  <use href="#i-user" class="i-helm" x="26" y="42" width="30" height="30"/>
+  <text class="k-t k-t-b" x="64" y="56">alice</text>
+  <text class="k-t-sm k-t-mono" x="64" y="76">tenant: shop-uk</text>
+  <path class="k-line-ok" d="M186 60 H228" marker-end="url(#k-arrow-ok)"/>
+
+  <rect class="k-box" x="16" y="150" width="170" height="60" rx="8"/>
+  <use href="#i-user" class="i-mute" x="26" y="162" width="30" height="30"/>
+  <text class="k-t k-t-b" x="64" y="176">hans</text>
+  <text class="k-t-sm k-t-mono" x="64" y="196">tenant: shop-de</text>
+  <path class="k-line" d="M186 180 H228" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="230" y="30" width="210" height="180" rx="10"/>
+  <use href="#i-server" class="i-helm" x="242" y="40" width="30" height="30"/>
+  <text class="k-t k-t-b" x="280" y="56">orders API</text>
+  <text class="k-t-sm" x="280" y="72">shared by all tenants</text>
+  <text class="k-t-sm" x="244" y="104">tenant comes from the</text>
+  <text class="k-t-sm" x="244" y="120">validated token only</text>
+  <text class="k-t-sm k-t-mono" x="244" y="148">app.tenant_id</text>
+  <text class="k-t-sm k-t-mono" x="258" y="166">= 'shop-uk'</text>
+  <text class="k-t-sm" x="244" y="194">cache keys include it</text>
+  <path class="k-line-ok" d="M440 120 H478" marker-end="url(#k-arrow-ok)"/>
+
+  <rect class="k-store" x="480" y="30" width="224" height="180" rx="10"/>
+  <use href="#i-db" class="i-helm" x="492" y="40" width="30" height="30"/>
+  <text class="k-t k-t-b" x="530" y="56">orders table</text>
+  <text class="k-t-sm" x="530" y="72">row-level security on</text>
+  <rect class="s-good" x="494" y="86" width="196" height="24" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="504" y="102">ord_42 shop-uk alice</text>
+  <rect class="k-ghost" x="494" y="116" width="196" height="24" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="504" y="132">ord_57 shop-de hans</text>
+  <rect class="s-good" x="494" y="146" width="196" height="24" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="504" y="162">ord_61 shop-uk alice</text>
+  <rect class="k-ghost" x="494" y="176" width="196" height="24" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="504" y="192">ord_63 shop-de lena</text>
+
+  <text class="k-t-sm k-t-c" x="360" y="242">policy: USING (tenant_id = current_setting('app.tenant_id'))</text>
+</svg>
+<figcaption>alice's request carries her tenant in a signed claim. The API copies it to the database session, and row-level security filters every query on the shared table, so rows from <code>shop-de</code> (dashed) are invisible to her even if an API query forgets the filter.</figcaption>
+</figure>
+
+<p>The rules for a multi-tenant API:</p>
+
+<ul>
+  <li><strong>Take the tenant from authentication</strong>: a claim in the validated token, or the tenant your database links to the authenticated client. If the tenant also appears in the URL (<code>/v1/tenants/shop-uk/orders</code>) or a header, treat it as a request and check it against the token, never as a fact.</li>
+  <li><strong>Scope everything by tenant</strong>: every query, every cache key, every search index query, every file path in object storage, every message on a queue and every background job. A worker that processes an export must carry the tenant with the job.</li>
+  <li><strong>Back it up in the database</strong> with row-level security (below), a schema per tenant, or a database per tenant for the strictest isolation.</li>
+  <li><strong>Make cross-tenant access explicit</strong>: platform operators who may see every tenant use a separate role, a separate route or tool, and every such access is logged and reviewed.</li>
+  <li><strong>Isolate limits and keys too</strong>: per-tenant rate limits stop one tenant starving the others, and per-tenant encryption keys let you prove separation and delete a tenant cleanly.</li>
+</ul>
+
+<h3 id="row-level-security">Row-level security in PostgreSQL</h3>
+
+<p>Row-level security (RLS) makes the database itself add a filter to every query on a table. The application tells the database which tenant the current transaction belongs to, and a policy on the table compares each row against it:</p>
+
+<pre class="code" data-lang="SQL (PostgreSQL)"><code>-- The application connects as a role that does not own the table.
+CREATE ROLE orders_app LOGIN;
+GRANT SELECT, INSERT, UPDATE, DELETE ON orders TO orders_app;
+
+-- Turn RLS on and add one policy for every command.
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON orders
+  USING (tenant_id = current_setting('app.tenant_id'));
+
+-- Per request, inside a transaction. The third argument, true, makes the
+-- setting local to this transaction, so a pooled connection cannot carry
+-- one tenant's setting into the next request.
+BEGIN;
+SELECT set_config('app.tenant_id', 'shop-uk', true);
+SELECT id, status FROM orders;           -- only shop-uk rows, whatever the query says
+COMMIT;</code></pre>
+
+<p>Points that bite people:</p>
+
+<ul>
+  <li>Superusers and roles with <code>BYPASSRLS</code> always bypass row-level security, and so does the table's owner unless you also run <code>ALTER TABLE orders FORCE ROW LEVEL SECURITY</code>. Connect the application as a plain role, as above.</li>
+  <li>If the application forgets to set the tenant, <code>current_setting('app.tenant_id')</code> raises an error, or returns an empty string if the setting was used earlier on that connection. Either way no rows match: the failure is closed, which is what you want.</li>
+  <li>Pass the tenant as a bind parameter to <code>set_config</code> from your code (<code>SELECT set_config('app.tenant_id', %s, true)</code>). The <code>SET</code> command does not accept parameters, which tempts people into string concatenation.</li>
+  <li>A policy with only <code>USING</code> applies the same condition to rows being inserted or updated, so a tenant cannot write a row into another tenant either. Add a separate <code>WITH CHECK</code> clause if the rules for writing should differ.</li>
+</ul>
+
+<p>RLS is the backstop, not the whole design. Your service still filters by tenant and owner in its queries and still applies its policy; RLS guarantees that a missed filter does not become a data breach. The same idea extends to owners: a second policy can compare <code>customer_id</code> with an <code>app.user_id</code> setting for tables that customers read directly.</p>
+
+<h2 id="pep-pdp">Policy enforcement and decision points</h2>
+
+<p>As rules multiply, <code>if</code> statements spread through handlers, each team writes them slightly differently, and nobody can answer "who can delete orders?" without reading all the code. The fix is the same as in a large company's expenses process: the person who wants to pay (the employee's manager) does not decide the rules; the finance policy does, and the manager applies the answer. In access-control terms:</p>
+
+<dl class="terms">
+  <dt>Policy enforcement point (PEP)</dt>
+  <dd>The code that intercepts the request, gathers the facts, asks for a decision and enforces it: your API handler, middleware or gateway.</dd>
+  <dt>Policy decision point (PDP)</dt>
+  <dd>The component that evaluates the rules and returns allow or deny, ideally with reasons. It has no side effects and never touches the request.</dd>
+  <dt>Policy information point (PIP)</dt>
+  <dd>Where extra facts come from: your database (who owns the order), a directory (which team someone is in), a relationship store.</dd>
+</dl>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">The API asks, the policy engine decides, the API enforces</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="pdp-title">
+  <title id="pdp-title">bob asks for order ord_42. The orders API, acting as policy enforcement point, authenticates him, loads the order, and sends subject, action and resource to OPA, the policy decision point. OPA evaluates the Rego policy and returns allow false, visible false and a reason. The API enforces the decision with 404 and logs the reason.</title>
+
+  <rect class="k-box" x="16" y="20" width="130" height="132" rx="10" data-hl="1"/>
+  <use href="#i-user" class="i-helm" x="28" y="30" width="32" height="32"/>
+  <text class="k-t k-t-b" x="68" y="50">bob</text>
+  <text class="k-t-sm" x="68" y="66">customer</text>
+  <text class="k-t-sm k-t-mono" x="28" y="96">GET ord_42</text>
+  <text class="k-t k-t-b k-t-bad" x="28" y="134" data-show="5">404 Not Found</text>
+  <path class="k-line-helm" d="M146 70 H178" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-bad" d="M180 124 H148" marker-end="url(#k-arrow-bad)" data-show="5"/>
+
+  <rect class="k-box" x="180" y="20" width="200" height="132" rx="10" data-hl="1-2,5"/>
+  <use href="#i-server" class="i-helm" x="192" y="30" width="30" height="30"/>
+  <text class="k-t k-t-b" x="232" y="46">orders API</text>
+  <text class="k-t-sm" x="232" y="62">enforcement point (PEP)</text>
+  <text class="k-t-sm" x="192" y="88">1 check the token</text>
+  <text class="k-t-sm" x="192" y="106">2 load ord_42: owner alice</text>
+  <text class="k-t-sm" x="192" y="124">3 ask the PDP</text>
+  <text class="k-t-sm" x="192" y="142">4 enforce the answer</text>
+
+  <path class="k-line-helm" d="M380 64 H518" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+  <text class="k-t-sm k-t-c" x="450" y="56" data-show="3-">input</text>
+  <path class="k-line-ok" d="M518 118 H382" marker-end="url(#k-arrow-ok)" data-show="4-"/>
+  <text class="k-t-sm k-t-c" x="450" y="110" data-show="4-">decision</text>
+
+  <rect class="s-trust" x="520" y="20" width="184" height="132" rx="10" data-hl="3"/>
+  <use href="#i-shield" class="i-helm" x="532" y="30" width="30" height="30"/>
+  <text class="k-t k-t-b" x="572" y="46">OPA</text>
+  <text class="k-t-sm" x="572" y="62">decision point (PDP)</text>
+  <text class="k-t-sm" x="532" y="92">policy: orders.rego</text>
+  <text class="k-t-sm" x="532" y="110">deny by default</text>
+  <text class="k-t-sm" x="532" y="128">decides, never enforces</text>
+
+  <g data-show="2-">
+    <rect class="k-panel" x="180" y="170" width="270" height="124" rx="8"/>
+    <text class="k-t-sm k-t-b" x="192" y="190">input (simplified)</text>
+    <text class="k-t-sm k-t-mono" x="192" y="210">"subject": {"id": "bob",</text>
+    <text class="k-t-sm k-t-mono" x="192" y="228">  "roles": ["customer"]},</text>
+    <text class="k-t-sm k-t-mono" x="192" y="246">"action": "read",</text>
+    <text class="k-t-sm k-t-mono" x="192" y="264">"resource": {"id": "ord_42",</text>
+    <text class="k-t-sm k-t-mono" x="192" y="282">  "owner": "alice"}</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-panel" x="470" y="170" width="234" height="124" rx="8"/>
+    <text class="k-t-sm k-t-b" x="482" y="190">decision</text>
+    <text class="k-t-sm k-t-mono" x="482" y="210">"allow": false,</text>
+    <text class="k-t-sm k-t-mono" x="482" y="228">"visible": false,</text>
+    <text class="k-t-sm k-t-mono" x="482" y="246">"reasons": [</text>
+    <text class="k-t-sm k-t-mono" x="482" y="264">"customers may only use</text>
+    <text class="k-t-sm k-t-mono" x="482" y="282">their own orders"]</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>bob sends <code>GET /v1/orders/ord_42</code> with a valid token. The orders API is the <strong>PEP</strong>: it authenticates him exactly as in module 06 and loads <code>ord_42</code> from its database, which acts as the information point.</li>
+  <li>It builds the <strong>input</strong>: the subject from the validated token (<code>bob</code>, role <code>customer</code>, his scopes), the action from the HTTP method (<code>GET</code> means <code>read</code>) and the resource from the database (owner <code>alice</code>). Only facts the API trusts go in.</li>
+  <li>It sends the input to the <strong>PDP</strong>, here Open Policy Agent (OPA), as one HTTP call: <code>POST /v1/data/shop/orders/decision</code>. OPA evaluates the policy, which allows nothing unless a rule says yes.</li>
+  <li>OPA returns a structured <strong>decision</strong>: not allowed, not even visible, and a human-readable reason. It has not changed anything; deciding is all it does.</li>
+  <li>The API enforces the answer: because the order is not visible to bob, it returns <code>404 Not Found</code> and logs the reason. If OPA could not be reached, the API would return <code>503</code>: authorization fails closed, never open.</li>
+</ol>
+</figure>
+
+<p>Separating the decision from the enforcement brings several benefits. Rules live in one reviewed, version-controlled place. They can be unit-tested without starting the API. Several services, and the gateway, can share them. And every decision can be logged in the same format. The cost is an extra component and an extra network hop, so decide where the PDP runs:</p>
+
+<table>
+  <thead><tr><th>Where the PDP runs</th><th>Latency</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>As a library inside the service</td><td>Microseconds</td><td>No network hop; policy updates need a redeploy or a bundle download; one language</td></tr>
+    <tr><td>As a sidecar or on the same host</td><td>Sub-millisecond over localhost</td><td>The common OPA pattern; each instance pulls policy bundles</td></tr>
+    <tr><td>As a central service</td><td>A network round trip per decision</td><td>Easiest to manage; must be highly available, and callers need timeouts and a fail-closed default</td></tr>
+    <tr><td>In the gateway</td><td>Part of the gateway hop</td><td>Coarse checks only: the gateway cannot load your objects</td></tr>
+  </tbody>
+</table>
+
+<h3 id="opa-rego">Open Policy Agent and Rego</h3>
+
+<p>OPA is a general-purpose policy engine and a graduated Cloud Native Computing Foundation (CNCF) project. You write policies in its language, Rego, load them into OPA, and query it over HTTP (or embed it as a Go library). OPA 1.0 made Rego v1 the default syntax, in which <code>if</code>, <code>contains</code>, <code>in</code> and <code>every</code> are keywords and need no imports. The policy for the orders API, the same one you will run in the lab, reads almost like the RBAC table plus the ownership rule:</p>
+
+<pre class="code" data-lang="Rego v1 (policy/orders.rego)"><code>package shop.orders
+
+# Deny unless a rule below says yes.
+default allow := false
+
+default visible := false
+
+# Helpers. In Rego v1, "if" and "in" are keywords: no imports needed.
+is_owner if input.resource.owner == input.subject.id
+
+has_role(role) if role in input.subject.roles
+
+has_scope(scope) if scope in input.subject.scopes
+
+# Customers read their own orders.
+allow if {
+	input.action == "read"
+	has_role("customer")
+	is_owner
+	has_scope("orders:read")
+}
+
+# Customers change their own orders, but only with the write scope.
+allow if {
+	input.action == "update"
+	has_role("customer")
+	is_owner
+	has_scope("orders:write")
+}
+
+# Support staff and admins read every order.
+allow if {
+	input.action == "read"
+	some role in ["support", "admin"]
+	has_role(role)
+	has_scope("orders:read")
+}
+
+# Only admins delete, and only with the write scope.
+allow if {
+	input.action == "delete"
+	has_role("admin")
+	has_scope("orders:write")
+}
+
+# May the caller even know this order exists? If not, the API answers 404, not 403.
+visible if is_owner
+
+visible if {
+	some role in ["support", "admin"]
+	has_role(role)
+}
+
+# Human-readable reasons for the audit log.
+reasons contains "customers may only use their own orders" if {
+	has_role("customer")
+	not is_owner
+}
+
+reasons contains sprintf("missing scope %s", [scope]) if {
+	scope := {"read": "orders:read", "update": "orders:write", "delete": "orders:write"}[input.action]
+	not has_scope(scope)
+}
+
+reasons contains "only admins may delete" if {
+	input.action == "delete"
+	not has_role("admin")
+}
+
+decision := {"allow": allow, "visible": visible, "reasons": reasons}</code></pre>
+
+<p>Read it as a list of ways to say yes. Several <code>allow if { ... }</code> blocks are ORed together; the lines inside one block are ANDed. Everything else stays at the default, <code>false</code>. Notice that the scope appears in every rule (the right-hand circle of the earlier figure) next to the role and ownership conditions (the left-hand circle). The <code>decision</code> document bundles the three answers the API needs into one query. The Security track has a gentler introduction in <a href="../security/04-authorization.html#rego">Open Policy Agent and Rego</a>, and the CNCF track shows OPA as a Kubernetes admission controller in <a href="../cncf/security-policy.html#opa">Open Policy Agent</a>.</p>
+
+<h3 id="cedar">Cedar</h3>
+
+<p>Cedar is an open-source policy language created by Amazon and used by Amazon Verified Permissions. It was designed for application authorization, so its vocabulary is exactly the PEP's question: a <em>principal</em> performs an <em>action</em> on a <em>resource</em> in a <em>context</em>. Every request is denied unless a <code>permit</code> policy matches, and any matching <code>forbid</code> overrides every <code>permit</code>. The same rules in Cedar:</p>
+
+<pre class="code" data-lang="Cedar (policies.cedar)"><code>// Customers read and update their own orders.
+permit (
+  principal,
+  action in [Shop::Action::"readOrder", Shop::Action::"updateOrder"],
+  resource is Shop::Order
+)
+when { resource.owner == principal };
+
+// Support staff read every order.
+permit (
+  principal in Shop::Role::"support",
+  action == Shop::Action::"readOrder",
+  resource is Shop::Order
+);
+
+// Only admins delete.
+permit (
+  principal in Shop::Role::"admin",
+  action == Shop::Action::"deleteOrder",
+  resource is Shop::Order
+);
+
+// Writes need the orders:write scope, whatever else says yes. Forbid always wins.
+forbid (
+  principal,
+  action in [Shop::Action::"updateOrder", Shop::Action::"deleteOrder"],
+  resource
+)
+unless { context.scopes.contains("orders:write") };</code></pre>
+
+<p>Roles are modelled as parent entities (<code>Shop::User::"sam"</code> is <code>in</code> <code>Shop::Role::"support"</code>), the order's owner is an entity reference, and the token's scopes arrive in the request context. Cedar can validate policies against a schema before they are deployed and is designed to be analysable, so tools can answer questions such as "can any policy let a customer delete?". OPA is more general (it also polices Kubernetes, Terraform and CI pipelines); Cedar is narrower and stricter. Either is a sound choice; what matters is moving the rules out of scattered <code>if</code> statements. See <a href="../security/04-authorization.html#cedar">Cedar</a> in the Security track for more.</p>
+
+<h3 id="authzen">AuthZEN: a standard question for any engine</h3>
+
+<p>Every policy engine has its own API, so switching engines means rewriting every PEP. The OpenID Foundation's AuthZEN working group defines an Authorization API so that a PEP can ask any compliant PDP the same question in the same shape. Its core evaluation request looks like this:</p>
+
+<pre class="code" data-lang="HTTP"><code>POST /access/v1/evaluation HTTP/1.1
+Host: pdp.shop.internal
+Content-Type: application/json
+
+{
+  "subject":  {"type": "user", "id": "alice"},
+  "action":   {"name": "read"},
+  "resource": {"type": "order", "id": "ord_42"},
+  "context":  {"scopes": ["orders:read"]}
+}
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"decision": true}</code></pre>
+
+<p>The specification is young and support across engines varies, so check its current status and your engine's support before you depend on it. The idea is worth adopting regardless: give your PEP a small, engine-neutral interface ("subject, action, resource, context in; decision and reasons out") and keep engine-specific code behind it.</p>
+
+<h2 id="service-to-service">Service-to-service calls and delegation</h2>
+
+<p>Your orders API rarely works alone. To show alice when her parcel will arrive, it calls an internal shipping API. Two questions arise: how does shipping know the call is legitimate, and how does it know which user it is for? The tempting answer, "just forward alice's token", is wrong in two ways. Her token's audience is <code>orders-api</code>, so a correct shipping API must reject it. And if shipping accepted it, anyone who obtained that token from shipping's logs could replay it against the orders API with full <code>orders:write</code> power.</p>
+
+<p>The OAuth answer is <strong>token exchange</strong> (RFC 8693). Think of a valet: you hand over your car key, and the valet gets a valet key from the desk that starts the car but does not open the boot or the glovebox. The orders API trades alice's token for a new one, issued for the shipping API, with only the scope it needs:</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">Token exchange: a narrower token for the next hop</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="tx-title">
+  <title id="tx-title">shop-web calls the orders API with alice's token A. The orders API exchanges token A at the authorization server for token B, which names alice as subject and the orders API as actor, is valid only for the shipping API and carries only shipping:read. The orders API calls the shipping API with token B. Third parties never receive alice's tokens.</title>
+
+  <rect class="k-box" x="16" y="110" width="130" height="80" rx="10" data-hl="1"/>
+  <use href="#i-browser" class="i-helm" x="26" y="120" width="30" height="30"/>
+  <text class="k-t k-t-b" x="62" y="138">shop-web</text>
+  <text class="k-t-sm" x="62" y="154">for alice</text>
+  <text class="k-t-sm" x="26" y="178">public client</text>
+  <path class="k-line-helm" d="M146 150 H208" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="177" y="142">token A</text>
+
+  <rect class="k-box" x="210" y="110" width="160" height="80" rx="10" data-hl="2,4"/>
+  <use href="#i-server" class="i-helm" x="220" y="120" width="30" height="30"/>
+  <text class="k-t k-t-b" x="256" y="138">orders API</text>
+  <text class="k-t-sm" x="256" y="154">aud orders-api</text>
+  <text class="k-t-sm" x="220" y="178">confidential client</text>
+
+  <path class="k-line-helm" d="M300 108 V40 H468" marker-end="url(#k-arrow-helm)" data-show="2-"/>
+  <text class="k-t-sm" x="316" y="32" data-show="2-">exchange token A</text>
+  <path class="k-line-ok" d="M468 80 H340 V108" marker-end="url(#k-arrow-ok)" data-show="3-"/>
+  <text class="k-t-sm k-t-c" x="404" y="98" data-show="3-">token B</text>
+
+  <rect class="s-trust" x="470" y="14" width="234" height="80" rx="10" data-hl="2-3"/>
+  <use href="#i-shield" class="i-helm" x="482" y="24" width="30" height="30"/>
+  <text class="k-t k-t-b" x="520" y="42">authorization server</text>
+  <text class="k-t-sm" x="520" y="58">token endpoint</text>
+  <text class="k-t-sm" x="520" y="76">grant: token exchange</text>
+
+  <path class="k-line-helm" d="M370 150 H538" marker-end="url(#k-arrow-helm)" data-show="4-"/>
+  <text class="k-t-sm k-t-c" x="454" y="142" data-show="4-">token B</text>
+
+  <rect class="k-box" x="540" y="110" width="164" height="80" rx="10" data-hl="4"/>
+  <use href="#i-server" class="i-helm" x="550" y="120" width="30" height="30"/>
+  <text class="k-t k-t-b" x="586" y="138">shipping API</text>
+  <text class="k-t-sm" x="586" y="154">aud shipping-api</text>
+  <text class="k-t-sm" x="550" y="178">accepts token B only</text>
+
+  <rect class="k-panel" x="16" y="210" width="190" height="82" rx="8" data-hl="1"/>
+  <text class="k-t-sm k-t-b" x="26" y="228">token A, from shop-web</text>
+  <text class="k-t-sm k-t-mono" x="26" y="246">sub alice</text>
+  <text class="k-t-sm k-t-mono" x="26" y="262">aud orders-api</text>
+  <text class="k-t-sm k-t-mono" x="26" y="280">orders:read orders:write</text>
+
+  <g data-show="6" data-hl="6">
+    <path class="k-line-bad k-dash" d="M290 190 V208"/>
+    <rect class="s-bad" x="222" y="210" width="234" height="82" rx="8"/>
+    <use href="#i-globe" class="i-mute" x="232" y="220" width="26" height="26"/>
+    <text class="k-t-sm k-t-b" x="266" y="232">partners, third parties</text>
+    <text class="k-t-sm" x="266" y="248">acme, payment provider</text>
+    <use href="#i-cross" class="i-bad" x="232" y="258" width="22" height="22"/>
+    <text class="k-t-sm k-t-b k-t-bad" x="262" y="274">never send them token A</text>
+  </g>
+
+  <g data-show="3-" data-hl="5">
+    <rect class="s-good" x="470" y="210" width="234" height="82" rx="8"/>
+    <text class="k-t-sm k-t-b" x="480" y="228">token B, exchanged</text>
+    <text class="k-t-sm k-t-mono" x="480" y="246">sub alice, act orders-api</text>
+    <text class="k-t-sm k-t-mono" x="480" y="262">aud shipping-api</text>
+    <text class="k-t-sm k-t-mono" x="480" y="280">shipping:read, 5 min</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>alice uses <code>shop-web</code>, which calls the orders API with <strong>token A</strong>: subject alice, audience <code>orders-api</code>, scopes <code>orders:read orders:write</code>. The orders API validates it as usual.</li>
+  <li>To show delivery dates, the orders API needs the shipping API. Instead of forwarding token A, it sends it to the authorization server's token endpoint with <code>grant_type=urn:ietf:params:oauth:grant-type:token-exchange</code>, authenticating as itself, and asks for the audience <code>shipping-api</code> and the scope <code>shipping:read</code>.</li>
+  <li>The authorization server checks its policy (may <code>orders-api</code> exchange tokens for <code>shipping-api</code>, and for which scopes?) and issues <strong>token B</strong>: still about alice, with the orders API recorded as the actor in the <code>act</code> claim, valid only for the shipping API, with one narrow scope and a short lifetime.</li>
+  <li>The orders API calls shipping with token B. Shipping validates it like any token and can apply its own rules to both <em>who</em> the call is for (alice) and <em>who</em> is making it (the orders API).</li>
+  <li>If token B leaks from shipping's logs, it can only read alice's shipping data, only at the shipping API, and only for a few minutes. That is <strong>downscoping</strong>: each hop gets less power than the one before.</li>
+  <li>Partners and third parties (acme-logistics, a payment provider) <strong>never</strong> receive alice's tokens, exchanged or not. Call them with your own client credentials and send only the data the call needs.</li>
+</ol>
+</figure>
+
+<p>The exchange is one request to the token endpoint. The parameter names come from RFC 8693; the response always says which kind of token was issued:</p>
+
+<pre class="code" data-lang="HTTP"><code>POST /realms/shop/protocol/openid-connect/token HTTP/1.1
+Host: id.shop.example
+Authorization: Basic b3JkZXJzLWFwaTpzM2NyM3QtZGVtbw==
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&amp;subject_token=eyJhbGciOiJSUzI1NiIs...
+&amp;subject_token_type=urn:ietf:params:oauth:token-type:access_token
+&amp;audience=shipping-api
+&amp;scope=shipping:read
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{
+  "access_token": "eyJhbGciOiJSUzI1NiIs...",
+  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "token_type": "Bearer",
+  "expires_in": 300
+}</code></pre>
+
+<p>Support differs between authorization servers: some enable token exchange only as an optional feature, and they differ in whether they add the <code>act</code> claim and which audiences a client may request, so read your provider's documentation and restrict exchanges per client. Inside your own platform, the calling service still proves <em>its</em> identity with workload identity or mutual TLS (see <a href="06-api-authentication.html#workload-identity">Workload identity</a>), and the receiving service authorizes both identities.</p>
+
+<p>Without token exchange, a common and acceptable pattern for internal calls is: the service authenticates as itself (client credentials or mTLS) and passes the user's ID as a parameter, and the receiving service trusts that parameter <em>only</em> from callers that are explicitly allowed to act on behalf of users. What you must avoid is the <strong>confused deputy</strong>: a privileged service that does whatever a caller asks with its own wide permissions, without checking that the original user was allowed. The Security track describes it in <a href="../security/04-authorization.html#confused-deputy">The confused deputy</a>.</p>
+
+<h2 id="caching-decisions">Caching decisions</h2>
+
+<p>Asking a policy engine on every request costs time, so teams cache decisions. Done carelessly, a cache turns into a permission bypass: alice's "allow" is served to bob, or bob keeps admin rights for an hour after they were revoked. Treat a cached decision like a cached key card: it must name its holder and expire.</p>
+
+<ul>
+  <li><strong>Key on everything the decision depended on</strong>: subject, tenant, action, resource, the relevant attributes (roles, scopes, the object's owner and state) and the policy version. If you cannot list the inputs, do not cache.</li>
+  <li><strong>Keep the lifetime short</strong>: seconds to a few minutes, never longer than the token. Invalidate on role changes, ownership transfers and policy deployments.</li>
+  <li><strong>Cache close to the decision</strong>: a sidecar PDP on localhost is often fast enough that you need no cache at all.</li>
+  <li><strong>Mind HTTP caches</strong>: a response that depends on who asked must not be served from a shared cache to someone else. RFC 9111 forbids shared caches from reusing responses to requests that carried an <code>Authorization</code> header unless the response explicitly allows it (with <code>public</code>, <code>s-maxage</code> or <code>must-revalidate</code>), so do not add those directives to personalised responses. Mark them <code>Cache-Control: private</code> or <code>no-store</code> (see <a href="05-reliability-performance.html">Reliable and fast APIs</a> for caching in general).</li>
+</ul>
+
+<h2 id="testing">Testing authorization</h2>
+
+<p>Authorization bugs are rarely in the code that exists; they are in the check that is missing. Tests that only send valid requests from the right user will never find them. Build a <strong>matrix</strong>: every role (and anonymous), against every endpoint and method, against objects they own and objects they do not, and write down the expected status for every cell before you write the code.</p>
+
+<table>
+  <thead><tr><th>Caller</th><th><code>GET</code> own order</th><th><code>GET</code> other's order</th><th><code>PATCH</code> own order</th><th><code>DELETE</code> an order</th></tr></thead>
+  <tbody>
+    <tr><td>No token</td><td>401</td><td>401</td><td>401</td><td>401</td></tr>
+    <tr><td>alice (customer, read and write)</td><td>200</td><td>404</td><td>200</td><td>403</td></tr>
+    <tr><td>bob via a read-only app</td><td>200</td><td>404</td><td>403</td><td>403</td></tr>
+    <tr><td>sam (support, read)</td><td>200</td><td>200</td><td>403</td><td>403</td></tr>
+    <tr><td>ada (admin, read and write)</td><td>200</td><td>200</td><td>403</td><td>204</td></tr>
+  </tbody>
+</table>
+
+<p>Then automate it. A table-driven test makes the matrix executable, and adding a role or endpoint becomes adding rows:</p>
+
+<pre class="code" data-lang="Python (pytest)"><code>import pytest
+
+# (token, method, order, expected status) - the authorization matrix as data.
+CASES = [
+    (None,            "GET",    "ord_42", 401),
+    ("demo-alice",    "GET",    "ord_42", 200),
+    ("demo-bob",      "GET",    "ord_42", 404),   # BOLA: someone else's order
+    ("demo-sam",      "GET",    "ord_42", 200),
+    ("demo-sam",      "PATCH",  "ord_42", 403),   # support may not edit
+    ("demo-alice",    "DELETE", "ord_42", 403),   # function level: admins only
+    ("demo-bob-read", "PATCH",  "ord_43", 403),   # scope: read-only app
+]
+
+@pytest.mark.parametrize("token,method,order,expected", CASES)
+def test_authorization_matrix(client, token, method, order, expected):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    response = client.request(method, f"/v1/orders/{order}", headers=headers, json={})
+    assert response.status_code == expected</code></pre>
+
+<p>Add these on top:</p>
+
+<ul>
+  <li><strong>Policy unit tests</strong> that run without the API, such as <code>opa test</code> for Rego, so a policy change is tested before it is deployed. The lab's policy has eight.</li>
+  <li><strong>Negative tests for every bug you fix</strong>: when a BOLA is found, the test that proves it stays fixed is worth more than the fix.</li>
+  <li><strong>Route coverage</strong>: a test that lists every route the framework exposes (or every operation in the OpenAPI document) and fails if any lacks an authorization rule.</li>
+  <li><strong>Two-user exploration</strong>: in staging, run your API test suite as user A, then replay every request that contains an object ID with user B's token and flag any success. Several commercial and open-source API scanners automate this.</li>
+</ul>
+
+<h2 id="auditing">Auditing decisions</h2>
+
+<p>When a customer asks "who looked at my order?", or an incident review asks "when did this start?", you need a record of decisions, not just requests. Log one structured line per authorization decision that matters:</p>
+
+<pre class="code" data-lang="JSON (one decision log line)"><code>{
+  "time": "2026-12-15T13:08:23Z",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "subject": "bob",
+  "client": "shop-web",
+  "tenant": "shop-uk",
+  "action": "read",
+  "resource": "order:ord_42",
+  "decision": "deny",
+  "status": 404,
+  "reasons": ["customers may only use their own orders"],
+  "policy_version": "orders.rego@3f2a9c1"
+}</code></pre>
+
+<ul>
+  <li>Record who, through which client, did what, to which object, the outcome, the reasons and the policy version. Never log tokens, keys or secrets.</li>
+  <li>Correlate with the request using the W3C Trace Context <code>trace_id</code>, so one search shows the request, the decision and everything downstream.</li>
+  <li>Alert on patterns, not single denials: one caller getting dozens of 404s on sequential order IDs is enumeration, a classic sign of someone probing for BOLA.</li>
+  <li>Log every use of privileged and cross-tenant access, and review it regularly, as described in <a href="../security/04-authorization.html#access-reviews">Access reviews and auditing</a>.</li>
+</ul>
+
+<p>Policy engines help: OPA can emit a decision log entry for every query, containing the input, the result and a decision ID, and ship them to a log service or simply to its console output.</p>
+
+<h2 id="checklist">Authorization checklist</h2>
+
+<ul>
+  <li>Every route declares its required scope and role; anything undeclared is denied by default.</li>
+  <li>Every handler that receives an object ID checks the caller's right to <em>that</em> object, ideally by scoping the query to the caller.</li>
+  <li>Scopes and permissions are both checked: a token's scope never grants access to someone else's data.</li>
+  <li>Callers who may not know an object exists get <code>404</code>; callers who may see it but not act get <code>403</code>; reasons go to logs, not to clients.</li>
+  <li>Responses use per-role field allow-lists; writes accept only allow-listed fields and reject the rest.</li>
+  <li>Tenant and identity come only from validated credentials; identity headers are stripped at the edge.</li>
+  <li>Database row-level security or equivalent isolation backs up tenant and owner filters.</li>
+  <li>Rules live in one place per service or in a policy engine, with unit tests; the PEP fails closed when the PDP is unreachable.</li>
+  <li>Downstream calls use exchanged, downscoped tokens or the service's own identity; user tokens never reach third parties.</li>
+  <li>Decision caches are keyed on every input, short-lived and invalidated on changes; personalised HTTP responses are <code>private</code> or <code>no-store</code>.</li>
+  <li>An authorization matrix test covers every role, endpoint, method and ownership case, including anonymous callers.</li>
+  <li>Decisions are logged with reasons and policy version, privileged access is reviewed, and enumeration patterns raise alerts.</li>
+</ul>
+
+
+<section class="lab">
+  <h2 id="lab">Lab: a policy decision point with OPA and an orders API that asks it</h2>
+  <p class="lab-goal">Goal: write the orders policy in Rego, unit-test it, run Open Policy Agent 1.0.0 in Docker as a policy decision point on port 8181, and build a small orders API on port 8080 that asks OPA before every operation. Then exercise it as four people (alice and bob, two customers; sam from support; ada, an administrator) and see 200, 401, 403, 404, 422 and 503 for the right reasons, with an audit trail of every decision. You need Docker, <code>curl</code>, <code>jq</code> and Python 3.10 or later; the API uses only the standard library. Everything listens on <code>127.0.0.1</code> only. Use two terminals: the <strong>first</strong> for commands, the <strong>second</strong> for the API. About 25 minutes.</p>
+  <ol class="steps">
+    <li>
+      <p>In the first terminal, create a working folder and write the policy. It is the one explained in <a href="#opa-rego">Open Policy Agent and Rego</a>; read the comments as you paste it.</p>
+<pre class="shell"><code>mkdir -p ~/apiauthz-lab/policy &amp;&amp; cd ~/apiauthz-lab
+cat &gt; policy/orders.rego &lt;&lt;'EOF'
+package shop.orders
+
+# Deny unless a rule below says yes.
+default allow := false
+
+default visible := false
+
+# Helpers. In Rego v1, "if" and "in" are keywords: no imports needed.
+is_owner if input.resource.owner == input.subject.id
+
+has_role(role) if role in input.subject.roles
+
+has_scope(scope) if scope in input.subject.scopes
+
+# Customers read their own orders.
+allow if {
+	input.action == "read"
+	has_role("customer")
+	is_owner
+	has_scope("orders:read")
+}
+
+# Customers change their own orders, but only with the write scope.
+allow if {
+	input.action == "update"
+	has_role("customer")
+	is_owner
+	has_scope("orders:write")
+}
+
+# Support staff and admins read every order.
+allow if {
+	input.action == "read"
+	some role in ["support", "admin"]
+	has_role(role)
+	has_scope("orders:read")
+}
+
+# Only admins delete, and only with the write scope.
+allow if {
+	input.action == "delete"
+	has_role("admin")
+	has_scope("orders:write")
+}
+
+# May the caller even know this order exists? If not, the API answers 404, not 403.
+visible if is_owner
+
+visible if {
+	some role in ["support", "admin"]
+	has_role(role)
+}
+
+# Human-readable reasons for the audit log.
+reasons contains "customers may only use their own orders" if {
+	has_role("customer")
+	not is_owner
+}
+
+reasons contains sprintf("missing scope %s", [scope]) if {
+	scope := {"read": "orders:read", "update": "orders:write", "delete": "orders:write"}[input.action]
+	not has_scope(scope)
+}
+
+reasons contains "only admins may delete" if {
+	input.action == "delete"
+	not has_role("admin")
+}
+
+decision := {"allow": allow, "visible": visible, "reasons": reasons}
+EOF</code></pre>
+    </li>
+    <li>
+      <p>Policies deserve tests like any other code. This test file builds four personas and checks eight decisions, including the negative ones that catch BOLA and function-level mistakes. <code>with input as</code> replaces the input for one evaluation, so no server is needed:</p>
+<pre class="shell"><code>cat &gt; policy/orders_test.rego &lt;&lt;'EOF'
+package shop.orders_test
+
+import data.shop.orders
+
+alice := {"id": "alice", "roles": ["customer"], "scopes": ["orders:read", "orders:write"]}
+
+bob := {"id": "bob", "roles": ["customer"], "scopes": ["orders:read", "orders:write"]}
+
+sam := {"id": "sam", "roles": ["support"], "scopes": ["orders:read"]}
+
+ada := {"id": "ada", "roles": ["admin"], "scopes": ["orders:read", "orders:write"]}
+
+ord_42 := {"type": "order", "id": "ord_42", "owner": "alice"}
+
+test_owner_can_read if orders.allow with input as {"subject": alice, "action": "read", "resource": ord_42}
+
+test_other_customer_cannot_read if not orders.allow with input as {"subject": bob, "action": "read", "resource": ord_42}
+
+test_other_customer_gets_404 if not orders.visible with input as {"subject": bob, "action": "read", "resource": ord_42}
+
+test_support_can_read if orders.allow with input as {"subject": sam, "action": "read", "resource": ord_42}
+
+test_support_cannot_update if not orders.allow with input as {"subject": sam, "action": "update", "resource": ord_42}
+
+test_owner_cannot_delete if not orders.allow with input as {"subject": alice, "action": "delete", "resource": ord_42}
+
+test_admin_can_delete if orders.allow with input as {"subject": ada, "action": "delete", "resource": ord_42}
+
+test_write_needs_scope if {
+	read_only := object.union(alice, {"scopes": ["orders:read"]})
+	not orders.allow with input as {"subject": read_only, "action": "update", "resource": ord_42}
+}
+EOF
+
+# Run the tests with the OPA image; -v lists each test
+docker run --rm -v "$PWD/policy:/policy:ro" openpolicyagent/opa:1.0.0 test /policy -v</code></pre>
+<pre class="output"><code>/policy/orders_test.rego:
+data.shop.orders_test.test_owner_can_read: PASS (383.042µs)
+data.shop.orders_test.test_other_customer_cannot_read: PASS (823.875µs)
+data.shop.orders_test.test_other_customer_gets_404: PASS (136.875µs)
+data.shop.orders_test.test_support_can_read: PASS (129.75µs)
+data.shop.orders_test.test_support_cannot_update: PASS (106.333µs)
+data.shop.orders_test.test_owner_cannot_delete: PASS (129.125µs)
+data.shop.orders_test.test_admin_can_delete: PASS (138.042µs)
+data.shop.orders_test.test_write_needs_scope: PASS (184.833µs)
+--------------------------------------------------------------------------------
+PASS: 8/8</code></pre>
+      <p>Try breaking the policy: delete the line <code>is_owner</code> from the first <code>allow</code> rule and run the tests again. <code>test_other_customer_cannot_read</code> fails, which is exactly the BOLA you just introduced. Put the line back before continuing.</p>
+    </li>
+    <li>
+      <p>Start OPA as a server. By default OPA listens only on <code>localhost</code> <em>inside</em> its container, so <code>--addr=0.0.0.0:8181</code> is needed for Docker's port mapping to reach it; the <code>-p 127.0.0.1:8181:8181</code> mapping still keeps it private to your machine. <code>decision_logs.console=true</code> makes OPA log every decision it makes:</p>
+<pre class="shell"><code>docker run -d --name opa -p 127.0.0.1:8181:8181 \
+  -v "$PWD/policy:/policy:ro" \
+  openpolicyagent/opa:1.0.0 run --server --addr=0.0.0.0:8181 \
+  --set decision_logs.console=true /policy
+
+# Wait until OPA answers its health check
+until curl -sf http://localhost:8181/health &gt; /dev/null; do sleep 1; done; echo ready</code></pre>
+<pre class="output"><code>ready</code></pre>
+    </li>
+    <li>
+      <p>Ask OPA directly, as a PEP would. The URL path is the package path with dots turned into slashes, followed by the rule name, and the request body wraps the facts in <code>input</code>. alice reads her own order, bob reads alice's, and sam from support tries to delete it:</p>
+<pre class="shell"><code># alice reads her own order
+curl -s http://localhost:8181/v1/data/shop/orders/decision -d '{"input": {
+  "subject":  {"id": "alice", "roles": ["customer"], "scopes": ["orders:read"]},
+  "action":   "read",
+  "resource": {"type": "order", "id": "ord_42", "owner": "alice"}}}'
+
+# bob reads alice's order
+curl -s http://localhost:8181/v1/data/shop/orders/decision -d '{"input": {
+  "subject":  {"id": "bob", "roles": ["customer"], "scopes": ["orders:read"]},
+  "action":   "read",
+  "resource": {"type": "order", "id": "ord_42", "owner": "alice"}}}'
+
+# sam (support, read-only) tries to delete it: ask for one rule only
+curl -s http://localhost:8181/v1/data/shop/orders/allow -d '{"input": {
+  "subject":  {"id": "sam", "roles": ["support"], "scopes": ["orders:read"]},
+  "action":   "delete",
+  "resource": {"type": "order", "id": "ord_42", "owner": "alice"}}}'</code></pre>
+<pre class="output"><code>{"decision_id":"ba54e7fb-32bc-4a8f-beda-c7b3547098d2","result":{"allow":true,"reasons":[],"visible":true}}
+{"decision_id":"45ac0356-c42d-42a8-af69-a682df31143e","result":{"allow":false,"reasons":["customers may only use their own orders"],"visible":false}}
+{"decision_id":"4e70f282-f1d5-4f88-a349-249bb635b682","result":false}</code></pre>
+      <p>The answer is always wrapped in <code>result</code>, and because decision logging is on, each response carries a <code>decision_id</code> you can find again in the logs. bob's request is neither allowed nor visible, with the reason spelled out; asking for <code>allow</code> alone returns just a boolean. If you query a path that does not exist, for example after a typo in the package name, OPA returns no <code>result</code> at all, so a PEP must treat a missing result as a denial.</p>
+    </li>
+    <li>
+      <p>Now the policy enforcement point. In the <strong>second terminal</strong>, create the orders API. It authenticates the caller, loads the order, sends subject, action and resource to OPA, and enforces the answer: 404 when the order is not visible, 403 when it is visible but the action is not allowed, 422 when a <code>PATCH</code> touches a field outside the allow-list, and 503 when OPA cannot be reached. To keep the lab focused on authorization, the tokens are <strong>simulated</strong>: a fixed lookup table stands in for the JWT validation you built in module 06.</p>
+<pre class="shell"><code>cd ~/apiauthz-lab
+cat &gt; orders_api.py &lt;&lt;'EOF'
+"""Orders API that asks OPA before every operation: the policy enforcement point (PEP)."""
+import json
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+OPA_URL = "http://localhost:8181/v1/data/shop/orders/decision"
+
+# SIMULATED tokens, for this lab only. A real API gets these claims from a
+# validated JWT access token (module 06) and never from a lookup table like this.
+DEMO_TOKENS = {
+    "demo-alice":    {"sub": "alice", "roles": ["customer"], "scope": "orders:read orders:write"},
+    "demo-bob":      {"sub": "bob",   "roles": ["customer"], "scope": "orders:read orders:write"},
+    "demo-bob-read": {"sub": "bob",   "roles": ["customer"], "scope": "orders:read"},
+    "demo-sam":      {"sub": "sam",   "roles": ["support"],  "scope": "orders:read"},
+    "demo-ada":      {"sub": "ada",   "roles": ["admin"],    "scope": "orders:read orders:write"},
+}
+
+ORDERS = {
+    "ord_42": {"id": "ord_42", "owner": "alice", "total": "25.00", "status": "shipped", "delivery_note": ""},
+    "ord_43": {"id": "ord_43", "owner": "bob", "total": "310.00", "status": "paid", "delivery_note": ""},
+}
+ACTIONS = {"GET": "read", "PATCH": "update", "DELETE": "delete"}
+WRITABLE = {"delivery_note"}          # the only field a PATCH may change
+
+
+def ask_opa(doc):
+    req = urllib.request.Request(OPA_URL, data=json.dumps({"input": doc}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=2) as resp:
+        return json.load(resp).get("result", {})   # no result (no policy loaded) means deny
+
+
+class Api(BaseHTTPRequestHandler):
+    def send(self, status, body=None, headers=()):
+        data = json.dumps(body).encode() if body is not None else b""
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        if body is not None:
+            self.send_header("Content-Type", "application/json" if status &lt; 400 else "application/problem+json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_request(self):
+        # 1. Authenticate (simulated here).
+        claims = DEMO_TOKENS.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+        if claims is None:
+            return self.send(401, {"title": "Unauthorized", "status": 401}, [("WWW-Authenticate", 'Bearer realm="orders-api"')])
+
+        # 2. Load the object. A missing order and someone else's order look the same: 404.
+        order = ORDERS.get(self.path.removeprefix("/v1/orders/")) if self.path.startswith("/v1/orders/") else None
+        if order is None:
+            return self.send(404, {"title": "Not Found", "status": 404})
+
+        # 3. Ask the policy decision point, with facts from the token and the object.
+        doc = {"subject": {"id": claims["sub"], "roles": claims["roles"], "scopes": claims["scope"].split()},
+               "action": ACTIONS[self.command],
+               "resource": {"type": "order", "id": order["id"], "owner": order["owner"]}}
+        try:
+            decision = ask_opa(doc)
+        except OSError as err:
+            self.log_message("OPA unreachable (%s): failing closed", err)
+            return self.send(503, {"title": "Authorization service unavailable", "status": 503})
+        self.log_message("%s %s %s: allow=%s reasons=%s", claims["sub"], doc["action"], order["id"],
+                         decision.get("allow"), decision.get("reasons"))
+
+        # 4. Enforce the decision.
+        if not decision.get("visible"):
+            return self.send(404, {"title": "Not Found", "status": 404})
+        if not decision.get("allow"):
+            return self.send(403, {"title": "Forbidden", "status": 403})
+        if self.command == "GET":
+            return self.send(200, order)
+        if self.command == "DELETE":
+            del ORDERS[order["id"]]
+            return self.send(204)
+        changes = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        blocked = sorted(set(changes) - WRITABLE)
+        if blocked:
+            return self.send(422, {"title": "Field is read-only or unknown", "status": 422, "fields": blocked})
+        order.update(changes)
+        return self.send(200, order)
+
+    do_GET = do_PATCH = do_DELETE = handle_request
+
+
+if __name__ == "__main__":
+    print("Orders API on http://127.0.0.1:8080, asking " + OPA_URL, flush=True)
+    HTTPServer(("127.0.0.1", 8080), Api).serve_forever()
+EOF
+python3 orders_api.py</code></pre>
+<pre class="output"><code>Orders API on http://127.0.0.1:8080, asking http://localhost:8181/v1/data/shop/orders/decision</code></pre>
+    </li>
+    <li>
+      <p>Back in the <strong>first terminal</strong>, define a helper that sends one request as a given caller and prints the status code, then run the authorization matrix from <a href="#testing">Testing authorization</a>:</p>
+<pre class="shell"><code>hit() {
+  local token=$1 method=$2 order=$3; shift 3
+  printf '%-14s %-6s %-7s ' "$token" "$method" "$order"
+  curl -s -o /dev/null -w '%{http_code}\n' -X "$method" -H "Authorization: Bearer $token" "$@" \
+    http://127.0.0.1:8080/v1/orders/$order
+}
+NOTE=(-H 'Content-Type: application/json' -d '{"delivery_note": "Ring twice"}')
+
+hit demo-alice    GET    ord_42
+hit demo-bob      GET    ord_42
+hit demo-bob      GET    ord_99
+hit demo-sam      GET    ord_42
+hit demo-sam      PATCH  ord_42 "${NOTE[@]}"
+hit demo-alice    DELETE ord_42
+hit demo-bob-read PATCH  ord_43 "${NOTE[@]}"
+hit not-a-token   GET    ord_42</code></pre>
+<pre class="output"><code>demo-alice     GET    ord_42  200
+demo-bob       GET    ord_42  404
+demo-bob       GET    ord_99  404
+demo-sam       GET    ord_42  200
+demo-sam       PATCH  ord_42  403
+demo-alice     DELETE ord_42  403
+demo-bob-read  PATCH  ord_43  403
+not-a-token    GET    ord_42  401</code></pre>
+      <p>Compare the second and third lines: bob cannot tell alice's real order from one that does not exist, so he learns nothing by guessing IDs. sam gets 200 for reading but 403 for editing; alice gets 403 for deleting because she can see the order but may not perform the action. bob's read-only app is refused even on his own order, because the token lacks <code>orders:write</code>: the scope circle in action.</p>
+    </li>
+    <li>
+      <p>Property-level authorization. alice may change the delivery note on her order, but nothing else:</p>
+<pre class="shell"><code># An allowed field
+curl -s -X PATCH http://127.0.0.1:8080/v1/orders/ord_42 \
+  -H 'Authorization: Bearer demo-alice' -H 'Content-Type: application/json' \
+  -d '{"delivery_note": "Leave with the neighbour at 12"}'; echo
+
+# Mass assignment: sneak in a status change
+curl -s -X PATCH http://127.0.0.1:8080/v1/orders/ord_42 \
+  -H 'Authorization: Bearer demo-alice' -H 'Content-Type: application/json' \
+  -d '{"delivery_note": "x", "status": "refunded"}'; echo</code></pre>
+<pre class="output"><code>{"id": "ord_42", "owner": "alice", "total": "25.00", "status": "shipped", "delivery_note": "Leave with the neighbour at 12"}
+{"title": "Field is read-only or unknown", "status": 422, "fields": ["status"]}</code></pre>
+      <p>The policy allowed both requests: alice may update her own order. The second was stopped by the field allow-list in the API, a different layer with a different job. It was rejected as a whole, so the delivery note did not change to <code>x</code> either.</p>
+    </li>
+    <li>
+      <p>Function-level authorization. ada, the administrator, deletes bob's order; afterwards it is gone for everyone:</p>
+<pre class="shell"><code>hit demo-ada DELETE ord_43
+hit demo-ada GET    ord_43</code></pre>
+<pre class="output"><code>demo-ada       DELETE ord_43  204
+demo-ada       GET    ord_43  404</code></pre>
+    </li>
+    <li>
+      <p>Look at the audit trail. The API's log in the second terminal records each decision with its reasons, while the client only ever saw a generic status:</p>
+<pre class="output"><code>127.0.0.1 - - [15/Dec/2026 13:50:35] bob read ord_42: allow=False reasons=['customers may only use their own orders']
+127.0.0.1 - - [15/Dec/2026 13:50:35] "GET /v1/orders/ord_42 HTTP/1.1" 404 -
+127.0.0.1 - - [15/Dec/2026 13:50:35] "GET /v1/orders/ord_99 HTTP/1.1" 404 -
+127.0.0.1 - - [15/Dec/2026 13:50:35] sam read ord_42: allow=True reasons=[]
+127.0.0.1 - - [15/Dec/2026 13:50:35] "GET /v1/orders/ord_42 HTTP/1.1" 200 -
+127.0.0.1 - - [15/Dec/2026 13:50:35] sam update ord_42: allow=False reasons=['missing scope orders:write']
+127.0.0.1 - - [15/Dec/2026 13:50:35] "PATCH /v1/orders/ord_42 HTTP/1.1" 403 -
+127.0.0.1 - - [15/Dec/2026 13:50:35] alice delete ord_42: allow=False reasons=['only admins may delete']
+127.0.0.1 - - [15/Dec/2026 13:50:35] "DELETE /v1/orders/ord_42 HTTP/1.1" 403 -
+127.0.0.1 - - [15/Dec/2026 13:50:35] bob update ord_43: allow=False reasons=['missing scope orders:write']
+127.0.0.1 - - [15/Dec/2026 13:50:35] "PATCH /v1/orders/ord_43 HTTP/1.1" 403 -
+127.0.0.1 - - [15/Dec/2026 13:50:35] "GET /v1/orders/ord_42 HTTP/1.1" 401 -</code></pre>
+      <p>OPA logged the same decisions independently, with the full input and result. Pull out a compact audit trail of the orders decisions:</p>
+<pre class="shell"><code>docker logs opa 2&gt;&amp;1 | grep '"Decision Log"' \
+  | jq -c 'select(.path == "shop/orders/decision")
+           | {who: .input.subject.id, action: .input.action, order: .input.resource.id,
+              allow: .result.allow, reasons: .result.reasons}'</code></pre>
+<pre class="output"><code>{"who":"alice","action":"read","order":"ord_42","allow":true,"reasons":[]}
+{"who":"bob","action":"read","order":"ord_42","allow":false,"reasons":["customers may only use their own orders"]}
+{"who":"alice","action":"read","order":"ord_42","allow":true,"reasons":[]}
+{"who":"bob","action":"read","order":"ord_42","allow":false,"reasons":["customers may only use their own orders"]}
+{"who":"sam","action":"read","order":"ord_42","allow":true,"reasons":[]}
+{"who":"sam","action":"update","order":"ord_42","allow":false,"reasons":["missing scope orders:write"]}
+{"who":"alice","action":"delete","order":"ord_42","allow":false,"reasons":["only admins may delete"]}
+{"who":"bob","action":"update","order":"ord_43","allow":false,"reasons":["missing scope orders:write"]}
+{"who":"alice","action":"update","order":"ord_42","allow":true,"reasons":[]}
+{"who":"alice","action":"update","order":"ord_42","allow":true,"reasons":[]}
+{"who":"ada","action":"delete","order":"ord_43","allow":true,"reasons":[]}</code></pre>
+      <p>The first two lines are your direct queries from step 4; the rest came from the API. In production these entries go to a log pipeline rather than the console, and each one can be traced back to a request by its <code>decision_id</code>.</p>
+    </li>
+    <li>
+      <p>Fail closed. Stop the decision point and see what the API does, then bring it back:</p>
+<pre class="shell"><code>docker stop opa
+hit demo-alice GET ord_42
+
+docker start opa
+until curl -sf http://localhost:8181/health &gt; /dev/null; do sleep 1; done
+hit demo-alice GET ord_42</code></pre>
+<pre class="output"><code>demo-alice     GET    ord_42  503
+demo-alice     GET    ord_42  200</code></pre>
+      <p>With no decision available, the API refuses with <code>503 Service Unavailable</code> instead of guessing. An API that answered 200 here, "because OPA is probably fine", would hand out every order to everyone during the next outage.</p>
+    </li>
+    <li>
+      <p>Clean up. Stop the API with <kbd>Ctrl</kbd>+<kbd>C</kbd> in the second terminal, then in the first:</p>
+<pre class="shell"><code>docker rm -f opa
+cd ~ &amp;&amp; rm -rf ~/apiauthz-lab</code></pre>
+    </li>
+  </ol>
+  <p>Going further: give support staff permission to edit delivery notes by adding one <code>allow</code> rule, add a test for it first, and restart OPA with <code>docker restart opa</code> to load the change. Then replace <code>DEMO_TOKENS</code> with the PyJWT validation from module 06's lab, so the subject, roles and scopes come from real Keycloak tokens.</p>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker run --rm -v "$PWD/policy:/policy:ro" openpolicyagent/opa:1.0.0 test /policy -v</code></td><td>Run the Rego unit tests in a folder and list each result.</td></tr>
+    <tr><td><code>opa check policy/</code></td><td>Parse and type-check Rego files without running them (with a local <code>opa</code> binary).</td></tr>
+    <tr><td><code>opa fmt -l policy/</code></td><td>List Rego files that are not in the standard format; <code>opa fmt -w</code> rewrites them.</td></tr>
+    <tr><td><code>docker run -d --name opa -p 127.0.0.1:8181:8181 -v "$PWD/policy:/policy:ro" openpolicyagent/opa:1.0.0 run --server --addr=0.0.0.0:8181 /policy</code></td><td>Run OPA as a policy decision point on port 8181, loading the policy folder.</td></tr>
+    <tr><td><code>--set decision_logs.console=true</code></td><td>Added to <code>opa run</code>, logs every decision with its input and result.</td></tr>
+    <tr><td><code>curl -sf http://localhost:8181/health</code></td><td>Check that OPA is up and ready.</td></tr>
+    <tr><td><code>curl -s http://localhost:8181/v1/data/shop/orders/decision -d '{"input": {...}}'</code></td><td>Ask OPA for the <code>decision</code> document of package <code>shop.orders</code> with the given input.</td></tr>
+    <tr><td><code>curl -s http://localhost:8181/v1/data/shop/orders/allow -d '{"input": {...}}'</code></td><td>Ask for a single rule, which returns a single value.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -w '%{http_code}\n' -X DELETE -H 'Authorization: Bearer demo-ada' http://127.0.0.1:8080/v1/orders/ord_43</code></td><td>Send one request as a given caller and print only the status code.</td></tr>
+    <tr><td><code>docker logs opa 2&gt;&amp;1 | grep '"Decision Log"' | jq -c '{input, result}'</code></td><td>Read OPA's decision log as compact JSON lines.</td></tr>
+    <tr><td><code>docker stop opa</code> / <code>docker start opa</code></td><td>Take the decision point away and back, to check that the API fails closed.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Every token for the orders API is validated and must carry <code>orders:read</code>. A tester logs in as bob and reads alice's order by changing the ID in the URL. Authentication works, scopes are checked. What is missing?</summary>
+  <p>An object-level check: Broken Object Level Authorization (<code>API1:2023</code>). The scope says what <em>kind</em> of operation the app may attempt; it says nothing about <em>which</em> orders. The handler must check that the order belongs to the caller (or that the caller's role allows any order), ideally by loading it with a query that includes the caller's ID, and answer 404 otherwise.</p>
+</details>
+
+<details class="quiz">
+  <summary>bob asks for alice's order, and alice asks to delete her own order, which only admins may do. Which status should each get, and why are they different?</summary>
+  <p>bob gets <code>404 Not Found</code>: he may not even know the order exists, and 404 reveals nothing that guessing a random ID would not (RFC 9110 explicitly allows 404 to hide a forbidden resource). alice gets <code>403 Forbidden</code>: she can see the order, so hiding it makes no sense, but she may not perform this action on it. The detailed reason goes to the log in both cases.</p>
+</details>
+
+<details class="quiz">
+  <summary>A customer sends <code>PATCH /v1/orders/ord_42</code> with <code>{"delivery_note": "x", "status": "refunded"}</code> and the API saves both fields. What is this called, and how do you prevent it?</summary>
+  <p>Mass assignment, part of Broken Object Property Level Authorization (<code>API3:2023</code>). Prevent it with an explicit allow-list of writable fields per role (here only <code>delivery_note</code> for customers), applied before saving, and reject requests that contain anything else with a 4xx error. A separate request schema in the API contract documents the same allow-list.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your gateway already checks that every route's scope is present in the token. Why must the orders service still check authorization?</summary>
+  <p>The gateway cannot see objects or business state, so it cannot enforce ownership, tenancy or rules like "only unshipped orders can be cancelled". And the service is reachable by other paths that bypass the gateway: internal callers, queues, batch jobs, another gateway. Coarse checks at the edge reject junk cheaply; fine checks in the service and row-level security in the database protect the data.</p>
+</details>
+
+<details class="quiz">
+  <summary>The orders API needs data from the internal shipping API for alice's request. A colleague suggests forwarding alice's access token. What are the problems, and what should you do instead?</summary>
+  <p>alice's token has audience <code>orders-api</code>, so a correct shipping API must reject it; if shipping accepted it, a leak from shipping would let someone use the token against the orders API with all of alice's scopes. Use token exchange (RFC 8693) to get a token for audience <code>shipping-api</code> with only the scope needed, recording the orders API as the actor, or call shipping with the orders API's own identity and pass alice's ID to a receiving service that trusts this caller to act for users. Never send user tokens to third parties at all.</p>
+</details>
+
+<details class="quiz">
+  <summary>A multi-tenant API reads the tenant from an <code>X-Tenant-Id</code> request header and filters queries by it. What is wrong?</summary>
+  <p>The header is chosen by the client, so any authenticated user from <code>shop-de</code> can set <code>X-Tenant-Id: shop-uk</code> and read another tenant's data. Take the tenant from the validated token or the authenticated client's registration; if a tenant appears in the URL or a header, check it against that. Back the filter up with database row-level security so a forgotten filter does not become a breach.</p>
+</details>
+
+<details class="quiz">
+  <summary>The policy engine is unreachable for two minutes. What should the API do, and what should it never do?</summary>
+  <p>Fail closed: refuse the request, typically with <code>503 Service Unavailable</code>, log the outage and alert. It must never fall back to "allow", because an attacker who can disrupt the policy engine would then get access to everything. Reduce the chance of outages instead: run the PDP close to the service (sidecar or library), give calls a short timeout, and run several replicas.</p>
+</details>
+
+<details class="quiz">
+  <summary>To save latency, a team caches policy decisions for an hour, keyed by subject and action. Name two ways this goes wrong.</summary>
+  <p>The key omits the resource, so after alice is allowed to read <em>her</em> order, the cached "allow" is reused when she reads <em>any</em> order, which is BOLA through the cache. And an hour is far too long: a revoked role, a transferred order or a new policy keeps the old answer for up to an hour. Key on every input of the decision (subject, tenant, action, resource, relevant attributes, policy version), keep entries for seconds or minutes, and invalidate on changes.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Authentication says who is calling; authorization asks, on every request, whether this caller may perform this action on this object. A valid token is never permission by itself.</li>
+  <li>Check in layers: coarse rules (token, scope, route) at the gateway, function, object and field rules in the service, and row-level security in the database as a backstop.</li>
+  <li>Effective access is the intersection of the user's permissions and the app's scopes. Check both; a scope never names which objects.</li>
+  <li>Prevent BOLA by checking ownership on every object ID from the client, preferably by scoping queries to the caller; answer 404 when the caller may not know the object exists and 403 when they may see it but not act.</li>
+  <li>Use allow-lists for readable and writable fields, a deny-by-default route table for functions, and the validated token, never a header, as the source of the tenant.</li>
+  <li>Move rules out of scattered <code>if</code> statements into one place or a policy engine such as OPA or Cedar; test them with an authorization matrix and policy unit tests, and fail closed when the engine is down.</li>
+  <li>Downstream calls get exchanged, downscoped tokens or the service's own identity; user tokens never go to third parties. Log every decision with its reasons, and keep caches short-lived and fully keyed.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

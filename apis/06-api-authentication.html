@@ -1,0 +1,1513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API authentication | APIs | Field Guide</title>
+<meta name="description" content="API authentication for API builders: who is calling, API keys done right, OAuth 2.0 client credentials, authorization code with PKCE and the backend-for-frontend pattern, validating JWT access tokens step by step, introspection, DPoP and mutual TLS, request signing, workload identity and where to authenticate, with a Keycloak and PyJWT lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="apis" data-module="api-authentication">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">06</p>
+  <h1>API authentication</h1>
+  <p class="plate-lede">Work out who is calling your API, pick the right credential for each kind of caller, and validate API keys, OAuth access tokens, client certificates and signed requests correctly in your own code and gateway.</p>
+</header>
+
+<p class="lede">Every decision your API makes starts with one question: who is asking? Get the answer wrong and nothing downstream can save you, which is why Broken Authentication is number two on the OWASP API Security Top 10 (<code>API2:2023</code>). The good news is that you rarely need to invent anything. A handful of well-understood mechanisms cover almost every caller, and most failures come from skipping one of their checks.</p>
+
+<p>This module is the API builder's view: what to implement in your API and its gateway. The Security track already explains the underlying ideas in depth, and you will be pointed there rather than taught them twice: passwords, sessions and MFA in <a href="../security/03-authentication.html">Authentication</a>, the OAuth flows and JWT internals in <a href="../security/05-oauth-oidc-jwt.html">OAuth 2.0, OpenID Connect and JWT</a>, and mutual TLS in <a href="../security/09-mtls-cert-automation.html">mTLS and certificate automation</a>. Deciding what a caller may do once you know who they are is the next module, <a href="07-api-authorization.html">API authorization</a>.</p>
+
+<h2 id="who-is-calling">Who is calling: the app, the user, or both</h2>
+
+<p>Think of the reception desk of an office building. Employees tap a staff badge. Visitors get a sticker that names them <em>and</em> the person they are visiting. A courier shows a delivery note from their company, not a personal ID. The lift engineer has a contractor pass that only works on the plant-room floor. Reception treats each of them differently because each one is a different kind of visitor carrying a different kind of proof.</p>
+
+<p>APIs have the same mix of visitors. Before choosing a mechanism, name the callers of your API and, for each one, answer two questions: <strong>which application</strong> is making the call, and <strong>on whose behalf</strong>?</p>
+
+<dl class="terms">
+  <dt>Client</dt>
+  <dd>The software making the request: the <code>shop-web</code> single-page app, the shop's mobile app, the <code>acme-logistics</code> integration, a script. OAuth calls it the client, whether or not a person is involved.</dd>
+  <dt>User (resource owner)</dt>
+  <dd>A person on whose behalf the client acts, such as <code>alice</code>. Many calls have no user at all.</dd>
+  <dt>Principal</dt>
+  <dd>Whoever the API ends up treating as "the caller" for authorization: a user acting through a client, or the client itself.</dd>
+  <dt>Credential</dt>
+  <dd>The thing presented as proof: an API key, an access token, a client certificate, a signature.</dd>
+  <dt>Resource server</dt>
+  <dd>OAuth's name for your API. It never sees passwords; it receives tokens and validates them.</dd>
+</dl>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 336" role="img" aria-labelledby="callers-title callers-desc">
+  <title id="callers-title">Five kinds of caller reach the orders API, each with a different credential</title>
+  <desc id="callers-desc">alice in a browser and bob in the mobile app send tokens that name both the user and the app. The acme-logistics partner server sends a client credentials token. The shop's own shipping worker uses workload identity or mutual TLS. An AI agent acting for alice sends a token naming alice and the agent. All of them pass through an API gateway that validates the credential before the orders API acts.</desc>
+
+  <rect class="k-box" x="20" y="20" width="220" height="50" rx="8"/>
+  <use href="#i-browser" class="i-helm" x="30" y="28" width="34" height="34"/>
+  <text class="k-t k-t-b" x="74" y="42">alice in shop-web</text>
+  <text class="k-t-sm" x="74" y="59">a user, in a browser</text>
+  <path class="k-line-helm" d="M240 45 H444" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="342" y="38">token: alice via shop-web</text>
+
+  <rect class="k-box" x="20" y="82" width="220" height="50" rx="8"/>
+  <use href="#i-phone" class="i-helm" x="30" y="90" width="34" height="34"/>
+  <text class="k-t k-t-b" x="74" y="104">bob on his phone</text>
+  <text class="k-t-sm" x="74" y="121">a user, in a native app</text>
+  <path class="k-line-helm" d="M240 107 H444" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="342" y="100">token: bob via the shop app</text>
+
+  <rect class="k-box" x="20" y="144" width="220" height="50" rx="8"/>
+  <use href="#i-server" x="30" y="152" width="34" height="34"/>
+  <text class="k-t k-t-b" x="74" y="166">acme-logistics</text>
+  <text class="k-t-sm" x="74" y="183">partner server, no user</text>
+  <path class="k-line" d="M240 169 H444" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="342" y="162">client credentials token</text>
+
+  <rect class="k-box" x="20" y="206" width="220" height="50" rx="8"/>
+  <use href="#i-package" x="30" y="214" width="34" height="34"/>
+  <text class="k-t k-t-b" x="74" y="228">shipping-worker</text>
+  <text class="k-t-sm" x="74" y="245">your own service</text>
+  <path class="k-line" d="M240 231 H444" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="342" y="224">workload identity or mTLS</text>
+
+  <rect class="k-box" x="20" y="268" width="220" height="50" rx="8"/>
+  <use href="#i-gear" class="i-helm" x="30" y="276" width="34" height="34"/>
+  <text class="k-t k-t-b" x="74" y="290">an AI agent</text>
+  <text class="k-t-sm" x="74" y="307">acting for alice</text>
+  <path class="k-line-helm" d="M240 293 H444" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="342" y="286">token: alice via the agent</text>
+
+  <rect class="k-svc" x="446" y="20" width="116" height="298" rx="10"/>
+  <use href="#i-gateway" x="484" y="124" width="40" height="40"/>
+  <text class="k-t k-t-b k-t-c" x="504" y="184">API gateway</text>
+  <text class="k-t-sm k-t-c" x="504" y="202">validates the</text>
+  <text class="k-t-sm k-t-c" x="504" y="216">credential</text>
+
+  <path class="k-line-ok" d="M562 169 H588" marker-end="url(#k-arrow-ok)"/>
+  <rect class="k-box" x="590" y="110" width="116" height="118" rx="10"/>
+  <use href="#i-server" x="630" y="120" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="648" y="176">orders API</text>
+  <text class="k-t-sm k-t-c" x="648" y="196">acts on a</text>
+  <text class="k-t-sm k-t-c" x="648" y="210">verified caller</text>
+</svg>
+<figcaption>Blue arrows carry a user's identity as well as the app's; grey arrows are machines acting for themselves. The gateway checks the credential, but the API still needs to know which of the two it is dealing with.</figcaption>
+</figure>
+
+<p>Three patterns cover nearly everything:</p>
+
+<ul>
+  <li><strong>A user through an app</strong> (<code>alice</code> in <code>shop-web</code>, <code>bob</code> in the mobile app, an AI agent acting for alice). This is <em>delegated</em> access: the token must say both who the user is and which client is acting, because the client should get no more than the user consented to. OAuth's authorization code flow with PKCE is the standard answer.</li>
+  <li><strong>A machine acting for itself</strong> (the <code>acme-logistics</code> integration, a nightly report job). There is no user to ask, so the client is the principal. OAuth's client credentials grant, mutual TLS or, for very simple cases, an API key.</li>
+  <li><strong>Your own workloads</strong> (the <code>shipping-worker</code> service). These run on infrastructure you control, so the platform can vouch for them and you can avoid long-lived secrets entirely with workload identity.</li>
+</ul>
+
+<p>AI agents deserve a word, because they are now a common caller. An agent that calls your API for a user is just a client acting on a user's behalf, and it should get its own client identity, a token that names the user, and narrow scopes, never the user's password or a copy of the user's own session. The Model Context Protocol (MCP), used by many agents to call tools, builds its authorization on these same OAuth pieces.</p>
+
+<h2 id="choosing">Which method for which caller</h2>
+
+<p>Each mechanism proves something different, so the right one depends on the caller. Use this table as a starting point, and the decision figure below when you are unsure.</p>
+
+<table>
+  <thead><tr><th>Caller</th><th>Recommended</th><th>Acceptable</th><th>Avoid</th></tr></thead>
+  <tbody>
+    <tr><td>User in a browser app (<code>shop-web</code>)</td><td>Authorization code + PKCE through a backend for frontend (BFF), session cookie in the browser</td><td>Code + PKCE in the browser with short-lived, sender-constrained tokens</td><td>Implicit grant, tokens in <code>localStorage</code>, passwords sent to the API</td></tr>
+    <tr><td>User in a mobile or desktop app</td><td>Authorization code + PKCE in the system browser</td><td>DPoP-bound tokens for extra protection</td><td>Embedded web views, client secrets in the app, the password grant</td></tr>
+    <tr><td>AI agent or CLI acting for a user</td><td>Code + PKCE, or the device authorization grant; narrow scopes</td><td>Token exchange to a downscoped token</td><td>Sharing the user's own token or password</td></tr>
+    <tr><td>Partner server (<code>acme-logistics</code>)</td><td>Client credentials with <code>private_key_jwt</code> or mTLS client authentication</td><td>Client credentials with a client secret; mTLS alone</td><td>Shared passwords, long-lived bearer tokens</td></tr>
+    <tr><td>Your own services</td><td>Workload identity (cloud managed identity, Kubernetes service account tokens, SPIFFE) and mTLS</td><td>Client credentials with secrets from a vault</td><td>Static secrets in environment variables or images</td></tr>
+    <tr><td>Anyone, for public data</td><td>An API key, to identify the project for quotas and analytics</td><td>No authentication, with strict rate limits</td><td>Treating the key as proof of a user</td></tr>
+    <tr><td>Webhook senders and high-value requests</td><td>Request signing (HMAC or HTTP Message Signatures)</td><td>mTLS</td><td>Unsigned callbacks to a "secret" URL</td></tr>
+  </tbody>
+</table>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="choose-title choose-desc">
+  <title id="choose-title">Choosing an authentication method</title>
+  <desc id="choose-desc">A decision tree. If a user is involved, a browser app uses a backend for frontend with the code flow and PKCE, a native app uses the code flow with PKCE in the system browser, and an agent or CLI uses the code flow with PKCE or the device grant. If no user is involved, your own workloads use workload identity or mTLS, a partner server uses client credentials with private_key_jwt, and public data uses an API key for quota and analytics only.</desc>
+
+  <rect class="k-cp" x="250" y="14" width="220" height="42" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="40">Is a user involved?</text>
+  <path class="k-line" d="M360 56 V76 H190 V94" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M360 76 H530 V94" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-b k-t-c" x="272" y="70">yes</text>
+  <text class="k-t-sm k-t-b k-t-c" x="448" y="70">no</text>
+
+  <rect class="k-cp" x="90" y="98" width="200" height="38" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="190" y="122">Where does the app run?</text>
+  <rect class="k-cp" x="430" y="98" width="200" height="38" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="530" y="122">Who runs the caller?</text>
+
+  <path class="k-line" d="M190 136 V154 M68 154 H296"/>
+  <path class="k-line" d="M68 154 V174" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M182 154 V174" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M296 154 V174" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M530 136 V154 M424 154 H652"/>
+  <path class="k-line" d="M424 154 V174" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M538 154 V174" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M652 154 V174" marker-end="url(#k-arrow)"/>
+
+  <rect class="s-good" x="14" y="178" width="108" height="120" rx="8"/>
+  <use href="#i-browser" class="i-helm" x="54" y="186" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="68" y="230">Browser app</text>
+  <text class="k-t-sm k-t-c" x="68" y="248">backend for</text>
+  <text class="k-t-sm k-t-c" x="68" y="264">frontend (BFF)</text>
+  <text class="k-t-sm k-t-c" x="68" y="280">code + PKCE</text>
+
+  <rect class="s-good" x="128" y="178" width="108" height="120" rx="8"/>
+  <use href="#i-phone" class="i-helm" x="168" y="186" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="182" y="230">Native app</text>
+  <text class="k-t-sm k-t-c" x="182" y="248">code + PKCE</text>
+  <text class="k-t-sm k-t-c" x="182" y="264">system browser</text>
+  <text class="k-t-sm k-t-c" x="182" y="280">no secret inside</text>
+
+  <rect class="s-good" x="242" y="178" width="108" height="120" rx="8"/>
+  <use href="#i-terminal" class="i-helm" x="282" y="186" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="296" y="230">Agent or CLI</text>
+  <text class="k-t-sm k-t-c" x="296" y="248">code + PKCE or</text>
+  <text class="k-t-sm k-t-c" x="296" y="264">device grant</text>
+  <text class="k-t-sm k-t-c" x="296" y="280">narrow scopes</text>
+
+  <rect class="s-good" x="370" y="178" width="108" height="120" rx="8"/>
+  <use href="#i-package" x="410" y="186" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="424" y="230">Your workload</text>
+  <text class="k-t-sm k-t-c" x="424" y="248">workload</text>
+  <text class="k-t-sm k-t-c" x="424" y="264">identity, mTLS</text>
+  <text class="k-t-sm k-t-c" x="424" y="280">no stored secret</text>
+
+  <rect class="s-good" x="484" y="178" width="108" height="120" rx="8"/>
+  <use href="#i-server" x="524" y="186" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="538" y="230">Partner server</text>
+  <text class="k-t-sm k-t-c" x="538" y="248">client</text>
+  <text class="k-t-sm k-t-c" x="538" y="264">credentials +</text>
+  <text class="k-t-sm k-t-c" x="538" y="280">private_key_jwt</text>
+
+  <rect class="s-warn" x="598" y="178" width="108" height="120" rx="8"/>
+  <use href="#i-key" x="638" y="186" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="652" y="230">Public data</text>
+  <text class="k-t-sm k-t-c" x="652" y="248">API key, for</text>
+  <text class="k-t-sm k-t-c" x="652" y="264">quota and</text>
+  <text class="k-t-sm k-t-c" x="652" y="280">analytics only</text>
+</svg>
+<figcaption>Start from the caller, not the technology. The yellow leaf is the weakest option: an API key says which project is calling, not that the caller is who they claim to be.</figcaption>
+</figure>
+
+<p>Two rules apply whatever you choose. Always use TLS, because every one of these credentials can be stolen from an unencrypted connection. And never let one credential do two jobs: a key that identifies a project for billing should not also be the thing that proves a user's identity.</p>
+
+<h2 id="api-keys">API keys done right</h2>
+
+<p>An API key is like the membership number on a gym card. It tells the front desk which account to charge and which plan it is on. It does not prove that the person holding the card is the member: anyone who copies the number can use it. That is exactly the right mental model. An API key <strong>identifies a calling application or project</strong>, so you can apply its quota, bill it and see its traffic. It is not a user identity and it is not, on its own, strong proof of anything.</p>
+
+<p>Used within those limits, keys are simple and perfectly respectable. Most public APIs issue them. What separates a good implementation from a breach is a short list of habits:</p>
+
+<ul>
+  <li><strong>Generate them with a cryptographic random generator</strong> (<code>secrets</code> in Python, <code>crypto.randomBytes</code> in Node.js, <code>/dev/urandom</code>), with at least 128 bits of randomness. Never derive a key from a customer ID, an email or a timestamp.</li>
+  <li><strong>Give them a recognisable prefix</strong> such as <code>shop_live_</code> and <code>shop_test_</code>. GitHub (<code>ghp_</code>), Stripe (<code>sk_live_</code>) and Slack (<code>xoxb-</code>) do this so that secret scanners, including GitHub's own push protection, can spot a leaked key in a commit and you can tell live from test keys at a glance. GitHub's format also ends in a checksum, so scanners can discard random look-alikes without asking anyone.</li>
+  <li><strong>Show the key once, store only a hash.</strong> Keep the SHA-256 of the key with its owner, scopes and expiry, and look keys up by hash. If the table leaks, the attacker has hashes, not keys.</li>
+  <li><strong>Send it in a header, never the query string.</strong> URLs end up in access logs, proxy logs, browser history, analytics tools and <code>Referer</code> headers. There is no standard header; <code>X-API-Key</code> is common, and some providers accept the key as a bearer token in <code>Authorization</code>.</li>
+  <li><strong>Scope and expire them.</strong> A key for reading orders should not create refunds. Give keys a lifetime (90 days, a year) and warn owners before expiry.</li>
+  <li><strong>Allow two active keys per client</strong> so rotation needs no downtime, and make revocation instant.</li>
+  <li><strong>Rate-limit and monitor per key,</strong> and record which key made each call (by key ID or last four characters, never the whole key).</li>
+</ul>
+
+<figure class="anim">
+<figcaption class="anim-title">Issuing, using and verifying a hashed API key</figcaption>
+<svg viewBox="0 0 720 316" role="img" aria-labelledby="apikey-title">
+  <title id="apikey-title">A key service generates a random prefixed key, shows it once and stores only its hash. acme's server sends the key in a header, the API hashes it and finds the record. A stolen table of hashes is useless, and a second key allows rotation.</title>
+
+  <use href="#i-user" class="i-helm" x="26" y="22" width="40" height="40"/>
+  <text class="k-t-sm k-t-b k-t-c" x="46" y="78">acme</text>
+  <text class="k-t-sm k-t-c" x="46" y="92">developer</text>
+
+  <path class="k-line-helm" d="M176 52 H106" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <text class="k-t-sm k-t-c" x="140" y="44" data-show="2">shown once</text>
+
+  <rect class="k-box" x="178" y="14" width="232" height="96" rx="10" data-hl="1"/>
+  <use href="#i-gear" x="190" y="24" width="30" height="30"/>
+  <text class="k-t k-t-b" x="228" y="40">key service</text>
+  <text class="k-t-sm" x="228" y="56">in the developer portal</text>
+  <text class="k-t-sm k-t-mono" x="190" y="82" data-text="1:shop_live_8Kp2...Xr4Q;3:(never shown again)">shop_live_8Kp2...Xr4Q</text>
+  <text class="k-t-sm" x="190" y="100">random + prefix + checksum</text>
+
+  <use href="#i-key" class="i-secret" x="372" y="26" width="26" height="26" data-show="1-4,6" data-pos="1:0,0;2:-290,8;3:-212,164"/>
+
+  <g data-show="2-">
+    <path class="k-line" d="M410 62 H474" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-c" x="442" y="55">hash only</text>
+  </g>
+
+  <rect class="k-store" x="476" y="14" width="228" height="124" rx="10" data-hl="2,5"/>
+  <use href="#i-db" x="488" y="22" width="28" height="28"/>
+  <text class="k-t k-t-b" x="524" y="42">api_keys table</text>
+  <g data-show="2-">
+    <rect class="s-good" x="486" y="54" width="208" height="36" rx="6"/>
+    <text class="k-t-sm k-t-mono" x="494" y="69">9f2c41...e71a  key_ae0d</text>
+    <text class="k-t-sm" x="494" y="84">acme-logistics, orders:read</text>
+  </g>
+  <g data-show="6">
+    <rect class="s-good" x="486" y="96" width="208" height="36" rx="6"/>
+    <text class="k-t-sm k-t-mono" x="494" y="111">41b70c...0c9d  key_75a5</text>
+    <text class="k-t-sm" x="494" y="126">acme-logistics, new key</text>
+  </g>
+
+  <path class="k-line k-dash" d="M600 138 V158" marker-end="url(#k-arrow)" data-show="4-"/>
+
+  <g data-show="3-4,6">
+    <rect class="k-box" x="16" y="176" width="184" height="82" rx="10"/>
+    <use href="#i-server" class="i-helm" x="28" y="186" width="34" height="34"/>
+    <text class="k-t k-t-b" x="70" y="206">acme server</text>
+    <text class="k-t-sm" x="28" y="240">key kept in a secret store</text>
+  </g>
+  <g data-show="5">
+    <rect class="s-bad" x="16" y="176" width="184" height="82" rx="10"/>
+    <use href="#i-attacker" class="i-bad" x="28" y="186" width="34" height="34"/>
+    <text class="k-t k-t-b k-t-bad" x="70" y="206">attacker</text>
+    <text class="k-t-sm" x="28" y="240">stole the table, not keys</text>
+  </g>
+
+  <g data-show="3-">
+    <path class="k-line" d="M200 218 H226" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="228" y="176" width="244" height="82" rx="8" data-cls="3:k-box;5:s-bad;6:k-box"/>
+    <text class="k-t-sm k-t-b" x="240" y="194">Request</text>
+    <text class="k-t-sm k-t-mono" x="240" y="216">GET /v1/orders/ord_42</text>
+    <text class="k-t-sm k-t-mono" x="240" y="238" data-text="3:X-API-Key: shop_live_8Kp2...;5:X-API-Key: 9f2c41...e71a;6:X-API-Key: shop_live_Qm7d...">X-API-Key: shop_live_8Kp2...</text>
+    <path class="k-line" d="M472 218 H500" marker-end="url(#k-arrow)"/>
+  </g>
+
+  <rect class="k-box" x="502" y="162" width="202" height="142" rx="10" data-cls="1:k-box;4:s-good;5:s-bad;6:s-good"/>
+  <use href="#i-server" x="514" y="172" width="32" height="32"/>
+  <text class="k-t k-t-b" x="554" y="193">orders API</text>
+  <use href="#i-check" class="i-ok" x="666" y="170" width="28" height="28" data-show="4,6"/>
+  <use href="#i-cross" class="i-bad" x="666" y="170" width="28" height="28" data-show="5"/>
+  <text class="k-t-sm k-t-mono" x="514" y="226">SHA-256(presented key)</text>
+  <text class="k-t-sm" x="514" y="244">then look up the hash</text>
+  <text class="k-t k-t-b" x="514" y="270" data-text="1:waiting for a request;4:found: acme-logistics;5:no match: 401;6:either key matches" data-cls="1:;4:k-t-ok;5:k-t-bad;6:k-t-ok">waiting for a request</text>
+  <text class="k-t-sm" x="514" y="290" data-text="1:;4:orders:read, not expired: 200;5:a hash is not a key;6:then revoke the old key"></text>
+</svg>
+<ol class="anim-steps">
+  <li>An acme developer asks the developer portal for a key. The key service draws 32 characters from a cryptographic random generator (about 190 bits), adds the <code>shop_live_</code> prefix and a short checksum.</li>
+  <li>The full key is shown to the developer exactly once. The database keeps only its SHA-256 hash, a key ID, the owner, the scopes and the expiry date.</li>
+  <li>acme stores the key in its secret store and sends it in a header on every call, never in the URL. The key service cannot show it again; a lost key is replaced, not recovered.</li>
+  <li>The API hashes the key it received and looks the hash up. It finds an unexpired key for <code>acme-logistics</code> with <code>orders:read</code>, so the request moves on to authorization.</li>
+  <li>Suppose the <code>api_keys</code> table leaks. The attacker holds hashes, not keys. Sending a hash as a key fails, because the API hashes it again, and 190 random bits cannot be guessed from the hash however fast the attacker can compute SHA-256.</li>
+  <li>Rotation: acme creates a second key, so both work while acme deploys the new one. Once the logs show no traffic on the old key, acme revokes it. Nobody's integration breaks.</li>
+</ol>
+</figure>
+
+<p>Why is a fast hash like SHA-256 fine here, when <a href="../security/03-authentication.html#password-storage">passwords need a slow hash</a> such as Argon2id? Because a slow hash protects <em>guessable</em> secrets. People choose passwords from a small space that an attacker can search; a 190-bit random key has no such space. Since the key is unguessable and you look it up by its hash, there is also no secret-dependent comparison for an attacker to time.</p>
+
+<pre class="shell"><code># A test key: a prefix plus 24 random bytes, Base64url-encoded (32 characters, 192 bits)
+python3 -c 'import secrets; print("shop_test_" + secrets.token_urlsafe(24))'
+
+# What the server stores instead: the SHA-256 hash of the key (printf adds no newline)
+printf '%s' 'shop_test_vl8p27bQpHOehBiqYYC3lG8_lT6XQEUp' | openssl dgst -sha256 | awk '{print $NF}'</code></pre>
+<pre class="output"><code>shop_test_vl8p27bQpHOehBiqYYC3lG8_lT6XQEUp
+3a0f7a18ed4c75334a48e895983713c572dfb1c430540001c383ebaebf69acb9</code></pre>
+
+<p>Your random key will differ. The lab at the end of this module builds a complete issue, verify, rotate and revoke cycle in a few lines of Python.</p>
+
+<div class="callout warn">
+  <strong>Keys in browsers and mobile apps are public</strong>
+  <p>Anything shipped inside a web page or an app binary can be extracted in minutes. A key embedded in <code>shop-web</code> identifies the app for quotas, and nothing more: treat it as public, restrict it (to allowed origins or app identifiers, where your gateway supports it) and never let it unlock user data. User data needs a user's token.</p>
+</div>
+
+<h3 id="key-rotation">Rotating and revoking keys</h3>
+
+<p>Rotation is a routine, not an emergency procedure. Support at least two active keys per client, show the creation date and last-used time of each key in the portal, expire keys automatically and send reminders before they lapse. When a key leaks, the playbook is: revoke it at once (the hash lookup fails on the next request), issue a replacement, then look at what the key was used for between the leak and the revocation. The general leaked-secret playbook is in <a href="../security/12-secrets-management.html#leak-playbook">Secrets management</a>.</p>
+
+<h2 id="basic-auth">HTTP Basic authentication: legacy only</h2>
+
+<p>HTTP Basic authentication (RFC 7617) sends a username and password with every request in the <code>Authorization</code> header, joined by a colon and Base64-encoded. Base64 is an encoding, not encryption: anyone who sees the header can read the password.</p>
+
+<pre class="shell"><code># What curl -u acme-logistics:s3cr3t-demo puts in the Authorization header
+printf '%s' 'acme-logistics:s3cr3t-demo' | openssl base64
+
+# And anyone who sees the header can reverse it
+echo 'YWNtZS1sb2dpc3RpY3M6czNjcjN0LWRlbW8=' | openssl base64 -d; echo</code></pre>
+<pre class="output"><code>YWNtZS1sb2dpc3RpY3M6czNjcjN0LWRlbW8=
+acme-logistics:s3cr3t-demo</code></pre>
+
+<p>Basic still has one legitimate modern use: an OAuth client authenticating to the <em>token endpoint</em> with its client ID and secret (<code>client_secret_basic</code>), over TLS, which you will do in the lab. For calls to your API itself, avoid it. A user's password sent on every request cannot be protected by MFA, ends up in every client and log that mishandles the header, and trains people to type passwords into apps that are not the login page. If you inherit an API that uses Basic, require TLS, rate-limit failures per account and plan a move to tokens.</p>
+
+<h2 id="bearer-tokens">Bearer tokens and OAuth 2.0 from the API's side</h2>
+
+<p>A hotel does not ask for your passport at every door. The front desk checks your ID once and gives you a key card; each door only checks the card. OAuth 2.0 (RFC 6749) works the same way. An <strong>authorization server</strong> (Keycloak, Microsoft Entra ID, Okta, Auth0, Amazon Cognito and many others) does the hard part, authenticating users and clients and getting consent, and issues an <strong>access token</strong>. Your API is the <strong>resource server</strong>: it only checks the token.</p>
+
+<p>That division of labour is the single most important design decision in API authentication. Your API never sees a user's password, never implements MFA or passkeys, and never stores client secrets. It needs to do three things well: accept tokens from the right place, validate them completely, and turn their claims into an identity that authorization can use. The OAuth roles, flows and token types are taught in depth in <a href="../security/05-oauth-oidc-jwt.html#roles">OAuth 2.0, OpenID Connect and JWT</a>; this section and the next few are about the resource server's half of the job.</p>
+
+<p>Most access tokens are <strong>bearer tokens</strong> (RFC 6750): like cash, whoever holds one can spend it. So they travel only over TLS, in the <code>Authorization</code> header:</p>
+
+<pre class="code" data-lang="HTTP"><code>GET /v1/orders/ord_42 HTTP/1.1
+Host: api.shop.example
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IkQ0VWwi...</code></pre>
+
+<p>RFC 6750 also allows a token in a form body or the URL query (<code>?access_token=</code>), but the query form leaks into logs and browser history, and the OAuth 2.0 security best current practice, RFC 9700 (January 2025), says not to use it. Accept tokens from the header only.</p>
+
+<div class="callout">
+  <strong>Which OAuth version?</strong>
+  <p>OAuth 2.0 is RFC 6749, and RFC 9700 is the current list of security requirements on top of it: use PKCE, match redirect URIs exactly, drop the implicit and password grants, and constrain tokens to their sender where you can. OAuth 2.1 folds those rules into one document, but it is still an IETF draft, so cite RFC 6749 and RFC 9700 in your designs and treat OAuth 2.1 as the direction of travel.</p>
+</div>
+
+<p>Access tokens come in two forms, and your API handles them differently. A <strong>self-contained token</strong>, almost always a JSON Web Token (JWT), carries its claims and a signature, so your API validates it locally with the issuer's public key. An <strong>opaque token</strong> is a random reference string, so your API asks the authorization server what it means. JWTs are covered first, opaque tokens in <a href="#opaque-tokens">their own section</a>.</p>
+
+<h2 id="client-credentials">Client credentials: machine to machine</h2>
+
+<p>When acme-logistics' warehouse system fetches orders to ship, no person is involved. Think of a courier company with a trade account at a warehouse: the driver shows the company's account card, and the warehouse serves the <em>company</em>. In OAuth this is the <strong>client credentials grant</strong>: the client authenticates as itself and receives a token that represents the client.</p>
+
+<figure class="anim" data-autoplay data-interval="3600">
+<figcaption class="anim-title">The client credentials grant, from token request to validated call</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="cc-title">
+  <title id="cc-title">acme-logistics authenticates to the authorization server, receives a five-minute access token for the orders API, calls the API with it, and the API validates the token locally against cached public keys before answering 200</title>
+
+  <g data-show="2">
+    <rect class="k-box" x="16" y="14" width="214" height="86" rx="8"/>
+    <text class="k-t-sm k-t-b" x="26" y="32">Token request</text>
+    <text class="k-t-sm k-t-mono" x="26" y="51">grant_type=client_credentials</text>
+    <text class="k-t-sm k-t-mono" x="26" y="70">scope=orders:read</text>
+    <text class="k-t-sm" x="26" y="89">+ client ID and credential</text>
+    <path class="k-line-helm" d="M230 50 H248" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M100 118 V102" marker-end="url(#k-arrow-helm)"/>
+  </g>
+  <g data-show="3">
+    <rect class="s-good" x="16" y="14" width="214" height="86" rx="8"/>
+    <text class="k-t-sm k-t-b" x="26" y="32">Token response</text>
+    <text class="k-t-sm k-t-mono" x="26" y="51">access_token: eyJhbGci...</text>
+    <text class="k-t-sm k-t-mono" x="26" y="70">expires_in: 300</text>
+    <text class="k-t-sm k-t-mono" x="26" y="89">scope: orders:read</text>
+    <path class="k-line-ok" d="M250 82 H232" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M130 102 V118" marker-end="url(#k-arrow-ok)"/>
+  </g>
+
+  <rect class="s-trust" x="250" y="14" width="224" height="86" rx="10" data-hl="2,3"/>
+  <use href="#i-shield" class="i-helm" x="262" y="24" width="34" height="34"/>
+  <text class="k-t k-t-b" x="304" y="42">authorization server</text>
+  <text class="k-t-sm k-t-mono" x="304" y="60">POST /token</text>
+  <text class="k-t-sm" x="304" y="78">Keycloak realm shop</text>
+  <text class="k-t-sm" x="304" y="94">checks client, scopes</text>
+
+  <path class="k-line-ok k-dash" d="M474 40 H538" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm k-t-c" x="506" y="33">published</text>
+  <rect class="k-store" x="540" y="14" width="164" height="56" rx="8" data-hl="5"/>
+  <use href="#i-key" class="i-ok" x="550" y="28" width="26" height="26"/>
+  <text class="k-t-sm k-t-b" x="584" y="38">public keys</text>
+  <text class="k-t-sm" x="584" y="56">JWKS, cached</text>
+  <path class="k-line-ok k-dash" d="M622 70 V106" marker-end="url(#k-arrow-ok)" data-show="5-"/>
+
+  <rect class="k-box" x="16" y="120" width="186" height="138" rx="10" data-hl="1"/>
+  <use href="#i-server" class="i-helm" x="28" y="130" width="36" height="36"/>
+  <text class="k-t k-t-b" x="72" y="150">acme-logistics</text>
+  <text class="k-t-sm" x="72" y="166">partner server</text>
+  <use href="#i-key" class="i-secret" x="28" y="180" width="26" height="26"/>
+  <text class="k-t-sm k-t-secret" x="60" y="197">client credential</text>
+  <text class="k-t-sm" x="28" y="226">confidential client,</text>
+  <text class="k-t-sm" x="28" y="242">no user involved</text>
+
+  <use href="#i-token" class="i-secret" x="212" y="128" width="30" height="30" data-show="3-" data-pos="3:0,0;4:284,0"/>
+
+  <g data-show="4-">
+    <path class="k-line-helm" d="M202 200 H532" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="367" y="192">GET /v1/orders/ord_42</text>
+    <text class="k-t-sm k-t-mono k-t-c" x="367" y="218">Authorization: Bearer eyJhbGci...</text>
+  </g>
+
+  <rect class="k-box" x="534" y="108" width="170" height="150" rx="10" data-cls="1:k-box;6:s-good"/>
+  <use href="#i-server" x="546" y="118" width="34" height="34"/>
+  <text class="k-t k-t-b" x="588" y="138">orders API</text>
+  <text class="k-t-sm" x="588" y="154">resource server</text>
+  <g data-show="5-" data-hl="5">
+    <use href="#i-check" class="i-ok" x="546" y="168" width="18" height="18"/>
+    <text class="k-t-sm" x="570" y="181">signature, via JWKS</text>
+    <use href="#i-check" class="i-ok" x="546" y="190" width="18" height="18"/>
+    <text class="k-t-sm" x="570" y="203">iss, aud, exp</text>
+    <use href="#i-check" class="i-ok" x="546" y="212" width="18" height="18"/>
+    <text class="k-t-sm" x="570" y="225">scope orders:read</text>
+  </g>
+
+  <g data-show="6">
+    <path class="k-line-ok" d="M532 248 H204" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-b k-t-ok k-t-c" x="368" y="242">200 OK, order ord_42</text>
+    <text class="k-t-sm k-t-c" x="360" y="284">acme reuses the token until just before it expires, then asks for a new one</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><code>acme-logistics</code> is registered at the authorization server as a <strong>confidential client</strong>: a server that can keep a credential secret. Its credential is a client secret or, better, a private key. No user is involved, so the client itself is the principal.</li>
+  <li>It asks the token endpoint for a token with <code>grant_type=client_credentials</code> and the scope it needs, authenticating with its credential: HTTP Basic (<code>client_secret_basic</code>) or a signed JWT assertion (<code>private_key_jwt</code>).</li>
+  <li>The authorization server checks the credential and which scopes this client may have, then returns a short-lived access token: audience <code>orders-api</code>, scope <code>orders:read</code>, valid for 300 seconds. There is no refresh token; the client simply asks again.</li>
+  <li>acme calls the orders API with <code>Authorization: Bearer</code>. It keeps using the same token for every call until shortly before it expires.</li>
+  <li>The orders API validates the token <em>locally</em>: the signature against the public key it cached from the issuer's JSON Web Key Set (JWKS), then <code>iss</code>, <code>aud</code>, <code>exp</code> and the scope. It does not call the authorization server on each request.</li>
+  <li>Everything checks out, so the API answers 200. It never saw acme's secret, and a token that leaks is useless five minutes later.</li>
+</ol>
+</figure>
+
+<p>On the wire, the token request and response look like this (the lab runs exactly this against Keycloak):</p>
+
+<pre class="code" data-lang="HTTP"><code>POST /realms/shop/protocol/openid-connect/token HTTP/1.1
+Host: id.shop.example
+Authorization: Basic YWNtZS1sb2dpc3RpY3M6czNjcjN0LWRlbW8=
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials&amp;scope=orders%3Aread
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{"access_token":"eyJhbGciOiJSUzI1NiIs...","token_type":"Bearer","expires_in":300,"scope":"orders:read"}</code></pre>
+
+<h3 id="client-authentication">How the client proves itself to the token endpoint</h3>
+
+<p>The weakest link in client credentials is usually the client's own credential. You have four standard choices, from weakest to strongest:</p>
+
+<table>
+  <thead><tr><th>Method</th><th>What the client sends</th><th>Trade-off</th></tr></thead>
+  <tbody>
+    <tr><td><code>client_secret_basic</code></td><td>Client ID and secret in HTTP Basic</td><td>Simple and universal, but the secret is a shared password that both sides store and that can leak from either</td></tr>
+    <tr><td><code>client_secret_post</code></td><td>The same, in the form body</td><td>No better; prefer Basic if you must use a secret</td></tr>
+    <tr><td><code>private_key_jwt</code></td><td>A short-lived JWT signed with the client's private key (RFC 7523 and OpenID Connect)</td><td>The authorization server holds only the public key; nothing reusable crosses the wire. Recommended for partners</td></tr>
+    <tr><td><code>tls_client_auth</code></td><td>A client certificate in a mutual TLS handshake (RFC 8705)</td><td>Strong, and lets tokens be bound to the certificate; needs certificate management on both sides</td></tr>
+  </tbody>
+</table>
+
+<p>With <code>private_key_jwt</code>, the form body carries <code>client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer</code> and a <code>client_assertion</code>: a JWT whose <code>iss</code> and <code>sub</code> are the client ID, whose <code>aud</code> identifies the authorization server, with a short <code>exp</code> and a unique <code>jti</code>. Partners can publish their public keys at a JWKS URL, so they rotate keys without calling you.</p>
+
+<div class="callout tip">
+  <strong>Cache tokens on the client</strong>
+  <p>A client that fetches a new token for every API call doubles its latency, loads the authorization server and may hit its rate limits. Cache one token per audience and scope set, and refresh it when less than a minute of <code>expires_in</code> remains or when the API answers 401 <code>invalid_token</code>.</p>
+</div>
+
+<h2 id="user-apps">Users: authorization code with PKCE</h2>
+
+<p>When alice uses <code>shop-web</code>, the token must say two things: the user is alice, and the client is <code>shop-web</code>. The <strong>authorization code flow with PKCE</strong> (Proof Key for Code Exchange, RFC 7636) gets you there. The app sends alice's browser to the authorization server, which signs her in (with passkeys, MFA, whatever policy says) and asks for consent if needed. The server redirects back with a one-time <em>code</em>, and the app exchanges the code plus its secret <code>code_verifier</code> for tokens. PKCE ties the code to the app instance that started the flow, so a stolen code is worthless. Every step and parameter is explained in <a href="../security/05-oauth-oidc-jwt.html#code-flow">the code flow walkthrough</a> and <a href="../security/05-oauth-oidc-jwt.html#pkce">PKCE</a>.</p>
+
+<p>RFC 9700 turns the lessons of the last decade into rules your authorization server configuration should follow:</p>
+
+<ul>
+  <li>Use PKCE with <code>S256</code> for every client, confidential ones included.</li>
+  <li>Register exact redirect URIs; no wildcards, no partial matching.</li>
+  <li>Do not use the implicit grant (tokens in the URL fragment) or the resource owner password credentials grant (the app collects the user's password). OAuth 2.1 removes both.</li>
+  <li>Native apps use the system browser, never an embedded web view, as RFC 8252 (OAuth 2.0 for Native Apps) describes. They are public clients: a secret shipped in an app is not a secret.</li>
+  <li>Devices without a browser, and many CLIs, use the device authorization grant (RFC 8628): the user approves on their phone.</li>
+</ul>
+
+<p>From the API's point of view, a user token is validated exactly like a machine token. The difference shows up in authorization: the API now has a user (<code>sub</code>), a client (<code>client_id</code> or <code>azp</code>) and scopes, and the next module shows how to combine them.</p>
+
+<h3 id="bff">Browser apps: the backend-for-frontend pattern</h3>
+
+<p>A single-page app running in the browser is the hardest client to protect. Any token that JavaScript can read, a cross-site scripting (XSS) bug can steal and use from anywhere. The current IETF guidance for browser apps, the draft <em>OAuth 2.0 for Browser-Based Applications</em>, therefore recommends a <strong>backend for frontend</strong> (BFF): a small server-side component, served from the same site as the app, that is the OAuth client.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 236" role="img" aria-labelledby="bff-title bff-desc">
+  <title id="bff-title">A backend for frontend keeps tokens out of the browser</title>
+  <desc id="bff-desc">The shop-web JavaScript app talks to its backend for frontend with a session cookie. The BFF runs the authorization code flow with PKCE as a confidential client, keeps the tokens on the server and attaches the access token to calls to the orders API, which validates it as usual.</desc>
+
+  <rect class="s-trust" x="250" y="10" width="220" height="48" rx="8"/>
+  <use href="#i-shield" class="i-helm" x="262" y="17" width="32" height="32"/>
+  <text class="k-t k-t-b" x="302" y="39">authorization server</text>
+  <path class="k-line-helm" d="M346 90 V60" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-ok" d="M374 60 V90" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm" x="386" y="80">code + PKCE, client authentication</text>
+
+  <rect class="k-box" x="16" y="92" width="190" height="104" rx="10"/>
+  <use href="#i-browser" class="i-helm" x="28" y="102" width="36" height="36"/>
+  <text class="k-t k-t-b" x="74" y="120">shop-web</text>
+  <text class="k-t-sm" x="74" y="136">JavaScript app</text>
+  <text class="k-t-sm" x="28" y="166">holds only a session</text>
+  <text class="k-t-sm" x="28" y="182">cookie, never a token</text>
+
+  <path class="k-line" d="M206 144 H268" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="237" y="136">cookie</text>
+
+  <rect class="s-good" x="270" y="92" width="180" height="104" rx="10"/>
+  <use href="#i-server" x="282" y="102" width="34" height="34"/>
+  <text class="k-t k-t-b" x="324" y="120">BFF</text>
+  <text class="k-t-sm" x="324" y="136">backend for frontend</text>
+  <use href="#i-token" class="i-secret" x="412" y="100" width="28" height="28"/>
+  <text class="k-t-sm" x="282" y="166">keeps tokens on the server</text>
+  <text class="k-t-sm" x="282" y="182">adds them to API calls</text>
+
+  <path class="k-line-helm" d="M450 144 H532" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="491" y="136">Bearer token</text>
+
+  <rect class="k-box" x="534" y="92" width="170" height="104" rx="10"/>
+  <use href="#i-server" x="546" y="102" width="34" height="34"/>
+  <text class="k-t k-t-b" x="588" y="120">orders API</text>
+  <text class="k-t-sm" x="588" y="136">unchanged</text>
+  <text class="k-t-sm" x="546" y="166">validates the token</text>
+  <text class="k-t-sm" x="546" y="182">exactly as before</text>
+
+  <text class="k-t-sm k-t-c" x="360" y="222">Tokens stay on the server; the browser holds only an HttpOnly, Secure, SameSite cookie</text>
+</svg>
+<figcaption>The browser never holds an access or refresh token, so XSS cannot steal one to replay elsewhere. It can still misuse the session while the page is open, which is why the BFF also needs CSRF protection and a strict Content Security Policy.</figcaption>
+</figure>
+
+<p>The session cookie should be <code>HttpOnly</code> (invisible to JavaScript), <code>Secure</code>, <code>SameSite=Strict</code> or <code>Lax</code>, and ideally use the <code>__Host-</code> name prefix so it is bound to the exact host. Where the tokens live in each browser pattern is compared in <a href="../security/05-oauth-oidc-jwt.html#browser-tokens">Where browser apps should keep tokens</a>. Your API does not change at all: it still receives a bearer token, now from the BFF.</p>
+
+<h2 id="validating-jwts">Validating JWT access tokens in your API</h2>
+
+<p>A border officer checking a passport asks a fixed series of questions in a fixed order: is the document genuine, was it issued by a country we accept, is the visa for <em>this</em> country, has it expired, is it actually a passport rather than a library card, and only then, what does the visa allow? JWT validation is the same checklist, and the order matters: nothing in a token is trustworthy until the signature has been verified with a key you chose.</p>
+
+<p>A JWT is three Base64url parts joined by dots: a header (<code>alg</code>, <code>typ</code>, <code>kid</code>), a payload of claims, and a signature over the first two. How they are built, the registered claims and the signing algorithms are covered in the <a href="../security/05-oauth-oidc-jwt.html#jwt">JWT deep dive</a>. RFC 9068 defines a standard profile for JWT access tokens, and RFC 8725 lists the best practices for validating any JWT. Here is what your API does with one.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">Validating a JWT access token, one check at a time</figcaption>
+<svg viewBox="0 0 720 336" role="img" aria-labelledby="jwtv-title">
+  <title id="jwtv-title">The API checks a token's structure and key ID, its algorithm against an allow-list, the signature, issuer, audience, expiry, type and scope in order. A forged token with alg none fails at the algorithm check and a token for another API fails the audience check.</title>
+
+  <rect class="k-panel" x="16" y="12" width="338" height="314" rx="10"/>
+  <text class="k-t-sm k-t-b" x="30" y="36">header</text>
+  <text class="k-t-sm k-t-mono" x="42" y="56" data-hl="2,7" data-text="1:&quot;alg&quot;: &quot;RS256&quot;;7:&quot;alg&quot;: &quot;none&quot;;8:&quot;alg&quot;: &quot;RS256&quot;">"alg": "RS256"</text>
+  <text class="k-t-sm k-t-mono" x="42" y="74" data-hl="5">"typ": "at+jwt"</text>
+  <text class="k-t-sm k-t-mono" x="42" y="92" data-hl="1">"kid": "D4UlKWHR..."</text>
+  <text class="k-t-sm k-t-b" x="30" y="120">payload</text>
+  <text class="k-t-sm k-t-mono" x="42" y="140" data-hl="4">"iss": "https://id.shop.example/realms/shop"</text>
+  <text class="k-t-sm k-t-mono" x="42" y="158" data-hl="4,8" data-text="1:&quot;aud&quot;: &quot;orders-api&quot;;8:&quot;aud&quot;: &quot;billing-api&quot;">"aud": "orders-api"</text>
+  <text class="k-t-sm k-t-mono" x="42" y="176" data-hl="5">"exp": 1797321203</text>
+  <text class="k-t-sm k-t-mono" x="42" y="194">"iat": 1797320903</text>
+  <text class="k-t-sm k-t-mono" x="42" y="212">"client_id": "acme-logistics"</text>
+  <text class="k-t-sm k-t-mono" x="42" y="230" data-hl="6">"scope": "orders:read"</text>
+  <text class="k-t-sm k-t-b" x="30" y="258">signature</text>
+  <text class="k-t-sm k-t-mono" x="42" y="278" data-hl="3,7" data-text="1:Kx81qD...f3Wc (256 bytes);7:(empty);8:Kx81qD...f3Wc (256 bytes)">Kx81qD...f3Wc (256 bytes)</text>
+
+  <circle class="k-ghost" cx="380" cy="29" r="9"/>
+  <circle class="k-ghost" cx="380" cy="59" r="9"/>
+  <circle class="k-ghost" cx="380" cy="89" r="9"/>
+  <circle class="k-ghost" cx="380" cy="119" r="9"/>
+  <circle class="k-ghost" cx="380" cy="149" r="9"/>
+  <circle class="k-ghost" cx="380" cy="179" r="9"/>
+  <circle class="k-ghost" cx="380" cy="209" r="9"/>
+  <circle class="k-ghost" cx="380" cy="239" r="9"/>
+  <circle class="k-ghost" cx="380" cy="269" r="9"/>
+
+  <use href="#i-check" class="i-ok" x="370" y="19" width="20" height="20" data-show="1-"/>
+  <text class="k-t-sm" x="398" y="33" data-hl="1">Authorization: Bearer, three dot-separated parts</text>
+  <use href="#i-check" class="i-ok" x="370" y="49" width="20" height="20" data-show="1-"/>
+  <text class="k-t-sm" x="398" y="63" data-hl="1">kid matches a key in the cached JWKS</text>
+  <use href="#i-check" class="i-ok" x="370" y="79" width="20" height="20" data-show="2-6,8"/>
+  <use href="#i-cross" class="i-bad" x="370" y="79" width="20" height="20" data-show="7"/>
+  <text class="k-t-sm" x="398" y="93" data-hl="2,7">alg is on your allow-list (RS256 only)</text>
+  <use href="#i-check" class="i-ok" x="370" y="109" width="20" height="20" data-show="3-6,8"/>
+  <text class="k-t-sm" x="398" y="123" data-hl="3">signature verifies with that public key</text>
+  <use href="#i-check" class="i-ok" x="370" y="139" width="20" height="20" data-show="4-6,8"/>
+  <text class="k-t-sm" x="398" y="153" data-hl="4">iss is exactly your authorization server</text>
+  <use href="#i-check" class="i-ok" x="370" y="169" width="20" height="20" data-show="4-6"/>
+  <use href="#i-cross" class="i-bad" x="370" y="169" width="20" height="20" data-show="8"/>
+  <text class="k-t-sm" x="398" y="183" data-hl="4,8">aud includes orders-api</text>
+  <use href="#i-check" class="i-ok" x="370" y="199" width="20" height="20" data-show="5-6"/>
+  <text class="k-t-sm" x="398" y="213" data-hl="5">exp in the future, 30 s leeway for clock skew</text>
+  <use href="#i-check" class="i-ok" x="370" y="229" width="20" height="20" data-show="5-6"/>
+  <text class="k-t-sm" x="398" y="243" data-hl="5">typ is at+jwt: an access token, not an ID token</text>
+  <use href="#i-check" class="i-ok" x="370" y="259" width="20" height="20" data-show="6"/>
+  <text class="k-t-sm" x="398" y="273" data-hl="6">scope includes orders:read for this route</text>
+
+  <rect class="k-box" x="366" y="290" width="338" height="36" rx="8" data-cls="1:k-box;6:s-good;7:s-bad"/>
+  <text class="k-t k-t-b k-t-c" x="535" y="313" data-text="1:checking...;6:valid: pass the claims to authorization;7:401 invalid_token: alg not allowed;8:401 invalid_token: wrong audience">checking...</text>
+</svg>
+<ol class="anim-steps">
+  <li>Take the token from the <code>Authorization: Bearer</code> header only, check it has three Base64url parts, and decode the header <em>without trusting it yet</em>. Its <code>kid</code> names the signing key; look it up among the keys you cached from your issuer's JWKS endpoint. Unknown <code>kid</code>: refresh the cache once, then reject.</li>
+  <li>The header's <code>alg</code> must be on <em>your</em> allow-list for that key, here only <code>RS256</code>. The token does not get to choose. This is where <code>alg: none</code> and the HS256-signed-with-the-public-key trick are stopped.</li>
+  <li>Verify the signature over <code>header.payload</code> with that public key. Change one byte anywhere in the header or the claims and it fails.</li>
+  <li>Only now are the claims trustworthy. <code>iss</code> must equal your authorization server exactly, and <code>aud</code> must include <code>orders-api</code>, so a token minted for another API cannot be replayed against yours.</li>
+  <li><code>exp</code> must be in the future and <code>nbf</code>, if present, in the past, allowing a few seconds of clock skew. A <code>typ</code> of <code>at+jwt</code> (RFC 9068) shows it is an access token, not an ID token signed by the same server.</li>
+  <li>Last, the scope this route needs: <code>GET /v1/orders/ord_42</code> needs <code>orders:read</code>. Everything passes, so the claims move on to authorization, the subject of <a href="07-api-authorization.html">the next module</a>.</li>
+  <li>A forged token: the attacker set <code>alg</code> to <code>none</code>, left the signature empty and edited the claims. It fails at step 2. A library that let the header choose the algorithm would have accepted it.</li>
+  <li>A genuine, unexpired token issued to the same client for <code>billing-api</code>. Its signature and issuer are fine, but the audience is wrong: 401 <code>invalid_token</code>.</li>
+</ol>
+</figure>
+
+<h3 id="jwt-checklist">The checklist in words</h3>
+
+<ol>
+  <li><strong>Where it comes from:</strong> the <code>Authorization</code> header with the <code>Bearer</code> scheme (or <code>DPoP</code>, below). Reject absurdly large tokens (say over 8 KB) before parsing.</li>
+  <li><strong>Which key:</strong> the <code>kid</code> selects a key from the JWKS of the issuer <em>you configured</em>, found through its discovery document (<code>/.well-known/openid-configuration</code>, field <code>jwks_uri</code>). Never fetch keys from a URL inside the token (<code>jku</code>, <code>x5u</code>) or trust a key embedded in it (<code>jwk</code>).</li>
+  <li><strong>Which algorithm:</strong> an explicit allow-list such as <code>RS256</code>, <code>ES256</code> or <code>EdDSA</code>, matched to the key type. Never <code>none</code>; never an HMAC algorithm (<code>HS256</code>) when the issuer signs with asymmetric keys.</li>
+  <li><strong>Signature</strong> with that key.</li>
+  <li><strong>Issuer:</strong> <code>iss</code> equals your issuer URL exactly.</li>
+  <li><strong>Audience:</strong> <code>aud</code> (a string or a list) contains your API's identifier.</li>
+  <li><strong>Time:</strong> <code>exp</code> in the future, <code>nbf</code> and <code>iat</code> not in the future, with at most a minute of leeway; 30 seconds is common.</li>
+  <li><strong>Type:</strong> header <code>typ</code> is <code>at+jwt</code>. RFC 9068 also requires <code>sub</code>, <code>client_id</code>, <code>iat</code> and <code>jti</code> in a JWT access token.</li>
+  <li><strong>Scope</strong> for the route, then hand a small identity object (subject, client, scopes, tenant) to authorization.</li>
+</ol>
+
+<p>Not every identity provider follows RFC 9068 to the letter. Keycloak, which you use in the lab, puts <code>"typ": "JWT"</code> in the header and marks its access tokens with a payload claim <code>"typ": "Bearer"</code> (ID tokens say <code>"ID"</code>), so the lab checks that claim instead. Find out what your provider emits and check whatever distinguishes access tokens from ID tokens; the important thing is that an ID token, whose audience is the client, is never accepted as an access token.</p>
+
+<h3 id="algorithm-confusion">Algorithm confusion and alg none</h3>
+
+<p>Two classic bugs came from libraries that let the token's header decide how to verify it. With <code>"alg": "none"</code>, some early libraries skipped verification entirely, so anyone could write their own claims. In <strong>algorithm confusion</strong>, an API expects RS256 and is configured with the issuer's RSA <em>public</em> key. The attacker changes the header to <code>HS256</code> and signs the token with HMAC, using that public key, which anyone can download, as the HMAC secret. A naive library hands the configured "key" to the HMAC function and the signature checks out. Both are stopped by the same two habits: pass an explicit algorithm list, and use a current, maintained library that binds algorithms to key types. Real-world variants are collected under <a href="../security/05-oauth-oidc-jwt.html#jwt-pitfalls">Pitfalls that have caused real breaches</a>.</p>
+
+<h3 id="jwks-caching">Fetching and caching signing keys</h3>
+
+<p>Identity providers rotate their signing keys. A well-run provider publishes a new key in its JWKS some time before signing with it, and keeps the old key published until every token signed with it has expired. Your API should:</p>
+
+<ul>
+  <li>Fetch the JWKS at startup and cache it, typically for 5 to 15 minutes or as its <code>Cache-Control</code> header says.</li>
+  <li>On an unknown <code>kid</code>, refetch once, but rate-limit refetches (at most once a minute, say). Otherwise an attacker can send tokens with random <code>kid</code> values and make every request hit your identity provider.</li>
+  <li>Keep validating with the cached keys if the provider is briefly unreachable, and alert on it.</li>
+  <li>Accept keys only from the one issuer it trusts. If you trust several issuers (one per tenant, say), keep a separate key cache per issuer and pick the issuer from configuration, never from an unverified <code>iss</code> alone.</li>
+</ul>
+
+<h3 id="jwt-code">Validating in code</h3>
+
+<p>Use your platform's maintained library and configure every check explicitly. In Python, PyJWT does all of it; <code>PyJWKClient</code> fetches and caches the JWKS and finds the key by <code>kid</code>. This is the heart of the API you run in the lab:</p>
+
+<pre class="code" data-lang="Python"><code>import jwt  # pip install "pyjwt[crypto]==2.10.1"
+
+ISSUER = "https://id.shop.example/realms/shop"
+JWKS = jwt.PyJWKClient(ISSUER + "/protocol/openid-connect/certs", cache_keys=True, lifespan=300)
+
+def validate(token: str) -&gt; dict:
+    key = JWKS.get_signing_key_from_jwt(token)      # kid -&gt; public key, from the cached JWKS
+    claims = jwt.decode(
+        token, key.key,
+        algorithms=["RS256"],                       # your allow-list, never the token's choice
+        audience="orders-api",
+        issuer=ISSUER,
+        leeway=30,                                  # seconds of clock skew
+        options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+    )
+    if jwt.get_unverified_header(token).get("typ") != "at+jwt":   # RFC 9068 access tokens
+        raise jwt.InvalidTokenError("not an access token")
+    return claims                                   # signature already verified above</code></pre>
+
+<p>Every failure raises a subclass of <code>jwt.PyJWTError</code>, which your handler turns into a 401. Reading the header again after <code>decode</code> is safe because the signature, which covers the header, has just been verified.</p>
+
+<p>In Node.js, the <code>jose</code> package does the same job. <code>createRemoteJWKSet</code> returns a key resolver that fetches and caches the JWKS (with a cooldown before refetching for an unknown <code>kid</code>), and <code>jwtVerify</code> takes the expected issuer, audience, algorithms, type and clock tolerance as options:</p>
+
+<pre class="code" data-lang="JavaScript"><code>import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+const ISSUER = 'https://id.shop.example/realms/shop';
+const JWKS = createRemoteJWKSet(new URL(ISSUER + '/protocol/openid-connect/certs'));
+
+export async function validate(token) {
+  const { payload } = await jwtVerify(token, JWKS, {
+    issuer: ISSUER,
+    audience: 'orders-api',
+    algorithms: ['RS256'],
+    typ: 'at+jwt',
+    clockTolerance: 30,
+  });
+  return payload;   // throws on any failed check
+}</code></pre>
+
+<p>Java's Spring Security resource server support, ASP.NET Core's JWT bearer handler and Go libraries such as <code>github.com/lestrrat-go/jwx</code> follow the same pattern: point them at the issuer, set the expected audience and algorithms, and check the scope per route. If a gateway validates tokens for you, the same checklist applies to its configuration, which is covered in <a href="08-api-gateways.html">API gateways and API management</a>.</p>
+
+<h3 id="jwt-playground">Try it: decode and tamper with an access token</h3>
+
+<p>The token below is shaped like the one acme receives in the client credentials walkthrough, but signed with HS256 and the playground's demo secret (<code>field-guide-demo-secret</code>) so you can verify and re-sign it in the browser; real providers sign with an asymmetric key. Notice that the playground reports it as expired: it lived for five minutes on 15 December 2026, which is exactly how long an access token should live. Then try three things: change <code>scope</code> to <code>orders:read orders:write</code> and watch the signature fail; click <em>Sign with this secret</em> to see why whoever holds the signing key controls every claim; and click <em>Try alg: none</em>, the forgery from step 7 of the walkthrough.</p>
+
+<div class="play" data-play="jwt" data-token="eyJhbGciOiJIUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJpc3MiOiJodHRwczovL2lkLnNob3AuZXhhbXBsZS9yZWFsbXMvc2hvcCIsInN1YiI6InNlcnZpY2UtYWNjb3VudC1hY21lLWxvZ2lzdGljcyIsImF1ZCI6Im9yZGVycy1hcGkiLCJjbGllbnRfaWQiOiJhY21lLWxvZ2lzdGljcyIsInNjb3BlIjoib3JkZXJzOnJlYWQiLCJpYXQiOjE3OTczMjAwODEsImV4cCI6MTc5NzMyMDM4MSwianRpIjoiNjExMGFmYmEifQ.w-ux5lPoEJfCX9vBsLYq3oguxJBt6287OS09UpnGC0c"></div>
+
+<h2 id="opaque-tokens">Opaque tokens and introspection</h2>
+
+<p>A cloakroom ticket is just a number. It means nothing to anyone except the attendant, who looks it up. An <strong>opaque token</strong> is the same: a random string with no readable content, so your API (or gateway) asks the authorization server about it using token introspection, RFC 7662. The resource server authenticates itself and posts the token:</p>
+
+<pre class="code" data-lang="HTTP"><code>POST /realms/shop/protocol/openid-connect/token/introspect HTTP/1.1
+Host: id.shop.example
+Authorization: Basic b3JkZXJzLWFwaTpzM2NyM3QtZGVtbw==
+Content-Type: application/x-www-form-urlencoded
+
+token=8f1c2e7a90b44d3e9a51c0d6b7e2f413
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"active": true, "client_id": "acme-logistics", "scope": "orders:read",
+ "aud": "orders-api", "sub": "dc8596b8-34da-4a48-8872-77a5a73500fa", "exp": 1797321203}</code></pre>
+
+<p>Anything that is not a currently valid token, whether expired, revoked or invented, gets <code>{"active": false}</code> and nothing else. Treat a failed introspection call as a failure to authenticate, never as "allow".</p>
+
+<table>
+  <thead><tr><th></th><th>JWT validated locally</th><th>Opaque token plus introspection</th></tr></thead>
+  <tbody>
+    <tr><td>Cost per request</td><td>A signature check, no network call</td><td>A call to the authorization server (cache the result briefly)</td></tr>
+    <tr><td>Revocation</td><td>Not until <code>exp</code>, unless you keep a deny-list of <code>jti</code> values</td><td>Immediate: the next introspection says inactive</td></tr>
+    <tr><td>Privacy</td><td>Anyone holding the token can read its claims</td><td>The token reveals nothing</td></tr>
+    <tr><td>Size</td><td>Hundreds of bytes to a few kilobytes</td><td>A few dozen characters</td></tr>
+    <tr><td>Authorization server down</td><td>Validation continues with cached keys</td><td>Your API cannot authenticate anyone, unless results are cached</td></tr>
+    <tr><td>Good fit</td><td>High-volume and internal APIs</td><td>Third-party clients, sensitive data, instant revocation</td></tr>
+  </tbody>
+</table>
+
+<p>Many platforms combine the two: clients outside get opaque tokens, and the gateway introspects them and passes a short-lived JWT to the services behind it, sometimes called the <em>phantom token</em> pattern. Clients never see readable claims, and services still validate locally.</p>
+
+<h3 id="token-lifetimes">Lifetimes and revocation</h3>
+
+<p>Because a JWT cannot be recalled once issued, its lifetime is your main revocation control. Keep access tokens short: 5 to 15 minutes is typical (Keycloak's default is 5), an hour at most. Longer sessions use <strong>refresh tokens</strong>, which only the authorization server accepts and which it can revoke (RFC 7009 defines a revocation endpoint). For public clients, RFC 9700 requires refresh tokens to be either sender-constrained or rotated on every use, so a stolen one is detected the moment it is used twice; see <a href="../security/05-oauth-oidc-jwt.html#refresh-rotation">refresh token rotation</a>. When you disable a user or a partner, revoke their refresh tokens and client credentials at the authorization server, and their access tokens die within minutes. If minutes are too long for some operation, such as a payout, use introspection or a <code>jti</code> deny-list for that route only.</p>
+
+<h2 id="sender-constrained">Sender-constrained tokens: DPoP and mTLS</h2>
+
+<p>A banknote can be spent by whoever holds it. A cheque made out to a named person is useless to a thief who cannot prove they are that person. Bearer tokens are banknotes: a token copied from a log file, a compromised proxy or a malicious browser extension works for anyone until it expires. A <strong>sender-constrained</strong> token is a cheque: it is bound to a key that only the legitimate client holds, and every use must prove possession of that key. RFC 9700 recommends sender-constraining where you can, and high-security profiles such as FAPI 2.0, used in open banking, require it.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">DPoP: a token that is useless without the client's private key</figcaption>
+<svg viewBox="0 0 720 296" role="img" aria-labelledby="dpop-title">
+  <title id="dpop-title">The shop app's token is bound to the thumbprint of its public key. Each request carries a fresh proof signed with the private key. An attacker with a copied token but no key cannot make a proof, and replaying an old proof fails.</title>
+
+  <rect class="k-box" x="16" y="96" width="196" height="112" rx="10" data-hl="1"/>
+  <use href="#i-phone" class="i-helm" x="28" y="106" width="34" height="34"/>
+  <text class="k-t k-t-b" x="70" y="124">shop app</text>
+  <text class="k-t-sm" x="70" y="140">public client</text>
+  <use href="#i-key" class="i-secret" x="28" y="150" width="24" height="24"/>
+  <text class="k-t-sm k-t-secret" x="58" y="166">private key, never sent</text>
+  <use href="#i-key" class="i-ok" x="28" y="178" width="24" height="24"/>
+  <text class="k-t-sm k-t-ok" x="58" y="194">public key, in proofs</text>
+
+  <rect class="s-trust" x="262" y="12" width="200" height="62" rx="10" data-hl="2"/>
+  <use href="#i-shield" class="i-helm" x="274" y="22" width="30" height="30"/>
+  <text class="k-t k-t-b" x="312" y="40">authorization</text>
+  <text class="k-t k-t-b" x="312" y="58">server</text>
+  <g data-show="2">
+    <path class="k-line-helm" d="M114 96 V43 H260" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm" x="124" y="60">request + proof</text>
+  </g>
+  <text class="k-t-sm k-t-mono k-t-c" x="362" y="92" data-show="2-">cnf.jkt = thumbprint(public key)</text>
+
+  <g data-show="3-">
+    <rect class="k-box" x="232" y="108" width="264" height="100" rx="8" data-cls="3:k-box;4:s-bad"/>
+    <text class="k-t-sm k-t-b" x="244" y="126" data-text="3:Request from the app;4:Copied token, no proof;5:Copied token, old proof">Request from the app</text>
+    <text class="k-t-sm k-t-mono" x="244" y="148" data-text="3:GET /v1/orders/ord_42;5:GET /v1/orders/ord_43">GET /v1/orders/ord_42</text>
+    <text class="k-t-sm k-t-mono" x="244" y="168">Authorization: DPoP eyJhbGci...</text>
+    <text class="k-t-sm k-t-mono" x="244" y="188" data-text="3:DPoP: eyJ0eXAiOiJkcG9w...;4:(no DPoP header);5:DPoP: (proof for ord_42)">DPoP: eyJ0eXAiOiJkcG9w...</text>
+    <path class="k-line" d="M496 158 H520" marker-end="url(#k-arrow)"/>
+  </g>
+  <path class="k-line-helm" d="M212 158 H230" marker-end="url(#k-arrow-helm)" data-show="3"/>
+
+  <rect class="k-box" x="522" y="96" width="182" height="172" rx="10" data-cls="1:k-box;3:s-good;4:s-bad"/>
+  <use href="#i-server" x="534" y="106" width="32" height="32"/>
+  <text class="k-t k-t-b" x="574" y="126">orders API</text>
+  <text class="k-t-sm" x="534" y="154">proof signed by a key</text>
+  <text class="k-t-sm" x="534" y="170">whose thumbprint = cnf.jkt</text>
+  <text class="k-t-sm" x="534" y="188">htm and htu match</text>
+  <text class="k-t-sm" x="534" y="204">iat fresh, jti unused</text>
+  <text class="k-t-sm" x="534" y="220">ath = hash of this token</text>
+  <text class="k-t k-t-b k-t-c" x="613" y="252" data-text="1:;3:200 OK;4:401 no proof;5:401 htu and jti" data-cls="1:;3:k-t-ok;4:k-t-bad"></text>
+
+  <g data-show="4-">
+    <rect class="s-bad" x="16" y="226" width="196" height="60" rx="10"/>
+    <use href="#i-attacker" class="i-bad" x="28" y="238" width="34" height="34"/>
+    <text class="k-t k-t-b k-t-bad" x="70" y="254">attacker</text>
+    <text class="k-t-sm" x="70" y="270">has a copied token</text>
+    <path class="k-line-bad" d="M212 256 H364 V212" marker-end="url(#k-arrow-bad)"/>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>The app creates a key pair when it is installed or started. The private key never leaves the device: in a browser, a non-extractable WebCrypto key; on a phone, the platform keystore.</li>
+  <li>Its token request carries a <strong>DPoP proof</strong>: a small JWT with <code>typ: dpop+jwt</code>, signed with the private key, with the public key in its header. The authorization server binds the access token to that key by adding its thumbprint as the <code>cnf.jkt</code> claim.</li>
+  <li>Every API call sends the token with the <code>DPoP</code> scheme, plus a fresh proof for <em>this</em> request: the method (<code>htm</code>), the URL (<code>htu</code>), the time (<code>iat</code>), a unique ID (<code>jti</code>) and <code>ath</code>, a hash of the token. The API checks them all and answers 200.</li>
+  <li>An attacker copies the token from a log. Without the private key they cannot produce a proof, so the API refuses it. A plain bearer token would have worked.</li>
+  <li>Replaying a captured proof fails too: it names a different URL, its <code>jti</code> has been seen and its <code>iat</code> is going stale. A new proof needs the private key.</li>
+</ol>
+</figure>
+
+<p><strong>DPoP</strong> (Demonstrating Proof of Possession, RFC 9449) works at the application layer, so it suits browser and mobile apps, which cannot easily present client certificates. A request looks like this:</p>
+
+<pre class="code" data-lang="HTTP"><code>GET /v1/orders/ord_42 HTTP/1.1
+Host: api.shop.example
+Authorization: DPoP eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCJ9...
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7Imt0eSI6IkVDIi...</code></pre>
+
+<p>Your API must check the proof's signature with the key in its header, that the key's thumbprint equals the token's <code>cnf.jkt</code>, that <code>htm</code> and <code>htu</code> match the request, that <code>iat</code> is recent, that <code>ath</code> matches the token, and that the <code>jti</code> has not been used before within the acceptance window. The server can also hand out a nonce in a <code>DPoP-Nonce</code> header to limit pre-generated proofs. Use a library or your gateway's support; do not hand-roll this.</p>
+
+<p><strong>Certificate-bound tokens</strong> (RFC 8705) do the same with mutual TLS: the client authenticates to the authorization server with a client certificate, the token carries the certificate's SHA-256 thumbprint as <code>cnf</code> member <code>x5t#S256</code>, and your API compares it with the certificate presented on the TLS connection the token arrives on. This is a natural fit for partners and services that already use mTLS. How both mechanisms work is explained in <a href="../security/05-oauth-oidc-jwt.html#sender-constrained">Sender-constrained tokens</a>.</p>
+
+<h2 id="mtls">Mutual TLS for services and partners</h2>
+
+<p>Ordinary TLS is a one-way passport check: the client checks the server's certificate. In <strong>mutual TLS</strong> (mTLS) the server also asks for a certificate, and the client proves it holds the matching private key during the handshake. Identity is established before a single byte of HTTP is sent, the private key never travels, and nothing replayable sits in a header. The handshake, server configuration and certificate automation are taught in <a href="../security/09-mtls-cert-automation.html">mTLS and certificate automation</a>; what matters for an API is how you use the result:</p>
+
+<ul>
+  <li><strong>Trust a dedicated CA.</strong> Accept client certificates only from a private certificate authority you run for clients, or from a short, explicit list of partner CAs, never from the public web CAs that sign server certificates.</li>
+  <li><strong>Map the certificate to a client.</strong> Take the identity from the subject alternative name (a DNS name, a URI such as a SPIFFE ID, or an email) and map it to a registered client like <code>acme-logistics</code>. A valid certificate from your CA is authentication, not authorization.</li>
+  <li><strong>Mind where TLS ends.</strong> If a load balancer or gateway terminates TLS, it passes the verified certificate to your service in a header, such as Envoy's <code>X-Forwarded-Client-Cert</code>. Your service must accept that header only from the proxy and the proxy must strip any copy a client sends (<a href="#where-to-authenticate">below</a>).</li>
+  <li><strong>Automate rotation.</strong> Short-lived certificates (hours to days) issued automatically beat long-lived ones with revocation lists. Expired client certificates are a classic cause of partner outages.</li>
+</ul>
+
+<p>mTLS alone is a strong choice for service-to-service calls and high-assurance partners. Combined with OAuth (<code>tls_client_auth</code> and certificate-bound tokens), it gives you both strong client authentication and scoped, short-lived authorization.</p>
+
+<h2 id="request-signing">Request signing: HMAC and HTTP Message Signatures</h2>
+
+<p>A letter with a wax seal and a postmark proves who sent it, that nobody opened it on the way, and roughly when it was posted. A signed request does the same for an HTTP call. Unlike a token, which proves only who the caller is, a signature covers the method, the URL, chosen headers and a digest of the body, so a proxy or attacker who changes any of them breaks it, and it works even when TLS is terminated somewhere in the middle. The price is complexity: both sides must build exactly the same string to sign.</p>
+
+<p><strong>AWS Signature Version 4</strong> is the best-known example. The client builds a <em>canonical request</em> from the method, the URL path, the sorted query string, a list of signed headers and a SHA-256 hash of the body. It hashes that into a <em>string to sign</em> together with the timestamp and a credential scope (date, region, service). The signing key itself is derived from the secret access key by a chain of HMAC-SHA256 operations over the date, region and service, so the long-term secret is never used directly. The result goes into the <code>Authorization</code> header with the scheme <code>AWS4-HMAC-SHA256</code>, and AWS rejects requests whose timestamp is too far from its own clock, which limits replay.</p>
+
+<p><strong>HTTP Message Signatures</strong> (RFC 9421, February 2024) standardise the idea for any API. The client lists the components it signs in a <code>Signature-Input</code> header, builds a <em>signature base</em> with one line per component, signs it and sends the result in a <code>Signature</code> header. Algorithms include <code>hmac-sha256</code> for shared secrets and <code>ed25519</code>, <code>ecdsa-p256-sha256</code> and <code>rsa-pss-sha512</code> for key pairs. The body is covered through a <code>Content-Digest</code> header (RFC 9530). Here is acme-logistics creating a shipment:</p>
+
+<pre class="code" data-lang="HTTP"><code>POST /v1/shipments HTTP/1.1
+Host: api.shop.example
+Content-Type: application/json
+Content-Digest: sha-256=:MrIqfsoTz8LmxfOjdhaizKF0jIZPvWy0l+hGwpKtB3Y=:
+Signature-Input: sig1=("@method" "@target-uri" "content-digest");created=1797320081;keyid="acme-2026"
+Signature: sig1=:WLRAjlpZmnf7RbZD1+AFhAIdNDo5e57KhLnaQqCRvm8=:
+
+{"order":"ord_42","carrier":"acme-logistics","tracking":"AL-7731"}</code></pre>
+
+<p>The receiver looks up the key named by <code>keyid</code>, rebuilds the signature base from the request it actually received, verifies the signature in constant time, checks that <code>created</code> is recent (and <code>expires</code> or a <code>nonce</code> if you use them), and checks that the body matches the digest. You can reproduce the signature with <code>openssl</code>:</p>
+
+<pre class="shell"><code># The body acme-logistics sends
+BODY='{"order":"ord_42","carrier":"acme-logistics","tracking":"AL-7731"}'
+
+# Content-Digest (RFC 9530): SHA-256 of the exact body bytes, Base64 between colons
+DIGEST=$(printf '%s' "$BODY" | openssl dgst -sha256 -binary | openssl base64 -A)
+echo "Content-Digest: sha-256=:$DIGEST:"
+
+# The signature base (RFC 9421): one line per covered component, then the signature parameters
+BASE=$(printf '"@method": POST\n"@target-uri": https://api.shop.example/v1/shipments\n"content-digest": sha-256=:%s:\n"@signature-params": ("@method" "@target-uri" "content-digest");created=1797320081;keyid="acme-2026"' "$DIGEST")
+printf '%s\n' "$BASE"
+
+# HMAC-SHA256 with the shared key: Base64 for the Signature header, hex to compare with the playground
+printf '%s' "$BASE" | openssl dgst -sha256 -hmac 'acme-demo-key' -binary | openssl base64 -A; echo
+printf '%s' "$BASE" | openssl dgst -sha256 -hmac 'acme-demo-key' | awk '{print $NF}'</code></pre>
+<pre class="output"><code>Content-Digest: sha-256=:MrIqfsoTz8LmxfOjdhaizKF0jIZPvWy0l+hGwpKtB3Y=:
+"@method": POST
+"@target-uri": https://api.shop.example/v1/shipments
+"content-digest": sha-256=:MrIqfsoTz8LmxfOjdhaizKF0jIZPvWy0l+hGwpKtB3Y=:
+"@signature-params": ("@method" "@target-uri" "content-digest");created=1797320081;keyid="acme-2026"
+WLRAjlpZmnf7RbZD1+AFhAIdNDo5e57KhLnaQqCRvm8=
+58b4408e5a599a77fb45b643d7e00584021d343a397b9eca84b9da42a091be6f</code></pre>
+
+<p>The playground below holds the same signature base and key, so its signature matches the hex line above. Play the attacker: change <code>/v1/shipments</code> to another path, or the timestamp after <code>created=</code>, in the received copy and watch verification fail.</p>
+
+<div class="play" data-play="hmac" data-message='"@method": POST&#10;"@target-uri": https://api.shop.example/v1/shipments&#10;"content-digest": sha-256=:MrIqfsoTz8LmxfOjdhaizKF0jIZPvWy0l+hGwpKtB3Y=:&#10;"@signature-params": ("@method" "@target-uri" "content-digest");created=1797320081;keyid="acme-2026"' data-secret="acme-demo-key"></div>
+
+<p>Use signatures where integrity of the whole request matters: webhooks (covered with a full lab in <a href="../security/11-api-security.html#request-signing">API security</a>), payment and banking APIs, and calls that cross proxies you do not control. Prefer public-key algorithms when many parties verify, so no verifier can forge, and always pair signatures with a time window and replay detection.</p>
+
+<h2 id="workload-identity">Workload identity instead of static secrets</h2>
+
+<p>Compare a master key copied years ago and kept in a drawer with a staff badge that the security desk prints for you each morning, valid only today and only for your floor. A client secret in an environment variable is the master key: long-lived, copyable and forgotten in old images and laptops. <strong>Workload identity</strong> is the daily badge: the platform your code runs on vouches for it and hands it short-lived credentials automatically, so there is no secret for you to store, leak or rotate.</p>
+
+<ul>
+  <li><strong>Cloud managed identities.</strong> AWS IAM roles (instance profiles, ECS task roles, EKS Pod Identity), Azure managed identities and Google Cloud service accounts attached to a resource all give code temporary credentials from a local metadata endpoint, refreshed automatically.</li>
+  <li><strong>Workload identity federation.</strong> A workload that already holds a signed identity token from somewhere else, such as a CI job's OIDC token from GitHub Actions or a Kubernetes service account token, exchanges it for cloud credentials. No cloud key is ever stored in the CI system.</li>
+  <li><strong>Kubernetes service account tokens.</strong> A Pod can receive a projected token that is bound to the Pod, expires within hours and carries an audience you choose. Your API validates it like any JWT, using the cluster's OIDC discovery document and JWKS, or by asking the Kubernetes API with a TokenReview. See <a href="../modules/18-rbac.html#bound-tokens">bound service account tokens</a>.</li>
+  <li><strong>SPIFFE.</strong> The Secure Production Identity Framework for Everyone gives every workload an ID such as <code>spiffe://shop.example/ns/shipping/sa/shipping-worker</code> and short-lived credentials called SVIDs, either X.509 certificates for mTLS or JWTs. SPIRE is the reference implementation, and service meshes do something very similar. See <a href="../cncf/supply-chain.html#spiffe">SPIFFE</a> and <a href="../security/09-mtls-cert-automation.html#workload-identity">workload identity in mTLS</a>.</li>
+</ul>
+
+<p>For the shop, the <code>shipping-worker</code> Pod asks Kubernetes for a token meant only for the orders API:</p>
+
+<pre class="yaml" data-file="shipping-worker.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: shipping-worker
+  namespace: shipping
+spec:
+  serviceAccountName: shipping-worker
+  containers:
+    - name: worker
+      image: busybox:1.36
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - name: orders-token
+          mountPath: /var/run/secrets/orders
+          readOnly: true
+  volumes:
+    - name: orders-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              path: token
+              audience: orders-api        # the orders API rejects any other audience
+              expirationSeconds: 3600     # the kubelet refreshes it before it expires</code></pre>
+
+<p>On any practice cluster, you can mint the same kind of token by hand and look inside:</p>
+
+<pre class="shell"><code># A 10-minute token for the default service account, valid only for the audience orders-api
+kubectl create token default --audience orders-api --duration 10m \
+  | jq -R 'split(".") | .[1] | gsub("-";"+") | gsub("_";"/") | . + "=" * ((4 - length % 4) % 4) | @base64d | fromjson | {iss, aud, sub, exp}'</code></pre>
+<pre class="output"><code>{
+  "iss": "https://kubernetes.default.svc.cluster.local",
+  "aud": [
+    "orders-api"
+  ],
+  "sub": "system:serviceaccount:default:default",
+  "exp": 1797321503
+}</code></pre>
+
+<p>The issuer depends on how the cluster was built (managed clusters use a public URL). Your API trusts that issuer, requires the <code>orders-api</code> audience, and maps the subject <code>system:serviceaccount:shipping:shipping-worker</code> to a client with known permissions.</p>
+
+<h2 id="where-to-authenticate">Where to authenticate: gateway, service or both</h2>
+
+<p>A building has a reception desk at the front door, and locked doors inside. Reception turns away obvious strangers early and cheaply; the doors protect what matters even if someone slips past reception. APIs work best the same way. A gateway authenticates every request at the edge: it validates keys and tokens, terminates mTLS, rejects junk before it costs anything and applies per-client rate limits. Each service still checks what it receives, because internal networks get breached, gateways get misconfigured and some traffic never passes the gateway at all.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 250" role="img" aria-labelledby="edge-title edge-desc">
+  <title id="edge-title">The edge gateway strips identity headers from outside and sets them only from a validated token</title>
+  <desc id="edge-desc">An attacker sends X-User-Id: admin with no token; the gateway drops the header and answers 401, so the request never reaches a service. alice sends a bearer token; the gateway validates it, sets X-User-Id: alice from the token's claims and forwards the request over mTLS to the orders service, which accepts identity only from the gateway.</desc>
+
+  <rect class="s-bad" x="16" y="20" width="190" height="80" rx="10"/>
+  <use href="#i-attacker" class="i-bad" x="28" y="30" width="34" height="34"/>
+  <text class="k-t k-t-b k-t-bad" x="70" y="50">attacker</text>
+  <text class="k-t-sm" x="70" y="66">spoofs a header</text>
+  <text class="k-t-sm k-t-mono" x="28" y="88">X-User-Id: admin</text>
+  <path class="k-line-bad k-dash" d="M206 60 H296" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="251" y="52">no token</text>
+
+  <rect class="k-box" x="16" y="140" width="190" height="90" rx="10"/>
+  <use href="#i-browser" class="i-helm" x="28" y="150" width="34" height="34"/>
+  <text class="k-t k-t-b" x="70" y="170">alice</text>
+  <text class="k-t-sm" x="70" y="186">via shop-web</text>
+  <text class="k-t-sm k-t-mono" x="28" y="214">Bearer eyJhbGci...</text>
+  <path class="k-line-helm" d="M206 185 H296" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="251" y="177">token</text>
+
+  <rect class="k-svc" x="298" y="14" width="150" height="222" rx="10"/>
+  <use href="#i-gateway" x="354" y="22" width="38" height="38"/>
+  <text class="k-t k-t-b k-t-c" x="373" y="80">edge gateway</text>
+  <text class="k-t-sm" x="310" y="110">1. drop identity</text>
+  <text class="k-t-sm" x="310" y="124">headers from outside</text>
+  <text class="k-t-sm" x="310" y="150">2. validate the token</text>
+  <text class="k-t-sm" x="310" y="176">3. set X-User-Id</text>
+  <text class="k-t-sm" x="310" y="190">from token claims</text>
+  <text class="k-t-sm" x="310" y="216">4. forward over mTLS</text>
+
+  <use href="#i-cross" class="i-bad" x="460" y="42" width="30" height="30"/>
+  <text class="k-t-sm k-t-b k-t-bad" x="498" y="55">401, header dropped</text>
+  <text class="k-t-sm" x="498" y="70">never reaches a service</text>
+
+  <path class="k-line-ok" d="M448 185 H558" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm k-t-c" x="503" y="177">X-User-Id: alice</text>
+
+  <rect class="s-good" x="560" y="120" width="144" height="116" rx="10"/>
+  <use href="#i-server" x="616" y="128" width="32" height="32"/>
+  <text class="k-t k-t-b k-t-c" x="632" y="180">orders service</text>
+  <text class="k-t-sm k-t-c" x="632" y="200">accepts identity only</text>
+  <text class="k-t-sm k-t-c" x="632" y="214">from the gateway</text>
+</svg>
+<figcaption>Any header a client can send, a client can forge. The edge deletes identity headers on the way in and only the gateway, after validating a credential, may set them.</figcaption>
+</figure>
+
+<p>There are three common ways to carry identity from the gateway to the services behind it:</p>
+
+<ol>
+  <li><strong>Forward the original token</strong> and let each service validate it again. With a cached JWKS this costs microseconds, and it is the simplest zero-trust design. Recommended as the default.</li>
+  <li><strong>Mint an internal token.</strong> The gateway validates the external credential (an API key, an opaque token) and issues a short-lived internal JWT signed with its own key. Services validate that.</li>
+  <li><strong>Pass identity headers</strong> such as <code>X-User-Id</code> and <code>X-Client-Id</code>. Only safe if the gateway strips any incoming copies, services accept the headers only from the gateway (mTLS or a network policy) and nothing else can reach the services directly.</li>
+</ol>
+
+<div class="callout danger">
+  <strong>Strip spoofable headers at the edge</strong>
+  <p>Delete, on every inbound request, every header your platform uses to carry identity internally: <code>X-User-Id</code>, <code>X-User-Roles</code>, <code>X-Authenticated-User</code>, the client-certificate header your proxy sets (for example <code>X-Forwarded-Client-Cert</code>), any consumer headers your gateway adds after authentication, and <code>X-Forwarded-For</code> if you use client IPs for allow-lists. Then test it: send each header from outside and confirm it never reaches a service. Gateways are covered in depth in <a href="08-api-gateways.html">API gateways and API management</a>; for gateways inside a cluster see <a href="../modules/10-ingress-gateway.html">Ingress and Gateway API</a>.</p>
+</div>
+
+<h2 id="errors-logging">Errors and logging</h2>
+
+<p>Authentication errors should tell a legitimate client what to fix while telling an attacker nothing useful. RFC 6750 defines the responses for bearer tokens, carried in the <code>WWW-Authenticate</code> header:</p>
+
+<table>
+  <thead><tr><th>Situation</th><th>Status</th><th><code>WWW-Authenticate</code></th></tr></thead>
+  <tbody>
+    <tr><td>No credentials at all</td><td>401</td><td><code>Bearer realm="orders-api"</code> (no error code)</td></tr>
+    <tr><td>Token expired, malformed, wrong signature, issuer or audience</td><td>401</td><td><code>Bearer realm="orders-api", error="invalid_token"</code></td></tr>
+    <tr><td>Valid token, but missing the scope this route needs</td><td>403</td><td><code>Bearer error="insufficient_scope", scope="orders:read"</code></td></tr>
+    <tr><td>Malformed request, such as two credentials at once</td><td>400</td><td><code>Bearer error="invalid_request"</code></td></tr>
+  </tbody>
+</table>
+
+<p>Remember the difference: <strong>401 Unauthorized</strong> means "I do not know who you are, authenticate (again)", and clients react by getting a new token; <strong>403 Forbidden</strong> means "I know who you are, and the answer is no", and retrying with a new token will not help. RFC 9728 (OAuth 2.0 Protected Resource Metadata) adds a <code>resource_metadata</code> parameter to the 401 challenge that points to a JSON document at <code>/.well-known/oauth-protected-resource</code>, listing your API's authorization servers and supported scopes, so clients such as AI agents can discover how to get a token. Put a short RFC 9457 problem details body in the response, and keep it generic:</p>
+
+<pre class="code" data-lang="HTTP"><code>HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer realm="orders-api", error="invalid_token",
+  resource_metadata="https://api.shop.example/.well-known/oauth-protected-resource"
+Content-Type: application/problem+json
+
+{"type": "about:blank", "title": "Unauthorized", "status": 401}</code></pre>
+
+<p>Do not tell the caller <em>which</em> check failed ("signature invalid" versus "unknown key" versus "expired"); that helps an attacker tune a forgery. Put the detail in your own logs instead:</p>
+
+<ul>
+  <li><strong>Log</strong> the outcome, the reason, the client ID, the subject, the token's <code>jti</code> or the API key's ID, the route and the source address.</li>
+  <li><strong>Never log</strong> the <code>Authorization</code> header, API keys, tokens, client secrets, client assertions or signatures. Redact them in the logging library, in error trackers and in request dumps, and remember that a token in a URL lands in every access log on the way.</li>
+  <li><strong>Watch</strong> for bursts of 401s from one client or address (credential stuffing against a token endpoint, key guessing), tokens for the wrong audience (a misconfigured or malicious client) and any use of a revoked key. Rate-limit failed authentication just as you would failed logins (<a href="../security/03-authentication.html#rate-limiting">Rate limiting and lockout</a>).</li>
+</ul>
+
+<h2 id="checklist">Authentication checklist</h2>
+
+<ul>
+  <li>Every caller type is named, with the right mechanism for each: users through code + PKCE, machines through client credentials or workload identity, API keys only to identify projects.</li>
+  <li>TLS everywhere; credentials only in headers, never in URLs.</li>
+  <li>API keys: 128+ random bits, prefixed, shown once, stored as hashes, scoped, expiring, two per client, revocable at once.</li>
+  <li>Tokens validated with a maintained library: algorithm allow-list, key by <code>kid</code> from your issuer's JWKS, signature, <code>iss</code>, <code>aud</code>, <code>exp</code> and <code>nbf</code> with small leeway, access-token type, then scope.</li>
+  <li>JWKS cached, refetches rate-limited, no keys taken from token headers.</li>
+  <li>Access tokens live minutes; refresh tokens rotate or are sender-constrained; revocation tested.</li>
+  <li>Confidential clients use <code>private_key_jwt</code> or mTLS rather than shared secrets where possible.</li>
+  <li>Browser apps use a BFF; no tokens in <code>localStorage</code>.</li>
+  <li>High-value APIs use sender-constrained tokens (DPoP or mTLS) or signed requests.</li>
+  <li>Your own workloads use workload identity, not static secrets.</li>
+  <li>The edge strips identity headers; services accept identity only from the gateway and still validate tokens.</li>
+  <li>401 and 403 used correctly with <code>WWW-Authenticate</code>; generic error bodies; detailed reasons only in logs, which never contain credentials.</li>
+  <li>Failed authentication is rate-limited and monitored.</li>
+</ul>
+
+<section class="lab">
+  <h2 id="lab">Lab: client credentials with Keycloak, a token-validating API and hashed API keys</h2>
+  <p class="lab-goal">Goal: run Keycloak as your authorization server, register <code>acme-logistics</code> as a confidential client whose tokens carry the audience <code>orders-api</code>, get a token with the client credentials grant, and protect a small Python orders API that validates tokens with PyJWT. Then attack it with a missing, tampered, under-scoped, wrong-audience and unsigned token, and finish by issuing, verifying, rotating and revoking hashed API keys. You need Docker, <code>curl</code>, <code>jq</code>, <code>openssl</code> and Python 3.10 or later. Everything listens on <code>127.0.0.1</code> only. Use two terminals: the <strong>first</strong> for commands (later steps reuse its shell variables), the <strong>second</strong> for the API. About 30 minutes.</p>
+  <ol class="steps">
+    <li>
+      <p>In the first terminal, create a working folder and start Keycloak 26.0 in development mode on port 8180. <code>start-dev</code> uses plain HTTP and an in-memory database, which is perfect for a lab and never acceptable in production. The two bootstrap variables create the first admin account:</p>
+<pre class="shell"><code>mkdir -p ~/apiauth-lab &amp;&amp; cd ~/apiauth-lab
+docker run -d --name keycloak -p 127.0.0.1:8180:8080 \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME=admin \
+  -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+  quay.io/keycloak/keycloak:26.0 start-dev
+
+# Wait until Keycloak answers (20 to 60 seconds on first start)
+until curl -sf http://localhost:8180/realms/master &gt; /dev/null; do sleep 2; done; echo ready</code></pre>
+      <p>Inside the container Keycloak listens on 8080; Docker publishes it on your machine as 8180 so it does not clash with the API you will run on 8080.</p>
+    </li>
+    <li>
+      <p>Configure Keycloak with its admin CLI, <code>kcadm.sh</code>, which ships inside the container and talks to Keycloak on the container's own port. You create a realm called <code>shop</code>, two client scopes that become the OAuth scopes <code>orders:read</code> and <code>orders:write</code>, the confidential client <code>acme-logistics</code> with a service account, and an <em>audience mapper</em> so its access tokens name <code>orders-api</code> in <code>aud</code>:</p>
+<pre class="shell"><code># Shortcut for the admin CLI inside the container
+kcadm() { docker exec keycloak /opt/keycloak/bin/kcadm.sh "$@"; }
+kcadm config credentials --server http://localhost:8080 --realm master --user admin --password admin
+
+# A realm (an isolated tenant with its own clients, users and signing keys)
+kcadm create realms -s realm=shop -s enabled=true
+
+# Two client scopes that appear in tokens as OAuth scopes
+READ_ID=$(kcadm create client-scopes -r shop -i -s name=orders:read -s protocol=openid-connect \
+  -s 'attributes={"include.in.token.scope":"true","display.on.consent.screen":"true"}')
+WRITE_ID=$(kcadm create client-scopes -r shop -i -s name=orders:write -s protocol=openid-connect \
+  -s 'attributes={"include.in.token.scope":"true","display.on.consent.screen":"true"}')
+
+# The partner's client: confidential, service account on, no browser flows
+CID=$(kcadm create clients -r shop -i \
+  -s clientId=acme-logistics \
+  -s publicClient=false \
+  -s serviceAccountsEnabled=true \
+  -s standardFlowEnabled=false \
+  -s directAccessGrantsEnabled=false)
+
+# Add orders-api to the aud claim of this client's access tokens
+kcadm create clients/$CID/protocol-mappers/models -r shop \
+  -s name=orders-api-audience -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
+  -s 'config={"included.custom.audience":"orders-api","access.token.claim":"true","id.token.claim":"false","introspection.token.claim":"true"}'
+
+# Let the client ask for the two scopes
+kcadm update clients/$CID/optional-client-scopes/$READ_ID -r shop
+kcadm update clients/$CID/optional-client-scopes/$WRITE_ID -r shop
+
+# Read the client secret Keycloak generated
+SECRET=$(kcadm get clients/$CID/client-secret -r shop | jq -r .value)
+echo "acme-logistics secret: $SECRET"</code></pre>
+<pre class="output"><code>Logging into http://localhost:8080 as user admin of realm master
+Created new realm with id 'shop'
+Created new model with id 'b7085d4e-9331-4c22-bb08-d27c72f02d76'
+acme-logistics secret: 3SLwF4zLw2l0TJa7yqOdhiSrFBRlV2Oi</code></pre>
+      <p>Your IDs and secret will differ. Everything here can also be clicked together in the admin console at <a href="http://localhost:8180/admin/">http://localhost:8180/admin/</a> (user <code>admin</code>, password <code>admin</code>): <em>Client scopes</em>, <em>Clients</em> with <em>Client authentication</em> and <em>Service accounts roles</em> on, and an <em>Audience</em> mapper under the client's dedicated scope.</p>
+    </li>
+    <li>
+      <p>Get a token with the client credentials grant. <code>-u</code> sends the client ID and secret with HTTP Basic (<code>client_secret_basic</code>):</p>
+<pre class="shell"><code>ISSUER=http://localhost:8180/realms/shop
+curl -s $ISSUER/protocol/openid-connect/token \
+  -u "acme-logistics:$SECRET" \
+  -d grant_type=client_credentials \
+  --data-urlencode "scope=orders:read orders:write" | tee token.json | jq 'del(.access_token)'
+TOKEN=$(jq -r .access_token token.json)</code></pre>
+<pre class="output"><code>{
+  "expires_in": 300,
+  "refresh_expires_in": 0,
+  "token_type": "Bearer",
+  "not-before-policy": 0,
+  "scope": "orders:read orders:write profile email"
+}</code></pre>
+      <p>Five minutes of life and no refresh token. <code>profile</code> and <code>email</code> are Keycloak's default client scopes; a production client would have the defaults it does not need removed.</p>
+    </li>
+    <li>
+      <p>Decode the token and look at the issuer's public keys. The <code>jwt_decode</code> function turns each Base64url part back into standard Base64, restores the padding and parses the JSON:</p>
+<pre class="shell"><code>jwt_decode() { jq -R 'split(".") | .[0:2] | map(gsub("-";"+") | gsub("_";"/") | . + "=" * ((4 - length % 4) % 4) | @base64d | fromjson)'; }
+
+# The header, then the claims that matter to the API
+echo "$TOKEN" | jwt_decode | jq '.[0]'
+echo "$TOKEN" | jwt_decode | jq '.[1] | {iss, aud, azp, client_id, scope, typ, iat, exp}'
+
+# The realm's JWKS: the kid in the header picks the signing key
+curl -s $ISSUER/protocol/openid-connect/certs | jq -c '.keys[] | {kid, alg, use}'</code></pre>
+<pre class="output"><code>{
+  "alg": "RS256",
+  "typ": "JWT",
+  "kid": "D4UlKWHRs-Lx2qSe_pmoiIiSc3HAZ8Q-1ZnkefNu_V0"
+}
+{
+  "iss": "http://localhost:8180/realms/shop",
+  "aud": [
+    "orders-api",
+    "account"
+  ],
+  "azp": "acme-logistics",
+  "client_id": "acme-logistics",
+  "scope": "orders:read orders:write profile email",
+  "typ": "Bearer",
+  "iat": 1797321954,
+  "exp": 1797322254
+}
+{"kid":"D4UlKWHRs-Lx2qSe_pmoiIiSc3HAZ8Q-1ZnkefNu_V0","alg":"RS256","use":"sig"}
+{"kid":"wCVPpm6WE5JOZhx3TQNodV8avgH-GcADAPrJSnnkLV8","alg":"RSA-OAEP","use":"enc"}</code></pre>
+      <p>Notice three things. <code>aud</code> is a list: your mapper added <code>orders-api</code>, and Keycloak adds <code>account</code> because service accounts get its default roles. The issuer is the address you called, <code>localhost:8180</code>. And, as discussed <a href="#jwt-checklist">above</a>, Keycloak's header says <code>JWT</code> rather than <code>at+jwt</code> and marks access tokens with the claim <code>"typ": "Bearer"</code>, so that is what this API will check.</p>
+    </li>
+    <li>
+      <p>In the <strong>second terminal</strong>, create the API. It uses PyJWT, pinned, in a virtual environment. Read the <code>validate</code> function: it is the checklist from the walkthrough.</p>
+<pre class="shell"><code>cd ~/apiauth-lab
+python3 -m venv .venv
+.venv/bin/pip install --quiet "pyjwt[crypto]==2.10.1"
+cat &gt; api.py &lt;&lt;'EOF'
+"""A tiny orders API that accepts only valid access tokens from the shop realm."""
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import jwt  # PyJWT
+
+ISSUER = "http://localhost:8180/realms/shop"
+AUDIENCE = "orders-api"
+ALGORITHMS = ["RS256"]          # allow-list: never let the token choose its own algorithm
+LEEWAY = 30                     # seconds of clock skew tolerated on exp, nbf and iat
+JWKS = jwt.PyJWKClient(ISSUER + "/protocol/openid-connect/certs", cache_keys=True, lifespan=300)
+
+ORDERS = {"ord_42": {"id": "ord_42", "customer": "alice", "total": "25.00", "status": "shipped"}}
+
+
+class Rejected(Exception):
+    """The request carries no usable access token."""
+
+
+def validate(header):
+    scheme, _, token = (header or "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise Rejected("")                        # no credentials at all
+    try:
+        key = JWKS.get_signing_key_from_jwt(token)  # find the public key by the token's kid
+        claims = jwt.decode(
+            token, key.key,
+            algorithms=ALGORITHMS,
+            audience=AUDIENCE,
+            issuer=ISSUER,
+            leeway=LEEWAY,
+            options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+        )
+    except jwt.PyJWKClientConnectionError:
+        raise                                     # the identity provider is down: 503, not 401
+    except jwt.PyJWTError as err:
+        raise Rejected(str(err) or type(err).__name__)
+    if claims.get("typ") != "Bearer":             # Keycloak marks access tokens typ=Bearer, ID tokens typ=ID
+        raise Rejected("not an access token")
+    return claims
+
+
+class Api(BaseHTTPRequestHandler):
+    def send(self, status, body, challenge=None):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json" if status &lt; 400 else "application/problem+json")
+        if challenge:
+            self.send_header("WWW-Authenticate", challenge)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        try:
+            claims = validate(self.headers.get("Authorization"))
+        except Rejected as err:
+            reason = str(err)
+            self.log_message("401 %s", reason or "no token")      # log why, never the token itself
+            challenge = 'Bearer realm="orders-api"'
+            if reason:
+                challenge += ', error="invalid_token"'
+            return self.send(401, {"title": "Unauthorized", "status": 401}, challenge)
+        except jwt.PyJWKClientConnectionError:
+            return self.send(503, {"title": "Cannot reach the token issuer", "status": 503})
+
+        if "orders:read" not in claims.get("scope", "").split():
+            self.log_message("403 %s lacks orders:read", claims.get("azp"))
+            return self.send(403, {"title": "Forbidden", "status": 403},
+                             'Bearer realm="orders-api", error="insufficient_scope", scope="orders:read"')
+
+        order = ORDERS.get(self.path.removeprefix("/v1/orders/")) if self.path.startswith("/v1/orders/") else None
+        if order is None:
+            return self.send(404, {"title": "Not Found", "status": 404})
+        self.send(200, {"order": order, "caller": claims.get("azp"), "scopes": claims.get("scope")})
+
+
+if __name__ == "__main__":
+    print("Orders API on http://127.0.0.1:8080, trusting " + ISSUER, flush=True)
+    HTTPServer(("127.0.0.1", 8080), Api).serve_forever()
+EOF
+.venv/bin/python api.py</code></pre>
+<pre class="output"><code>Orders API on http://127.0.0.1:8080, trusting http://localhost:8180/realms/shop</code></pre>
+      <p>Leave it running. Each request it handles is logged in this terminal, including the reason for every rejection.</p>
+    </li>
+    <li>
+      <p>Back in the <strong>first terminal</strong>, define a helper that calls the API and prints just the status line, the challenge header and the body. Tokens live five minutes, so fetch a fresh one, then send a good token and no token:</p>
+<pre class="shell"><code>call() { curl -si http://127.0.0.1:8080/v1/orders/ord_42 "$@" | grep -iE '^(HTTP/|WWW-Authenticate|\{)'; }
+
+TOKEN=$(curl -s $ISSUER/protocol/openid-connect/token -u "acme-logistics:$SECRET" \
+  -d grant_type=client_credentials --data-urlencode "scope=orders:read orders:write" | jq -r .access_token)
+
+# A good token
+call -H "Authorization: Bearer $TOKEN"
+
+# No token at all
+call</code></pre>
+<pre class="output"><code>HTTP/1.0 200 OK
+{"order": {"id": "ord_42", "customer": "alice", "total": "25.00", "status": "shipped"}, "caller": "acme-logistics", "scopes": "orders:read orders:write profile email"}
+HTTP/1.0 401 Unauthorized
+WWW-Authenticate: Bearer realm="orders-api"
+{"title": "Unauthorized", "status": 401}</code></pre>
+      <p>The second response is RFC 6750's "please authenticate": a 401 with a challenge and no error code.</p>
+    </li>
+    <li>
+      <p>Now attack your own API. First, keep the genuine header and signature but edit the payload to give yourself an extra scope:</p>
+<pre class="shell"><code>H=$(echo "$TOKEN" | cut -d. -f1)
+S=$(echo "$TOKEN" | cut -d. -f3)
+P=$(echo "$TOKEN" | jwt_decode | jq -j '.[1] | .scope += " orders:admin" | @base64' | tr '+/' '-_' | tr -d '=')
+call -H "Authorization: Bearer $H.$P.$S"</code></pre>
+<pre class="output"><code>HTTP/1.0 401 Unauthorized
+WWW-Authenticate: Bearer realm="orders-api", error="invalid_token"
+{"title": "Unauthorized", "status": 401}</code></pre>
+      <p>Next, a genuine token that lacks <code>orders:read</code> (no <code>scope</code> parameter, so only Keycloak's defaults), and a genuine token from a second client whose tokens are not meant for the orders API:</p>
+<pre class="shell"><code># A genuine token without the orders:read scope
+NOSCOPE=$(curl -s $ISSUER/protocol/openid-connect/token -u "acme-logistics:$SECRET" \
+  -d grant_type=client_credentials | jq -r .access_token)
+call -H "Authorization: Bearer $NOSCOPE"
+
+# A second client with no audience mapper: its tokens are not for orders-api
+RID=$(kcadm create clients -r shop -i -s clientId=reporting-job -s publicClient=false \
+  -s serviceAccountsEnabled=true -s standardFlowEnabled=false -s directAccessGrantsEnabled=false)
+RSECRET=$(kcadm get clients/$RID/client-secret -r shop | jq -r .value)
+OTHER=$(curl -s $ISSUER/protocol/openid-connect/token -u "reporting-job:$RSECRET" \
+  -d grant_type=client_credentials | jq -r .access_token)
+echo "$OTHER" | jwt_decode | jq -c '.[1] | {aud, azp}'
+call -H "Authorization: Bearer $OTHER"</code></pre>
+<pre class="output"><code>HTTP/1.0 403 Forbidden
+WWW-Authenticate: Bearer realm="orders-api", error="insufficient_scope", scope="orders:read"
+{"title": "Forbidden", "status": 403}
+{"aud":"account","azp":"reporting-job"}
+HTTP/1.0 401 Unauthorized
+WWW-Authenticate: Bearer realm="orders-api", error="invalid_token"
+{"title": "Unauthorized", "status": 401}</code></pre>
+      <p>The first is a valid identity without permission, so 403 with <code>insufficient_scope</code>; retrying with a new token of the same kind will not help. The second is a perfectly signed token from your own issuer that was simply not issued for this API. Finally, the oldest trick, an unsigned token with <code>alg: none</code>:</p>
+<pre class="shell"><code>NONE="$(printf '%s' '{"alg":"none","typ":"JWT"}' | openssl base64 -A | tr '+/' '-_' | tr -d '=').$P."
+call -H "Authorization: Bearer $NONE"</code></pre>
+<pre class="output"><code>HTTP/1.0 401 Unauthorized
+WWW-Authenticate: Bearer realm="orders-api", error="invalid_token"
+{"title": "Unauthorized", "status": 401}</code></pre>
+      <p>Look at the second terminal. The client saw the same generic 401 every time, but the log has the real reasons, and no token:</p>
+<pre class="output"><code>127.0.0.1 - - [15/Dec/2026 13:35:54] "GET /v1/orders/ord_42 HTTP/1.1" 200 -
+127.0.0.1 - - [15/Dec/2026 13:35:54] 401 no token
+127.0.0.1 - - [15/Dec/2026 13:35:54] "GET /v1/orders/ord_42 HTTP/1.1" 401 -
+127.0.0.1 - - [15/Dec/2026 13:35:54] 401 Signature verification failed
+127.0.0.1 - - [15/Dec/2026 13:35:54] "GET /v1/orders/ord_42 HTTP/1.1" 401 -
+127.0.0.1 - - [15/Dec/2026 13:35:54] 403 acme-logistics lacks orders:read
+127.0.0.1 - - [15/Dec/2026 13:35:54] "GET /v1/orders/ord_42 HTTP/1.1" 403 -
+127.0.0.1 - - [15/Dec/2026 13:35:55] 401 Audience doesn't match
+127.0.0.1 - - [15/Dec/2026 13:35:55] "GET /v1/orders/ord_42 HTTP/1.1" 401 -
+127.0.0.1 - - [15/Dec/2026 13:35:55] 401 Unable to find a signing key that matches: "None"
+127.0.0.1 - - [15/Dec/2026 13:35:55] "GET /v1/orders/ord_42 HTTP/1.1" 401 -</code></pre>
+      <p>The <code>alg: none</code> token has no <code>kid</code>, so it fails at key selection, before the algorithm allow-list even runs: two independent checks stand in its way. Wait about six minutes (the five-minute lifetime plus the API's 30 seconds of leeway) and repeat the good-token call: it now gets a 401, and the log says <code>Signature has expired</code>.</p>
+    </li>
+    <li>
+      <p>Optional: if the token were opaque, the API would ask the authorization server instead. Keycloak lets a confidential client introspect tokens (RFC 7662):</p>
+<pre class="shell"><code>curl -s -u "acme-logistics:$SECRET" -d "token=$TOKEN" \
+  $ISSUER/protocol/openid-connect/token/introspect | jq '{active, client_id, aud, scope, exp}'</code></pre>
+<pre class="output"><code>{
+  "active": true,
+  "client_id": "acme-logistics",
+  "aud": [
+    "orders-api",
+    "account"
+  ],
+  "scope": "orders:read orders:write profile email",
+  "exp": 1797322254
+}</code></pre>
+      <p>After the token expires, the same call returns <code>{"active": false}</code>.</p>
+    </li>
+    <li>
+      <p>Now API keys. Create a small key service: it issues random, prefixed, checksummed keys, shows each once, stores only the SHA-256 hash and supports revocation. <code>keys.json</code> stands in for a database table:</p>
+<pre class="shell"><code>cat &gt; apikeys.py &lt;&lt;'EOF'
+"""Issue, check and revoke API keys: random, prefixed, shown once, stored only as a hash."""
+import hashlib, json, secrets, sys, time, zlib
+from pathlib import Path
+
+STORE = Path("keys.json")           # stands in for a database table
+PREFIX = "shop_live_"
+B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def base62(n, width):
+    out = ""
+    for _ in range(width):
+        n, r = divmod(n, 62)
+        out = B62[r] + out
+    return out
+
+
+def checksum(text):                 # lets a secret scanner reject look-alikes without a lookup
+    return base62(zlib.crc32(text.encode()), 6)
+
+
+def digest(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def load():
+    return json.loads(STORE.read_text()) if STORE.exists() else {}
+
+
+def save(keys):
+    STORE.write_text(json.dumps(keys, indent=2) + "\n")
+
+
+def issue(client, *scopes):
+    body = "".join(secrets.choice(B62) for _ in range(32))      # about 190 bits of randomness
+    key = PREFIX + body + checksum(PREFIX + body)
+    keys = load()
+    key_id = "key_" + secrets.token_hex(4)
+    keys[digest(key)] = {"id": key_id, "client": client, "scopes": list(scopes),
+                         "expires": int(time.time()) + 90 * 86400, "last4": key[-4:]}
+    save(keys)
+    print(key_id, key)              # the only time the full key is ever shown
+
+
+def verify(key):
+    if not key.startswith(PREFIX) or len(key) != len(PREFIX) + 38 or checksum(key[:-6]) != key[-6:]:
+        return print("reject: not a well-formed shop key")
+    record = load().get(digest(key))   # look up by hash; the plain key is never stored
+    if record is None:
+        return print("reject: unknown or revoked key")
+    if record["expires"] &lt; time.time():
+        return print("reject: key expired")
+    print("ok:", record["id"], "client=" + record["client"], "scopes=" + ",".join(record["scopes"]))
+
+
+def revoke(key_id):
+    save({h: r for h, r in load().items() if r["id"] != key_id})
+    print("revoked", key_id)
+
+
+if __name__ == "__main__":
+    {"issue": issue, "verify": verify, "revoke": revoke}[sys.argv[1]](*sys.argv[2:])
+EOF</code></pre>
+      <p>Issue a key, verify it and a random look-alike, and look at what the "database" holds:</p>
+<pre class="shell"><code># The output is the key ID and the key: the only time you will see the key
+OUT=$(python3 apikeys.py issue acme-logistics orders:read); echo "$OUT"
+KEY1=${OUT#* }; KID1=${OUT%% *}
+
+python3 apikeys.py verify "$KEY1"
+python3 apikeys.py verify "shop_live_$(openssl rand -hex 19)"
+cat keys.json</code></pre>
+<pre class="output"><code>key_dbf673cb shop_live_4Afs8Wq8m7SJwLXvnrwG27srat4hLhDB3iDgjq
+ok: key_dbf673cb client=acme-logistics scopes=orders:read
+reject: not a well-formed shop key
+{
+  "42ae8b07678fb5a2ea339c5fed7965e93f40a682a25cc70de10cc88140eae0d3": {
+    "id": "key_dbf673cb",
+    "client": "acme-logistics",
+    "scopes": [
+      "orders:read"
+    ],
+    "expires": 1805097928,
+    "last4": "Dgjq"
+  }
+}</code></pre>
+      <p>The look-alike was rejected by the checksum alone, without a lookup. Now rotate: issue a second key, switch to it, revoke the first. Then play secret scanner on a file where the new key leaked:</p>
+<pre class="shell"><code>OUT2=$(python3 apikeys.py issue acme-logistics orders:read); KEY2=${OUT2#* }
+python3 apikeys.py verify "$KEY2"
+python3 apikeys.py revoke "$KID1"
+python3 apikeys.py verify "$KEY1"
+python3 apikeys.py verify "$KEY2"
+
+# A scanner needs only the prefix and the length to find a leaked key
+printf 'API_KEY=%s\n' "$KEY2" &gt; leaked.env
+grep -rEo --exclude-dir=.venv 'shop_live_[0-9A-Za-z]{38}' .</code></pre>
+<pre class="output"><code>ok: key_e602c1aa client=acme-logistics scopes=orders:read
+revoked key_dbf673cb
+reject: unknown or revoked key
+ok: key_e602c1aa client=acme-logistics scopes=orders:read
+./leaked.env:shop_live_imJW82X7dfvn2jMU3pVbBoOx06jGtnTi0DCIZD</code></pre>
+      <p>During the overlap both keys worked, so acme could deploy the new one without an outage. The scanner found the leaked key in <code>leaked.env</code> but nothing in <code>keys.json</code>, because that file never holds a key.</p>
+    </li>
+    <li>
+      <p>Clean up. Stop the API with <kbd>Ctrl</kbd>+<kbd>C</kbd> in the second terminal, then in the first:</p>
+<pre class="shell"><code>docker rm -f keycloak
+unset SECRET RSECRET TOKEN NOSCOPE OTHER NONE KEY1 KEY2
+cd ~ &amp;&amp; rm -rf ~/apiauth-lab</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 -c 'import secrets; print("shop_test_" + secrets.token_urlsafe(24))'</code></td><td>Generate a prefixed API key with 192 random bits.</td></tr>
+    <tr><td><code>printf '%s' "$KEY" | openssl dgst -sha256 | awk '{print $NF}'</code></td><td>Hash an API key for storage, without a trailing newline.</td></tr>
+    <tr><td><code>curl -s $ISSUER/protocol/openid-connect/token -u "acme-logistics:$SECRET" -d grant_type=client_credentials --data-urlencode "scope=orders:read"</code></td><td>Get an access token with the client credentials grant (Keycloak's token endpoint).</td></tr>
+    <tr><td><code>echo "$TOKEN" | jwt_decode | jq '.[1]'</code></td><td>Read a JWT's claims (decoding only; it proves nothing until the signature is verified).</td></tr>
+    <tr><td><code>curl -s $ISSUER/.well-known/openid-configuration | jq '{issuer, jwks_uri, token_endpoint}'</code></td><td>Find an issuer's endpoints and JWKS URL through discovery.</td></tr>
+    <tr><td><code>curl -s $ISSUER/protocol/openid-connect/certs | jq '.keys[] | {kid, alg, use}'</code></td><td>List the public signing keys an API uses to verify tokens.</td></tr>
+    <tr><td><code>curl -s -u "acme-logistics:$SECRET" -d "token=$TOKEN" $ISSUER/protocol/openid-connect/token/introspect</code></td><td>Ask the authorization server whether a token is active (RFC 7662).</td></tr>
+    <tr><td><code>curl -si -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/orders/ord_42</code></td><td>Call an API with a bearer token and show the status and <code>WWW-Authenticate</code> header.</td></tr>
+    <tr><td><code>kubectl create token default --audience orders-api --duration 10m</code></td><td>Mint a short-lived, audience-bound Kubernetes service account token.</td></tr>
+    <tr><td><code>printf '%s' "$BASE" | openssl dgst -sha256 -hmac 'acme-demo-key' -binary | openssl base64 -A</code></td><td>HMAC-SHA256 a signature base for an RFC 9421 <code>Signature</code> header.</td></tr>
+    <tr><td><code>grep -rEo 'shop_live_[0-9A-Za-z]{38}' .</code></td><td>Scan a folder for leaked keys by their prefix and length.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A partner integration sends its API key as <code>?api_key=...</code> in the URL. What is wrong, and what should it do instead?</summary>
+  <p>URLs are recorded in access logs, proxy and CDN logs, browser history, analytics tools and <code>Referer</code> headers, so the key leaks to everyone who can read any of them. Send the key in a header such as <code>X-API-Key</code> or <code>Authorization</code>, over TLS, and have the gateway reject keys in query strings so the habit cannot come back. Better still for a partner server: client credentials with <code>private_key_jwt</code> or mTLS.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why is it fine to store API keys as plain SHA-256 hashes when passwords need a slow hash such as Argon2id?</summary>
+  <p>Slow hashes exist to protect guessable secrets: people choose passwords from a small space an attacker can search, so each guess must be expensive. A key with 128 or more random bits has no such space; even billions of SHA-256 guesses per second will never find one. Looking keys up by their hash also means there is no secret-dependent string comparison to time.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your API expects RS256 tokens. An attacker sends a token with <code>"alg": "HS256"</code>, signed with HMAC using your issuer's public key as the secret. Which check stops it?</summary>
+  <p>The algorithm allow-list. Your code passes <code>algorithms=["RS256"]</code> (or equivalent) and the library binds that algorithm to an RSA key, so an HS256 token is rejected before any signature maths. A library that took the algorithm from the token header would have verified the HMAC with the public key bytes and accepted the forgery: this is algorithm confusion.</p>
+</details>
+
+<details class="quiz">
+  <summary>A token has a valid signature from your own authorization server and has not expired, but its <code>aud</code> is <code>billing-api</code>. Should the orders API accept it?</summary>
+  <p>No: 401 <code>invalid_token</code>. The token was issued for another API. Accepting it would let any service or client holding a billing token, or anyone who stole one, replay it against the orders API. The audience check is what keeps tokens from being used outside the API they were issued for.</p>
+</details>
+
+<details class="quiz">
+  <summary>A request arrives with a valid token that lacks the <code>orders:write</code> scope needed by <code>POST /v1/orders</code>. Which status and header should the API return, and why not 401?</summary>
+  <p>403 with <code>WWW-Authenticate: Bearer error="insufficient_scope", scope="orders:write"</code>. The caller is authenticated; it is not allowed. A 401 tells the client to get a new token, which would just produce the same token again. The <code>scope</code> parameter tells a legitimate client which scope to ask for.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your gateway validates tokens and passes <code>X-User-Id</code> to the services behind it. What must be true for that to be safe?</summary>
+  <p>The gateway must delete any <code>X-User-Id</code> (and similar identity headers) arriving from outside before setting its own from the validated token, and the services must accept those headers only from the gateway, enforced with mTLS or network policy so nothing else can reach them. Forwarding the token and letting each service validate it again is simpler and safer.</p>
+</details>
+
+<details class="quiz">
+  <summary>What does DPoP add to a mobile app's access token, and what does the API check on each request?</summary>
+  <p>It binds the token to a key pair held by the app: the token carries the public key's thumbprint in <code>cnf.jkt</code>. Each request carries a fresh DPoP proof signed with the private key, so the API checks the proof's signature, that the key matches <code>cnf.jkt</code>, that <code>htm</code> and <code>htu</code> match the request, that <code>iat</code> is recent, that <code>jti</code> is new and that <code>ath</code> is the hash of the token. A stolen token alone is useless.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Name every caller and ask two questions: which application is calling, and on whose behalf? Users come through code + PKCE, machines through client credentials or workload identity.</li>
+  <li>API keys identify projects, not people: random, prefixed, shown once, hashed, scoped, expiring, sent in a header and rotated with two active keys.</li>
+  <li>Your API is a resource server: it never handles passwords, it validates tokens. Accept them from the <code>Authorization</code> header only.</li>
+  <li>Validate JWTs in order: key by <code>kid</code> from your issuer's cached JWKS, algorithm allow-list, signature, <code>iss</code>, <code>aud</code>, <code>exp</code> and <code>nbf</code>, token type, then scope. Use a maintained library and configure every check.</li>
+  <li>Keep access tokens short-lived; use introspection or deny-lists where instant revocation matters; bind high-value tokens to the client with DPoP or mTLS.</li>
+  <li>Prefer <code>private_key_jwt</code>, mTLS and workload identity over shared secrets; a secret you never store cannot leak.</li>
+  <li>Authenticate at the gateway and again in the service, strip identity headers at the edge, answer 401 and 403 correctly, and log reasons, never credentials.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

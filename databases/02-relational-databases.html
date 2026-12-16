@@ -1,0 +1,1413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relational databases: PostgreSQL, MySQL and more | Databases | Field Guide</title>
+<meta name="description" content="Relational databases compared: PostgreSQL and its extensions, MySQL and MariaDB, SQL Server, Oracle, Db2 and SQLite, how MVCC lets readers and writers work at once, managed services such as RDS, Aurora, Cloud SQL, AlloyDB and Azure SQL, connection pooling and scaling one relational database, with a hands-on PostgreSQL 17 and SQLite lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="databases" data-module="relational-databases">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">02</p>
+  <h1>Relational databases: PostgreSQL, MySQL and more</h1>
+  <p class="plate-lede">Learn how relational engines let readers and writers work at the same time, what makes PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, Db2 and SQLite different, which managed service to run them on, and how far one relational database can scale before you need anything else.</p>
+</header>
+
+<p class="lede">Most of the world's important data, from bank balances to the shop's orders, sits in a relational database, and most new applications still start with one. The engines look alike from the outside (tables, SQL, transactions) but differ deeply inside: how they keep old row versions, how they replicate, what they cost, where they run and what you can bolt onto them. This module gives you enough of the inside to choose between them and to run the one you choose well.</p>
+
+<p>It builds on <a href="01-database-landscape.html">The database landscape</a>, which placed relational databases among all the other families. The System Design track already teaches the foundations this module relies on, so read those first if they are new: <a href="../system-design/07-databases.html#acid">transactions and ACID</a>, <a href="../system-design/07-databases.html#storage-engines">B-trees and LSM-trees</a>, <a href="../system-design/07-databases.html#indexes">indexes</a> and <a href="../system-design/07-databases.html#data-modelling">normalisation</a>. The examples use the shop: customers alice and bob, orders such as <code>ord_42</code>, a catalogue of 2 million products, and the blue mug (product 7) that keeps changing price.</p>
+
+<h2 id="ledger">An accountant's ledger</h2>
+
+<p>Picture an accountant's ledger. Every page is ruled into the same columns: date, account number, description, debit, credit. Nobody may write a word in the amount column or leave the account number blank. Every entry refers to an account by its number, and the chart of accounts at the front says which numbers exist, so an entry for account 9999 is refused on the spot. A transfer is written as two entries, a debit here and a credit there, and the accountant never writes one without the other. An auditor can walk in and ask any question, "every payment to suppliers in March over 1,000 euros", and answer it from the columns without anyone having planned for that question.</p>
+
+<p>Accountants also never erase. A wrong figure is struck through and a corrected line written below it, so anyone holding a photocopy of yesterday's page still sees yesterday's figures, and at year end the struck-through lines are archived to free the shelves. Keep that picture in mind: it is exactly how the engines in this module behave.</p>
+
+<dl class="terms">
+  <dt>Ruled columns</dt><dd>The <strong>schema</strong>: every row of a table has the same typed columns, checked on every write (<a href="../system-design/07-databases.html#schemas">schema-on-write</a>).</dd>
+  <dt>Account numbers</dt><dd><strong>Primary and foreign keys</strong>: rows refer to each other by key, and the database refuses references to rows that do not exist.</dd>
+  <dt>Debit and credit together</dt><dd><strong>Transactions</strong>: several writes take effect together or not at all.</dd>
+  <dt>The auditor's questions</dt><dd><strong>SQL</strong>: a declarative language for questions nobody planned for, answered with <a href="../system-design/07-databases.html#sql-joins">joins</a> across tables.</dd>
+  <dt>Strike through, never erase</dt><dd><strong>Multi-version concurrency control (MVCC)</strong>: an update writes a new version of a row, readers with an older snapshot keep seeing the old one, and a clean-up process removes versions nobody needs.</dd>
+</dl>
+
+<h2 id="why-relational">Why relational is still the default</h2>
+
+<p>Every few years a new family promises to replace relational databases, and every few years the relational engines absorb its best idea instead: JSON documents, full-text search, vectors, time series. Five reasons keep them the default choice for a system of record:</p>
+
+<ul>
+  <li><strong>Integrity.</strong> Types, <code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code> and foreign keys are enforced for every writer, including the script someone runs at 2 a.m. Transactions make multi-row changes all or nothing (<a href="../system-design/07-databases.html#acid">ACID</a>). Rebuilding these in application code is slow, buggy work.</li>
+  <li><strong>Flexible queries.</strong> Data stored once, in normalised tables, can be joined and aggregated in ways nobody planned. A new report is a query, not a data migration.</li>
+  <li><strong>Skills everywhere.</strong> SQL is an ISO standard (the current edition is SQL:2023) and the most widely known data language; every analyst, data engineer, BI tool and AI coding assistant speaks it.</li>
+  <li><strong>Mature tooling.</strong> Drivers for every language, ORMs, migration tools (Flyway, Liquibase, Alembic, Prisma Migrate), backup and point-in-time restore, monitoring, and decades of documented failure modes.</li>
+  <li><strong>The PostgreSQL protocol became a standard.</strong> PostgreSQL has been the most used database in the Stack Overflow developer survey since 2023, and most new database platforms (Supabase, Neon, Aurora DSQL, CockroachDB, YugabyteDB, AlloyDB) accept PostgreSQL's wire protocol, so your drivers, ORMs and tools keep working when you move between them.</li>
+</ul>
+
+<h3 id="wire-protocol">One protocol, many engines</h3>
+
+<p>A <strong>wire protocol</strong> is the format of the messages a client and a database server exchange over the network: how to log in, send a query and receive rows. PostgreSQL's protocol (version 3, on TCP port 5432 by default) is simple and well documented, so building a new engine that speaks it gives that engine every PostgreSQL driver and tool on day one. That is why "Postgres-compatible" became the most common promise in the database market.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="wire-title wire-desc">
+<title id="wire-title">One wire protocol, many engines</title>
+<desc id="wire-desc">On the left, three kinds of client: psql and language drivers, ORMs and migration tools, and BI tools and AI agents. All of them speak the PostgreSQL wire protocol, shown in the middle. On the right, four groups of engines accept that protocol: PostgreSQL itself in many hosting forms, PostgreSQL on new storage such as Aurora, AlloyDB and Neon, platforms built on PostgreSQL such as Supabase, and distributed databases such as CockroachDB, YugabyteDB and Aurora DSQL.</desc>
+<use href="#i-terminal" x="20" y="36" width="36" height="36" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="66" y="50">psql and drivers</text>
+<text class="k-t-sm" x="66" y="66">JDBC, psycopg, pgx</text>
+<use href="#i-code" x="20" y="132" width="36" height="36" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="66" y="146">ORMs and migrations</text>
+<text class="k-t-sm" x="66" y="162">Prisma, Django, Rails</text>
+<use href="#i-robot" x="20" y="228" width="36" height="36" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="66" y="242">BI tools and agents</text>
+<text class="k-t-sm" x="66" y="258">dashboards, MCP servers</text>
+<path class="k-line" d="M216 62 L237 136" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M216 154 H237" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M216 246 L237 172" marker-end="url(#k-arrow)"/>
+<rect class="k-svc" x="240" y="112" width="140" height="84" rx="10"/>
+<text class="k-t k-t-b k-t-c" x="310" y="140">PostgreSQL</text>
+<text class="k-t k-t-c" x="310" y="158">wire protocol</text>
+<text class="k-t-sm k-t-c" x="310" y="178">version 3, port 5432</text>
+<path class="k-line" d="M382 144 L447 50" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M382 150 L447 116" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M382 158 L447 184" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M382 164 L447 250" marker-end="url(#k-arrow)"/>
+<rect class="k-box" x="450" y="14" width="256" height="62" rx="8"/>
+<use href="#i-db" x="668" y="22" width="28" height="28" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="462" y="33">PostgreSQL itself</text>
+<text class="k-t-sm" x="462" y="50">self-hosted, RDS, Cloud SQL,</text>
+<text class="k-t-sm" x="462" y="66">Azure, CloudNativePG</text>
+<rect class="k-box" x="450" y="84" width="256" height="62" rx="8"/>
+<use href="#i-cloud" x="668" y="92" width="28" height="28" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="462" y="103">New storage underneath</text>
+<text class="k-t-sm" x="462" y="120">Aurora PostgreSQL, AlloyDB,</text>
+<text class="k-t-sm" x="462" y="136">Neon (serverless, branching)</text>
+<rect class="k-box" x="450" y="154" width="256" height="62" rx="8"/>
+<use href="#i-package" x="668" y="162" width="28" height="28" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="462" y="173">Platforms built on Postgres</text>
+<text class="k-t-sm" x="462" y="190">Supabase, Prisma Postgres,</text>
+<text class="k-t-sm" x="462" y="206">Crunchy Bridge, Aiven</text>
+<rect class="k-box" x="450" y="224" width="256" height="62" rx="8"/>
+<use href="#i-shards" x="668" y="232" width="28" height="28" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="462" y="243">Distributed, wire-compatible</text>
+<text class="k-t-sm" x="462" y="260">CockroachDB, YugabyteDB,</text>
+<text class="k-t-sm" x="462" y="276">Aurora DSQL</text>
+</svg>
+<figcaption>Compatibility is a spectrum. Engines on the right accept the same drivers and most of the same SQL, but extensions, isolation defaults, data types and some functions differ: CockroachDB, for example, runs at serializable isolation by default and supports only some PostgreSQL extensions. Test your own queries before you switch.</figcaption>
+</figure>
+
+<p>Relational is the default, not the answer to everything. Very high write rates spread over many regions, data with no fixed shape, deep graph traversals and analytics over billions of rows each have a better-fitting family, covered in modules <a href="03-distributed-sql.html">03</a> to <a href="07-analytics-olap.html">07</a>. The skill is knowing how far one relational database goes, which is further than most teams expect; the <a href="#scaling">scaling section</a> below shows the ladder.</p>
+
+<h2 id="mvcc">MVCC: how readers and writers stay out of each other's way</h2>
+
+<p>Go back to the ledger. If the accountant had to lock the whole book every time a figure changed, nobody could read it during the day. Instead they strike through the old line and write the new one, and an auditor working from this morning's photocopy keeps a consistent view without stopping the accountant. <strong>Multi-version concurrency control (MVCC)</strong> does the same for a database: a write creates a new <em>version</em> of a row instead of overwriting it, and every reader sees the versions that belong to its <strong>snapshot</strong>, the set of transactions that had committed when the snapshot was taken.</p>
+
+<p>The result is the property that makes relational databases pleasant under load: <strong>readers never block writers and writers never block readers</strong>. Writers still block other writers of the <em>same row</em> (a row lock), which is what stops two checkouts from both selling the last mug. PostgreSQL, MySQL's InnoDB engine, Oracle, CockroachDB and many others are MVCC engines; they differ in where the old versions live. Step through PostgreSQL's way:</p>
+
+<figure class="anim" data-autoplay data-interval="4400">
+<figcaption class="anim-title">MVCC in PostgreSQL: an update adds a row version, and each snapshot sees the version it should</figcaption>
+<svg viewBox="0 0 720 306" role="img" aria-labelledby="mvcc-title">
+<title id="mvcc-title">Transaction A keeps reading the old price from its snapshot while transaction B writes a new row version; VACUUM removes the old version only after A ends; InnoDB keeps old versions in an undo log instead</title>
+<text class="k-t-sm k-t-b" x="16" y="26">SESSIONS</text>
+<rect class="k-box" x="16" y="36" width="226" height="96" rx="8" data-cls="1:k-box;2:k-cp;6:k-box" data-hl="2"/>
+<use href="#i-chart" x="28" y="48" width="32" height="32" class="i-helm"/>
+<text class="k-t k-t-b" x="70" y="62">Transaction A</text>
+<text class="k-t-sm" x="70" y="80">report, REPEATABLE READ</text>
+<text class="k-t-sm k-t-b" x="28" y="116" data-text="1:not started;2:snapshot taken: reads 1200;3:reads again: 1200;4:reads again: still 1200;5:still open;6:committed">not started</text>
+<rect class="k-box" x="16" y="150" width="226" height="96" rx="8" data-cls="1:k-box;3:k-cp;4:k-box" data-hl="3"/>
+<use href="#i-gear" x="28" y="162" width="32" height="32" class="i-helm"/>
+<text class="k-t k-t-b" x="70" y="176">Transaction B</text>
+<text class="k-t-sm" x="70" y="194">price change, XID 105</text>
+<text class="k-t-sm k-t-b" x="28" y="230" data-text="1:not started;3:UPDATE price to 1500;4:committed: others see 1500">not started</text>
+<path class="k-line-helm" d="M244 88 H280" marker-end="url(#k-arrow-helm)" data-show="2-5"/>
+<path class="k-line-helm" d="M244 198 C262 198, 262 148, 280 148" marker-end="url(#k-arrow-helm)" data-show="3"/>
+<rect class="k-panel" x="270" y="14" width="436" height="238" rx="10"/>
+<text class="k-t-sm k-t-b" x="284" y="34" data-text="1:POSTGRESQL: TABLE products, HEAP PAGE 0;7:MYSQL INNODB: CLUSTERED INDEX AND UNDO LOG">POSTGRESQL: TABLE products, HEAP PAGE 0</text>
+<g data-show="-6">
+<text class="k-t-sm k-t-b" x="296" y="56">ctid</text>
+<text class="k-t-sm k-t-b" x="366" y="56">xmin</text>
+<text class="k-t-sm k-t-b" x="436" y="56">xmax</text>
+<text class="k-t-sm k-t-b" x="506" y="56">name</text>
+<text class="k-t-sm k-t-b" x="630" y="56">price</text>
+</g>
+<g data-show="7">
+<text class="k-t-sm k-t-b" x="296" y="56">id</text>
+<text class="k-t-sm k-t-b" x="366" y="56">trx id</text>
+<text class="k-t-sm k-t-b" x="436" y="56">roll ptr</text>
+<text class="k-t-sm k-t-b" x="506" y="56">name</text>
+<text class="k-t-sm k-t-b" x="630" y="56">price</text>
+</g>
+<g data-show="-5">
+<rect class="k-pod" x="284" y="66" width="408" height="48" rx="6" data-cls="1:k-pod;3:k-svc;4:k-ghost" data-hl="2"/>
+<text class="k-t-sm k-t-mono" x="296" y="86">(0,7)</text>
+<text class="k-t-sm k-t-mono" x="366" y="86">100</text>
+<text class="k-t-sm k-t-mono k-t-b" x="436" y="86" data-text="1:0;3:105">0</text>
+<text class="k-t-sm k-t-mono" x="506" y="86">Blue mug</text>
+<text class="k-t-sm k-t-mono" x="630" y="86">1200</text>
+<text class="k-t-sm" x="296" y="105" data-text="1:the only version: everyone sees it;2:inside A's snapshot: A reads it;3:B is replacing it: readers still see it;4:dead to new snapshots, A still sees it;5:dead, but A might still read it">the only version: everyone sees it</text>
+</g>
+<g data-show="6">
+<rect class="k-ghost" x="284" y="66" width="408" height="48" rx="6"/>
+<text class="k-t-sm" x="296" y="94">slot (0,7) is free again: a new row can use it</text>
+</g>
+<g data-show="3-6">
+<rect class="k-pod-new" x="284" y="124" width="408" height="48" rx="6" data-cls="3:k-pod-new;4:k-pod" data-hl="3"/>
+<text class="k-t-sm k-t-mono" x="296" y="144">(0,11)</text>
+<text class="k-t-sm k-t-mono" x="366" y="144">105</text>
+<text class="k-t-sm k-t-mono" x="436" y="144">0</text>
+<text class="k-t-sm k-t-mono" x="506" y="144">Blue mug</text>
+<text class="k-t-sm k-t-mono k-t-b" x="630" y="144">1500</text>
+<text class="k-t-sm" x="296" y="163" data-text="3:new version, uncommitted: only B sees it;4:committed: every new snapshot sees it">new version, uncommitted: only B sees it</text>
+</g>
+<g data-show="7">
+<rect class="k-pod" x="284" y="66" width="408" height="48" rx="6"/>
+<text class="k-t-sm k-t-mono" x="296" y="86">7</text>
+<text class="k-t-sm k-t-mono" x="366" y="86">105</text>
+<text class="k-t-sm k-t-mono" x="436" y="86">undo 1</text>
+<text class="k-t-sm k-t-mono" x="506" y="86">Blue mug</text>
+<text class="k-t-sm k-t-mono k-t-b" x="630" y="86">1500</text>
+<text class="k-t-sm" x="296" y="105">updated in place: the newest version lives here</text>
+<path class="k-line-helm" d="M680 96 V120" marker-end="url(#k-arrow-helm)"/>
+<rect class="k-store" x="284" y="124" width="408" height="48" rx="6"/>
+<use href="#i-log" x="294" y="133" width="30" height="30" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="334" y="144">undo record 1: price was 1200 (trx 100)</text>
+<text class="k-t-sm" x="334" y="163">older read views rebuild the old row from it</text>
+</g>
+<g data-show="5-">
+<rect class="s-warn" x="284" y="184" width="408" height="58" rx="6" data-cls="5:s-warn;6:s-good;7:k-box"/>
+<use href="#i-gear" x="294" y="198" width="30" height="30" class="i-warn" data-cls="5:i-warn;6:i-ok;7:i-helm"/>
+<text class="k-t-sm k-t-b" x="334" y="206" data-text="5:VACUUM: 1 dead version, not yet removable;6:VACUUM: 1 dead version removed;7:purge threads instead of VACUUM">VACUUM: 1 dead version, not yet removable</text>
+<text class="k-t-sm" x="334" y="226" data-text="5:A's snapshot might still need it;6:the free space map now offers the slot;7:they delete undo records no reader needs">A's snapshot might still need it</text>
+</g>
+<text class="k-t-sm" x="16" y="276">xmin: transaction that created the version</text>
+<text class="k-t-sm" x="16" y="294">xmax: transaction that replaced it, 0 if none</text>
+<text class="k-t-sm" x="360" y="276">snapshot: which transactions had committed</text>
+<text class="k-t-sm" x="360" y="294">when it was taken. Later ones are invisible.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>One version.</strong> The blue mug's row has a single version on page 0 of the table, at slot <code>(0,7)</code> (PostgreSQL calls the address a <code>ctid</code>). Its hidden <code>xmin</code> column says transaction 100 created it; <code>xmax</code> 0 says nobody has replaced or deleted it. Every session sees it.</li>
+  <li><strong>A takes a snapshot.</strong> Transaction A starts a stock report at the REPEATABLE READ isolation level and runs its first query. PostgreSQL records a snapshot: transactions up to 104 count, anything later is invisible to A for the rest of the transaction. A reads 1,200 cents.</li>
+  <li><strong>B updates without overwriting.</strong> Transaction B (transaction ID, or XID, 105) runs <code>UPDATE products SET price_cents = 1500 WHERE id = 7</code>. PostgreSQL writes a <em>new</em> version with <code>xmin</code> 105 and stamps the old one's <code>xmax</code> with 105. B holds a row lock, so a second writer to this row would wait, but readers do not: 105 has not committed, so A and everyone else still read the old version.</li>
+  <li><strong>B commits.</strong> Every snapshot taken from now on counts 105 as committed, so it skips the old version and sees 1,500. A's snapshot was taken before 105, so A keeps reading 1,200: a stable view for its whole report, with no locks taken. The writer never waited for the reader and the reader never waited for the writer.</li>
+  <li><strong>VACUUM has to wait.</strong> VACUUM (normally run for you by autovacuum) finds the old version. It is dead to every snapshot except A's, which might still read it, so it is "dead but not yet removable". This is why one long-running or forgotten transaction makes tables bloat.</li>
+  <li><strong>A ends, VACUUM reclaims.</strong> Once A commits, no snapshot can see the old version. VACUUM removes it and records the free slot in the free space map, so a future insert or update can reuse it. VACUUM does not shrink the file; it makes space reusable inside it.</li>
+  <li><strong>InnoDB does it differently.</strong> MySQL's InnoDB updates the row in place in the table's clustered index and copies the old values into the <strong>undo log</strong>, linked from the row by a roll pointer. A reader with an older read view follows the pointer to rebuild the version it should see, and background purge threads delete undo records no reader can need. Oracle also uses undo; SQL Server keeps versions in a version store only when snapshot isolation is switched on.</li>
+</ol>
+</figure>
+
+<h3 id="vacuum">VACUUM, bloat and wraparound</h3>
+
+<p>PostgreSQL's design makes updates and rollbacks cheap (an aborted transaction's versions are simply never visible) and keeps old versions right where readers can find them, but it leaves garbage in the table. <strong>Autovacuum</strong> is the background process that cleans it up. It wakes up for a table once enough rows have changed (by default 50 rows plus 20 percent of the table) and does three jobs:</p>
+
+<ul>
+  <li><strong>Removes dead row versions</strong> and their index entries, so the space can be reused. Space that is never reused is <strong>bloat</strong>: tables and indexes larger than their live data, slower scans, more memory used for the same rows.</li>
+  <li><strong>Updates the visibility map</strong>, which lets index-only scans skip table pages (see <a href="../system-design/07-databases.html#covering-indexes">covering indexes</a>), and refreshes planner statistics when it runs <code>ANALYZE</code>.</li>
+  <li><strong>Freezes old rows.</strong> Transaction IDs are 32-bit numbers that wrap around after about 4 billion transactions. VACUUM marks old rows as "frozen", visible to everyone forever, so that a wrapped-around XID can never make them look like they are from the future. If freezing falls far behind, PostgreSQL first warns and then stops accepting writes to protect your data. Busy systems that disable or starve autovacuum eventually hit this wall.</li>
+</ul>
+
+<p>Three habits prevent most VACUUM trouble. Let <code>HOT</code> (heap-only tuple) updates happen: when no indexed column changes and the page has room, the new version stays on the same page and no index is touched, so leave free space on hot tables with a <code>fillfactor</code> below 100. Make autovacuum more aggressive on big tables (a lower <code>autovacuum_vacuum_scale_factor</code>). And never leave transactions open: set <code>idle_in_transaction_session_timeout</code> and watch <code>pg_stat_activity</code>; an abandoned replication slot or a standby with <code>hot_standby_feedback</code> holds old versions back the same way. To return space to the operating system, <code>VACUUM FULL</code> rewrites the table under a lock and the <code>pg_repack</code> extension does it online. PostgreSQL 19 (November 2026) builds this in: its <code>REPACK</code> command, with the <code>CONCURRENTLY</code> option, reclaims the space without blocking reads and writes.</p>
+
+<h3 id="mvcc-elsewhere">MVCC in the other engines</h3>
+
+<table>
+  <thead><tr><th>Engine</th><th>Where old versions live</th><th>Who cleans up</th><th>What goes wrong</th></tr></thead>
+  <tbody>
+    <tr><td>PostgreSQL</td><td>In the table itself, next to the live version</td><td>VACUUM and autovacuum</td><td>Bloat and wraparound when VACUUM is starved or blocked by long transactions</td></tr>
+    <tr><td>MySQL InnoDB, MariaDB</td><td>Undo log; the table holds only the newest version</td><td>Purge threads</td><td>Long transactions grow the undo history (the "history list length"), slowing reads that must walk long version chains</td></tr>
+    <tr><td>Oracle</td><td>Undo segments</td><td>Undo retention, automatically</td><td>Long queries fail with "snapshot too old" (ORA-01555) when undo they need has been overwritten</td></tr>
+    <tr><td>SQL Server</td><td>Nothing by default (readers take shared locks); with snapshot isolation or <code>READ_COMMITTED_SNAPSHOT</code> on, a version store in <code>tempdb</code>, or in the database itself with Accelerated Database Recovery</td><td>A background cleanup task</td><td>Without versioning, readers and writers block each other; with it, version store growth</td></tr>
+    <tr><td>SQLite</td><td>In WAL mode, the write-ahead log holds new pages; readers keep reading up to the point in the log where they started</td><td>Checkpoints copy the log back into the database file</td><td>Only one writer at a time; a reader that never finishes stops the log from being reset</td></tr>
+  </tbody>
+</table>
+
+<p>Isolation levels sit on top of MVCC. The defaults differ, and code that is safe on one engine can have race conditions on another: PostgreSQL, Oracle and SQL Server default to <strong>Read Committed</strong> (each statement gets a fresh snapshot), MySQL InnoDB to <strong>Repeatable Read</strong> (one snapshot for the whole transaction), and SQLite transactions are effectively serializable because there is only one writer. Azure SQL Database switches <code>READ_COMMITTED_SNAPSHOT</code> on by default, so the same SQL Server code can behave differently in the cloud. The anomalies each level allows, and how to prevent lost updates and write skew, are taught in <a href="../system-design/09-consistency-consensus.html#isolation-levels">Consistency, CAP and consensus</a>.</p>
+
+<h2 id="postgresql">PostgreSQL</h2>
+
+<p>PostgreSQL grew out of Michael Stonebraker's Postgres project at the University of California, Berkeley (1986), gained SQL in 1995 and took its current name in 1996. No company owns it: a community of contributors from many companies ships it under the <strong>PostgreSQL Licence</strong>, a short permissive licence like BSD or MIT that lets you use, modify, embed and sell it. That licence, a reputation for correctness and an extension system are why every cloud and most new database companies build on it.</p>
+
+<h3 id="pg-architecture">Processes, memory and the write-ahead log</h3>
+
+<p>PostgreSQL uses a <strong>process per connection</strong>. The <em>postmaster</em> listens on port 5432 and starts an operating system process, a <em>backend</em>, for every client. Backends share <code>shared_buffers</code> (the cache of 8 KB pages) and the WAL buffers. Background processes write changed pages to disk, flush the log, run autovacuum, stream WAL to replicas and, since PostgreSQL 18, read pages ahead asynchronously. Because each connection is a whole process, thousands of idle connections waste memory, which is why deployments put a <a href="#pooling">connection pooler</a> in front.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="pgarch-title pgarch-desc">
+<title id="pgarch-title">How PostgreSQL turns a write into a durable commit</title>
+<desc id="pgarch-desc">App servers connect to the postmaster, which starts one backend process per connection. A backend writes a change record into the WAL buffers and changes the page in shared buffers, both in shared memory. At commit the WAL is flushed to the pg_wal directory with fsync. Later the checkpointer and background writer copy changed pages to the data files. The same WAL is streamed to a standby replica and copied to an archive for point-in-time restore. Autovacuum runs in the background.</desc>
+<use href="#i-server" x="34" y="28" width="44" height="44" class="i-helm"/>
+<text class="k-t-sm k-t-b k-t-c" x="56" y="90">app servers</text>
+<text class="k-t-sm k-t-c" x="56" y="106">connect on 5432</text>
+<path class="k-line" d="M80 42 L121 36" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M80 58 L121 92" marker-end="url(#k-arrow)"/>
+<rect class="k-cp" x="124" y="14" width="176" height="42" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="212" y="31">postmaster</text>
+<text class="k-t-sm k-t-c" x="212" y="47">one process per client</text>
+<path class="k-line" d="M212 56 V69" marker-end="url(#k-arrow)"/>
+<rect class="k-box" x="132" y="80" width="176" height="52" rx="8"/>
+<rect class="k-box" x="128" y="76" width="176" height="52" rx="8"/>
+<rect class="k-box" x="124" y="72" width="176" height="52" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="212" y="94">backend processes</text>
+<text class="k-t-sm k-t-c" x="212" y="111">parse, plan, run SQL</text>
+<circle class="k-svc" cx="322" cy="80" r="9"/>
+<text class="k-t-sm k-t-b k-t-c" x="322" y="84">1</text>
+<path class="k-line-helm" d="M310 100 H337" marker-end="url(#k-arrow-helm)"/>
+<rect class="k-panel" x="340" y="14" width="366" height="122" rx="10"/>
+<text class="k-t-sm k-t-b" x="354" y="32">SHARED MEMORY</text>
+<rect class="k-store" x="354" y="42" width="150" height="84" rx="6"/>
+<text class="k-t-sm k-t-mono k-t-b" x="366" y="60">wal_buffers</text>
+<text class="k-t-sm" x="366" y="76">change records</text>
+<rect class="s-trust" x="366" y="90" width="14" height="18"/>
+<rect class="s-trust" x="384" y="90" width="14" height="18"/>
+<rect class="s-trust" x="402" y="90" width="14" height="18"/>
+<rect class="s-trust" x="420" y="90" width="14" height="18"/>
+<rect class="s-warn" x="438" y="90" width="14" height="18"/>
+<rect class="k-store" x="518" y="42" width="176" height="84" rx="6"/>
+<text class="k-t-sm k-t-mono k-t-b" x="530" y="60">shared_buffers</text>
+<text class="k-t-sm" x="530" y="76">cached 8 KB pages</text>
+<rect class="k-box" x="530" y="90" width="16" height="18"/>
+<rect class="k-box" x="550" y="90" width="16" height="18"/>
+<rect class="k-box" x="570" y="90" width="16" height="18"/>
+<rect class="s-warn" x="590" y="90" width="16" height="18"/>
+<rect class="k-box" x="610" y="90" width="16" height="18"/>
+<rect class="k-box" x="630" y="90" width="16" height="18"/>
+<rect class="k-box" x="650" y="90" width="16" height="18"/>
+<rect class="k-box" x="16" y="148" width="190" height="48" rx="8"/>
+<use href="#i-gear" x="26" y="157" width="30" height="30" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="64" y="168">autovacuum</text>
+<text class="k-t-sm" x="64" y="184">cleans dead versions</text>
+<path class="k-line-helm" d="M429 128 V243" marker-end="url(#k-arrow-helm)"/>
+<circle class="k-svc" cx="444" cy="160" r="9"/>
+<text class="k-t-sm k-t-b k-t-c" x="444" y="164">2</text>
+<text class="k-t-sm k-t-e" x="418" y="178">COMMIT flushes the WAL</text>
+<text class="k-t-sm k-t-e" x="418" y="194">with fsync, then says OK</text>
+<path class="k-line" d="M606 128 V243" marker-end="url(#k-arrow)"/>
+<circle class="k-svc" cx="621" cy="160" r="9"/>
+<text class="k-t-sm k-t-b k-t-c" x="621" y="164">3</text>
+<text class="k-t-sm k-t-e" x="596" y="178">checkpointer and</text>
+<text class="k-t-sm k-t-e" x="596" y="194">bg writer, later</text>
+<rect class="k-panel" x="340" y="214" width="366" height="106" rx="10"/>
+<text class="k-t-sm k-t-b" x="354" y="232">DISK</text>
+<rect class="k-store" x="354" y="246" width="150" height="62" rx="6"/>
+<text class="k-t-sm k-t-mono k-t-b" x="366" y="266">pg_wal/</text>
+<text class="k-t-sm" x="366" y="282">WAL segment files</text>
+<rect class="s-trust" x="366" y="290" width="14" height="10"/>
+<rect class="s-trust" x="384" y="290" width="14" height="10"/>
+<rect class="s-trust" x="402" y="290" width="14" height="10"/>
+<rect class="s-trust" x="420" y="290" width="14" height="10"/>
+<rect class="s-trust" x="438" y="290" width="14" height="10"/>
+<rect class="k-store" x="518" y="246" width="176" height="62" rx="6"/>
+<text class="k-t-sm k-t-mono k-t-b" x="530" y="266">base/</text>
+<text class="k-t-sm" x="530" y="282">table and index files</text>
+<rect class="k-box" x="530" y="290" width="16" height="10"/>
+<rect class="k-box" x="550" y="290" width="16" height="10"/>
+<rect class="k-box" x="570" y="290" width="16" height="10"/>
+<rect class="k-box" x="590" y="290" width="16" height="10"/>
+<rect class="k-box" x="610" y="290" width="16" height="10"/>
+<rect class="k-box" x="110" y="222" width="190" height="42" rx="8"/>
+<use href="#i-db" x="118" y="229" width="28" height="28" class="i-ok"/>
+<text class="k-t-sm k-t-b" x="154" y="240">standby replica</text>
+<text class="k-t-sm" x="154" y="256">WAL sender streams</text>
+<rect class="k-box" x="110" y="276" width="190" height="42" rx="8"/>
+<use href="#i-cloud" x="118" y="283" width="28" height="28" class="i-helm"/>
+<text class="k-t-sm k-t-b" x="154" y="294">WAL archive</text>
+<text class="k-t-sm" x="154" y="310">point-in-time restore</text>
+<path class="k-line-ok" d="M352 268 L304 246" marker-end="url(#k-arrow-ok)"/>
+<path class="k-line-helm" d="M352 292 L304 296" marker-end="url(#k-arrow-helm)"/>
+<circle class="k-svc" cx="326" cy="274" r="9"/>
+<text class="k-t-sm k-t-b k-t-c" x="326" y="278">4</text>
+</svg>
+<figcaption>(1) A backend appends a description of the change to the WAL buffers and edits the page in <code>shared_buffers</code>, which is now "dirty". (2) <code>COMMIT</code> flushes the WAL up to the commit record to the <code>pg_wal</code> directory and waits for <code>fsync</code>; only then does the client hear OK. (3) The data pages reach the table files later, at the next checkpoint (every five minutes by default) or when the background writer needs room. (4) The same WAL feeds streaming replicas and the archive. After a crash, PostgreSQL replays the WAL from the last checkpoint.</figcaption>
+</figure>
+
+<p>The WAL is the heart of PostgreSQL. It gives durability (<a href="../system-design/07-databases.html#acid-how">how write-ahead logging works</a>), crash recovery, <strong>point-in-time recovery</strong> (restore a base backup, then replay archived WAL up to, say, 14:31:59, just before someone dropped a table) and replication. pgBackRest and Barman manage backups and WAL archives on self-hosted servers. Per transaction, <code>SET synchronous_commit = off</code> returns before the WAL reaches disk: a crash may lose the last fraction of a second of commits but never corrupts data. Fine for clickstream inserts, not for payments.</p>
+
+<h3 id="pg-types">Data types beyond text and numbers</h3>
+
+<p>PostgreSQL's types let one table hold what would otherwise need a second database:</p>
+
+<dl class="terms">
+  <dt><code>jsonb</code></dt><dd>JSON stored in a parsed binary form (since 9.4, 2014), with operators to reach inside (<code>-&gt;</code>, <code>-&gt;&gt;</code>), containment (<code>@&gt;</code>) and GIN indexes that make "products where attributes contain colour yellow" fast. Use it for attributes that vary by product; keep fields you join, constrain or sort on as columns. PostgreSQL 17 added the standard <code>JSON_TABLE</code>.</dd>
+  <dt>Arrays</dt><dd><code>tags text[]</code>, queried with <code>tags @&gt; ARRAY['gift']</code> and indexed with GIN. Good for short lists; a list that grows without limit belongs in its own table.</dd>
+  <dt>Ranges and multiranges</dt><dd><code>tstzrange</code>, <code>daterange</code>, <code>int4range</code>: an interval as one value, with overlap (<code>&amp;&amp;</code>) and containment operators. Combined with an <strong>exclusion constraint</strong> they make double bookings impossible at the database level.</dd>
+  <dt>Enums and domains</dt><dd><code>CREATE TYPE order_status AS ENUM ('pending', 'paid', 'shipped')</code> gives a small, ordered set of values; a <em>domain</em> is a base type plus rules (<code>CREATE DOMAIN email AS text CHECK (value LIKE '%@%')</code>) reused across tables.</dd>
+  <dt>And more</dt><dd><code>uuid</code> (with <code>uuidv7()</code> since 18), <code>inet</code>, exact <code>numeric</code> for money, <code>interval</code>, and types from extensions such as <code>vector</code> and <code>geometry</code>.</dd>
+</dl>
+
+<p>Here the warehouse robots book charging docks. The exclusion constraint says "no two rows may have the same dock and overlapping time ranges"; the <code>btree_gist</code> extension, shipped with PostgreSQL, lets the GiST index compare the plain integer column too:</p>
+
+<pre class="code" data-lang="SQL"><code>CREATE EXTENSION btree_gist;
+CREATE TABLE dock_bookings (
+  dock_id integer   NOT NULL,
+  robot   text      NOT NULL,
+  during  tstzrange NOT NULL,
+  EXCLUDE USING gist (dock_id WITH =, during WITH &amp;&amp;)
+);
+INSERT INTO dock_bookings VALUES (3, 'robot-17', '[2026-12-16 10:00, 2026-12-16 11:00)');
+-- fails: overlaps robot-17's booking on dock 3
+INSERT INTO dock_bookings VALUES (3, 'robot-22', '[2026-12-16 10:30, 2026-12-16 11:30)');</code></pre>
+
+<p>PostgreSQL 18 adds the same idea as temporal keys: <code>PRIMARY KEY (dock_id, during WITHOUT OVERLAPS)</code>, and foreign keys that check a referenced row existed for the whole period.</p>
+
+<h3 id="pg-full-text">Full-text search</h3>
+
+<p>Full-text search has been built in since 2008. A <code>tsvector</code> is a document reduced to normalised words (lexemes) with positions: "jackets" becomes <code>jacket</code> and stop words disappear. <code>websearch_to_tsquery</code> parses what people type into search boxes (<code>"rain jacket" -kids</code>), a GIN index makes matching fast, and <code>ts_rank</code> weights name matches above description matches. You build this in the lab. It is good enough for many site searches and stays in the same transaction as your data, but has no BM25 relevance scoring, no typo tolerance without <code>pg_trgm</code>, and limited faceting; then use <code>pg_search</code> or a search engine (<a href="06-graph-time-series-search.html">module 06</a>).</p>
+
+<h3 id="pg-sql">CTEs, window functions and MERGE</h3>
+
+<p>PostgreSQL implements more of the SQL standard than most engines, and three features change how much logic you can push into one query:</p>
+
+<ul>
+  <li><strong>Common table expressions</strong> (<code>WITH</code>) name intermediate results, so a long query reads top to bottom. <code>WITH RECURSIVE</code> walks hierarchies such as a category tree or an org chart.</li>
+  <li><strong>Window functions</strong> compute across related rows without collapsing them: running totals, rankings, the previous order's date (<code>lag</code>), moving averages.</li>
+  <li><strong>MERGE</strong> (since 15) inserts, updates or deletes in one statement depending on whether a row matches; PostgreSQL 17 added <code>RETURNING</code> to it, with <code>merge_action()</code> telling you what happened to each row.</li>
+</ul>
+
+<p>Together they answer questions such as "the top three products by revenue in each category last month" in one statement: a CTE sums revenue per product, and <code>rank() OVER (PARTITION BY category ORDER BY revenue DESC)</code> numbers the products within each category.</p>
+
+<h3 id="pg-partitioning">Partitioning</h3>
+
+<p><strong>Declarative partitioning</strong> (since 10) splits one logical table into child tables by <code>RANGE</code> (a month of orders each), <code>LIST</code> (a region each) or <code>HASH</code>. Queries that filter on the key touch only matching partitions, indexes stay small, and deleting old data becomes dropping a partition instead of a slow <code>DELETE</code> that leaves millions of dead rows:</p>
+
+<pre class="code" data-lang="SQL"><code>CREATE TABLE orders (
+  id          bigint GENERATED ALWAYS AS IDENTITY,
+  customer_id bigint      NOT NULL,
+  created_at  timestamptz NOT NULL,
+  total_cents integer     NOT NULL,
+  PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE orders_2026_12 PARTITION OF orders
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+
+-- retention: remove a whole month without a DELETE
+ALTER TABLE orders DETACH PARTITION orders_2024_12 CONCURRENTLY;
+DROP TABLE orders_2024_12;</code></pre>
+
+<p>Two rules catch people out: primary keys and unique constraints must include the partition key, and queries that do not filter on it visit every partition. The <code>pg_partman</code> extension creates future partitions and drops old ones on a schedule. Partitioning stays on one server; splitting data across servers is sharding (<a href="../system-design/08-replication-sharding.html#sharding-strategies">sharding strategies</a>, and Citus in <a href="03-distributed-sql.html">module 03</a>).</p>
+
+<h3 id="pg-replication">Replication and high availability</h3>
+
+<p>PostgreSQL has two kinds of replication, both built from the WAL:</p>
+
+<ul>
+  <li><strong>Physical (streaming) replication</strong> ships WAL to standbys that replay it byte for byte and can serve read-only queries. It is asynchronous by default; <code>synchronous_standby_names</code> makes commits wait for standbys so failover loses nothing. A standby copies the whole server at the same major version.</li>
+  <li><strong>Logical replication</strong> (since 10) decodes WAL into row changes for chosen tables (<code>CREATE PUBLICATION</code>, <code>CREATE SUBSCRIPTION</code>); the subscriber can run another major version. Use it for near-zero-downtime upgrades and, with Debezium, for <a href="../system-design/12-distributed-data-patterns.html#cdc">change data capture</a>. 17 added failover slots; 19 replicates sequences too.</li>
+</ul>
+
+<p>PostgreSQL does <em>not</em> include automatic failover; something outside must do it: <strong>Patroni</strong> (the common choice on virtual machines, using etcd or Consul for leader election), repmgr or pg_auto_failover, the <a href="../cncf/storage.html#cloudnativepg">CloudNativePG</a> operator on Kubernetes, or your managed service. Replication lag, read-your-writes and failover pitfalls apply exactly as in <a href="../system-design/08-replication-sharding.html#replication-lag">Replication and sharding</a>; PostgreSQL 19's <code>WAIT</code> command lets a query on a standby wait until the standby has replayed a given write, a building block for read-your-writes.</p>
+
+<h3 id="pg-rls">Row level security</h3>
+
+<p><strong>Row level security (RLS)</strong> attaches a filter to a table that the database adds to every query, so a session only ever sees and changes its own rows. It is how many multi-tenant SaaS products isolate customers in shared tables, and how Supabase lets browsers query the database directly with a user's JSON Web Token (<a href="08-serverless-edge-baas.html">module 08</a>):</p>
+
+<pre class="code" data-lang="SQL"><code>ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON orders
+  USING (tenant_id = current_setting('app.tenant_id')::bigint);
+
+-- the API sets the tenant at the start of each transaction
+BEGIN;
+SET LOCAL app.tenant_id = '42';
+SELECT count(*) FROM orders;   -- only tenant 42's rows
+COMMIT;</code></pre>
+
+<p>Gotchas: superusers, <code>BYPASSRLS</code> roles and the table's owner (unless you add <code>FORCE ROW LEVEL SECURITY</code>) skip policies, so connect as a separate, unprivileged role. Use <code>SET LOCAL</code> so the setting ends with the transaction; a plain <code>SET</code> leaks to the next client of a transaction-mode pooler. Index <code>tenant_id</code>.</p>
+
+<h3 id="pg-versions">Versions: a new major release every year</h3>
+
+<p>PostgreSQL ships one major version a year, usually in September or October, and supports each for five years, with quarterly minor releases that are always safe to apply. 13 reached end of life in November 2025 and 14 in November 2026, so as of December 2026 versions 15 to 19 are supported. Major upgrades use <code>pg_upgrade</code> or a logical-replication switchover. This track's labs use PostgreSQL 17.</p>
+
+<table>
+  <thead><tr><th>Version</th><th>Released</th><th>Highlights</th></tr></thead>
+  <tbody>
+    <tr><td>17</td><td>September 2024</td><td>Incremental backups (<code>pg_basebackup --incremental</code> and <code>pg_combinebackup</code>); <code>JSON_TABLE</code> and the SQL/JSON functions; <code>MERGE ... RETURNING</code>; VACUUM using far less memory; failover slots for logical replication; <code>COPY</code> that can skip bad rows</td></tr>
+    <tr><td>18</td><td>September 2025</td><td>Asynchronous I/O (<code>io_method</code>: worker threads, or <code>io_uring</code> on Linux) for faster scans and vacuum; <code>uuidv7()</code>; virtual generated columns, computed on read, now the default; OAuth authentication; skip scan, so a multicolumn B-tree index can help queries that do not filter on its first column; <code>OLD</code> and <code>NEW</code> in <code>RETURNING</code>; temporal <code>WITHOUT OVERLAPS</code> keys; data checksums on by default for new clusters</td></tr>
+    <tr><td>19</td><td>November 2026, a few weeks later than usual; the newest major version as of December 2026</td><td><code>REPACK (CONCURRENTLY)</code> to reclaim space without blocking; <code>INSERT ... ON CONFLICT DO SELECT</code>, which returns the row that already exists; a <code>WAIT</code> command for read-your-writes on standbys; logical replication of sequences, and turning logical replication on without a restart; parallel index vacuuming in autovacuum; the <code>pg_plan_advice</code> extension for steering plans; JIT compilation off by default; RADIUS authentication removed</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extensions">Postgres for everything: the extension ecosystem</h2>
+
+<p>A smartphone is a camera, map and wallet because apps install into one operating system. PostgreSQL works the same way: an <strong>extension</strong>, installed with <code>CREATE EXTENSION</code>, adds types, functions, operators and index methods that run inside the server and share its transactions, backups and replication. That is the case for "just use Postgres": one system to run instead of five, with no data copied between them. Watch the shop's database gain roles:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">One PostgreSQL server gaining roles as extensions are added</figcaption>
+<svg viewBox="0 0 720 304" role="img" aria-labelledby="ext-title">
+<title id="ext-title">Extensions such as pgvector, PostGIS, TimescaleDB, pg_search, Apache AGE, pg_duckdb, Citus, pg_cron, pgmq and pg_stat_statements plug into one PostgreSQL server, which then shares one machine, one failure domain and one upgrade schedule across all of them</title>
+<path class="k-ghost" d="M198 37 L248 112" data-cls="1:k-ghost;2:k-line-helm"/>
+<path class="k-ghost" d="M198 93 L248 131" data-cls="1:k-ghost;2:k-line-helm"/>
+<path class="k-ghost" d="M198 149 L248 150" data-cls="1:k-ghost;3:k-line-helm"/>
+<path class="k-ghost" d="M198 205 L248 169" data-cls="1:k-ghost;4:k-line-helm"/>
+<path class="k-ghost" d="M198 261 L248 188" data-cls="1:k-ghost;5:k-line-helm"/>
+<path class="k-ghost" d="M522 37 L472 112" data-cls="1:k-ghost;4:k-line-helm"/>
+<path class="k-ghost" d="M522 93 L472 131" data-cls="1:k-ghost;5:k-line-helm"/>
+<path class="k-ghost" d="M522 149 L472 150" data-cls="1:k-ghost;6:k-line-helm"/>
+<path class="k-ghost" d="M522 205 L472 169" data-cls="1:k-ghost;6:k-line-helm"/>
+<path class="k-ghost" d="M522 261 L472 188" data-cls="1:k-ghost;6:k-line-helm"/>
+<rect class="k-cp" x="250" y="100" width="220" height="100" rx="12" data-cls="1:k-cp;7:k-pod-bad"/>
+<use href="#i-db" x="342" y="108" width="36" height="36" class="i-helm" data-cls="1:i-helm;7:i-bad"/>
+<text class="k-t k-t-b k-t-c" x="360" y="164">PostgreSQL</text>
+<text class="k-t-sm k-t-c" x="360" y="184" data-text="1:tables, JSONB, full-text search;2:+ vectors and maps;3:+ time series;4:+ BM25 search and graphs;5:+ analytics and sharding;6:+ jobs, queues, query stats;7:one server, ten jobs">tables, JSONB, full-text search</text>
+<rect class="k-ghost" x="16" y="14" width="180" height="46" rx="8" data-cls="1:k-ghost;2:k-pod-new" data-hl="2"/>
+<g data-show="2-">
+<text class="k-t-sm k-t-b" x="28" y="33">pgvector</text>
+<text class="k-t-sm" x="28" y="50">embeddings and vectors</text>
+</g>
+<rect class="k-ghost" x="16" y="70" width="180" height="46" rx="8" data-cls="1:k-ghost;2:k-pod-new" data-hl="2"/>
+<g data-show="2-">
+<text class="k-t-sm k-t-b" x="28" y="89">PostGIS</text>
+<text class="k-t-sm" x="28" y="106">maps and geospatial</text>
+</g>
+<rect class="k-ghost" x="16" y="126" width="180" height="46" rx="8" data-cls="1:k-ghost;3:k-pod-new" data-hl="3"/>
+<g data-show="3-">
+<text class="k-t-sm k-t-b" x="28" y="145">TimescaleDB</text>
+<text class="k-t-sm" x="28" y="162">time-series hypertables</text>
+</g>
+<rect class="k-ghost" x="16" y="182" width="180" height="46" rx="8" data-cls="1:k-ghost;4:k-pod-new" data-hl="4"/>
+<g data-show="4-">
+<text class="k-t-sm k-t-b" x="28" y="201">Apache AGE</text>
+<text class="k-t-sm" x="28" y="218">graph queries in Cypher</text>
+</g>
+<rect class="k-ghost" x="16" y="238" width="180" height="46" rx="8" data-cls="1:k-ghost;5:k-pod-new" data-hl="5"/>
+<g data-show="5-">
+<text class="k-t-sm k-t-b" x="28" y="257">Citus</text>
+<text class="k-t-sm" x="28" y="274">sharding across nodes</text>
+</g>
+<rect class="k-ghost" x="524" y="14" width="180" height="46" rx="8" data-cls="1:k-ghost;4:k-pod-new" data-hl="4"/>
+<g data-show="4-">
+<text class="k-t-sm k-t-b" x="536" y="33">pg_search</text>
+<text class="k-t-sm" x="536" y="50">BM25 full-text search</text>
+</g>
+<rect class="k-ghost" x="524" y="70" width="180" height="46" rx="8" data-cls="1:k-ghost;5:k-pod-new" data-hl="5"/>
+<g data-show="5-">
+<text class="k-t-sm k-t-b" x="536" y="89">pg_duckdb</text>
+<text class="k-t-sm" x="536" y="106">analytics with DuckDB</text>
+</g>
+<rect class="k-ghost" x="524" y="126" width="180" height="46" rx="8" data-cls="1:k-ghost;6:k-pod-new" data-hl="6"/>
+<g data-show="6-">
+<text class="k-t-sm k-t-b" x="536" y="145">pg_cron</text>
+<text class="k-t-sm" x="536" y="162">scheduled jobs</text>
+</g>
+<rect class="k-ghost" x="524" y="182" width="180" height="46" rx="8" data-cls="1:k-ghost;6:k-pod-new" data-hl="6"/>
+<g data-show="6-">
+<text class="k-t-sm k-t-b" x="536" y="201">pgmq</text>
+<text class="k-t-sm" x="536" y="218">message queues</text>
+</g>
+<rect class="k-ghost" x="524" y="238" width="180" height="46" rx="8" data-cls="1:k-ghost;6:k-pod-new" data-hl="6"/>
+<g data-show="6-">
+<text class="k-t-sm k-t-b" x="536" y="257">pg_stat_statements</text>
+<text class="k-t-sm" x="536" y="274">query statistics</text>
+</g>
+<g data-show="7">
+<rect class="s-bad" x="262" y="212" width="196" height="86" rx="8"/>
+<text class="k-t-sm k-t-b k-t-bad k-t-c" x="360" y="232">Shared by every role:</text>
+<text class="k-t-sm k-t-c" x="360" y="250">one CPU and memory pool</text>
+<text class="k-t-sm k-t-c" x="360" y="266">one failure domain</text>
+<text class="k-t-sm k-t-c" x="360" y="282">one upgrade schedule</text>
+</g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The core.</strong> Out of the box PostgreSQL handles tables, <code>jsonb</code>, arrays, ranges and full-text search. The dashed slots are roles other databases would normally fill.</li>
+  <li><strong>Vectors and maps.</strong> <code>pgvector</code> adds a <code>vector</code> type with HNSW and IVFFlat indexes, so the shopping assistant's embeddings live next to the products (<a href="09-vector-ai-databases.html">module 09</a>). <code>PostGIS</code> adds geometry types, spatial indexes and hundreds of <code>ST_</code> functions ("warehouses within 50 km of alice").</li>
+  <li><strong>Time series.</strong> <code>TimescaleDB</code> turns a table into a time-partitioned <em>hypertable</em> with compression and continuous aggregates, for the robots' metrics (<a href="06-graph-time-series-search.html">module 06</a>).</li>
+  <li><strong>Search and graphs.</strong> ParadeDB's <code>pg_search</code> brings BM25-ranked search built on Tantivy; <code>Apache AGE</code> adds openCypher graph queries for "customers also bought" (<a href="06-graph-time-series-search.html">module 06</a>).</li>
+  <li><strong>Analytics and scale-out.</strong> <code>pg_duckdb</code> embeds DuckDB's columnar engine for fast analytics and Parquet files (<a href="07-analytics-olap.html">module 07</a>). <code>Citus</code> shards tables across PostgreSQL nodes (<a href="03-distributed-sql.html">module 03</a>).</li>
+  <li><strong>Operations.</strong> <code>pg_cron</code> schedules jobs inside the database. <code>pgmq</code> is a message queue in tables, so enqueueing commits with your data. <code>pg_stat_statements</code> records how often each query runs and how long it takes: install it everywhere.</li>
+  <li><strong>The catch.</strong> Every role shares one machine's CPU, memory and disk, one failure domain and one upgrade schedule. A heavy analytics query can slow checkout, one crash takes every feature down, and a major upgrade waits for every extension. Start here, measure, and move a role out when it hurts.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Extension</th><th>What it adds</th><th>Licence</th></tr></thead>
+  <tbody>
+    <tr><td><code>pgvector</code></td><td><code>vector</code>, <code>halfvec</code> and <code>sparsevec</code> types; HNSW and IVFFlat indexes; distance operators</td><td>PostgreSQL Licence</td></tr>
+    <tr><td>PostGIS</td><td>Geometry and geography types, GiST spatial indexes, spatial functions, raster and topology</td><td>GPLv2</td></tr>
+    <tr><td>TimescaleDB</td><td>Hypertables, compression, continuous aggregates, retention policies</td><td>Apache 2.0 core; some features under the Timescale Licence</td></tr>
+    <tr><td>Citus</td><td>Distributed tables and parallel queries across nodes</td><td>AGPLv3</td></tr>
+    <tr><td><code>pg_search</code> (ParadeDB)</td><td>BM25 full-text search indexes, facets</td><td>AGPLv3</td></tr>
+    <tr><td><code>pg_duckdb</code></td><td>DuckDB's engine for analytical queries; reads Parquet and CSV files in object storage</td><td>MIT</td></tr>
+    <tr><td>Apache AGE</td><td>Property graphs queried with openCypher</td><td>Apache 2.0</td></tr>
+    <tr><td><code>pg_cron</code></td><td>Cron-style job scheduler inside the database</td><td>PostgreSQL Licence</td></tr>
+    <tr><td><code>pgmq</code></td><td>Message queues in tables, with visibility timeouts and archiving</td><td>PostgreSQL Licence</td></tr>
+    <tr><td><code>pg_stat_statements</code></td><td>Statistics for every normalised query: calls, total and mean time, rows, buffer hits</td><td>Ships with PostgreSQL</td></tr>
+    <tr><td><code>pg_trgm</code>, <code>postgres_fdw</code>, <code>pgaudit</code>, <code>pg_partman</code></td><td>Trigram fuzzy matching; querying remote PostgreSQL servers as local tables; audit logging; partition management</td><td>Ship with PostgreSQL, or permissive</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <strong>Check extensions before you choose a host</strong>
+  <p>Managed services offer a fixed list of extensions. RDS, Aurora, Cloud SQL, AlloyDB and Azure flexible server all include pgvector, PostGIS, <code>pg_cron</code> and <code>pg_stat_statements</code>, but support for TimescaleDB, Citus, <code>pg_search</code> or <code>pg_duckdb</code> varies and changes, partly because of their licences. If an extension is why you chose PostgreSQL, choose the host for that extension.</p>
+</div>
+
+<h2 id="mysql">MySQL</h2>
+
+<p>MySQL was created in 1995 at MySQL AB, bought by Sun in 2008 and came to Oracle with Sun in 2010. It was the M in the LAMP stack that built much of the early web and is still one of the two most used open-source databases. The Community Edition is <strong>GPLv2</strong>; Oracle's commercial Enterprise Edition adds a thread pool, auditing and backup tools. MySQL uses a <strong>thread per connection</strong>, lighter than PostgreSQL's processes.</p>
+
+<h3 id="innodb">InnoDB and the clustered primary key</h3>
+
+<p>Since 5.5 (2010) the default storage engine is <strong>InnoDB</strong>, which stores each table <em>inside</em> the B-tree of its primary key: a <strong>clustered index</strong> (compare PostgreSQL's heap in <a href="../system-design/07-databases.html#primary-secondary">clustered indexes</a>). Range scans by primary key are fast; secondary indexes store the primary key, so lookups through them walk two B-trees. Primary key choice is therefore a performance decision:</p>
+
+<ul>
+  <li><strong>Keep it short.</strong> Every secondary index entry repeats it; a 36-character UUID string bloats them all.</li>
+  <li><strong>Keep it increasing.</strong> An <code>AUTO_INCREMENT</code> <code>BIGINT</code> or a UUIDv7 in <code>BINARY(16)</code> inserts at the right edge of the tree; random UUIDv4 keys split pages all over it.</li>
+  <li><strong>Always declare one.</strong> Otherwise InnoDB invents a hidden row ID, and row-based replication of the table is slow.</li>
+</ul>
+
+<p>Under InnoDB's default Repeatable Read, plain reads use a snapshot, but locking reads and updates take <em>next-key locks</em> on the gaps between index entries, which causes surprising lock waits and deadlocks; keep transactions short and retry on deadlock (error 1213).</p>
+
+<h3 id="mysql-replication">Replication, Group Replication and InnoDB Cluster</h3>
+
+<ul>
+  <li><strong>Binary log replication.</strong> The primary writes row changes to its <strong>binlog</strong>; replicas fetch and apply it, asynchronously by default or semi-synchronously. GTIDs name every transaction so replicas can follow a new primary. Debezium reads the binlog for CDC.</li>
+  <li><strong>Group Replication.</strong> Three to nine servers agree on every transaction with a Paxos-based protocol; in single-primary mode the group elects a new primary automatically.</li>
+  <li><strong>InnoDB Cluster</strong> packages Group Replication with <strong>MySQL Router</strong>, which sends clients to the primary, and <strong>MySQL Shell</strong> to build it; ClusterSet adds other regions.</li>
+</ul>
+
+
+
+<h3 id="mysql-versions">Versions: 8.4 LTS and the 9.x innovation releases</h3>
+
+<p>Since 2023 MySQL has two tracks: <strong>LTS</strong> releases with years of fixes, and quarterly <strong>Innovation</strong> releases supported only until the next. MySQL 8.4 (April 2024) is the LTS line this track uses (<code>mysql:8.4</code>); 8.0 reached end of life in April 2026. 8.4 disables the old <code>mysql_native_password</code> authentication by default and 9.0 removed it. MySQL 9.0 (July 2024) added a <code>VECTOR</code> type; vector search itself is a HeatWave feature. Most production fleets stay on LTS.</p>
+
+<h3 id="mysql-fit">HeatWave, and where MySQL shines</h3>
+
+<p><strong>HeatWave</strong> is Oracle's managed MySQL on Oracle Cloud, also offered on AWS, with an in-memory columnar accelerator that runs analytics on live data, plus machine learning and a vector store.</p>
+
+<p>MySQL shines at simple, high-volume OLTP and read-heavy web apps. WordPress, Drupal, Magento and countless PHP apps run on it, and Meta, Uber, GitHub, Shopify and Slack run huge fleets, sharded with Vitess (created at YouTube; <a href="03-distributed-sql.html">module 03</a>, <a href="../cncf/storage.html#vitess">on Kubernetes</a>). Compared with PostgreSQL it has fewer types and index kinds (no partial indexes or exclusion constraints), few extensions, and DDL that commits implicitly, hence tools like gh-ost (<a href="../system-design/14-observability-operations.html#online-schema-change">online schema changes</a>). Compatible options include Percona Server, Aurora MySQL, PlanetScale (<a href="08-serverless-edge-baas.html">module 08</a>) and TiDB.</p>
+
+<h3 id="mariadb">MariaDB</h3>
+
+<p><strong>MariaDB</strong> is the fork of MySQL that its creator Monty Widenius started in 2009, worried about MySQL under Oracle. The code stays <strong>GPLv2</strong> under the MariaDB Foundation; MariaDB plc, taken private by K1 in 2024, sells subscriptions. Many Linux distributions ship it as their "MySQL", and Wikipedia runs on it. The two have diverged since MySQL 5.7 (GTIDs, JSON, system tables), so treat a move between them as a migration. MariaDB adds:</p>
+
+<ul>
+  <li><strong>Galera Cluster</strong>: synchronous multi-primary replication; every node accepts writes and conflicting commits are rolled back. Best on a fast local network.</li>
+  <li><strong>More storage engines</strong>: ColumnStore for analytics, MyRocks (LSM storage, <a href="../system-design/07-databases.html#lsm-tree">LSM-trees</a>), Spider for sharding across servers, plus system-versioned tables that keep every past version of a row queryable.</li>
+  <li><strong>Vector search</strong>: a <code>VECTOR</code> type with an HNSW-based index arrived in 11.7, and <strong>MariaDB 11.8 LTS</strong> (2025) is the first long-term release with it.</li>
+</ul>
+
+<p>Choose MariaDB for Galera clusters or when your platform standardises on it. Hosting is thinner than MySQL's: Amazon RDS offers it, but Azure Database for MariaDB was retired in 2025.</p>
+
+<h2 id="sql-server">Microsoft SQL Server and Azure SQL</h2>
+
+<p><strong>SQL Server</strong> began in 1989 as Microsoft's port of Sybase SQL Server. Its dialect, <strong>Transact-SQL (T-SQL)</strong>, adds variables, control flow and stored procedures, where much business logic in Microsoft shops lives. It runs on Windows and, since 2017, on Linux and in containers. It is proprietary; the Express edition (size-limited) and Developer edition (not for production) are free. Its strengths:</p>
+<ul>
+  <li><strong>Columnstore indexes</strong> (2012) for fast analytics on transactional tables, and <strong>In-Memory OLTP</strong> (2014).</li>
+  <li><strong>Always On availability groups</strong> (2012): replicated databases with automatic failover and readable secondaries.</li>
+  <li><strong>Query Store</strong> (2016) records plans over time and can force a known-good plan after a regression.</li>
+  <li><strong>Ledger tables</strong> (2022) make tampering detectable, and deep integration with .NET, Power BI and Active Directory keeps it the default in Microsoft estates.</li>
+</ul>
+
+<p><strong>SQL Server 2025</strong>, released in 2025, targets AI and developer workloads: a native <code>VECTOR</code> type with distance functions and DiskANN-based vector search, T-SQL functions that call embedding models, a native <code>JSON</code> type, regular-expression functions, and <em>optimized locking</em>, which holds far fewer row locks during updates. Remember from <a href="#mvcc-elsewhere">MVCC in the other engines</a> that SQL Server reads with locks by default; turn on Read Committed Snapshot Isolation for PostgreSQL-like behaviour.</p>
+
+<p><strong>Azure SQL Database</strong> is the same engine as a continuously patched managed database. Its <strong>Hyperscale</strong> tier separates compute from a distributed page store, so databases grow far beyond one server's disk and add replicas in minutes; the <strong>serverless</strong> tier scales with load and can pause when idle. <strong>Azure SQL Managed Instance</strong> is nearly fully compatible with on-premises SQL Server, the usual target for lift-and-shift. RDS and Cloud SQL host SQL Server too.</p>
+
+<h2 id="oracle">Oracle Database</h2>
+
+<p>Oracle shipped the first commercial SQL database in 1979 and still runs many of the largest banks, telecoms and governments. It is proprietary and among the most expensive to license, with options such as RAC priced separately. Its strengths:</p>
+
+<ul>
+  <li><strong>Real Application Clusters (RAC)</strong>: several servers read and write one database on shared storage, giving availability and scale-out without sharding.</li>
+  <li><strong>Exadata</strong> hardware, whose storage servers filter data before sending it (smart scan).</li>
+  <li><strong>Data Guard</strong> standbys, <strong>GoldenGate</strong> logical replication, <strong>Flashback</strong> queries of past data, PL/SQL and mature partitioning.</li>
+</ul>
+
+<p><strong>Oracle Database 23ai</strong>, a long-term release that appeared in Oracle's cloud in May 2024, added <strong>AI Vector Search</strong> (vectors and vector indexes in SQL), <strong>JSON Relational Duality</strong> views (the same data as JSON documents or tables), SQL property graphs and <code>BOOLEAN</code>; in late 2025 Oracle announced Oracle AI Database 26ai as its successor. <strong>Autonomous Database</strong> patches and tunes itself, and Oracle Database@Azure, @AWS and @Google Cloud run Exadata inside other clouds. Oracle Database Free suits learning.</p>
+
+<h3 id="db2">IBM Db2</h3>
+
+<p><strong>Db2</strong>, IBM's proprietary relational database since 1983, comes as <strong>Db2 for z/OS</strong> on mainframes, still running core banking, insurance and airline systems, and <strong>Db2 for Linux, UNIX and Windows</strong>, with pureScale clustering and BLU columnar tables. You meet it mostly when integrating with existing enterprises. Amazon RDS has offered Db2 since late 2023.</p>
+
+<h2 id="sqlite">SQLite: the database in your pocket</h2>
+
+<p>A server database is a restaurant: you send an order across the room. <strong>SQLite</strong> is a kitchen in your flat. It is a C library, written by D. Richard Hipp from 2000, that your program links in; the whole database is <strong>one ordinary file</strong>, with no server, port or accounts to manage. It is public domain, extremely well tested and the most widely deployed database engine: every Android and iOS phone, every major browser and countless apps embed it.</p>
+
+<h3 id="sqlite-how">How it works, and what modern SQLite offers</h3>
+
+<ul>
+  <li><strong>In-process speed.</strong> A query is a function call, not a network round trip.</li>
+  <li><strong>WAL mode.</strong> With <code>PRAGMA journal_mode = WAL</code>, writers append to a write-ahead log file next to the database, readers keep reading a consistent snapshot, and a checkpoint copies changes back. Readers never block the writer and the writer never blocks readers.</li>
+  <li><strong>One writer at a time.</strong> Only one write transaction in the whole database at once; others wait (with a busy timeout) or fail with "database is locked". Short transactions still allow thousands of writes a second.</li>
+  <li><strong>Types and JSON.</strong> SQLite's columns are flexible by default: a column declared <code>INTEGER</code> will store text. <code>STRICT</code> tables (3.37, 2021) enforce declared types. JSON functions are built in (<code>json_extract</code>, <code>json_each</code>, and the <code>-&gt;</code> and <code>-&gt;&gt;</code> operators since 3.38), plus full-text search (FTS5) and R*Tree spatial indexes as standard extensions.</li>
+</ul>
+
+<h3 id="sqlite-production">SQLite on servers</h3>
+
+<p>SQLite now runs on servers for apps that fit on one machine; Rails 8 (2024) supports it in production for data, cache and jobs. Tools fill the gaps:</p>
+<ul>
+  <li><strong>Litestream</strong> continuously streams the WAL to object storage such as S3, giving point-in-time restore for a single-file database.</li>
+  <li><strong>LiteFS</strong>, from Fly.io, replicates to read-only copies on other machines.</li>
+  <li><strong>libSQL</strong>, Turso's open fork of SQLite, adds a server mode, replication to the edge and vector search; Turso hosts it, and Supabase announced in October 2026 that it is acquiring Turso. Cloudflare <strong>D1</strong> offers SQLite databases as a serverless service. Both are covered in <a href="08-serverless-edge-baas.html">Serverless, edge and BaaS databases</a>.</li>
+</ul>
+
+<h3 id="sqlite-when">When SQLite is the right choice</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Choose SQLite for</h4>
+    <ul>
+      <li>Mobile and desktop apps, including the shop's offline mobile app (sync to the server is in <a href="08-serverless-edge-baas.html">module 08</a>).</li>
+      <li>Websites and internal tools that run on one server, read mostly, and want zero operations.</li>
+      <li>Tests, prototypes, command-line tools, data files and application file formats.</li>
+      <li>Edge and embedded devices, and per-user or per-tenant databases.</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h4>Choose a server database for</h4>
+    <ul>
+      <li>Many application servers writing to the same data.</li>
+      <li>Heavy concurrent writes, or long write transactions.</li>
+      <li>Fine-grained users, roles and network access control.</li>
+      <li>Built-in replication, failover and point-in-time recovery without add-on tools. Never put a SQLite file on a network file system; its locking is not reliable there.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="engines-compared">The five main engines side by side</h2>
+
+<p>Each engine answers the same questions differently: how it serves connections, where old row versions go, how it stays available, how it is licensed and where it shines.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 356" role="img" aria-labelledby="engines-title engines-desc">
+<title id="engines-title">PostgreSQL, MySQL, SQL Server, Oracle and SQLite compared on five points</title>
+<desc id="engines-desc">Five cards compare process model, where old row versions live, high availability, licence and sweet spot for PostgreSQL, MySQL, SQL Server, Oracle and SQLite.</desc>
+<rect class="k-cp" x="6" y="6" width="136" height="344" rx="10"/>
+<use href="#i-db" x="16" y="14" width="26" height="26" class="i-helm"/>
+<text class="k-t k-t-b" x="48" y="32">PostgreSQL</text>
+<path class="k-line" d="M16 48 H132"/>
+<text class="k-t-sm k-t-b k-t-helm" x="16" y="68">Process model</text>
+<text class="k-t-sm" x="16" y="84">one process per</text>
+<text class="k-t-sm" x="16" y="99">connection</text>
+<text class="k-t-sm k-t-b k-t-helm" x="16" y="126">Old row versions</text>
+<text class="k-t-sm" x="16" y="142">in the table,</text>
+<text class="k-t-sm" x="16" y="157">cleaned by VACUUM</text>
+<text class="k-t-sm k-t-b k-t-helm" x="16" y="184">High availability</text>
+<text class="k-t-sm" x="16" y="200">streaming</text>
+<text class="k-t-sm" x="16" y="215">replicas, Patroni</text>
+<text class="k-t-sm k-t-b k-t-helm" x="16" y="242">Licence</text>
+<text class="k-t-sm" x="16" y="258">PostgreSQL</text>
+<text class="k-t-sm" x="16" y="273">(permissive)</text>
+<text class="k-t-sm k-t-b k-t-helm" x="16" y="300">Sweet spot</text>
+<text class="k-t-sm" x="16" y="316">new apps, SaaS,</text>
+<text class="k-t-sm" x="16" y="331">extensions</text>
+<rect class="k-box" x="148" y="6" width="136" height="344" rx="10"/>
+<use href="#i-db" x="158" y="14" width="26" height="26" class="i-ink"/>
+<text class="k-t k-t-b" x="190" y="32">MySQL</text>
+<path class="k-line" d="M158 48 H274"/>
+<text class="k-t-sm k-t-b k-t-helm" x="158" y="68">Process model</text>
+<text class="k-t-sm" x="158" y="84">one thread per</text>
+<text class="k-t-sm" x="158" y="99">connection</text>
+<text class="k-t-sm k-t-b k-t-helm" x="158" y="126">Old row versions</text>
+<text class="k-t-sm" x="158" y="142">in the undo log,</text>
+<text class="k-t-sm" x="158" y="157">cleaned by purge</text>
+<text class="k-t-sm k-t-b k-t-helm" x="158" y="184">High availability</text>
+<text class="k-t-sm" x="158" y="200">Group Replication</text>
+<text class="k-t-sm" x="158" y="215">InnoDB Cluster</text>
+<text class="k-t-sm k-t-b k-t-helm" x="158" y="242">Licence</text>
+<text class="k-t-sm" x="158" y="258">GPLv2 or</text>
+<text class="k-t-sm" x="158" y="273">commercial</text>
+<text class="k-t-sm k-t-b k-t-helm" x="158" y="300">Sweet spot</text>
+<text class="k-t-sm" x="158" y="316">read-heavy web</text>
+<text class="k-t-sm" x="158" y="331">OLTP, WordPress</text>
+<rect class="k-box" x="290" y="6" width="136" height="344" rx="10"/>
+<use href="#i-db" x="300" y="14" width="26" height="26" class="i-ink"/>
+<text class="k-t k-t-b" x="332" y="32">SQL Server</text>
+<path class="k-line" d="M300 48 H416"/>
+<text class="k-t-sm k-t-b k-t-helm" x="300" y="68">Process model</text>
+<text class="k-t-sm" x="300" y="84">worker threads</text>
+<text class="k-t-sm" x="300" y="99">(SQLOS scheduler)</text>
+<text class="k-t-sm k-t-b k-t-helm" x="300" y="126">Old row versions</text>
+<text class="k-t-sm" x="300" y="142">locks by default,</text>
+<text class="k-t-sm" x="300" y="157">versions opt-in</text>
+<text class="k-t-sm k-t-b k-t-helm" x="300" y="184">High availability</text>
+<text class="k-t-sm" x="300" y="200">Always On</text>
+<text class="k-t-sm" x="300" y="215">AGs, clustering</text>
+<text class="k-t-sm k-t-b k-t-helm" x="300" y="242">Licence</text>
+<text class="k-t-sm" x="300" y="258">proprietary,</text>
+<text class="k-t-sm" x="300" y="273">free dev edition</text>
+<text class="k-t-sm k-t-b k-t-helm" x="300" y="300">Sweet spot</text>
+<text class="k-t-sm" x="300" y="316">Microsoft and</text>
+<text class="k-t-sm" x="300" y="331">.NET estates</text>
+<rect class="k-box" x="432" y="6" width="136" height="344" rx="10"/>
+<use href="#i-db" x="442" y="14" width="26" height="26" class="i-ink"/>
+<text class="k-t k-t-b" x="474" y="32">Oracle</text>
+<path class="k-line" d="M442 48 H558"/>
+<text class="k-t-sm k-t-b k-t-helm" x="442" y="68">Process model</text>
+<text class="k-t-sm" x="442" y="84">process per</text>
+<text class="k-t-sm" x="442" y="99">session, or shared</text>
+<text class="k-t-sm k-t-b k-t-helm" x="442" y="126">Old row versions</text>
+<text class="k-t-sm" x="442" y="142">in undo segments,</text>
+<text class="k-t-sm" x="442" y="157">flashback queries</text>
+<text class="k-t-sm k-t-b k-t-helm" x="442" y="184">High availability</text>
+<text class="k-t-sm" x="442" y="200">RAC, Data Guard,</text>
+<text class="k-t-sm" x="442" y="215">GoldenGate</text>
+<text class="k-t-sm k-t-b k-t-helm" x="442" y="242">Licence</text>
+<text class="k-t-sm" x="442" y="258">proprietary,</text>
+<text class="k-t-sm" x="442" y="273">small free edition</text>
+<text class="k-t-sm k-t-b k-t-helm" x="442" y="300">Sweet spot</text>
+<text class="k-t-sm" x="442" y="316">big enterprises,</text>
+<text class="k-t-sm" x="442" y="331">ERP, core banking</text>
+<rect class="k-box" x="574" y="6" width="136" height="344" rx="10"/>
+<use href="#i-doc" x="584" y="14" width="26" height="26" class="i-ink"/>
+<text class="k-t k-t-b" x="616" y="32">SQLite</text>
+<path class="k-line" d="M584 48 H700"/>
+<text class="k-t-sm k-t-b k-t-helm" x="584" y="68">Process model</text>
+<text class="k-t-sm" x="584" y="84">a library inside</text>
+<text class="k-t-sm" x="584" y="99">your process</text>
+<text class="k-t-sm k-t-b k-t-helm" x="584" y="126">Old row versions</text>
+<text class="k-t-sm" x="584" y="142">WAL file holds</text>
+<text class="k-t-sm" x="584" y="157">new page versions</text>
+<text class="k-t-sm k-t-b k-t-helm" x="584" y="184">High availability</text>
+<text class="k-t-sm" x="584" y="200">none built in;</text>
+<text class="k-t-sm" x="584" y="215">Litestream, LiteFS</text>
+<text class="k-t-sm k-t-b k-t-helm" x="584" y="242">Licence</text>
+<text class="k-t-sm" x="584" y="258">public domain</text>
+<text class="k-t-sm k-t-b k-t-helm" x="584" y="300">Sweet spot</text>
+<text class="k-t-sm" x="584" y="316">phones, desktop,</text>
+<text class="k-t-sm" x="584" y="331">edge, tests</text>
+</svg>
+<figcaption>All five speak SQL and give ACID transactions; the differences are in how they are built and sold. PostgreSQL is highlighted because it is the usual default for new projects, not because the others are worse: each is the right answer somewhere.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Product</th><th>Model / engine</th><th>Licence</th><th>Delivery</th><th>Best for</th></tr></thead>
+  <tbody>
+    <tr><td>PostgreSQL</td><td>Relational plus JSONB, arrays, ranges; heap tables with in-table MVCC; extensions</td><td>PostgreSQL Licence (permissive)</td><td>Self-hosted, every cloud (RDS, Aurora, Cloud SQL, AlloyDB, Azure), many specialist hosts</td><td>Default for new applications, SaaS, GIS, "one database for many jobs"</td></tr>
+    <tr><td>MySQL</td><td>Relational; InnoDB clustered B-trees with undo-log MVCC</td><td>GPLv2, or commercial from Oracle</td><td>Self-hosted, RDS, Aurora, Cloud SQL, Azure, HeatWave</td><td>High-volume simple OLTP, read-heavy web apps, the PHP ecosystem, sharding with Vitess</td></tr>
+    <tr><td>MariaDB</td><td>MySQL fork; InnoDB plus ColumnStore, MyRocks, Spider; Galera clustering</td><td>GPLv2</td><td>Self-hosted, Linux distributions, RDS, MariaDB plc cloud</td><td>Open-source MySQL-family deployments, multi-primary Galera clusters</td></tr>
+    <tr><td>SQL Server</td><td>Relational; T-SQL; row and columnstore; in-memory OLTP</td><td>Proprietary</td><td>Windows, Linux, containers; Azure SQL Database and Managed Instance; RDS; Cloud SQL</td><td>Microsoft and .NET estates, mixed OLTP and reporting, Power BI</td></tr>
+    <tr><td>Oracle Database</td><td>Converged: relational, JSON, graph, vectors; RAC shared-disk clustering</td><td>Proprietary</td><td>On-premises, Exadata, OCI Autonomous Database, Oracle Database@Azure, @AWS, @Google Cloud, RDS</td><td>Large enterprises, packaged ERP, core banking and telecoms</td></tr>
+    <tr><td>SQLite</td><td>Embedded relational library, one file per database, single writer</td><td>Public domain</td><td>Linked into apps; Turso and Cloudflare D1 as services</td><td>Mobile, desktop, edge, tests, single-server websites</td></tr>
+    <tr><td>IBM Db2</td><td>Relational; z/OS and LUW editions; pureScale clusters; BLU columnar</td><td>Proprietary</td><td>Mainframes, on-premises, IBM Cloud, RDS</td><td>Existing mainframe and IBM enterprise systems</td></tr>
+  </tbody>
+</table>
+
+<h2 id="managed">Managed relational services</h2>
+
+<p>Running a database well means patching, tested restores, replicas, failover, monitoring and upgrades, for years. A <strong>managed service</strong> does most of that for a higher price per unit of compute. For most teams it is the right default: the database is the hardest part of the stack to run.</p>
+
+<h3 id="aws">AWS: RDS and Aurora</h3>
+
+<p><strong>Amazon RDS</strong> runs PostgreSQL, MySQL, MariaDB, SQL Server, Oracle and Db2 with automated backups, point-in-time restore, read replicas and blue/green upgrades. A <em>Multi-AZ instance</em> keeps a passive synchronous standby; a <em>Multi-AZ DB cluster</em> (MySQL, PostgreSQL) has two readable standbys. Past a version's standard support date, RDS Extended Support costs extra: upgrade on time.</p>
+
+<p><strong>Amazon Aurora</strong> (MySQL- and PostgreSQL-compatible) keeps the engine's upper half but writes only log records to a distributed volume that keeps six copies across three availability zones.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 316" role="img" aria-labelledby="aurora-title aurora-desc">
+<title id="aurora-title">RDS Multi-AZ instance compared with an Aurora cluster</title>
+<desc id="aurora-desc">On the left, an RDS Multi-AZ instance: a primary with its own disk volume in zone a, and a standby with its own volume in zone b; every write is copied synchronously to zone b, and the standby serves no queries. On the right, an Aurora cluster: one writer and two readers share one storage volume that keeps six copies across three zones; a write commits when four of six copies have it.</desc>
+<rect class="k-panel" x="10" y="10" width="290" height="296" rx="10"/>
+<text class="k-t k-t-b" x="24" y="34">RDS Multi-AZ instance</text>
+<text class="k-t-sm k-t-c" x="81" y="58">zone a</text>
+<text class="k-t-sm k-t-c" x="229" y="58">zone b</text>
+<rect class="k-pod" x="26" y="68" width="110" height="48" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="81" y="88">primary</text>
+<text class="k-t-sm k-t-c" x="81" y="104">all traffic</text>
+<rect class="k-ghost" x="174" y="68" width="110" height="48" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="229" y="88">standby</text>
+<text class="k-t-sm k-t-c" x="229" y="104">no traffic</text>
+<path class="k-line" d="M81 116 V147" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M229 116 V147" marker-end="url(#k-arrow)"/>
+<rect class="k-store" x="26" y="150" width="110" height="50" rx="6"/>
+<text class="k-t-sm k-t-c" x="81" y="180">disk volume</text>
+<rect class="k-store" x="174" y="150" width="110" height="50" rx="6"/>
+<text class="k-t-sm k-t-c" x="229" y="180">disk volume</text>
+<path class="k-line-helm" d="M138 175 H171" marker-end="url(#k-arrow-helm)"/>
+<text class="k-t-sm k-t-c k-t-helm" x="155" y="230">Every write is copied to zone b.</text>
+<text class="k-t-sm k-t-c" x="155" y="252">The standby serves no queries.</text>
+<text class="k-t-sm k-t-c" x="155" y="272">On failure, the DNS name moves</text>
+<text class="k-t-sm k-t-c" x="155" y="290">to the standby.</text>
+<rect class="k-panel" x="316" y="10" width="394" height="296" rx="10"/>
+<text class="k-t k-t-b" x="330" y="34">Aurora cluster</text>
+<rect class="k-pod" x="330" y="56" width="114" height="48" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="387" y="76">writer</text>
+<text class="k-t-sm k-t-c" x="387" y="92">reads, writes</text>
+<rect class="k-box" x="456" y="56" width="114" height="48" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="513" y="76">reader</text>
+<text class="k-t-sm k-t-c" x="513" y="92">reads only</text>
+<rect class="k-box" x="582" y="56" width="114" height="48" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="639" y="76">reader</text>
+<text class="k-t-sm k-t-c" x="639" y="92">reads only</text>
+<path class="k-line-helm" d="M387 104 V125" marker-end="url(#k-arrow-helm)"/>
+<path class="k-line" d="M513 125 V107" marker-end="url(#k-arrow)"/>
+<path class="k-line" d="M639 125 V107" marker-end="url(#k-arrow)"/>
+<rect class="k-store" x="330" y="128" width="366" height="102" rx="8"/>
+<text class="k-t-sm k-t-b k-t-c" x="513" y="148">one shared storage volume</text>
+<rect class="s-trust" x="344" y="162" width="46" height="34" rx="5"/>
+<text class="k-t-sm k-t-c" x="367" y="183">copy</text>
+<rect class="s-trust" x="396" y="162" width="46" height="34" rx="5"/>
+<text class="k-t-sm k-t-c" x="419" y="183">copy</text>
+<rect class="s-trust" x="466" y="162" width="46" height="34" rx="5"/>
+<text class="k-t-sm k-t-c" x="489" y="183">copy</text>
+<rect class="s-trust" x="518" y="162" width="46" height="34" rx="5"/>
+<text class="k-t-sm k-t-c" x="541" y="183">copy</text>
+<rect class="s-trust" x="588" y="162" width="46" height="34" rx="5"/>
+<text class="k-t-sm k-t-c" x="611" y="183">copy</text>
+<rect class="s-trust" x="640" y="162" width="46" height="34" rx="5"/>
+<text class="k-t-sm k-t-c" x="663" y="183">copy</text>
+<text class="k-t-sm k-t-c" x="393" y="218">zone a</text>
+<text class="k-t-sm k-t-c" x="515" y="218">zone b</text>
+<text class="k-t-sm k-t-c" x="637" y="218">zone c</text>
+<text class="k-t-sm k-t-c k-t-helm" x="513" y="252">A write commits when 4 of 6 copies have it.</text>
+<text class="k-t-sm k-t-c" x="513" y="272">Losing a whole zone does not stop writes.</text>
+<text class="k-t-sm k-t-c" x="513" y="290">Readers share the volume: no data to copy.</text>
+</svg>
+<figcaption>RDS Multi-AZ copies every block to a passive standby: simple and safe, but you pay for a server that serves nothing, and scaling reads needs separate replicas. Aurora's writer sends only log records to six storage copies; readers attach to the same volume, so adding one copies no data and promoting one on failover is fast. Aurora costs more per hour and bills storage I/O differently, so compare both for your workload.</figcaption>
+</figure>
+
+<p>Aurora adds up to 15 readers, <strong>Global Database</strong> replication to other regions and fast clones. <strong>Aurora Serverless v2</strong> scales capacity with load and, since November 2024, can scale to zero when idle. <strong>Aurora Limitless Database</strong> (October 2024) shards Aurora PostgreSQL, and <strong>Aurora DSQL</strong> (2025) is a distributed PostgreSQL-compatible database; both are in <a href="03-distributed-sql.html">Distributed SQL</a>.</p>
+
+<h3 id="google-cloud">Google Cloud: Cloud SQL and AlloyDB</h3>
+
+<p><strong>Cloud SQL</strong> runs PostgreSQL, MySQL and SQL Server in Enterprise and Enterprise Plus editions (higher availability, SSD data cache, near-zero-downtime maintenance). <strong>AlloyDB for PostgreSQL</strong> (GA December 2022) is Google's Aurora-like design with a <strong>columnar engine</strong> that speeds analytics on live data, a ScaNN-based vector index, and <strong>AlloyDB Omni</strong> to run it anywhere. Spanner is in <a href="03-distributed-sql.html">module 03</a>.</p>
+
+<h3 id="azure">Microsoft Azure</h3>
+
+<p><strong>Azure Database for PostgreSQL flexible server</strong> and <strong>for MySQL flexible server</strong> offer zone-redundant HA and read replicas; the older Single Server versions were retired (MySQL in 2024, PostgreSQL in March 2025). For SQL Server, see <a href="#sql-server">Azure SQL</a>.</p>
+
+<h3 id="postgres-hosts">Specialist hosts and running it yourself</h3>
+
+<p>Specialist hosts include Crunchy Bridge (Crunchy Data was bought by Snowflake in 2025), Aiven and EDB. <strong>Supabase</strong>, <strong>Neon</strong> (bought by Databricks in 2025) and <strong>Prisma Postgres</strong> are in <a href="08-serverless-edge-baas.html">module 08</a>. To run it yourself, use proven automation: <strong>Patroni</strong> and pgBackRest on virtual machines, or a Kubernetes operator such as <a href="../cncf/storage.html#cloudnativepg">CloudNativePG</a> (MySQL: Percona or Oracle operators, Vitess). Self-hosting gives any extension and setting, but only works if someone owns it.</p>
+
+<h3 id="managed-split">What the provider does and what stays yours</h3>
+
+<table>
+  <thead><tr><th>The provider handles</th><th>You still own</th></tr></thead>
+  <tbody>
+    <tr><td>Hardware, operating system and engine patches</td><td>Schema design, indexes, query performance and slow-query reviews</td></tr>
+    <tr><td>Automated backups and point-in-time restore</td><td>Testing restores, retention rules and cross-region or cross-account copies</td></tr>
+    <tr><td>Replication and failover mechanics</td><td>Choosing Multi-AZ, replica count, and making the application reconnect and retry</td></tr>
+    <tr><td>Minor version upgrades, often automatic</td><td>Scheduling and testing major upgrades before support ends</td></tr>
+    <tr><td>Encryption at rest and TLS endpoints</td><td>Network access, roles and least privilege, secret rotation (<a href="../security/12-secrets-management.html#dynamic-secrets">dynamic database credentials</a>)</td></tr>
+    <tr><td>Metrics and logs collection</td><td>Alerts on connections, replication lag, storage, long transactions; cost control</td></tr>
+  </tbody>
+</table>
+
+<h2 id="scaling">Scaling one relational database</h2>
+
+<p>One well-tuned PostgreSQL or MySQL server handles far more than most teams expect: tens of thousands of simple queries a second and terabytes of data are routine. Climb one rung at a time, measuring first.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 312" role="img" aria-labelledby="ladder-title ladder-desc">
+<title id="ladder-title">The scaling ladder for one relational database</title>
+<desc id="ladder-desc">Seven rungs from bottom to top: tune queries and indexes; scale up; pool connections; cache hot reads; add read replicas; partition and archive; split, then shard. An arrow on the right shows that lower rungs are cheap and reversible and higher rungs are harder to undo.</desc>
+<rect class="k-box" x="40" y="268" width="560" height="34" rx="8"/>
+<circle class="k-svc" cx="62" cy="285" r="11"/>
+<text class="k-t-sm k-t-b k-t-c" x="62" y="289">1</text>
+<text class="k-t k-t-b" x="84" y="290">Tune queries and indexes</text>
+<text class="k-t-sm" x="292" y="289">EXPLAIN, pg_stat_statements, slow query log</text>
+<rect class="k-box" x="40" y="226" width="560" height="34" rx="8"/>
+<circle class="k-svc" cx="62" cy="243" r="11"/>
+<text class="k-t-sm k-t-b k-t-c" x="62" y="247">2</text>
+<text class="k-t k-t-b" x="84" y="248">Scale up</text>
+<text class="k-t-sm" x="292" y="247">more cores, memory and faster storage</text>
+<rect class="k-box" x="40" y="184" width="560" height="34" rx="8"/>
+<circle class="k-svc" cx="62" cy="201" r="11"/>
+<text class="k-t-sm k-t-b k-t-c" x="62" y="205">3</text>
+<text class="k-t k-t-b" x="84" y="206">Pool connections</text>
+<text class="k-t-sm" x="292" y="205">PgBouncer, RDS Proxy, Supavisor, ProxySQL</text>
+<rect class="k-box" x="40" y="142" width="560" height="34" rx="8"/>
+<circle class="k-svc" cx="62" cy="159" r="11"/>
+<text class="k-t-sm k-t-b k-t-c" x="62" y="163">4</text>
+<text class="k-t k-t-b" x="84" y="164">Cache hot reads</text>
+<text class="k-t-sm" x="292" y="163">Redis or Valkey with cache-aside (module 04)</text>
+<rect class="k-box" x="40" y="100" width="560" height="34" rx="8"/>
+<circle class="k-svc" cx="62" cy="117" r="11"/>
+<text class="k-t-sm k-t-b k-t-c" x="62" y="121">5</text>
+<text class="k-t k-t-b" x="84" y="122">Add read replicas</text>
+<text class="k-t-sm" x="292" y="121">reads go there, writes stay on the primary</text>
+<rect class="k-box" x="40" y="58" width="560" height="34" rx="8"/>
+<circle class="k-svc" cx="62" cy="75" r="11"/>
+<text class="k-t-sm k-t-b k-t-c" x="62" y="79">6</text>
+<text class="k-t k-t-b" x="84" y="80">Partition and archive</text>
+<text class="k-t-sm" x="292" y="79">time partitions, detach and drop old ones</text>
+<rect class="k-pod-bad" x="40" y="16" width="560" height="34" rx="8"/>
+<circle class="k-svc" cx="62" cy="33" r="11"/>
+<text class="k-t-sm k-t-b k-t-c" x="62" y="37">7</text>
+<text class="k-t k-t-b" x="84" y="38">Split, then shard</text>
+<text class="k-t-sm" x="292" y="37">a database per domain, then Citus or Vitess</text>
+<path class="k-line-helm" d="M620 300 V22" marker-end="url(#k-arrow-helm)"/>
+<text class="k-t-sm k-t-bad" x="632" y="32">harder</text>
+<text class="k-t-sm k-t-bad" x="632" y="48">to undo</text>
+<text class="k-t-sm k-t-ok" x="632" y="280">cheap and</text>
+<text class="k-t-sm k-t-ok" x="632" y="296">reversible</text>
+</svg>
+<figcaption>Most "the database is slow" incidents end on rung 1: a missing index or a query that fetches a million rows to show twenty. Rungs 2 to 6 buy years of growth for most products. Rung 7 changes how every query and transaction works; take it when the write volume or data size of one primary is truly the limit, not before.</figcaption>
+</figure>
+
+<h3 id="pooling">Connection pooling</h3>
+
+<p>A database works best with a few active connections per CPU core, but app servers and serverless functions can ask for thousands. A <strong>pooler</strong> multiplexes many client connections onto a few server connections (<a href="../system-design/07-databases.html#connection-pooling">pooling basics</a>):</p>
+
+<ul>
+  <li><strong>PgBouncer</strong>: in <em>transaction</em> mode a server connection is lent for one transaction, so session state does not survive: use <code>SET LOCAL</code> and a version with prepared-statement support.</li>
+  <li><strong>RDS Proxy</strong> for RDS and Aurora, which also holds connections during failover.</li>
+  <li><strong>Supavisor</strong> (Elixir, for many tenants) and <strong>PgCat</strong> (Rust, with replica load balancing and sharding).</li>
+  <li><strong>ProxySQL</strong> and <strong>MySQL Router</strong> for MySQL, with read/write splitting.</li>
+</ul>
+
+
+
+<h3 id="replicas">Read replicas</h3>
+
+<p>Replicas take reads off the primary but lag behind it, so send reads that must see the user's own write to the primary (<a href="../system-design/08-replication-sharding.html#read-replicas">read replicas</a>, <a href="../system-design/08-replication-sharding.html#replication-lag">replication lag</a>). They do nothing for write volume: every replica replays every write.</p>
+
+<h3 id="partition-archive">Partition and archive</h3>
+
+<p>Large tables are usually large because of history. Partition by time (<a href="#pg-partitioning">partitioning</a>), keep recent partitions hot, and move old ones to cheap storage or analytics (<a href="07-analytics-olap.html">module 07</a>).</p>
+
+<h3 id="beyond-one-primary">Beyond one primary</h3>
+
+<p>When writes outgrow the largest machine, first split by domain: give catalogue, orders and payments their own databases owned by their own services (<a href="../system-design/12-distributed-data-patterns.html#database-per-service">database per service</a>). Then shard the domain that is still too big, with Citus for PostgreSQL or Vitess for MySQL, or move it to a distributed SQL database that shards and replicates for you. Sharding strategies are in <a href="../system-design/08-replication-sharding.html#sharding-strategies">Replication and sharding</a>; the products are in <a href="03-distributed-sql.html">Distributed SQL</a>.</p>
+
+<h2 id="best-fit">Where relational databases fit best</h2>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Systems of record</h4>
+    <p>Orders, payments, accounts, inventory: PostgreSQL or MySQL, managed, Multi-AZ, with constraints guarding the data.</p>
+  </div>
+  <div class="panel">
+    <h4>Multi-tenant SaaS</h4>
+    <p>PostgreSQL with <code>tenant_id</code> everywhere, row level security and a pooler; shard by tenant with Citus later.</p>
+  </div>
+  <div class="panel">
+    <h4>E-commerce</h4>
+    <p>Catalogue with <code>jsonb</code> attributes, orders and stock in one transactional database; conditional updates stop overselling.</p>
+  </div>
+  <div class="panel">
+    <h4>Fintech and ledgers</h4>
+    <p>Append-only double-entry ledgers with serializable transactions or row locks. Oracle, SQL Server and Db2 run much existing banking.</p>
+  </div>
+  <div class="panel">
+    <h4>ERP and CRM</h4>
+    <p>Packaged software dictates the database: Oracle apps on Oracle, Dynamics on SQL Server, SAP S/4HANA on SAP HANA.</p>
+  </div>
+  <div class="panel">
+    <h4>Content management</h4>
+    <p>WordPress and Drupal on MySQL or MariaDB; newer headless CMSs on PostgreSQL or SQLite.</p>
+  </div>
+  <div class="panel">
+    <h4>GIS and logistics</h4>
+    <p>PostGIS for delivery zones and nearest warehouses; SQL Server and Oracle have spatial types too.</p>
+  </div>
+  <div class="panel">
+    <h4>Mobile and desktop apps</h4>
+    <p>SQLite on the device, synchronised with a server database. Offline-first sync engines are in <a href="08-serverless-edge-baas.html">module 08</a>.</p>
+  </div>
+  <div class="panel">
+    <h4>REST and GraphQL APIs</h4>
+    <p>Most API state lives in a relational database; PostgREST and Hasura even generate APIs from the schema (<a href="08-serverless-edge-baas.html">module 08</a>).</p>
+  </div>
+</div>
+
+<div class="callout tip">
+  <strong>For APIs</strong>
+  <p>Relational features map directly onto good API behaviour. Store idempotency keys in a table with a <code>UNIQUE</code> constraint and <code>INSERT ... ON CONFLICT DO NOTHING</code> so a retried POST creates one order (<a href="../apis/05-reliability-performance.html#idempotency-keys">idempotency keys</a>). Use keyset pagination on an indexed column instead of large <code>OFFSET</code>s (<a href="../apis/03-rest-design.html#cursor-design">cursor design</a>). Implement ETags and <code>If-Match</code> with a version column and <code>UPDATE ... WHERE version = $1</code> (<a href="../apis/05-reliability-performance.html#optimistic-concurrency">optimistic concurrency</a>). Put a pooler in front if the API runs on serverless functions. More in <a href="10-choosing-a-database.html#for-apis">Choosing a database for APIs</a>.</p>
+</div>
+
+<div class="callout tip">
+  <strong>For AI apps</strong>
+  <p>Keep embeddings next to the rows they describe: pgvector in PostgreSQL, or the vector types in SQL Server 2025, Oracle 23ai, MySQL HeatWave and MariaDB 11.8. One query can then filter by price, stock and tenant and rank by similarity, and row level security applies to retrieval too, so the assistant cannot leak another customer's data. Give agents and MCP servers a read-only role with a statement timeout, never the application's owner account. Dedicated vector databases and when you need them are in <a href="09-vector-ai-databases.html">Vector and AI databases</a>; the decision guide is <a href="10-choosing-a-database.html#for-ai-apps">Choosing a database for AI apps</a>.</p>
+</div>
+
+<h2 id="at-a-glance">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Option</th><th>Choose it when</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>PostgreSQL</td><td>You start something new and want rich SQL, types and extensions, everywhere</td><td>Vacuum and bloat, process-per-connection (pool it), no built-in failover</td></tr>
+    <tr><td>MySQL</td><td>Simple high-volume OLTP, PHP ecosystem, existing MySQL skills, Vitess-scale sharding</td><td>Primary key design with InnoDB, fewer types and index kinds, gap-lock deadlocks</td></tr>
+    <tr><td>MariaDB</td><td>Open-source MySQL family with Galera multi-primary or your distribution's default</td><td>Divergence from MySQL; fewer managed options</td></tr>
+    <tr><td>SQL Server</td><td>Microsoft and .NET shops, mixed OLTP and reporting, Azure</td><td>Licensing cost, locking reads unless snapshot isolation is on</td></tr>
+    <tr><td>Oracle</td><td>Existing Oracle estates, RAC-level availability, packaged enterprise apps</td><td>Licensing cost and audits, lock-in</td></tr>
+    <tr><td>Db2</td><td>Mainframe and IBM-centred enterprises</td><td>Small talent pool and ecosystem for new projects</td></tr>
+    <tr><td>SQLite</td><td>Embedded, mobile, desktop, edge, single-server apps, tests</td><td>One writer at a time, no network access or built-in replication</td></tr>
+    <tr><td>Aurora or AlloyDB</td><td>Managed PostgreSQL or MySQL with fast failover, many readers, storage that grows by itself</td><td>Cloud lock-in, different cost model, still one writer</td></tr>
+    <tr><td>Postgres for everything</td><td>Small and medium teams that want one system to run</td><td>Shared CPU, failure domain and upgrades; move a role out when it hurts</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: JSONB, full-text search and MVCC in PostgreSQL, then SQLite</h2>
+<p class="lab-goal">Goal: run PostgreSQL 17 in Docker, store product attributes as <code>jsonb</code> and watch a GIN index change the plan, build ranked and typo-tolerant search, then watch MVCC keep an old row version alive for a snapshot until VACUUM can remove it. Finish with SQLite's WAL mode, strict tables, JSON functions and its single-writer lock. You need Docker and the <code>sqlite3</code> shell (3.37 or later; macOS includes it, on Linux install the <code>sqlite3</code> package). It takes about 30 minutes. Transaction IDs and timings on your machine will differ from the sample output; results and plan shapes will not.</p>
+<ol class="steps">
+<li>
+<p>Create the lab network (skip it if it exists from another Databases lab; Docker then says so) and start PostgreSQL 17 with the <code>pg_stat_statements</code> library preloaded. The loop waits until the server accepts connections.</p>
+<pre class="shell"><code>docker network create dblab
+docker run -d --name pg --network dblab -p 5432:5432 \
+  -e POSTGRES_PASSWORD=labpass -e POSTGRES_DB=shop \
+  postgres:17 -c shared_preload_libraries=pg_stat_statements
+until docker exec pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done</code></pre>
+<pre class="output"><code>127.0.0.1:5432 - no response
+127.0.0.1:5432 - accepting connections</code></pre>
+<p>If port 5432 is taken by a local PostgreSQL, change <code>-p 5432:5432</code> to <code>-p 5433:5432</code>; the lab talks to the server from inside the container.</p>
+</li>
+<li>
+<p>Check the major version and which extensions this image ships. <code>pg_trgm</code>, <code>pg_stat_statements</code> and <code>pageinspect</code> come with PostgreSQL; <code>vector</code> and <code>postgis</code> are missing because they are separate projects (module 09 uses the <code>pgvector/pgvector:pg17</code> image).</p>
+<pre class="shell"><code>docker exec -i pg psql -U postgres -d shop &lt;&lt;'SQL'
+SELECT current_setting('server_version_num')::int / 10000 AS major;
+SELECT name FROM pg_available_extensions
+WHERE name IN ('pg_trgm', 'pg_stat_statements', 'pageinspect', 'postgis', 'vector')
+ORDER BY name;
+SQL</code></pre>
+<pre class="output"><code> major
+-------
+    17
+(1 row)
+
+        name
+--------------------
+ pageinspect
+ pg_stat_statements
+ pg_trgm
+(3 rows)</code></pre>
+</li>
+<li>
+<p>Create the <code>products</code> table. Fixed fields are columns, varying attributes go in <code>jsonb</code>, and <code>search</code> is a stored generated column: PostgreSQL keeps the full-text vector up to date itself, with the name weighted above the description. Insert ten real products and 20,000 filler rows, then refresh statistics.</p>
+<pre class="shell"><code>docker exec -i pg psql -U postgres -d shop &lt;&lt;'SQL'
+CREATE TABLE products (
+  id          bigint   PRIMARY KEY,
+  name        text     NOT NULL,
+  description text     NOT NULL,
+  price_cents integer  NOT NULL CHECK (price_cents &gt;= 0),
+  attrs       jsonb    NOT NULL DEFAULT '{}',
+  search      tsvector GENERATED ALWAYS AS (
+                setweight(to_tsvector('english', name), 'A') ||
+                setweight(to_tsvector('english', description), 'B')) STORED
+);
+INSERT INTO products (id, name, description, price_cents, attrs) VALUES
+  (1, 'Rain jacket', 'Lightweight waterproof jacket with a packable hood', 8900,
+      '{"colour": "yellow", "waterproof": true, "sizes": ["S", "M", "L"]}'),
+  (2, 'Wool jacket', 'Warm winter coat in merino wool', 12900,
+      '{"colour": "grey", "waterproof": false, "sizes": ["M", "L"]}'),
+  (3, 'Hiking boots', 'Waterproof leather boots for long trails', 11900,
+      '{"colour": "brown", "waterproof": true}'),
+  (4, 'Trail running shoes', 'Light shoes with a grippy sole', 7900, '{"colour": "blue"}'),
+  (5, 'Umbrella', 'Compact umbrella with a windproof frame', 1900, '{"colour": "black"}'),
+  (6, 'Travel mug', 'Insulated mug that keeps coffee hot for hours', 2400,
+      '{"colour": "black", "capacity_ml": 450}'),
+  (7, 'Blue mug', 'Stoneware mug, dishwasher safe', 1200,
+      '{"colour": "blue", "capacity_ml": 350}'),
+  (8, 'Kettle', 'Electric kettle with a 1.7 litre capacity', 3500, '{"colour": "white"}'),
+  (9, 'Rain poncho', 'Waterproof poncho, lighter than a jacket', 2900,
+      '{"colour": "yellow", "waterproof": true}'),
+  (10, 'Picnic blanket', 'Soft blanket with a waterproof backing', 4500,
+      '{"colour": "green", "waterproof": true}');
+INSERT INTO products (id, name, description, price_cents, attrs)
+SELECT n, 'Catalog item ' || n, 'Placeholder product number ' || n, 500 + n % 20000,
+       jsonb_build_object('brand', 'brand_' || n % 500,
+                          'colour', (ARRAY['black', 'white', 'grey', 'green'])[1 + n % 4])
+FROM generate_series(1001, 21000) AS n;
+VACUUM ANALYZE products;
+SELECT count(*) AS products FROM products;
+SQL</code></pre>
+<pre class="output"><code>CREATE TABLE
+INSERT 0 10
+INSERT 0 20000
+VACUUM
+ products
+----------
+    20010
+(1 row)</code></pre>
+</li>
+<li>
+<p>Query inside the JSON with the containment operator <code>@&gt;</code> ("attributes contain this"). Look at the plan before and after adding a GIN index; the <code>jsonb_path_ops</code> operator class makes a smaller index that supports exactly this operator.</p>
+<pre class="shell"><code>docker exec -i pg psql -U postgres -d shop &lt;&lt;'SQL'
+SELECT id, name, attrs -&gt;&gt; 'colour' AS colour
+FROM products
+WHERE attrs @&gt; '{"colour": "yellow", "waterproof": true}'
+ORDER BY id;
+EXPLAIN (COSTS OFF)
+SELECT id FROM products WHERE attrs @&gt; '{"colour": "yellow", "waterproof": true}';
+CREATE INDEX products_attrs_idx ON products USING gin (attrs jsonb_path_ops);
+EXPLAIN (COSTS OFF)
+SELECT id FROM products WHERE attrs @&gt; '{"colour": "yellow", "waterproof": true}';
+SELECT id, name FROM products WHERE attrs @&gt; '{"sizes": ["M"]}' ORDER BY id;
+SQL</code></pre>
+<pre class="output"><code> id |    name     | colour
+----+-------------+--------
+  1 | Rain jacket | yellow
+  9 | Rain poncho | yellow
+(2 rows)
+
+                               QUERY PLAN
+------------------------------------------------------------------------
+ Seq Scan on products
+   Filter: (attrs @&gt; '{"colour": "yellow", "waterproof": true}'::jsonb)
+(2 rows)
+
+CREATE INDEX
+                                    QUERY PLAN
+----------------------------------------------------------------------------------
+ Bitmap Heap Scan on products
+   Recheck Cond: (attrs @&gt; '{"colour": "yellow", "waterproof": true}'::jsonb)
+   -&gt;  Bitmap Index Scan on products_attrs_idx
+         Index Cond: (attrs @&gt; '{"colour": "yellow", "waterproof": true}'::jsonb)
+(4 rows)
+
+ id |    name
+----+-------------
+  1 | Rain jacket
+  2 | Wool jacket
+(2 rows)</code></pre>
+<p>Without the index PostgreSQL reads all 20,010 rows; with it, GIN finds the two matches directly. The last query matches inside arrays: <code>sizes</code> including M.</p>
+</li>
+<li>
+<p>Full-text search on the generated column. <code>websearch_to_tsquery</code> turns what a shopper types into a query of normalised words, the GIN index finds matches, and <code>ts_rank</code> ranks a match in the name (weight A) above one in the description (weight B).</p>
+<pre class="shell"><code>docker exec -i pg psql -U postgres -d shop &lt;&lt;'SQL'
+CREATE INDEX products_search_idx ON products USING gin (search);
+SELECT websearch_to_tsquery('english', 'waterproof jackets') AS query;
+SELECT id, name FROM products
+WHERE search @@ websearch_to_tsquery('english', 'waterproof jackets')
+ORDER BY id;
+SELECT name, round(ts_rank(search, query)::numeric, 2) AS rank
+FROM products, websearch_to_tsquery('english', 'jacket') AS query
+WHERE search @@ query
+ORDER BY rank DESC;
+SQL</code></pre>
+<pre class="output"><code>CREATE INDEX
+          query
+-------------------------
+ 'waterproof' &amp; 'jacket'
+(1 row)
+
+ id |    name
+----+-------------
+  1 | Rain jacket
+  9 | Rain poncho
+(2 rows)
+
+    name     | rank
+-------------+------
+ Rain jacket | 0.67
+ Wool jacket | 0.61
+ Rain poncho | 0.24
+(3 rows)</code></pre>
+<p>"jackets" matched "jacket" because both reduce to the same lexeme; the poncho ranks lowest because only its description mentions a jacket.</p>
+</li>
+<li>
+<p>Full-text search needs correctly spelled words. For typos, the <code>pg_trgm</code> extension compares strings by their three-letter pieces (trigrams). The <code>&lt;&lt;-&gt;</code> operator is a word-similarity distance that a GiST trigram index can order by, so the nearest names come back first.</p>
+<pre class="shell"><code>docker exec -i pg psql -U postgres -d shop &lt;&lt;'SQL'
+CREATE EXTENSION pg_trgm;
+CREATE INDEX products_name_trgm_idx ON products USING gist (name gist_trgm_ops);
+SELECT name, round(word_similarity('jaket', name)::numeric, 2) AS score
+FROM products
+ORDER BY 'jaket' &lt;&lt;-&gt; name
+LIMIT 3;
+SQL</code></pre>
+<pre class="output"><code>CREATE EXTENSION
+CREATE INDEX
+      name      | score
+----------------+-------
+ Rain jacket    |  0.44
+ Wool jacket    |  0.44
+ Picnic blanket |  0.33
+(3 rows)</code></pre>
+<p>The jackets tie, so their order may swap; "blanket" shares the trigrams of "ket". Real search boxes use trigrams as a fallback when full-text finds nothing.</p>
+</li>
+<li>
+<p>Now watch MVCC. Open <strong>two terminals</strong> and start <code>psql</code> in each with the command below. In terminal A, start a repeatable-read transaction and read the blue mug, including the hidden <code>xmin</code> and <code>xmax</code> system columns: the transaction that created this row version, and the one that deleted or replaced it (0 for none).</p>
+<pre class="shell"><code>docker exec -it pg psql -U postgres -d shop</code></pre>
+<pre class="code" data-lang="psql, terminal A"><code>BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT xmin, xmax, price_cents FROM products WHERE id = 7;</code></pre>
+<pre class="output"><code> xmin | xmax | price_cents
+------+------+-------------
+  748 |    0 |        1200
+(1 row)</code></pre>
+<p>In terminal B, change the price. The update commits immediately and creates a new row version:</p>
+<pre class="code" data-lang="psql, terminal B"><code>UPDATE products SET price_cents = 1500 WHERE id = 7;
+SELECT xmin, xmax, price_cents FROM products WHERE id = 7;</code></pre>
+<pre class="output"><code>UPDATE 1
+ xmin | xmax | price_cents
+------+------+-------------
+  761 |    0 |        1500
+(1 row)</code></pre>
+<p>Back in terminal A, read again. A's snapshot still sees the old version, now marked as replaced by transaction 761:</p>
+<pre class="code" data-lang="psql, terminal A"><code>SELECT xmin, xmax, price_cents FROM products WHERE id = 7;</code></pre>
+<pre class="output"><code> xmin | xmax | price_cents
+------+------+-------------
+  748 |  761 |        1200
+(1 row)</code></pre>
+</li>
+<li>
+<p>In terminal B, run VACUUM. It finds the old version dead, but cannot remove it because A's snapshot might still need it (output trimmed):</p>
+<pre class="code" data-lang="psql, terminal B"><code>VACUUM (VERBOSE) products;</code></pre>
+<pre class="output"><code>INFO:  vacuuming "shop.public.products"
+INFO:  finished vacuuming "shop.public.products": index scans: 0
+...
+tuples: 0 removed, 20011 remain, 1 are dead but not yet removable
+removable cutoff: 761, which was 1 XIDs old when operation ended
+...</code></pre>
+<p>End A's transaction with <code>COMMIT;</code> in terminal A, then <em>straight away</em> run the same <code>VACUUM (VERBOSE) products;</code> in terminal B. This time the old version goes:</p>
+<pre class="output"><code>tuples: 1 removed, 20010 remain, 0 are dead but not yet removable</code></pre>
+<p>Finally, in terminal A run the <code>SELECT</code> once more: it now shows <code>761 | 0 | 1500</code>. This is the whole story of bloat: one forgotten open transaction holds back cleanup for the entire database. Quit both sessions with <code>\q</code>. (If you read the row in A before the second VACUUM, PostgreSQL may prune the page itself and VACUUM reports 0 removed; that is the same cleanup done earlier.)</p>
+</li>
+<li>
+<p>Optional: see which statements cost the most time. <code>pg_stat_statements</code> has been recording since the server started; the extension adds the view.</p>
+<pre class="shell"><code>docker exec -i pg psql -U postgres -d shop &lt;&lt;'SQL'
+CREATE EXTENSION pg_stat_statements;
+SELECT calls, round(mean_exec_time::numeric, 2) AS mean_ms, left(query, 60) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 5;
+SQL</code></pre>
+<p>Expect the filler <code>INSERT</code> and index builds at the top, with constants replaced by <code>$1</code>: statements are grouped by shape. On a real server, tuning starts here.</p>
+</li>
+<li>
+<p>Now SQLite, no Docker needed. Create a directory and a database in WAL mode with a <code>STRICT</code> table, then try to insert a price as text and an invalid JSON document.</p>
+<pre class="shell"><code>mkdir -p dblab-sqlite
+cd dblab-sqlite
+sqlite3 shop.db &lt;&lt;'SQL'
+PRAGMA journal_mode = WAL;
+CREATE TABLE orders (
+  id          TEXT    PRIMARY KEY,
+  customer    TEXT    NOT NULL,
+  total_cents INTEGER NOT NULL CHECK (total_cents &gt;= 0),
+  details     TEXT    NOT NULL CHECK (json_valid(details))
+) STRICT;
+INSERT INTO orders VALUES
+  ('ord_42', 'alice', 2400, '{"channel": "app", "items": [{"sku": "p_7", "qty": 2}]}'),
+  ('ord_43', 'bob',   1200, '{"channel": "web", "items": [{"sku": "p_9", "qty": 1}]}');
+INSERT INTO orders VALUES ('ord_44', 'bob', '12 euros', '{}');
+INSERT INTO orders VALUES ('ord_45', 'bob', 900, 'not json');
+SQL</code></pre>
+<pre class="output"><code>wal
+Error near line 11: cannot store TEXT value in INTEGER column orders.total_cents
+Error near line 12: CHECK constraint failed: json_valid(details)</code></pre>
+<p>Both bad rows were rejected (wording varies by version). Without <code>STRICT</code>, SQLite would have stored "12 euros" in the integer column.</p>
+</li>
+<li>
+<p>Query inside the JSON. <code>json_extract</code> reads a path, and <code>json_each</code> turns an array into rows you can join, like PostgreSQL's <code>jsonb_array_elements</code>.</p>
+<pre class="shell"><code>sqlite3 shop.db &lt;&lt;'SQL'
+.headers on
+.mode column
+SELECT id, customer,
+       json_extract(details, '$.channel')      AS channel,
+       json_extract(details, '$.items[0].sku') AS first_sku,
+       json_array_length(details, '$.items')   AS lines
+FROM orders;
+SELECT o.id,
+       json_extract(i.value, '$.sku') AS sku,
+       json_extract(i.value, '$.qty') AS qty
+FROM orders AS o, json_each(o.details, '$.items') AS i
+WHERE o.customer = 'alice';
+SQL</code></pre>
+<pre class="output"><code>  id    customer  channel  first_sku  lines
+------  --------  -------  ---------  -----
+ord_42  alice     app      p_7            1
+ord_43  bob       web      p_9            1
+  id    sku  qty
+------  ---  ---
+ord_42  p_7    2</code></pre>
+</li>
+<li>
+<p>See the single-writer rule. In <strong>terminal A</strong>, in the <code>dblab-sqlite</code> directory, open the database and start a write transaction without committing:</p>
+<pre class="shell"><code>sqlite3 shop.db</code></pre>
+<pre class="code" data-lang="sqlite3, terminal A"><code>BEGIN IMMEDIATE;
+INSERT INTO orders VALUES ('ord_46', 'carol', 3100, '{"channel": "app", "items": []}');</code></pre>
+<p>In <strong>terminal B</strong>, also in <code>dblab-sqlite</code>, read and then try to write:</p>
+<pre class="shell"><code>sqlite3 shop.db "SELECT count(*) FROM orders;"
+sqlite3 shop.db "INSERT INTO orders VALUES ('ord_47', 'dave', 800, '{}');"</code></pre>
+<pre class="output"><code>2
+Error in 2nd command line argument: database is locked</code></pre>
+<p>The reader was not blocked and saw the last committed state (2 orders, not carol's); the second writer failed at once. Now let the writer wait: run this in terminal B, and within 20 seconds type <code>COMMIT;</code> in terminal A.</p>
+<pre class="shell"><code>sqlite3 -cmd ".timeout 20000" shop.db "INSERT INTO orders VALUES ('ord_47', 'dave', 800, '{}');"
+sqlite3 shop.db "SELECT count(*) FROM orders;"</code></pre>
+<pre class="output"><code>4</code></pre>
+<p>With a busy timeout the second writer queued instead of failing; configure applications this way. Quit terminal A with <code>.quit</code>.</p>
+</li>
+<li>
+<p>Clean up: remove the container with its data volume and the network (if another lab still uses <code>dblab</code>, Docker refuses; remove it later), then the SQLite files.</p>
+<pre class="shell"><code>docker rm -f -v pg
+docker network rm dblab
+cd ..
+rm -f dblab-sqlite/shop.db dblab-sqlite/shop.db-wal dblab-sqlite/shop.db-shm
+rmdir dblab-sqlite</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create dblab</code></td><td>Create the shared network for the Databases labs.</td></tr>
+    <tr><td><code>docker run -d --name pg --network dblab -p 5432:5432 -e POSTGRES_PASSWORD=labpass -e POSTGRES_DB=shop postgres:17 -c shared_preload_libraries=pg_stat_statements</code></td><td>Start PostgreSQL 17 with query statistics enabled.</td></tr>
+    <tr><td><code>docker exec pg pg_isready -h 127.0.0.1 -U postgres</code></td><td>Check whether the server accepts connections.</td></tr>
+    <tr><td><code>docker exec -it pg psql -U postgres -d shop</code></td><td>Open an interactive SQL session.</td></tr>
+    <tr><td><code>EXPLAIN (COSTS OFF) SELECT id FROM products WHERE attrs @&gt; '{"colour": "yellow"}'</code></td><td>Show the plan shape for a JSONB containment query.</td></tr>
+    <tr><td><code>CREATE INDEX products_attrs_idx ON products USING gin (attrs jsonb_path_ops)</code></td><td>Index a <code>jsonb</code> column for <code>@&gt;</code> queries.</td></tr>
+    <tr><td><code>SELECT websearch_to_tsquery('english', 'waterproof jackets')</code></td><td>Turn search-box text into a full-text query.</td></tr>
+    <tr><td><code>CREATE EXTENSION pg_trgm</code></td><td>Add trigram similarity for typo-tolerant matching.</td></tr>
+    <tr><td><code>SELECT xmin, xmax, price_cents FROM products WHERE id = 7</code></td><td>Show which transactions created and replaced a row version.</td></tr>
+    <tr><td><code>VACUUM (VERBOSE) products</code></td><td>Remove dead row versions and report what could not be removed yet.</td></tr>
+    <tr><td><code>SELECT calls, mean_exec_time, query FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 5</code></td><td>Find the statements that use the most database time.</td></tr>
+    <tr><td><code>sqlite3 shop.db "PRAGMA journal_mode = WAL;"</code></td><td>Switch a SQLite database to write-ahead logging.</td></tr>
+    <tr><td><code>sqlite3 -cmd ".timeout 20000" shop.db "SELECT count(*) FROM orders;"</code></td><td>Run SQLite with a busy timeout so writers wait for the lock.</td></tr>
+    <tr><td><code>docker rm -f -v pg</code></td><td>Remove the container and its anonymous data volume.</td></tr>
+    <tr><td><code>docker network rm dblab</code></td><td>Remove the lab network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Autovacuum runs often, yet the orders table keeps growing and VACUUM VERBOSE reports thousands of rows "dead but not yet removable". pg_stat_activity shows a session "idle in transaction" since yesterday. What is happening, and what do you change?</summary>
+  <div><p>The open transaction's snapshot predates every dead version created since, so VACUUM must keep them all, as in the lab. Terminate the session, fix the code that left it open, and set <code>idle_in_transaction_session_timeout</code>. Abandoned replication slots and replicas with <code>hot_standby_feedback</code> hold cleanup back the same way. To return bloated space, use <code>pg_repack</code> or, on PostgreSQL 19, <code>REPACK CONCURRENTLY</code>.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A team uses random UUIDv4 strings in CHAR(36) as primary keys for a large MySQL InnoDB orders table. Inserts slow down as the table grows and every index is large. Why, and what would you use instead?</summary>
+  <div><p>InnoDB stores rows inside the primary key's B-tree. Random keys insert all over the tree, so each insert likely touches a page not in memory and splits pages, leaving them half full. Every secondary index also stores the 36-byte key in every entry. Use an <code>AUTO_INCREMENT</code> <code>BIGINT</code> internally (and a separate public ID if needed), or a time-ordered UUIDv7 stored as <code>BINARY(16)</code>, which inserts at the right edge of the tree like a counter. The same advice helps PostgreSQL indexes, and PostgreSQL 18 has <code>uuidv7()</code> built in.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop's mobile app must show order history and let people build a basket without a network connection. Why SQLite on the phone rather than a PostgreSQL server, and what is still needed?</summary>
+  <div><p>SQLite runs inside the app with no server, no network and one file, so queries work offline and are instant; it is built into iOS and Android and is designed for exactly this. A PostgreSQL server is unreachable when offline and is not meant to run on phones. What is still needed is synchronisation: sending offline changes to the server database and resolving conflicts, for example with an idempotent order API or a sync engine (module 08). The server stays the system of record; the phone holds a working copy.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>An API uses row level security with current_setting('app.tenant_id') behind PgBouncer in transaction mode. Occasionally a request sees another tenant's data. What is the likely bug?</summary>
+  <div><p>The application sets the tenant with a plain <code>SET app.tenant_id</code>, which lasts for the whole server session. In transaction mode, PgBouncer hands that server connection to another client after the transaction, which inherits the old setting if it does not set its own, or runs a query outside a transaction before setting it. Use <code>SET LOCAL</code> (or <code>set_config('app.tenant_id', ..., true)</code>) inside every transaction, make the policy fail closed when the setting is missing, and connect as a role that does not own the tables, so policies always apply.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>What do you gain by moving from an RDS Multi-AZ PostgreSQL instance to Aurora PostgreSQL, and what does not change?</summary>
+  <div><p>Readers share Aurora's six-copy storage, so you can add up to 15 quickly, failover promotes one fast, and storage grows by itself; the RDS standby serves no traffic. Unchanged: still one writer, PostgreSQL's SQL and MVCC, and you still own schema, queries and pooling. The cost model differs, so measure.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop runs orders, pgvector embeddings, product search with pg_search and nightly analytics on one PostgreSQL server. Checkout latency spikes every night at 02:00. What is going on, and what are the options?</summary>
+  <div><p>The nightly analytics (or a reindex) competes with checkout for the same CPU, memory, buffer cache and disk: the "one machine" risk of Postgres for everything. Options, cheapest first: run the heavy job on a read replica; limit it with a separate role, <code>statement_timeout</code> and lower parallelism; schedule it with <code>pg_cron</code> in smaller batches; then move analytics to a columnar store fed by CDC (module 07). Move a role out when measurements say it hurts, not before.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>In the lab, terminal A used REPEATABLE READ. What would its second SELECT have returned under the default READ COMMITTED, and why?</summary>
+  <div><p>The new price, 1500, with the new version's <code>xmin</code>. Under Read Committed, PostgreSQL takes a fresh snapshot for every statement, so each statement sees everything committed before it started. Under Repeatable Read the snapshot is taken at the first statement and kept for the whole transaction. Either way, A did not block B and B did not block A; that is MVCC.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Relational databases remain the default for systems of record: SQL, constraints and ACID transactions guard the data, and the PostgreSQL wire protocol now spans many engines.</li>
+  <li>MVCC lets readers and writers work without blocking each other by keeping row versions; PostgreSQL keeps them in the table and needs VACUUM, InnoDB and Oracle keep them in undo. Long transactions are the enemy in both.</li>
+  <li>PostgreSQL is the usual choice for new work: rich types, full-text search, partitioning, logical replication, row level security and a yearly release; 19 (November 2026) is the newest, and each version is supported for five years.</li>
+  <li>Extensions make one PostgreSQL server a vector store, GIS, time-series, search, queue and scheduler. That is simple to run until the roles compete for one machine, failure domain and upgrade schedule.</li>
+  <li>MySQL shines at high-volume simple OLTP; design short, increasing primary keys for InnoDB, and use 8.4 LTS. MariaDB is the GPL fork with Galera and its own path.</li>
+  <li>SQL Server and Oracle lead in Microsoft and large enterprise estates, with strong clustering and new vector and JSON features; Db2 lives on in mainframes.</li>
+  <li>SQLite is a library and a file, not a server: ideal for phones, desktops, edge and single-server apps, with one writer at a time.</li>
+  <li>Prefer a managed service; Aurora and AlloyDB separate compute from replicated storage. You still own schema, queries, restores, upgrades and access.</li>
+  <li>Scale one database step by step: tune, scale up, pool, cache, add replicas, partition; split and shard last.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

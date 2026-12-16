@@ -1,0 +1,940 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API best practices and capstone | APIs | Field Guide</title>
+<meta name="description" content="Running APIs in production: structured logs with request IDs, RED metrics, OpenTelemetry tracing with W3C traceparent, SLOs and error budgets, API analytics, governance and lifecycle, developer experience, a production checklist and reference architecture, plus a Docker Compose capstone with Keycloak, Kong and a token-validating API.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="apis" data-module="api-best-practices">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">10</p>
+  <h1>API best practices and capstone</h1>
+  <p class="plate-lede">Learn what it takes to run an API in production: logs, metrics and traces you can act on, service level objectives, governance across many APIs, a good developer experience and a checklist that ties the whole track together. Then build a small but complete secured API platform on your laptop.</p>
+</header>
+
+<p class="lede">Shipping an API is the start of its life, not the end. Once real clients depend on it, you need to know when it is slow before they tell you, find the one failing request among millions, change it without breaking anyone and eventually retire it cleanly. This final module collects the practices that make that routine, and closes with a capstone lab where an identity provider, a gateway and an API work together the way they would in production.</p>
+
+<h2 id="production-ready">What production-ready means</h2>
+
+<p>A restaurant can cook a great meal once in a home kitchen. Serving hundreds of meals every night is different: the kitchen needs hygiene rules, stock checks, tickets that track each order and a manager who notices when the grill is falling behind. An API is production-ready when the same is true of it. In practice that means six things, each covered earlier in this track:</p>
+
+<ul>
+  <li><strong>Well designed</strong>: consistent resources, errors and pagination, described by a contract (<a href="03-rest-design.html">REST design</a>, <a href="04-openapi-versioning.html">OpenAPI and versioning</a>).</li>
+  <li><strong>Secure</strong>: every caller authenticated, every object access authorised, every input validated (<a href="06-api-authentication.html">authentication</a>, <a href="07-api-authorization.html">authorization</a>, <a href="../security/11-api-security.html">API security</a>).</li>
+  <li><strong>Reliable and fast</strong>: timeouts, safe retries, limits and caching (<a href="05-reliability-performance.html">reliable and fast APIs</a>).</li>
+  <li><strong>Observable</strong>: you can see what it is doing and be told when it misbehaves. This module.</li>
+  <li><strong>Governed</strong>: someone owns it, it follows the house style and it has a lifecycle. This module.</li>
+  <li><strong>Pleasant to use</strong>: a developer can make a first successful call in minutes. This module.</li>
+</ul>
+
+<h2 id="observability">Observability: see what your API is doing</h2>
+
+<p><strong>Observability</strong> is how well you can understand a system's internal state from the outside, using the signals it emits. For APIs those are the classic three: <strong>logs</strong> (what happened to one request), <strong>metrics</strong> (numbers over time for many requests) and <strong>traces</strong> (one request's journey through every service). The Kubernetes track covers the tooling (<a href="../modules/20-observability.html#pillars">the three pillars</a>); here the focus is on what an API in particular should emit.</p>
+
+<h3 id="structured-logs">Structured logs with request IDs</h3>
+
+<p>Plain-text log lines are written for humans and are painful for machines. <strong>Structured logs</strong> are one JSON object per line with consistent field names, so a log platform can filter "all 5xx responses for client <code>acme-logistics</code> on <code>GET /v1/orders/{id}</code>" in seconds. The capstone API writes exactly one line per request:</p>
+
+<pre class="code" data-lang="JSON"><code>{"time": "2026-12-15T07:42:02Z", "level": "info", "request_id": "5d2f9c7e-0b1a-4c3e-9f8a-2e6d4b1c7a90", "method": "GET", "route": "/v1/orders/{id}", "status": 404, "duration_ms": 0.4, "client": "shop-cli", "sub": "b1e8a5f2-3c4d-4e6f-8a9b-0c1d2e3f4a5b"}</code></pre>
+
+<p>The most valuable field is the <strong>request ID</strong> (also called a correlation ID): a unique value assigned at the edge, passed to every service in a header and written in every log line and error response. When bob reports "my order page failed", support asks for the ID in the error body and finds every related log line across all services with one search. Good practice:</p>
+
+<ul>
+  <li><strong>Assign it once, at the edge,</strong> and propagate it (common header names are <code>X-Request-ID</code> and <code>X-Correlation-ID</code>). If you use tracing, the trace ID can serve as the request ID.</li>
+  <li><strong>Return it to the client</strong> in a response header and in problem-details error bodies.</li>
+  <li><strong>Log the route template</strong>, <code>/v1/orders/{id}</code>, not the raw path, so you can group requests, and log the client and user IDs so you can answer "who was affected?"</li>
+  <li><strong>Never log secrets or personal data</strong>: no <code>Authorization</code> headers, tokens, API keys, passwords, card numbers or full request bodies by default. Log a token's ID or the client ID instead. The Security track lists what never belongs in logs (<a href="../security/16-security-operations.html#log-never">what never to log</a>).</li>
+</ul>
+
+<h3 id="red-metrics">RED metrics for every route and consumer</h3>
+
+<p>For request-driven services, the <strong>RED method</strong> gives the three metrics that matter most: <strong>Rate</strong> (requests per second), <strong>Errors</strong> (failed requests per second, or as a share) and <strong>Duration</strong> (latency, as a histogram). Break them down by route template, method, status class and API consumer, and you can see at a glance that one partner's error rate jumped after their release while everyone else is fine. RED is a subset of the four golden signals, which add saturation (<a href="../modules/20-observability.html#golden-signals">golden signals</a>).</p>
+
+<p>With Prometheus (<a href="../cncf/observability.html#prometheus">Prometheus</a>), the queries look like this, assuming a counter <code>http_requests_total</code> and a histogram <code>http_request_duration_seconds</code> with <code>route</code> and <code>status</code> labels:</p>
+
+<pre class="code" data-lang="PromQL"><code># Rate: requests per second per route over the last 5 minutes
+sum by (route) (rate(http_requests_total[5m]))
+
+# Errors: share of 5xx responses per route
+sum by (route) (rate(http_requests_total{status=~"5.."}[5m]))
+  / sum by (route) (rate(http_requests_total[5m]))
+
+# Duration: p99 latency per route, from histogram buckets
+histogram_quantile(0.99, sum by (route, le) (rate(http_request_duration_seconds_bucket[5m])))</code></pre>
+
+<div class="callout warn">
+  <strong>Watch label cardinality</strong>
+  <p>Every distinct combination of label values is a separate time series. A label holding raw paths (<code>/v1/orders/ord_42</code>), user IDs or request IDs creates millions of series and can take down your metrics system. Use route templates and bounded values, and put per-user detail in logs and traces instead. The capstone API maps any unknown path to <code>other</code> for exactly this reason.</p>
+</div>
+
+<h3 id="tracing">Distributed tracing with OpenTelemetry</h3>
+
+<p>When one API call fans out to five services, a log line in each tells you little about where the time went. A <strong>distributed trace</strong> records the whole journey as a tree of <strong>spans</strong>, one per unit of work, each with a start time, a duration and attributes. The services agree on a shared <strong>trace ID</strong> by passing it in a header, which the W3C Trace Context recommendation standardises as <code>traceparent</code>. <strong>OpenTelemetry</strong>, a CNCF project, provides the vendor-neutral APIs, SDKs and the Collector that most tracing setups now use (<a href="../cncf/observability.html#opentelemetry">OpenTelemetry</a>).</p>
+
+<figure class="anim" data-autoplay data-interval="4000">
+<figcaption class="anim-title">One request, one trace: how traceparent ties the gateway, the API and the database together</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="trace-title">
+  <title id="trace-title">A request passes from the shop app through the gateway and the orders API to the database, carrying a traceparent header, and the spans form a waterfall that reveals a slow query</title>
+
+  <rect class="k-box" x="20" y="24" width="130" height="72" rx="10" data-hl="1"/>
+  <use href="#i-phone" class="i-helm" x="30" y="36" width="32" height="32"/>
+  <text class="k-t k-t-b" x="70" y="54">shop app</text>
+  <text class="k-t-sm" x="70" y="72">alice</text>
+
+  <rect class="k-box" x="190" y="24" width="140" height="72" rx="10" data-hl="1,2"/>
+  <use href="#i-gateway" x="200" y="36" width="32" height="32"/>
+  <text class="k-t k-t-b" x="240" y="54">gateway</text>
+  <text class="k-t-sm" x="240" y="72">root span</text>
+
+  <rect class="k-box" x="370" y="24" width="140" height="72" rx="10" data-hl="2,3"/>
+  <use href="#i-server" x="380" y="36" width="32" height="32"/>
+  <text class="k-t k-t-b" x="420" y="54">orders API</text>
+  <text class="k-t-sm" x="420" y="72">OTel SDK</text>
+
+  <rect class="k-box" x="550" y="24" width="150" height="72" rx="10" data-hl="3"/>
+  <use href="#i-db" x="560" y="36" width="32" height="32"/>
+  <text class="k-t k-t-b" x="600" y="54">database</text>
+  <text class="k-t-sm" x="600" y="72">and stock check</text>
+
+  <path class="k-line-helm" d="M150 60 H187" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M330 60 H367" marker-end="url(#k-arrow-helm)" data-show="2-"/>
+  <path class="k-line-helm" d="M510 60 H547" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+
+  <rect class="k-box" x="20" y="106" width="680" height="48" rx="8"/>
+  <text class="k-t-sm k-t-mono" x="32" y="126" data-text="1:GET /v1/orders/ord_42   (no traceparent yet);2:traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01;3:traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01;4:spans exported to the OpenTelemetry Collector;5:trace 4bf92f35...: 480 ms in total, 310 ms in one query">GET /v1/orders/ord_42   (no traceparent yet)</text>
+  <text class="k-t-sm" x="32" y="144" data-text="1:the gateway starts a trace with a new random 32-hex-digit trace ID;2:version, trace ID, parent span ID, flags (01 means sampled);3:same trace ID, new parent: the API's own span;4:sent in batches in the background, off the request path;5:the logs carry the same trace ID: jump from a log line to the trace">the gateway starts a trace with a new random 32-hex-digit trace ID</text>
+
+  <rect class="k-box" x="20" y="164" width="680" height="128" rx="8" data-hl="4,5"/>
+  <text class="k-t-sm k-t-b" x="32" y="184">trace waterfall</text>
+  <path class="k-line k-dash" d="M150 176 V284"/>
+  <text class="k-t-sm" x="32" y="206">gateway, 480 ms</text>
+  <rect class="k-svc" x="156" y="194" width="520" height="16" rx="3"/>
+  <text class="k-t-sm" x="32" y="230" data-show="2-">orders API, 450 ms</text>
+  <rect class="k-pod" x="176" y="218" width="480" height="16" rx="3" data-show="2-"/>
+  <text class="k-t-sm" x="32" y="254" data-show="3-" data-cls="3:;5:k-t-bad">SELECT, 310 ms</text>
+  <rect class="k-pod" x="196" y="242" width="336" height="16" rx="3" data-show="3-" data-cls="3:k-pod;5:k-pod-bad"/>
+  <text class="k-t-sm" x="32" y="278" data-show="3-">stock check, 40 ms</text>
+  <rect class="k-pod" x="548" y="266" width="44" height="16" rx="3" data-show="3-"/>
+</svg>
+<ol class="anim-steps">
+  <li>alice's request reaches the gateway without trace context. The gateway starts a trace: it picks a random 128-bit trace ID and opens the root span, which will time the whole request.</li>
+  <li>The gateway forwards the request with a <code>traceparent</code> header: version <code>00</code>, the trace ID, the ID of its own span as the parent, and flags (<code>01</code> means this trace is sampled). The orders API's OpenTelemetry SDK reads it and opens a child span in the same trace.</li>
+  <li>The API's instrumented database driver and HTTP client open their own spans and pass a new <code>traceparent</code> downstream: same trace ID, the API's span as parent. Context propagation is the step most often broken by a hand-written client that drops the header.</li>
+  <li>Each component sends its finished spans in the background to an OpenTelemetry Collector, which forwards them to a tracing backend such as Jaeger (<a href="../cncf/observability.html#jaeger">Jaeger</a>) or a commercial service. Sampling keeps the volume affordable.</li>
+  <li>The backend assembles the spans into a waterfall. This request took 480 ms, and 310 ms of it was one query: a missing index, found in seconds rather than by guessing. Because the log lines carry the trace ID too, you can jump between logs and traces.</li>
+</ol>
+</figure>
+
+<p>Start with automatic instrumentation for your language's HTTP server, HTTP client and database driver, which covers most of the value, and add custom spans for expensive business steps. Make the gateway participate too: most gateways can start or continue traces, and Kong has an <code>opentelemetry</code> plugin. Treat incoming <code>traceparent</code> headers from the public internet with care: accept them for correlation if you like, but do not let outsiders force sampling of every request. The <a href="../modules/20-observability.html#tracing">Kubernetes tracing section</a> shows a collector deployment.</p>
+
+<h3 id="slos">SLOs and error budgets</h3>
+
+<p>How reliable should the orders API be? "100%" is the wrong answer: it is unachievable, and chasing it would stop all change. A <strong>service level indicator</strong> (SLI) is a measurement of what users experience, such as "the share of <code>GET /v1/orders</code> requests that succeed within 300 ms". A <strong>service level objective</strong> (SLO) is the target for it over a window: "99.9% over 30 days". The gap to 100% is the <strong>error budget</strong>: 0.1% of requests may fail or be slow, which equals 43.2 minutes of total outage in 30 days. A <strong>service level agreement</strong> (SLA) is a contractual promise to customers, usually looser than the internal SLO, with consequences such as service credits.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 250" role="img" aria-labelledby="eb-title eb-desc">
+  <title id="eb-title">An error budget being spent over 30 days</title>
+  <desc id="eb-desc">The SLO is 99.9 percent of requests succeeding within 300 milliseconds over 30 days, which gives an error budget of 0.1 percent, or 43.2 minutes of total outage. A chart shows the remaining budget falling slowly, dropping sharply on day 12 when an outage burns 28 percent, falling quickly again on day 22, which should page someone, and ending the month with 30 percent left.</desc>
+  <rect class="k-box" x="20" y="24" width="268" height="206" rx="10"/>
+  <use href="#i-chart" class="i-helm" x="250" y="34" width="26" height="26"/>
+  <text class="k-t k-t-b" x="36" y="52">SLO for GET /v1/orders</text>
+  <text class="k-t-sm" x="36" y="76">99.9% of requests succeed within</text>
+  <text class="k-t-sm" x="36" y="92">300 ms, measured over 30 days</text>
+  <text class="k-t k-t-b" x="36" y="124">Error budget: 0.1%</text>
+  <text class="k-t-sm" x="36" y="148">1 bad request in 1,000, or 43.2</text>
+  <text class="k-t-sm" x="36" y="164">minutes of total outage a month</text>
+  <text class="k-t-sm k-t-ok" x="36" y="196">budget left: ship features</text>
+  <text class="k-t-sm k-t-bad" x="36" y="214">budget gone: fix reliability first</text>
+
+  <text class="k-t-sm k-t-b" x="330" y="36">error budget left</text>
+  <path class="k-line" d="M330 50 V210 H690"/>
+  <text class="k-t-sm k-t-e" x="324" y="54">100%</text>
+  <text class="k-t-sm k-t-e" x="324" y="214">0%</text>
+  <path class="k-line-helm" d="M330 50 L390 56 L450 64 L474 66 L480 111 L510 116 L570 124 L594 130 L606 149 L630 154 L690 162"/>
+  <text class="k-t-sm k-t-bad" x="486" y="92">an outage burns 28%</text>
+  <text class="k-t-sm k-t-bad k-t-e" x="588" y="150">fast burn: page</text>
+  <text class="k-t-sm k-t-b k-t-e" x="690" y="182">30% left</text>
+  <text class="k-t-sm k-t-c" x="336" y="228">day 0</text>
+  <text class="k-t-sm k-t-c" x="510" y="228">15</text>
+  <text class="k-t-sm k-t-c" x="684" y="228">30</text>
+</svg>
+<figcaption>An error budget turns reliability into a number both product and engineering can plan with. Alert on how fast it burns, not on every error.</figcaption>
+</figure>
+
+<p>Error budgets change how you alert. Instead of paging on "error rate above 1% for 5 minutes", alert on the <strong>burn rate</strong>, how fast the budget is being spent. A burn rate of 1 uses the budget exactly over the window; 14.4 sustained for one hour uses 2% of a 30-day budget and deserves a page, while a slow burn over days deserves a ticket. Alert on symptoms users feel (errors, latency, availability per SLO), not on causes like CPU usage, and give every alert a runbook (<a href="../modules/20-observability.html#slos">SLOs</a>, <a href="../modules/20-observability.html#alerting">alerting</a>, <a href="../security/16-security-operations.html#alert-fatigue">alert fatigue</a>).</p>
+
+<h3 id="api-analytics">API analytics: who uses what</h3>
+
+<p>Operational metrics answer "is it working?"; <strong>API analytics</strong> answer product questions. Which consumers call which endpoints, and how often? How many still use v1 of an endpoint you want to retire? Which errors do new developers hit in their first hour? How long from sign-up to the first successful call? Gateways and API management platforms collect much of this per consumer (<a href="09-apim-platforms.html">API management platforms</a>), and the same data drives deprecation plans, capacity planning, quotas and billing. Treat it as personal data where it identifies people: aggregate it, limit who can see raw records and keep it only as long as you need.</p>
+
+<h2 id="governance">Governance: many APIs, one standard</h2>
+
+<p>One team with one API can keep conventions in their heads. Fifty teams with three hundred APIs cannot: without some governance, every API paginates differently, errors come in five shapes, and nobody knows who owns the endpoint a security scanner just flagged. Good governance is mostly automation and paved roads, not committees.</p>
+
+<h3 id="inventory">Inventory and ownership</h3>
+
+<p>You cannot secure or retire what you do not know about. Keep an <strong>API catalog</strong> where every API has an owner team, a contract, an environment list, a lifecycle stage and a contact for incidents. Developer portals such as Backstage (<a href="../cncf/platform.html#backstage">Backstage</a>) and API management platforms provide catalogs; the important part is that registering is the easy path, for example because the deployment pipeline refuses unregistered APIs. Compare the catalog with what the gateway and traffic actually show to find <strong>shadow APIs</strong> (running but never registered) and <strong>zombie APIs</strong> (deprecated but still answering). The Security track explains why those are a favourite target (<a href="../security/11-api-security.html#inventory">API inventory</a>).</p>
+
+<h3 id="style-guide">A style guide, enforced by linting</h3>
+
+<p>Write down your house rules once: naming, casing, pagination, error format (RFC 9457 problem details), versioning, date formats, required security schemes. Then encode as many as possible as <strong>lint rules</strong> that run against every OpenAPI document in CI, so a pull request that adds <code>GET /v1/getOrders</code> fails before a human looks at it. <a href="04-openapi-versioning.html">OpenAPI and versioning</a> sets this up with Spectral and catches breaking changes with oasdiff. Public style guides from large API producers are a good starting point.</p>
+
+<h3 id="design-reviews">Design reviews</h3>
+
+<p>Linting catches inconsistency; it cannot tell you that a resource is modelled wrongly or that an endpoint leaks other customers' data. A short <strong>design review</strong> of the contract, before code is written, does that: a reviewer from outside the team checks the use cases, resource model, error cases, authorisation rules for each operation, pagination and limits, and how the API will evolve. Keep it lightweight (a pull request on the OpenAPI file with a checklist), make it fast, and reserve heavyweight review for public or high-risk APIs.</p>
+
+<h3 id="lifecycle">The API lifecycle</h3>
+
+<figure class="anim">
+<figcaption class="anim-title">The life of an API, from the first draft of the contract to retirement</figcaption>
+<svg viewBox="0 0 720 286" role="img" aria-labelledby="life-title">
+  <title id="life-title">Six lifecycle stages: design, build and test, publish, operate, deprecate and retire, with what happens at each</title>
+  <rect class="k-box" x="20" y="24" width="100" height="92" rx="10" data-hl="1"/>
+  <use href="#i-doc" class="i-helm" x="56" y="36" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="70" y="88">Design</text>
+  <rect class="k-box" x="136" y="24" width="100" height="92" rx="10" data-hl="2"/>
+  <use href="#i-code" class="i-helm" x="172" y="36" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="186" y="88">Build and test</text>
+  <rect class="k-box" x="252" y="24" width="100" height="92" rx="10" data-hl="3"/>
+  <use href="#i-package" class="i-helm" x="288" y="36" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="302" y="88">Publish</text>
+  <rect class="k-box" x="368" y="24" width="100" height="92" rx="10" data-hl="4"/>
+  <use href="#i-chart" class="i-ok" x="404" y="36" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="418" y="88">Operate</text>
+  <rect class="k-box" x="484" y="24" width="100" height="92" rx="10" data-hl="5"/>
+  <use href="#i-clock" class="i-warn" x="520" y="36" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="534" y="88">Deprecate</text>
+  <rect class="k-box" x="600" y="24" width="100" height="92" rx="10" data-hl="6"/>
+  <use href="#i-cross" class="i-bad" x="636" y="36" width="28" height="28"/>
+  <text class="k-t-sm k-t-b k-t-c" x="650" y="88">Retire</text>
+  <path class="k-line" d="M70 130 H650"/>
+  <circle class="k-dot-helm" cx="70" cy="130" r="7" data-pos="1:0,0;2:116,0;3:232,0;4:348,0;5:464,0;6:580,0"/>
+
+  <rect class="k-box" x="20" y="150" width="680" height="124" rx="10"/>
+  <text class="k-t k-t-b" x="36" y="176" data-text="1:1. Design: agree the contract before writing code;2:2. Build and test: implement against the contract;3:3. Publish: make it findable and usable;4:4. Operate and evolve: run it, change it without breaking anyone;5:5. Deprecate: announce the end, measure who is left;6:6. Retire: switch it off cleanly">1. Design: agree the contract before writing code</text>
+  <text class="k-t-sm" x="36" y="200" data-text="1:Write the OpenAPI document, lint it against the style guide and review it with consumers.;2:Contract tests keep code and document in step. Consumers start early against a mock server.;3:Register it in the catalog with an owner, publish docs and a quickstart, add the gateway route.;4:Watch SLOs and analytics. Additive changes stay in v1, a breaking change means a v2 alongside.;5:Send Deprecation and Sunset headers, update docs and changelog, contact remaining consumers.;6:Answer 410 Gone with a link to the replacement, then remove the route, code and credentials.">Write the OpenAPI document, lint it against the style guide and review it with consumers.</text>
+  <text class="k-t-sm" x="36" y="220" data-text="1:Decide security, limits and the SLO now: they shape the design.;2:Security tests run in the pipeline: authorisation per object, input limits, secrets scanning.;3:Developers can sign up, get credentials and make a first call without talking to anyone.;4:Run old and new versions side by side and publish a migration guide.;5:Usage of v1 should fall week by week. Analytics tell you whom to chase.;6:Update the catalog, so the API does not survive as a zombie.">Decide security, limits and the SLO now: they shape the design.</text>
+  <text class="k-t-sm k-t-mono" x="36" y="252" data-text="1:openapi.yaml + lint rules in CI;2:prism mock openapi.yaml   (consumers test early);3:catalog: orders-api v1, owner team-orders;4:/v1/orders and /v2/orders side by side;5:Deprecation: @1798761600   Sunset: Thu, 01 Jul 2027 00:00:00 GMT;6:HTTP/1.1 410 Gone">openapi.yaml + lint rules in CI</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Design.</strong> The contract comes first, so consumers, security and operations can comment while changes are still cheap.</li>
+  <li><strong>Build and test.</strong> The implementation is checked against the contract on every change, and consumers build against a mock in parallel.</li>
+  <li><strong>Publish.</strong> An API nobody can find or understand will be duplicated by the next team. The catalog entry and portal page are part of the release.</li>
+  <li><strong>Operate and evolve.</strong> Most of an API's life is here. Non-breaking changes ship continuously; breaking ones get a new version with an overlap period (<a href="04-openapi-versioning.html">versioning</a>).</li>
+  <li><strong>Deprecate.</strong> RFC 9745 defines the <code>Deprecation</code> header and RFC 8594 the <code>Sunset</code> header, so clients and tools can detect the end date automatically (<a href="../security/11-api-security.html#deprecation">deprecation in the Security track</a>).</li>
+  <li><strong>Retire.</strong> After the sunset date, answer <code>410 Gone</code> for a while, then remove everything, including the credentials and firewall rules that only that API needed.</li>
+</ol>
+</figure>
+
+<h2 id="developer-experience">Developer experience</h2>
+
+<p>Developer experience (DX) is to an API what usability is to an app, and it decides adoption. The best measure is <strong>time to first successful call</strong>: how long a new developer needs from landing on your docs to a <code>200</code> with real data. Things that shorten it:</p>
+
+<ul>
+  <li><strong>Reference docs generated from the contract</strong>, so they are never out of date, with an example request and response for every operation.</li>
+  <li><strong>A quickstart</strong> that gets to a working call in five minutes with copy-paste commands, plus task guides for common jobs ("create an order and track the shipment").</li>
+  <li><strong>A sandbox</strong> with test credentials and realistic fake data, where mistakes cost nothing. Mock servers generated from the contract are a cheap start.</li>
+  <li><strong>SDKs</strong> for the main languages, generated from the contract and then polished, with retries, timeouts and idempotency keys built in.</li>
+  <li><strong>Clear errors</strong>: problem details that say what was wrong and how to fix it, with a link to docs and the request ID.</li>
+  <li><strong>A changelog and a status page</strong>, so integrators learn about changes and incidents from you rather than from their own alerts.</li>
+</ul>
+
+<h2 id="checklist">The production checklist</h2>
+
+<p>Use this before an API goes live and at every major version. Each row links to the module that teaches it. Not every row applies to every API, but every skipped row should be a deliberate decision, written down.</p>
+
+<h3 id="checklist-design">Design</h3>
+<table>
+  <thead><tr><th>Check</th><th>Learn it in</th></tr></thead>
+  <tbody>
+    <tr><td>The API has a named consumer and purpose, and a style that fits it (REST, GraphQL, gRPC or events)</td><td><a href="01-what-is-an-api.html">What is an API</a>, <a href="02-api-styles.html">API styles</a></td></tr>
+    <tr><td>Resources, methods and status codes follow HTTP semantics; errors use problem details with a request ID</td><td><a href="03-rest-design.html">REST design</a></td></tr>
+    <tr><td>Every list is paginated with a capped page size; long jobs return <code>202</code> and a status resource</td><td><a href="03-rest-design.html">REST design</a></td></tr>
+    <tr><td>An OpenAPI contract exists, is linted in CI and checked for breaking changes</td><td><a href="04-openapi-versioning.html">OpenAPI and versioning</a></td></tr>
+    <tr><td>A versioning and deprecation policy is published</td><td><a href="04-openapi-versioning.html">OpenAPI and versioning</a></td></tr>
+  </tbody>
+</table>
+
+<h3 id="checklist-security">Security</h3>
+<table>
+  <thead><tr><th>Check</th><th>Learn it in</th></tr></thead>
+  <tbody>
+    <tr><td>Authentication: every non-public endpoint requires a credential; tokens are checked for signature, issuer, audience and expiry</td><td><a href="06-api-authentication.html">Authentication</a></td></tr>
+    <tr><td>Authorization: every object access checks the caller's rights, and every function checks role or scope</td><td><a href="07-api-authorization.html">Authorization</a>, <a href="../security/11-api-security.html#bola">BOLA</a></td></tr>
+    <tr><td>Input validation: bodies are checked against the schema, with size, count and rate limits</td><td><a href="../security/11-api-security.html#input-validation">API security</a></td></tr>
+    <tr><td>TLS on every hop that leaves a trusted boundary; no credentials in URLs</td><td><a href="../security/11-api-security.html">API security</a>, <a href="06-api-authentication.html">Authentication</a></td></tr>
+    <tr><td>Secrets live in a secret manager, are rotated and never appear in code or logs</td><td><a href="../security/12-secrets-management.html#rotation">Secrets management</a></td></tr>
+  </tbody>
+</table>
+
+<h3 id="checklist-reliability">Reliability and performance</h3>
+<table>
+  <thead><tr><th>Check</th><th>Learn it in</th></tr></thead>
+  <tbody>
+    <tr><td>Every outbound call has a timeout, and timeouts shrink at each hop</td><td><a href="05-reliability-performance.html">Reliable and fast APIs</a></td></tr>
+    <tr><td>Retries only for retryable failures, with backoff, jitter and a budget</td><td><a href="05-reliability-performance.html">Reliable and fast APIs</a></td></tr>
+    <tr><td>Endpoints that create or charge accept idempotency keys</td><td><a href="05-reliability-performance.html">Reliable and fast APIs</a></td></tr>
+    <tr><td>Rate limits per client, answered with <code>429</code> and <code>Retry-After</code></td><td><a href="05-reliability-performance.html">Reliable and fast APIs</a>, <a href="08-api-gateways.html">API gateways</a></td></tr>
+    <tr><td>Readable resources send cache headers and ETags; updates use <code>If-Match</code></td><td><a href="05-reliability-performance.html">Reliable and fast APIs</a></td></tr>
+  </tbody>
+</table>
+
+<h3 id="checklist-operations">Operations</h3>
+<table>
+  <thead><tr><th>Check</th><th>Learn it in</th></tr></thead>
+  <tbody>
+    <tr><td>Structured logs with request IDs, and no tokens or personal data in them</td><td><a href="#structured-logs">Structured logs</a></td></tr>
+    <tr><td>RED metrics per route and consumer; traces propagated with <code>traceparent</code></td><td><a href="#red-metrics">RED metrics</a>, <a href="#tracing">tracing</a></td></tr>
+    <tr><td>SLOs with burn-rate alerts, each alert with a runbook</td><td><a href="#slos">SLOs and error budgets</a></td></tr>
+    <tr><td>Liveness and readiness endpoints, and graceful shutdown</td><td><a href="05-reliability-performance.html">Reliable and fast APIs</a></td></tr>
+    <tr><td>A gateway in front, backends unreachable around it, gateway configuration in version control</td><td><a href="08-api-gateways.html">API gateways</a></td></tr>
+  </tbody>
+</table>
+
+<h3 id="checklist-governance">Governance and developer experience</h3>
+<table>
+  <thead><tr><th>Check</th><th>Learn it in</th></tr></thead>
+  <tbody>
+    <tr><td>Listed in the catalog with an owner team and lifecycle stage</td><td><a href="#inventory">Inventory</a>, <a href="09-apim-platforms.html">API management platforms</a></td></tr>
+    <tr><td>Design reviewed and compliant with the style guide</td><td><a href="#design-reviews">Design reviews</a>, <a href="04-openapi-versioning.html">OpenAPI and versioning</a></td></tr>
+    <tr><td>Reference docs, a quickstart and a sandbox; time to first call measured</td><td><a href="#developer-experience">Developer experience</a>, <a href="09-apim-platforms.html">API management platforms</a></td></tr>
+    <tr><td>A changelog and a status page</td><td><a href="#developer-experience">Developer experience</a></td></tr>
+    <tr><td>Usage analytics per consumer and version, used to plan deprecations</td><td><a href="#api-analytics">API analytics</a></td></tr>
+  </tbody>
+</table>
+
+<h2 id="reference-architecture">A reference architecture</h2>
+
+<p>Put the track together and a typical production setup looks like the figure below. Not every organisation needs every box, and products often combine several (an API management platform is usually gateway, portal and analytics in one), but the responsibilities stay the same wherever they live.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 400" role="img" aria-labelledby="ra-title ra-desc">
+  <title id="ra-title">Reference architecture for production APIs</title>
+  <desc id="ra-desc">Clients such as mobile apps, web apps and partners connect through a CDN and web application firewall to an API gateway. The gateway checks tokens issued by an identity provider, applies rate limits and routes to the orders, payments and catalog services, each with its own data store. A developer portal sits beside the gateway. Services ask a policy engine for authorization decisions. Everything sends telemetry to an OpenTelemetry pipeline feeding dashboards and SLO alerts.</desc>
+
+  <text class="k-t-sm k-t-b k-t-c" x="76" y="100">clients</text>
+  <rect class="k-box" x="16" y="110" width="120" height="150" rx="10"/>
+  <use href="#i-phone" class="i-helm" x="28" y="122" width="26" height="26"/>
+  <text class="k-t-sm" x="62" y="140">mobile app</text>
+  <use href="#i-browser" class="i-helm" x="28" y="164" width="26" height="26"/>
+  <text class="k-t-sm" x="62" y="182">web app</text>
+  <use href="#i-user" class="i-helm" x="28" y="206" width="26" height="26"/>
+  <text class="k-t-sm" x="62" y="224">partners</text>
+
+  <rect class="s-trust" x="160" y="130" width="110" height="110" rx="10"/>
+  <use href="#i-cloud" x="200" y="140" width="30" height="30"/>
+  <text class="k-t-sm k-t-b k-t-c" x="215" y="192">CDN, WAF</text>
+  <text class="k-t-sm k-t-c" x="215" y="210">TLS, caching,</text>
+  <text class="k-t-sm k-t-c" x="215" y="226">bot and DDoS</text>
+
+  <rect class="k-box" x="296" y="24" width="160" height="60" rx="10"/>
+  <use href="#i-key" class="i-secret" x="308" y="38" width="26" height="26"/>
+  <text class="k-t-sm k-t-b" x="342" y="52">identity provider</text>
+  <text class="k-t-sm" x="342" y="70">issues tokens</text>
+
+  <rect class="s-good" x="296" y="116" width="160" height="136" rx="10"/>
+  <use href="#i-gateway" x="360" y="126" width="32" height="32"/>
+  <text class="k-t k-t-b k-t-c" x="376" y="178">API gateway</text>
+  <text class="k-t-sm k-t-c" x="376" y="198">authn, rate limits,</text>
+  <text class="k-t-sm k-t-c" x="376" y="214">routing, request IDs,</text>
+  <text class="k-t-sm k-t-c" x="376" y="230">metrics and logs</text>
+
+  <rect class="k-box" x="296" y="276" width="160" height="56" rx="10"/>
+  <use href="#i-doc" x="308" y="290" width="24" height="24"/>
+  <text class="k-t-sm k-t-b" x="340" y="300">developer portal</text>
+  <text class="k-t-sm" x="340" y="318">docs, keys, usage</text>
+
+  <rect class="k-box" x="480" y="40" width="140" height="50" rx="8"/>
+  <use href="#i-server" x="490" y="52" width="26" height="26"/>
+  <text class="k-t-sm k-t-b" x="524" y="70">orders</text>
+  <rect class="k-box" x="480" y="120" width="140" height="50" rx="8"/>
+  <use href="#i-server" x="490" y="132" width="26" height="26"/>
+  <text class="k-t-sm k-t-b" x="524" y="150">payments</text>
+  <rect class="k-box" x="480" y="200" width="140" height="50" rx="8"/>
+  <use href="#i-server" x="490" y="212" width="26" height="26"/>
+  <text class="k-t-sm k-t-b" x="524" y="230">catalog</text>
+  <rect class="k-box" x="480" y="280" width="140" height="50" rx="8"/>
+  <use href="#i-shield" class="i-ok" x="490" y="292" width="24" height="24"/>
+  <text class="k-t-sm k-t-b" x="522" y="302">policy engine</text>
+  <text class="k-t-sm" x="522" y="318">such as OPA</text>
+
+  <text class="k-t-sm k-t-b k-t-c" x="672" y="30">data</text>
+  <use href="#i-db" x="657" y="50" width="30" height="30"/>
+  <use href="#i-db" x="657" y="130" width="30" height="30"/>
+  <use href="#i-db" x="657" y="210" width="30" height="30"/>
+
+  <path class="k-line" d="M136 185 H157" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M270 185 H293" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M456 150 L477 68" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M456 184 L477 147" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M456 218 L477 226" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M620 65 H654"/>
+  <path class="k-line" d="M620 145 H654"/>
+  <path class="k-line" d="M620 225 H654"/>
+  <path class="k-line-secret k-dash" d="M376 113 V87"/>
+  <path class="k-line k-dash" d="M376 252 V273"/>
+  <path class="k-line k-dash" d="M550 250 V277"/>
+  <path class="k-line k-dash" d="M215 240 V347"/>
+  <path class="k-line k-dash" d="M550 330 V347"/>
+
+  <rect class="k-box" x="16" y="350" width="690" height="40" rx="8"/>
+  <use href="#i-chart" class="i-helm" x="28" y="358" width="24" height="24"/>
+  <text class="k-t-sm k-t-b" x="60" y="375">telemetry pipeline: OpenTelemetry Collector, then metrics, logs and traces, dashboards and SLO alerts</text>
+</svg>
+<figcaption>Each layer has one job: the edge absorbs volume and attacks, the gateway enforces coarse policy and identifies callers, services enforce fine-grained authorization on their own data, and every component reports to one telemetry pipeline.</figcaption>
+</figure>
+
+<p>Three principles hold the picture together. <strong>Defence in depth</strong>: the gateway rejects anonymous and abusive traffic cheaply, but each service still validates tokens and checks object ownership, because the network inside is not a security boundary. <strong>One identity provider</strong>: every client gets its tokens from one place, so revoking a partner or rotating a key happens once. And <strong>one telemetry pipeline</strong>: request IDs and trace IDs flow from edge to database, so any incident can be followed end to end. On Kubernetes the same shape maps onto the Gateway API, a service mesh and an OpenTelemetry Collector (<a href="../modules/10-ingress-gateway.html#gateway-api">Gateway API</a>, <a href="../cncf/service-mesh.html#istio">service mesh</a>).</p>
+
+<section class="lab">
+<h2 id="lab">Capstone lab: a small, secured API platform</h2>
+<p class="lab-goal">Build the reference architecture in miniature with Docker Compose: Keycloak as the identity provider, Kong Gateway as the front door with JWT checks, rate limits, request IDs and metrics, and an orders API that validates tokens itself and enforces object-level authorization. Then test it the way an attacker and an operator would, and walk the production checklist against it. You need Docker with Compose v2, <code>curl</code>, <code>jq</code> and Python 3. Everything listens on 127.0.0.1 only. About 30 to 45 minutes.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 250" role="img" aria-labelledby="cap-title cap-desc">
+  <title id="cap-title">The capstone lab</title>
+  <desc id="cap-desc">Your terminal calls Keycloak on port 8180 for tokens, Kong's proxy on port 8000 and Kong's admin API on port 8001. Kong verifies the token, applies a rate limit, adds a correlation ID and forwards to the orders API, which has no published port. The orders API fetches signing keys from Keycloak and checks the token and the order's owner itself.</desc>
+  <rect class="k-box" x="16" y="90" width="120" height="80" rx="10"/>
+  <use href="#i-terminal" class="i-helm" x="28" y="100" width="28" height="28"/>
+  <text class="k-t k-t-b" x="64" y="119">curl</text>
+  <text class="k-t-sm" x="28" y="150">alice, bob, acme</text>
+
+  <rect class="k-ghost" x="180" y="12" width="524" height="226" rx="12"/>
+  <text class="k-t-sm k-t-b" x="192" y="32">Compose network: shop-capstone</text>
+
+  <rect class="k-box" x="420" y="22" width="160" height="46" rx="8"/>
+  <use href="#i-key" class="i-secret" x="430" y="32" width="26" height="26"/>
+  <text class="k-t-sm k-t-b" x="464" y="42">Keycloak 26.0</text>
+  <text class="k-t-sm" x="464" y="58">realm shop</text>
+
+  <rect class="s-good" x="200" y="80" width="160" height="100" rx="10"/>
+  <use href="#i-gateway" x="212" y="92" width="30" height="30"/>
+  <text class="k-t k-t-b" x="250" y="112">Kong 3.9</text>
+  <text class="k-t-sm" x="212" y="140">jwt, rate-limiting,</text>
+  <text class="k-t-sm" x="212" y="156">correlation-id,</text>
+  <text class="k-t-sm" x="212" y="172">prometheus</text>
+
+  <rect class="k-box" x="420" y="80" width="160" height="100" rx="10"/>
+  <use href="#i-server" x="432" y="92" width="30" height="30"/>
+  <text class="k-t k-t-b" x="470" y="112">orders API</text>
+  <text class="k-t-sm" x="432" y="140">validates the JWT,</text>
+  <text class="k-t-sm" x="432" y="156">checks the owner,</text>
+  <text class="k-t-sm" x="432" y="172">logs request IDs</text>
+  <text class="k-t-sm" x="420" y="204">no published port: reachable only via Kong</text>
+
+  <path class="k-line-secret" d="M80 90 V45 H417" marker-end="url(#k-arrow-secret)"/>
+  <text class="k-t-sm k-t-c" x="150" y="38">8180</text>
+  <path class="k-line-helm" d="M136 118 H197" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="158" y="110">8000</text>
+  <path class="k-line" d="M136 150 H197" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="158" y="142">8001</text>
+  <path class="k-line-helm" d="M360 130 H417" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-secret k-dash" d="M500 80 V71" marker-end="url(#k-arrow-secret)"/>
+  <text class="k-t-sm" x="596" y="80">JWKS: keys</text>
+  <text class="k-t-sm" x="596" y="96">to check tokens</text>
+</svg>
+<figcaption>Tokens come from Keycloak, every API call goes through Kong, and the orders API trusts nothing it has not verified itself.</figcaption>
+</figure>
+
+<div class="callout tip">
+  <strong>About the versions</strong>
+  <p>The lab pins <code>kong:3.9</code> (Kong Gateway 3.9, the last line Kong published as open-source images in this form; check Kong's installation docs before moving to a newer tag), <code>quay.io/keycloak/keycloak:26.0</code> and <code>python:3.12-slim</code>. Keycloak runs in development mode and customers log in with the password grant only to keep the lab short: neither belongs in production.</p>
+</div>
+
+<ol class="steps">
+<li>
+<p>Check that Docker is running and create the project folders.</p>
+<pre class="shell"><code>docker info --format '{{.ServerVersion}}'
+mkdir -p ~/shop-capstone/api ~/shop-capstone/kong &amp;&amp; cd ~/shop-capstone</code></pre>
+</li>
+<li>
+<p>Save the orders API. It uses only the Python standard library, including a small RS256 signature check, so nothing needs installing in the container. Customers using the <code>shop-cli</code> app may read their own orders; the partner <code>acme-logistics</code> may read shipping details of any order and list open shipments; every other client is refused.</p>
+<pre class="shell"><code>cat &gt; api/orders_api.py &lt;&lt;'EOF'
+import base64, hashlib, hmac, json, os, re, threading, time, urllib.request, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ISSUER = os.environ["ISSUER"]                # must equal the token's iss claim exactly
+JWKS_URL = os.environ["JWKS_URL"]            # where the identity provider publishes its keys
+AUDIENCE = os.environ.get("AUDIENCE", "orders-api")
+PORT = int(os.environ.get("PORT", "8080"))
+CUSTOMER_APP, PARTNER = "shop-cli", "acme-logistics"   # the client IDs (azp) this API serves
+
+ORDERS = {
+    "ord_41": {"id": "ord_41", "owner": "alice", "status": "delivered", "total": "18.50",
+               "ship_to": {"city": "Leeds", "postcode": "LS1 4AP"}},
+    "ord_42": {"id": "ord_42", "owner": "alice", "status": "paid", "total": "25.00",
+               "ship_to": {"city": "Leeds", "postcode": "LS1 4AP"}},
+    "ord_43": {"id": "ord_43", "owner": "bob", "status": "paid", "total": "310.00",
+               "ship_to": {"city": "Bristol", "postcode": "BS1 5TR"}},
+}
+
+def customer_view(order):                    # everything except internal fields
+    return {k: order[k] for k in ("id", "status", "total", "ship_to")}
+
+def partner_view(order):                     # only what a carrier needs
+    return {"id": order["id"], "status": order["status"], "ship_to": order["ship_to"]}
+
+# ---- JWT validation (RS256), standard library only -------------------------------
+SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")   # RFC 8017
+keys, fetched_at, keys_lock = {}, float("-inf"), threading.Lock()
+
+class Rejected(Exception):
+    pass
+
+def b64url(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+def refresh_keys():
+    """Fetch the JWKS, at most once every 10 seconds. Raises OSError if Keycloak is down."""
+    global keys, fetched_at
+    with keys_lock:
+        if time.monotonic() - fetched_at &lt; 10:
+            return
+        fetched_at = time.monotonic()
+        with urllib.request.urlopen(JWKS_URL, timeout=3) as reply:   # always set a timeout
+            jwks = json.load(reply)
+        keys = {k["kid"]: (int.from_bytes(b64url(k["n"]), "big"), int.from_bytes(b64url(k["e"]), "big"))
+                for k in jwks["keys"] if k.get("kty") == "RSA" and k.get("use") == "sig"}
+
+def rs256_valid(key, signed, signature):
+    n, e = key
+    size = (n.bit_length() + 7) // 8
+    s = int.from_bytes(signature, "big")
+    if len(signature) != size or s &gt;= n:
+        return False
+    digest_info = SHA256_DIGEST_INFO + hashlib.sha256(signed).digest()
+    expected = b"\x00\x01" + b"\xff" * (size - len(digest_info) - 3) + b"\x00" + digest_info
+    return hmac.compare_digest(pow(s, e, n).to_bytes(size, "big"), expected)
+
+def validate(token):
+    try:
+        head, body, sig = token.split(".")
+        header, claims, signature = json.loads(b64url(head)), json.loads(b64url(body)), b64url(sig)
+    except ValueError:
+        raise Rejected("malformed token")
+    if not (isinstance(header, dict) and isinstance(claims, dict)):
+        raise Rejected("malformed token")
+    if header.get("alg") != "RS256":                         # never trust alg blindly
+        raise Rejected("unexpected algorithm")
+    if header.get("kid") not in keys:
+        refresh_keys()                                       # new signing key? fetch the JWKS again
+    key = keys.get(header.get("kid"))
+    if key is None or not rs256_valid(key, (head + "." + body).encode(), signature):
+        raise Rejected("bad signature")
+    if not isinstance(claims.get("exp"), (int, float)) or claims["exp"] &lt; time.time() - 30:
+        raise Rejected("token expired")
+    if claims.get("iss") != ISSUER:
+        raise Rejected("wrong issuer")
+    audience = claims.get("aud") if isinstance(claims.get("aud"), list) else [claims.get("aud")]
+    if AUDIENCE not in audience:
+        raise Rejected("token is not meant for this API")
+    return claims
+
+# ---- HTTP ----------------------------------------------------------------------------
+class Api(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):                           # replaced by one JSON line per request
+        pass
+
+    def route(self, path, caller):
+        """Decide the answer: (status, body, extra headers)."""
+        if path == "/healthz":                               # liveness: the process is up
+            return 200, {"status": "ok"}, []
+        if path == "/readyz":                                # readiness: we can validate tokens
+            try:
+                if not keys:
+                    refresh_keys()
+            except OSError:
+                pass
+            return (200 if keys else 503), {"keys_loaded": len(keys)}, []
+        if self.command != "GET":
+            return 405, problem(405, "Only GET is supported."), [("Allow", "GET")]
+
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return 401, problem(401, "Send a bearer token."), [("WWW-Authenticate", 'Bearer realm="orders"')]
+        try:
+            claims = validate(auth[len("Bearer "):])
+        except Rejected as why:
+            return 401, problem(401, str(why)), [("WWW-Authenticate", 'Bearer error="invalid_token"')]
+        except OSError:
+            return 503, problem(503, "Cannot reach the identity provider."), [("Retry-After", "10")]
+
+        client = claims.get("azp")
+        caller.update(client=client, sub=claims.get("sub"))
+        user = claims.get("preferred_username") if client == CUSTOMER_APP else None
+        if client != PARTNER and not user:
+            return 403, problem(403, "This client may not call the orders API."), []
+
+        if path == "/v1/orders":                             # list: customers see only their own
+            if not user:
+                return 403, problem(403, "Customers only."), []
+            mine = [customer_view(o) for o in ORDERS.values() if o["owner"] == user]
+            return 200, {"orders": mine}, []
+        match = re.fullmatch(r"/v1/orders/([A-Za-z0-9_]{1,40})", path)
+        if match:                                            # object-level check on every read
+            order = ORDERS.get(match.group(1))
+            if order and client == PARTNER:
+                return 200, partner_view(order), []
+            if order and order["owner"] == user:
+                return 200, customer_view(order), []
+            return 404, problem(404, "No such order."), []   # not 403: do not confirm it exists
+        if path == "/v1/shipments":                          # function-level check: partners only
+            if client != PARTNER:
+                return 403, problem(403, "Partners only."), []
+            return 200, {"shipments": [partner_view(o) for o in ORDERS.values() if o["status"] == "paid"]}, []
+        return 404, problem(404, "No such route."), []
+
+    def handle_any(self):
+        started = time.monotonic()
+        request_id = self.headers.get("X-Correlation-ID", "")[:64] or uuid.uuid4().hex
+        path, caller = self.path.split("?")[0], {}
+        if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True                     # bodies are never read, so do not reuse
+        status, payload, headers = self.route(path, caller)
+        if status &gt;= 400:
+            payload["request_id"] = request_id
+        body = json.dumps(payload, indent=2).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/problem+json" if status &gt;= 400 else "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+        print(json.dumps({                                   # one structured line; never the token itself
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "level": "warn" if status &gt;= 500 else "info",
+            "request_id": request_id, "method": self.command, "route": template(path), "status": status,
+            "duration_ms": round((time.monotonic() - started) * 1000, 1),
+            "client": caller.get("client"), "sub": caller.get("sub")}), flush=True)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
+
+def template(path):                         # "/v1/orders/ord_42" -&gt; "/v1/orders/{id}" for logs and metrics
+    route = re.sub(r"^/v1/orders/[^/]+$", "/v1/orders/{id}", path)
+    return route if route in ("/healthz", "/readyz", "/v1/orders", "/v1/orders/{id}", "/v1/shipments") else "other"
+
+def problem(status, detail):
+    titles = {401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 503: "Service Unavailable"}
+    return {"type": "about:blank", "title": titles[status], "status": status, "detail": detail}
+
+if __name__ == "__main__":
+    print(json.dumps({"level": "info", "msg": "orders API listening", "port": PORT, "issuer": ISSUER}), flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Api).serve_forever()
+EOF</code></pre>
+<div class="callout">
+  <strong>Why the API checks the token itself</strong>
+  <p>A common shortcut is to let the gateway validate the token and pass the user on in a header such as <code>X-User</code>, which the service trusts. That works only if nothing else can reach the service and the gateway always overwrites the header, and one forgotten route or misconfigured network turns it into an impersonation hole. Here the API validates the full JWT again (signature against the realm's published keys, issuer, audience and expiry) and takes the user from the verified claims, so there is no header to spoof. The cost is a little CPU per request and a cached key fetch. If you do pass identity in headers, strip any incoming copy at the gateway and keep the service unreachable except through it.</p>
+</div>
+</li>
+<li>
+<p>Save the Compose file as <code>compose.yaml</code> in <code>~/shop-capstone</code>, then validate it and pull the images.</p>
+<pre class="yaml" data-file="compose.yaml"><code>name: shop-capstone
+services:
+  orders-api:
+    image: python:3.12-slim
+    command: ["python", "-u", "/app/orders_api.py"]
+    volumes:
+      - ./api:/app:ro
+    environment:
+      ISSUER: http://localhost:8180/realms/shop      # what Keycloak writes into iss
+      JWKS_URL: http://keycloak:8080/realms/shop/protocol/openid-connect/certs
+      AUDIENCE: orders-api
+    expose:
+      - "8080"                  # no ports: only reachable inside the network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: ["start-dev"]      # HTTP and an in-memory database: lab only
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "127.0.0.1:8180:8080"
+  kong:
+    image: kong:3.9
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+    volumes:
+      - ./kong:/kong:ro
+    ports:
+      - "127.0.0.1:8000:8000"   # the proxy: the only public door
+      - "127.0.0.1:8001:8001"   # the admin API: never expose it beyond your machine
+    depends_on:
+      orders-api:
+        condition: service_healthy</code></pre>
+<pre class="shell"><code>docker compose config --quiet &amp;&amp; echo "compose.yaml is valid"
+docker compose pull --quiet</code></pre>
+<pre class="output"><code>compose.yaml is valid</code></pre>
+</li>
+<li>
+<p>Start Keycloak on its own first: Kong's configuration needs the realm's public key, which exists only once the realm does. The first start takes 20 to 60 seconds.</p>
+<pre class="shell"><code>docker compose up -d keycloak
+until curl -sf http://localhost:8180/realms/master &gt; /dev/null; do sleep 2; done; echo "Keycloak is ready"</code></pre>
+<pre class="output"><code>Keycloak is ready</code></pre>
+</li>
+<li>
+<p>Configure the realm with Keycloak's admin CLI, <code>kcadm.sh</code>, which runs inside the container. You create the realm <code>shop</code>, three clients and two customers. Both <code>acme-logistics</code> (a confidential client using client credentials) and <code>shop-cli</code> get an audience mapper that puts <code>orders-api</code> in their tokens' <code>aud</code>; <code>newsletter-app</code> deliberately does not. The <code>&lt; /dev/null</code> stops <code>docker compose exec</code> from swallowing the next pasted lines.</p>
+<pre class="shell"><code>kcadm() { docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@" &lt; /dev/null; }
+kcadm config credentials --server http://localhost:8080 --realm master --user admin --password admin
+kcadm create realms -s realm=shop -s enabled=true
+ACME_ID=$(kcadm create clients -r shop -i -s clientId=acme-logistics -s publicClient=false -s serviceAccountsEnabled=true -s standardFlowEnabled=false -s directAccessGrantsEnabled=false)
+CLI_ID=$(kcadm create clients -r shop -i -s clientId=shop-cli -s publicClient=true -s standardFlowEnabled=false -s directAccessGrantsEnabled=true)
+kcadm create clients -r shop -s clientId=newsletter-app -s publicClient=true -s standardFlowEnabled=false -s directAccessGrantsEnabled=true
+for id in $ACME_ID $CLI_ID; do kcadm create clients/$id/protocol-mappers/models -r shop -s name=orders-api-audience -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper -s 'config={"included.custom.audience":"orders-api","access.token.claim":"true","id.token.claim":"false"}'; done
+for u in alice bob; do kcadm create users -r shop -s username=$u -s enabled=true -s email=$u@shop.example -s emailVerified=true -s firstName=$u -s lastName=Example; kcadm set-password -r shop --username $u --new-password "$u-lab-pass"; done
+ACME_SECRET=$(kcadm get clients/$ACME_ID/client-secret -r shop | jq -r .value)
+echo "acme-logistics secret: $ACME_SECRET"</code></pre>
+<pre class="output"><code>Logging into http://localhost:8080 as user admin of realm master
+Created new realm with id 'shop'
+Created new client with id '9d3e1c5a-7b2f-4e8d-a6c4-1f0b9e8d7c6a'
+Created new model with id '2a4c6e8f-0b1d-4f3a-9c5e-7d9f1b3d5e7a'
+Created new model with id 'c1e3a5b7-9d0f-4b2c-8e4a-6f8b0d2c4e6a'
+Created new user with id '4f6a8c0e-2b4d-4e6f-8a0c-2e4f6a8c0e2b'
+Created new user with id '7b9d1f3a-5c7e-4a9b-8d1f-3a5c7e9b1d3f'
+acme-logistics secret: 8xQm2vLr5TzY0kWn3cHj6pAs9dFg1bNe</code></pre>
+<p>Your IDs and secret will differ. Customers would normally sign in through the browser with the authorization code flow and PKCE (<a href="06-api-authentication.html">API authentication</a>); the password grant used by <code>shop-cli</code> here is deprecated and appears only because it keeps a terminal lab short.</p>
+</li>
+<li>
+<p>Save Kong's declarative configuration as <code>kong/kong.yml</code>. The <code>jwt</code> plugin looks up the credential whose <code>key</code> equals the token's <code>iss</code> claim and verifies the signature with that credential's RSA public key. The service also gets the short timeouts from <a href="05-reliability-performance.html">Reliable and fast APIs</a>.</p>
+<pre class="yaml" data-file="kong/kong.yml"><code>_format_version: "3.0"
+services:
+  - name: orders
+    url: http://orders-api:8080
+    connect_timeout: 2000       # milliseconds: fail fast if the API is down
+    read_timeout: 5000
+    write_timeout: 5000
+    retries: 1
+    routes:
+      - name: orders-v1
+        paths:
+          - /v1/
+        strip_path: false
+    plugins:
+      - name: jwt               # signature, exp, and an issuer we know
+        config:
+          key_claim_name: iss
+          claims_to_verify:
+            - exp
+      - name: rate-limiting
+        config:
+          minute: 20
+          policy: local
+          limit_by: consumer
+      - name: correlation-id
+        config:
+          header_name: X-Correlation-ID
+          generator: uuid
+          echo_downstream: true
+plugins:
+  - name: prometheus            # metrics for every route at /metrics on the admin API
+    config:
+      per_consumer: true
+      status_code_metrics: true
+      latency_metrics: true
+consumers:
+  - username: shop-realm        # every token issued by the shop realm
+    jwt_secrets:
+      - key: http://localhost:8180/realms/shop
+        algorithm: RS256
+        secret: not-used-for-rs256
+        rsa_public_key: |
+          REALM_PUBLIC_KEY_PEM</code></pre>
+<p>Replace the placeholder with the realm's public key. Keycloak publishes it as Base64 on the realm's endpoint; the script wraps it into the PEM format Kong expects and indents it to match the YAML.</p>
+<pre class="shell"><code>curl -s http://localhost:8180/realms/shop | jq -r .public_key &gt; realm-key.b64
+python3 - &lt;&lt;'EOF'
+import textwrap
+b64 = open("realm-key.b64").read().strip()
+pem = "-----BEGIN PUBLIC KEY-----\n" + "\n".join(textwrap.wrap(b64, 64)) + "\n-----END PUBLIC KEY-----"
+cfg = open("kong/kong.yml").read()
+open("kong/kong.yml", "w").write(cfg.replace("REALM_PUBLIC_KEY_PEM", pem.replace("\n", "\n          ")))
+EOF
+grep -A 2 'rsa_public_key' kong/kong.yml</code></pre>
+<pre class="output"><code>        rsa_public_key: |
+          -----BEGIN PUBLIC KEY-----
+          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs3kVq0ZQm8yPj4c1R7nX</code></pre>
+</li>
+<li>
+<p>Start the rest of the stack and wait for Kong. Compose starts the orders API first and Kong once the API's health check passes. Then ask Kong to validate the file it loaded.</p>
+<pre class="shell"><code>docker compose up -d
+until curl -s -o /dev/null http://localhost:8001/status; do sleep 1; done; echo "Kong is ready"
+docker compose exec -T kong kong config parse /kong/kong.yml</code></pre>
+<pre class="output"><code>Kong is ready
+parse successful</code></pre>
+<p>If the loop never finishes, Kong probably rejected its configuration: read <code>docker compose logs kong</code>. YAML indentation around the key is the usual culprit.</p>
+</li>
+<li>
+<p>Get four tokens: alice and bob through <code>shop-cli</code>, the partner through client credentials, and alice again through <code>newsletter-app</code>. Then decode the interesting claims. Use <code>localhost</code>, not <code>127.0.0.1</code>: the issuer in the token comes from the address you call, and Kong and the API expect exactly <code>http://localhost:8180/realms/shop</code>.</p>
+<pre class="shell"><code>TOKEN_URL=http://localhost:8180/realms/shop/protocol/openid-connect/token
+user_token() { curl -s $TOKEN_URL -d grant_type=password -d client_id=$1 -d username=$2 -d password="$2-lab-pass" | jq -r .access_token; }
+ALICE=$(user_token shop-cli alice)
+BOB=$(user_token shop-cli bob)
+NEWS=$(user_token newsletter-app alice)
+ACME=$(curl -s $TOKEN_URL -u "acme-logistics:$ACME_SECRET" -d grant_type=client_credentials | jq -r .access_token)
+claims() { jq -cR 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | . + "=" * ((4 - length % 4) % 4) | @base64d | fromjson | {iss, aud, azp, preferred_username}'; }
+echo "$ALICE" | claims
+echo "$ACME" | claims
+echo "$NEWS" | claims</code></pre>
+<pre class="output"><code>{"iss":"http://localhost:8180/realms/shop","aud":["orders-api","account"],"azp":"shop-cli","preferred_username":"alice"}
+{"iss":"http://localhost:8180/realms/shop","aud":["orders-api","account"],"azp":"acme-logistics","preferred_username":"service-account-acme-logistics"}
+{"iss":"http://localhost:8180/realms/shop","aud":"account","azp":"newsletter-app","preferred_username":"alice"}</code></pre>
+<p>Tokens live for five minutes. If later steps start returning <code>401</code>, run this step again.</p>
+</li>
+<li>
+<p>Call the API through Kong. Without a token, Kong stops the request. With alice's token she sees only her own orders.</p>
+<pre class="shell"><code>GW=http://localhost:8000
+curl -s -o /dev/null -w 'no token: %{http_code}\n' $GW/v1/orders
+curl -s -H "Authorization: Bearer $ALICE" $GW/v1/orders | jq -c '.orders[] | {id, status}'</code></pre>
+<pre class="output"><code>no token: 401
+{"id":"ord_41","status":"delivered"}
+{"id":"ord_42","status":"paid"}</code></pre>
+</li>
+<li>
+<p>Now try what an attacker or a confused client would. alice asks for bob's order <code>ord_43</code> and gets <code>404</code>, as if it did not exist, while bob gets it. alice cannot use the partner-only shipments list, the partner cannot list customer orders, and the newsletter app's perfectly valid token passes Kong but is refused by the API because its audience is wrong.</p>
+<pre class="shell"><code>curl -s -o /dev/null -w 'alice, ord_43:     %{http_code}\n' -H "Authorization: Bearer $ALICE" $GW/v1/orders/ord_43
+curl -s -o /dev/null -w 'bob, ord_43:       %{http_code}\n' -H "Authorization: Bearer $BOB" $GW/v1/orders/ord_43
+curl -s -o /dev/null -w 'alice, shipments:  %{http_code}\n' -H "Authorization: Bearer $ALICE" $GW/v1/shipments
+curl -s -o /dev/null -w 'acme, shipments:   %{http_code}\n' -H "Authorization: Bearer $ACME" $GW/v1/shipments
+curl -s -o /dev/null -w 'acme, orders list: %{http_code}\n' -H "Authorization: Bearer $ACME" $GW/v1/orders
+curl -s -H "Authorization: Bearer $NEWS" $GW/v1/orders | jq -r '"newsletter app: \(.status) \(.detail)"'</code></pre>
+<pre class="output"><code>alice, ord_43:     404
+bob, ord_43:       200
+alice, shipments:  403
+acme, shipments:   200
+acme, orders list: 403
+newsletter app: 401 token is not meant for this API</code></pre>
+<p>The last line is defence in depth at work: Kong checked the signature, issuer and expiry, which were all fine, but only the API knows that it is the audience the token must name.</p>
+</li>
+<li>
+<p>Follow one request end to end. Kong generated a correlation ID, sent it to the API in <code>X-Correlation-ID</code> and echoed it to you; the API put it in its error body and its log line. This is how support finds the one failing request.</p>
+<pre class="shell"><code>RID=$(curl -s -H "Authorization: Bearer $ALICE" $GW/v1/orders/ord_99 | jq -r .request_id)
+echo "$RID"
+docker compose logs orders-api | grep "$RID"</code></pre>
+<pre class="output"><code>5d2f9c7e-0b1a-4c3e-9f8a-2e6d4b1c7a90
+orders-api-1  | {"time": "2026-12-15T09:12:44Z", "level": "info", "request_id": "5d2f9c7e-0b1a-4c3e-9f8a-2e6d4b1c7a90", "method": "GET", "route": "/v1/orders/{id}", "status": 404, "duration_ms": 0.4, "client": "shop-cli", "sub": "b1e8a5f2-3c4d-4e6f-8a9b-0c1d2e3f4a5b"}</code></pre>
+<p>The log line has the route template, the client and the user's ID, and no token.</p>
+</li>
+<li>
+<p>Hit the rate limit with a burst of 25 partner calls, then look at the headers of one more.</p>
+<pre class="shell"><code>for i in $(seq 1 25); do curl -s -o /dev/null -w '%{http_code} ' -H "Authorization: Bearer $ACME" $GW/v1/shipments; done; echo
+curl -s -D - -o /dev/null -H "Authorization: Bearer $ACME" $GW/v1/shipments | grep -iE '^(HTTP|retry-after|ratelimit-)'</code></pre>
+<pre class="output"><code>200 200 200 200 200 200 200 200 200 200 200 200 429 429 429 429 429 429 429 429 429 429 429 429 429
+HTTP/1.1 429 Too Many Requests
+RateLimit-Limit: 20
+RateLimit-Remaining: 0
+RateLimit-Reset: 38
+Retry-After: 38</code></pre>
+<p>You get fewer than 20 successes because the earlier calls this minute counted too, and because every token from the realm maps to the one consumer <code>shop-realm</code>, so alice and acme share a single allowance. In production you would give each client its own consumer or limit on a claim, so one noisy partner cannot use up everyone's quota.</p>
+</li>
+<li>
+<p>Read the gateway's metrics on the admin API. The <code>source</code> label shows who answered: <code>service</code> for the orders API, <code>kong</code> when the gateway itself refused.</p>
+<pre class="shell"><code>curl -s http://localhost:8001/metrics | grep '^kong_http_requests_total' | grep shop-realm</code></pre>
+<pre class="output"><code>kong_http_requests_total{service="orders",route="orders-v1",code="200",source="service",workspace="default",consumer="shop-realm"} 15
+kong_http_requests_total{service="orders",route="orders-v1",code="401",source="service",workspace="default",consumer="shop-realm"} 1
+kong_http_requests_total{service="orders",route="orders-v1",code="403",source="service",workspace="default",consumer="shop-realm"} 2
+kong_http_requests_total{service="orders",route="orders-v1",code="404",source="service",workspace="default",consumer="shop-realm"} 2
+kong_http_requests_total{service="orders",route="orders-v1",code="429",source="kong",workspace="default",consumer="shop-realm"} 14</code></pre>
+<p>Your counts will differ. Latency histograms (<code>kong_request_latency_ms</code> and <code>kong_upstream_latency_ms</code>) are on the same page. A Prometheus server would scrape this endpoint and drive the RED dashboards and SLO alerts from earlier.</p>
+</li>
+<li>
+<p>Walk the production checklist against what you built. Being honest about the gaps is the point of a checklist.</p>
+<table>
+  <thead><tr><th>Checklist item</th><th>In this lab</th></tr></thead>
+  <tbody>
+    <tr><td>Authentication</td><td>Done twice: Kong checks signature and expiry, the API also checks issuer and audience.</td></tr>
+    <tr><td>Object- and function-level authorization</td><td>Done in the API: other people's orders are <code>404</code>, shipments are partner-only.</td></tr>
+    <tr><td>Rate limits</td><td>Partly: one shared allowance for the whole realm.</td></tr>
+    <tr><td>Timeouts</td><td>Done: Kong's service timeouts, and the API's key fetch has a timeout.</td></tr>
+    <tr><td>Request IDs, structured logs, metrics, health checks</td><td>Done. Tracing is missing: add Kong's <code>opentelemetry</code> plugin and an SDK.</td></tr>
+    <tr><td>Backends unreachable around the gateway</td><td>Done: the API has no published port.</td></tr>
+    <tr><td>TLS, secrets, production identity flows</td><td>Missing: plain HTTP, <code>admin</code>/<code>admin</code>, a secret in a shell variable, dev-mode Keycloak and the password grant.</td></tr>
+    <tr><td>Contract, catalog, docs</td><td>Missing: write the OpenAPI document and lint it (<a href="04-openapi-versioning.html">module 04</a>).</td></tr>
+  </tbody>
+</table>
+</li>
+<li>
+<p>Tear everything down. Keycloak used an in-memory database, so nothing is left behind.</p>
+<pre class="shell"><code>docker compose down
+cd ~ &amp;&amp; rm -rf ~/shop-capstone</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker compose config --quiet</code></td><td>Validate a Compose file without starting anything.</td></tr>
+    <tr><td><code>docker compose up -d keycloak</code></td><td>Start one service from the Compose file in the background.</td></tr>
+    <tr><td><code>docker compose exec -T kong kong config parse /kong/kong.yml</code></td><td>Validate Kong's declarative configuration.</td></tr>
+    <tr><td><code>docker compose logs orders-api | grep "$RID"</code></td><td>Find every log line for one request ID.</td></tr>
+    <tr><td><code>curl -s http://localhost:8001/metrics</code></td><td>Read Kong's Prometheus metrics from the admin API.</td></tr>
+    <tr><td><code>curl -s http://localhost:8180/realms/shop | jq -r .public_key</code></td><td>Print a Keycloak realm's public signing key.</td></tr>
+    <tr><td><code>curl -s $TOKEN_URL -u "$ID:$SECRET" -d grant_type=client_credentials</code></td><td>Get a token for a machine client.</td></tr>
+    <tr><td><code>docker compose down</code></td><td>Stop and remove the lab's containers and network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Support has a complaint that "the orders page failed for bob at about 10:15". What should your API have emitted so you can find the cause in minutes?</summary>
+  <div><p>A request ID returned to the client and included in error bodies, structured log lines with that ID, the route template, status, duration and client and user IDs, and traces that share the ID across services. With bob's request ID, or his user ID and the time, one log search finds the request, and its trace shows which hop failed.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why is a user_id label on your request-count metric a bad idea, and where should that detail go instead?</summary>
+  <div><p>Each distinct label value creates a separate time series, so a label with one value per user creates an unbounded number of series and can overload the metrics system. Keep metric labels bounded (route template, method, status class, client) and put per-user detail in logs and traces.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your SLO is 99.9% availability over 30 days and an incident has used 80% of the error budget by day 10. What does the error budget policy suggest?</summary>
+  <div><p>Slow down risky change and spend effort on reliability: fix the causes of the incident, add the missing alerts or tests, and hold back non-urgent releases until the budget recovers. The budget makes this a planned trade-off rather than an argument.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The gateway already validates tokens. Why does the capstone API validate them again, and what would you need to make header-based identity safe?</summary>
+  <div><p>Because the API should not trust anything it has not verified: a misrouted request, a forgotten route or a reachable port would otherwise let anyone claim to be any user by sending a header. Validating the JWT in the service also lets it check the audience, which only it knows. Header-based identity is safe only if the gateway strips any incoming copy of the header and the service is unreachable except through the gateway.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A security scanner finds /v1/legacy-export answering on your production host, but it is in no catalog and no team claims it. What is it, and what do you do?</summary>
+  <div><p>A shadow API (if it was never registered) or a zombie API (if it was deprecated but never switched off). Find the owner from deployment history and traffic, check who still calls it, then either register and secure it properly or retire it: announce, return <code>410 Gone</code> and remove the code, route and credentials. Then fix the process gap, such as a pipeline that deploys unregistered APIs.</p></div>
+</details>
+
+<h2 id="takeaways">Takeaways</h2>
+<ul class="takeaways">
+  <li>Production-ready means well designed, secure, reliable, observable, governed and pleasant to use, and each needs deliberate work.</li>
+  <li>Emit structured logs with request IDs, RED metrics with bounded labels and traces propagated with <code>traceparent</code>; never log tokens or personal data.</li>
+  <li>Set SLOs on what users feel, manage the error budget and alert on burn rate with runbooks.</li>
+  <li>Governance is a catalog with owners, a style guide enforced by linting, light design reviews and a lifecycle that ends in clean retirement.</li>
+  <li>Developer experience is measured by time to first successful call: generated docs, a quickstart, a sandbox, SDKs and clear errors.</li>
+  <li>Layer the defences: the edge absorbs volume, the gateway identifies and limits callers, and every service still verifies tokens and checks ownership.</li>
+  <li>Use the checklist before every launch, and write down every item you skip.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

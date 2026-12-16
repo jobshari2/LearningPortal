@@ -1,0 +1,133 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-migrations
+  namespace: notes
+  labels:
+    app.kubernetes.io/part-of: notes
+data:
+  001-schema.sql: |
+    -- Idempotent: safe to run again on every deploy.
+    create schema if not exists api;
+
+    create table if not exists api.notes (
+      id         bigint generated always as identity primary key,
+      title      text not null check (char_length(title) between 1 and 200),
+      body       text not null default '',
+      created_at timestamptz not null default now()
+    );
+
+    -- A DO block cannot read psql variables, so roles are created with \gexec:
+    -- the SELECT returns a statement only if the role is missing, and psql runs it.
+    select 'create role web_anon nologin'
+    where not exists (select from pg_roles where rolname = 'web_anon') \gexec
+
+    select 'create role authenticator noinherit login'
+    where not exists (select from pg_roles where rolname = 'authenticator') \gexec
+
+    -- :'authenticator_password' is a psql variable, inserted as a quoted SQL literal.
+    alter role authenticator with password :'authenticator_password';
+    grant web_anon to authenticator;
+
+    grant usage on schema api to web_anon;
+    grant select, insert on api.notes to web_anon;
+    grant usage on all sequences in schema api to web_anon;  -- needed for serial columns, harmless here
+
+    insert into api.notes (title, body)
+    select 'Welcome to Notes', 'This note was written by the migration Job.'
+    where not exists (select from api.notes);
+
+    -- Ask a running PostgREST to reload its schema cache.
+    notify pgrst, 'reload schema';
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate
+  namespace: notes
+  labels:
+    app: db-migrate
+    app.kubernetes.io/part-of: notes
+spec:
+  backoffLimit: 4                # retry a failed Pod up to 4 times
+  activeDeadlineSeconds: 600     # give up after 10 minutes in total
+  template:
+    metadata:
+      labels:
+        app: db-migrate
+        notes.io/db-client: "true"   # NetworkPolicy label: may talk to db (phase 10)
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-db
+          image: postgres:16.16
+          command: ["sh", "-c"]
+          args:
+            - until pg_isready -h db-0.db -p 5432 -U postgres; do echo "waiting for db"; sleep 2; done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: migrate
+          image: postgres:16.16
+          command: ["psql"]
+          args:
+            - "--set=ON_ERROR_STOP=1"
+            - "--set=authenticator_password=$(AUTHENTICATOR_PASSWORD)"   # expanded by the kubelet
+            - "--file=/migrations/001-schema.sql"
+          env:
+            - name: AUTHENTICATOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: AUTHENTICATOR_PASSWORD
+            - name: PGHOST
+              value: db-0.db
+            - name: PGUSER
+              value: postgres
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: POSTGRES_PASSWORD
+            - name: PGDATABASE
+              valueFrom:
+                configMapKeyRef:
+                  name: notes-config
+                  key: POSTGRES_DB
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      volumes:
+        - name: migrations
+          configMap:
+            name: db-migrations
