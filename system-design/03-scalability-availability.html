@@ -1,0 +1,1302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scalability, availability and reliability | System Design | Field Guide</title>
+<meta name="description" content="Scalability, availability and reliability explained from zero: vertical and horizontal scaling, stateless services and where session state goes, latency, throughput and queueing, Amdahl's law and the Universal Scalability Law, MTBF and MTTR, single points of failure, redundancy and failover, the scaling journey from one server to millions and the scale cube, with a hands-on nginx and Redis lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="scalability-availability">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">03</p>
+  <h1>Scalability, availability and reliability</h1>
+  <p class="plate-lede">Learn how a system grows from one server to millions of users: scaling up versus scaling out, stateless services, latency and throughput under load, finding single points of failure, redundancy and failover, and the steps the shop takes on its way to two regions.</p>
+</header>
+
+<p class="lede">Almost every design question comes back to two worries: will it keep up when more people use it, and will it keep working when parts of it break? This module gives you the vocabulary and the mental models for both, so that when someone says "just add more servers" or "we need four nines" you know exactly what that costs and what has to be true first. You finish by scaling a small stateful app behind nginx, watching it lose a shopping cart, and fixing it.</p>
+
+<p>It builds on <a href="01-what-is-system-design.html">What is system design?</a>, which introduced non-functional requirements such as scalability and availability, and <a href="02-estimation.html">Back-of-the-envelope estimation</a>, which turned them into numbers. The running example is the shop: <code>www.shop.example</code> for the website, <code>api.shop.example</code> for the API, customers alice and bob, and the shared numbers of this track: 10 million daily active users, about 11,600 requests per second on average and 35,000 at peak, with a hundred reads for every write.</p>
+
+<h2 id="what-scalability-means">What scalability means</h2>
+
+<p>Think of a bakery that sells out every morning. The owner has two ways to bake more bread. They can replace the oven with a bigger, faster one: nothing else about the bakery changes, but there is a limit to how big an oven fits through the door, the big ones cost a fortune, and when that one oven breaks, nothing gets baked. Or they can install more ordinary ovens and hire more bakers: there is no real limit, a broken oven only slows things down, but now the bakers have to share one recipe book and agree on whose turn it is to use the mixer.</p>
+
+<p><strong>Scalability</strong> is a system's ability to handle more load by adding resources, with the cost growing roughly in line with the load. "More load" can mean more requests per second, more data stored, more users online at once, or heavier requests; the numbers that describe it are called <strong>load parameters</strong>, and you should always say which one you mean. A system scales well when doubling the hardware roughly doubles what it can handle while keeping response times within target. It scales badly when doubling the hardware buys you 20 percent more, or nothing, or makes things worse.</p>
+
+<p>Scalability is not the same as speed. A fast system answers one request quickly; a scalable system keeps answering quickly as the number of requests grows. A single well-tuned server can be very fast and still not scalable, because there is nothing you can add to it once it is full.</p>
+
+<div class="callout">
+  <strong>Why you design for it</strong>
+  <p>Load rarely grows smoothly. The shop's average of 11,600 requests per second triples at peak, a flash sale brings 2 million shoppers in a minute, and a good year can double everything. A design that scales lets you meet those moments by adding resources instead of rewriting the system under pressure.</p>
+</div>
+
+<h3 id="vertical-scaling">Vertical scaling: a bigger machine</h3>
+
+<p><strong>Vertical scaling</strong>, or <strong>scaling up</strong>, means giving one machine more resources: more CPU cores, more memory, faster disks, a faster network card. In the cloud it is usually a matter of stopping the virtual machine, choosing a larger instance type and starting it again.</p>
+
+<ul>
+  <li><strong>Why it is attractive.</strong> No code changes: the application does not know it got a bigger box. There is still one machine to deploy, monitor and back up, and no network calls between parts of the system, so nothing new can go wrong. Data on one machine is easy to keep consistent.</li>
+  <li><strong>The ceiling.</strong> Machines only come so big. The largest cloud instances today have several hundred virtual CPUs (vCPUs) and tens of terabytes of memory, and long before that you hit other walls: one network card, one disk controller, one lock everybody waits on.</li>
+  <li><strong>The cost curve.</strong> Within one cloud instance family, price grows roughly in line with size, so the first few steps up are cheap and sensible. At the top end the curve bends upward: high-memory machines, specialised hardware and big multi-socket servers cost more per unit of capacity, and then the curve stops at the biggest machine anyone sells.</li>
+  <li><strong>Failure behaviour.</strong> It is still one machine. When it crashes, or when you take it down to resize it, everything it runs is unavailable. A bigger single machine is a bigger single point of failure.</li>
+</ul>
+
+<h3 id="horizontal-scaling">Horizontal scaling: more machines</h3>
+
+<p><strong>Horizontal scaling</strong>, or <strong>scaling out</strong>, means adding more machines of the same kind and spreading the work over them. A <a href="05-load-balancing.html">load balancer</a> sits in front and hands each request to one of the copies. Need more capacity? Add another copy. Need less? Remove one.</p>
+
+<ul>
+  <li><strong>Why it is attractive.</strong> There is no practical ceiling: large services run thousands of identical servers. Cost grows in small, predictable steps of one more ordinary machine. And losing one of ten servers costs a tenth of your capacity, not all of it.</li>
+  <li><strong>What it demands.</strong> Any copy must be able to serve any request, which means the servers must be <a href="#stateless-services">stateless</a>: no user data that only one copy knows. You also need a way to spread traffic, health checks, a deployment process for many machines and monitoring that sees all of them.</li>
+  <li><strong>Where it gets hard.</strong> Stateless web and API servers scale out easily. Databases do not: splitting data across machines brings <a href="08-replication-sharding.html">replication and sharding</a>, and keeping copies in agreement brings <a href="09-consistency-consensus.html">consistency</a> questions.</li>
+</ul>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="updown-title updown-desc">
+  <title id="updown-title">Scale up versus scale out</title>
+  <desc id="updown-desc">Left: scaling up replaces a 4 vCPU machine with a 16 vCPU one, then a 128 vCPU one, until it reaches a ceiling set by the biggest machine on sale. It needs no code changes, but price climbs faster than capacity at the top and one failure takes everything down. Right: scaling out puts a load balancer in front of a pool of identical small servers, with room to add more. Cost grows in small steps and one failure costs a fraction of capacity, but the servers must be stateless and there are more parts to run.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="342" height="320" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="36">Scale up (vertical)</text>
+  <path class="k-line-bad k-dash" d="M24 64 H340"/>
+  <text class="k-t-sm k-t-bad" x="24" y="58">ceiling: the biggest box on sale</text>
+
+  <rect class="k-node" x="30" y="170" width="60" height="60" rx="6"/>
+  <text class="k-t-sm k-t-c" x="60" y="204">4 vCPU</text>
+  <path class="k-line" d="M92 200 H106" marker-end="url(#k-arrow)"/>
+  <rect class="k-node" x="110" y="130" width="80" height="100" rx="6"/>
+  <text class="k-t-sm k-t-c" x="150" y="184">16 vCPU</text>
+  <path class="k-line" d="M192 190 H206" marker-end="url(#k-arrow)"/>
+  <rect class="k-node" x="210" y="72" width="120" height="158" rx="6"/>
+  <use href="#i-server" x="252" y="96" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="270" y="160">128 vCPU</text>
+  <text class="k-t-sm k-t-c" x="270" y="178">2 TB memory</text>
+
+  <text class="k-t-sm k-t-ok" x="24" y="258">+ no code changes, one box to run</text>
+  <text class="k-t-sm k-t-bad" x="24" y="278">- price climbs faster at the top end</text>
+  <text class="k-t-sm k-t-bad" x="24" y="298">- one failure takes everything down</text>
+  <text class="k-t-sm k-t-bad" x="24" y="318">- resizing usually means a restart</text>
+
+  <rect class="k-panel" x="368" y="10" width="342" height="320" rx="10"/>
+  <text class="k-t k-t-b" x="382" y="36">Scale out (horizontal)</text>
+
+  <rect class="k-svc" x="380" y="118" width="86" height="64" rx="8"/>
+  <use href="#i-lb" x="408" y="122" width="30" height="30"/>
+  <text class="k-t-sm k-t-c" x="423" y="170">balancer</text>
+  <path class="k-line" d="M466 150 H476" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="480" y="60" width="222" height="182" rx="8"/>
+  <rect class="k-pod" x="490" y="70" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="520" y="94">app</text>
+  <rect class="k-pod" x="560" y="70" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="590" y="94">app</text>
+  <rect class="k-pod" x="630" y="70" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="660" y="94">app</text>
+  <rect class="k-pod" x="490" y="120" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="520" y="144">app</text>
+  <rect class="k-pod" x="560" y="120" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="590" y="144">app</text>
+  <rect class="k-pod" x="630" y="120" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="660" y="144">app</text>
+  <rect class="k-pod" x="490" y="170" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="520" y="194">app</text>
+  <rect class="k-ghost" x="560" y="170" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="590" y="194">+ app</text>
+  <rect class="k-ghost" x="630" y="170" width="60" height="40" rx="5"/>
+  <text class="k-t-sm k-t-c" x="660" y="194">+ app</text>
+  <text class="k-t-sm k-t-c" x="591" y="232">pool of identical servers</text>
+
+  <text class="k-t-sm k-t-ok" x="382" y="258">+ cost grows in small, even steps</text>
+  <text class="k-t-sm k-t-ok" x="382" y="278">+ one failure costs 1/N of capacity</text>
+  <text class="k-t-sm k-t-bad" x="382" y="298">- servers must be stateless</text>
+  <text class="k-t-sm k-t-bad" x="382" y="318">- more moving parts to run</text>
+</svg>
+<figcaption>Scaling up makes one machine bigger until you reach the largest one sold; scaling out adds identical machines behind a load balancer. Most real systems do both: they scale the stateless tiers out and give the database the biggest machine that is still sensible before they split it.</figcaption>
+</figure>
+
+<h3 id="up-or-out">Choosing between them</h3>
+
+<table>
+  <thead><tr><th></th><th>Scale up (vertical)</th><th>Scale out (horizontal)</th></tr></thead>
+  <tbody>
+    <tr><td>How</td><td>Bigger CPU, more memory, faster disk</td><td>More machines behind a load balancer</td></tr>
+    <tr><td>Limit</td><td>The largest machine you can buy</td><td>Practically none for stateless tiers</td></tr>
+    <tr><td>Cost</td><td>Linear at first, steep at the top end</td><td>Linear, plus the cost of the balancer and operations</td></tr>
+    <tr><td>Failure</td><td>Everything stops</td><td>Capacity drops by one machine's share</td></tr>
+    <tr><td>Change</td><td>Usually a restart, so a short outage</td><td>Add or remove machines while serving</td></tr>
+    <tr><td>Code changes</td><td>None</td><td>Servers must be stateless; data needs replication or sharding</td></tr>
+    <tr><td>Good for</td><td>Databases, early-stage products, licensed software priced per server</td><td>Web and API tiers, workers, caches, anything stateless</td></tr>
+  </tbody>
+</table>
+
+<p><strong>When to use which.</strong> Scale up first when it is cheap and quick: a database at 80 percent CPU on 8 vCPUs is usually better served by 32 vCPUs this afternoon than by a sharding project next quarter. Scale out when you need more than one machine's worth of capacity, when you need to survive a machine failure (which is almost always in production: two small servers beat one big one for availability), or when load swings a lot during the day and you want to add and remove capacity to match.</p>
+
+<div class="callout warn">
+  <strong>Common mistakes</strong>
+  <p>Scaling out a tier that is not the bottleneck: ten more API servers do nothing if every request waits on one overloaded database. Measure first. The opposite mistake is buying ever-bigger database machines without a plan for the day the biggest one is not enough; by then a migration is urgent and risky. And "we run two servers" is not redundancy if one of them cannot carry the full load alone.</p>
+</div>
+
+<h2 id="stateless-services">Stateless services and where session state goes</h2>
+
+<p>Imagine a hotel with five receptionists. When you ask for a late checkout, it does not matter which receptionist you talk to, because your booking lives in the hotel's shared system, not in the head of the one who checked you in. If that receptionist goes home, any of the others can still help you. Now imagine a hotel where each receptionist keeps bookings on sticky notes at their own desk: you must find the same person every time, and if they go home sick, your booking goes with them.</p>
+
+<p>Servers work the same way. A <strong>stateless service</strong> keeps nothing between requests that another copy would need: every request carries, or can fetch, everything required to answer it. A <strong>stateful service</strong> remembers things in its own memory or on its own disk, such as who is logged in or what is in a cart, so later requests only work on that same copy.</p>
+
+<dl class="terms">
+  <dt>State</dt><dd>Any data that outlives a single request: carts, logins, uploaded files, counters, half-finished work.</dd>
+  <dt>Session state</dt><dd>State tied to one user's visit: who they are, their cart, the step they are on in checkout, a language choice.</dd>
+  <dt>Stateless server</dt><dd>Holds no session state of its own. It may cache data for speed, but losing that cache loses nothing that cannot be fetched again.</dd>
+  <dt>Stateful server</dt><dd>Is the only place some state lives. Databases, caches, message brokers and search indexes are stateful by design; web and API servers should not be.</dd>
+</dl>
+
+<p>Statelessness is what makes horizontal scaling work. If every copy of the API is interchangeable, the load balancer can send each request anywhere, you can add copies at peak and remove them at night, and a crashed copy loses nothing. The state still exists, of course: you move it out of the servers into a store that is built to keep it safe and shared. The walkthrough shows what goes wrong when you skip that step.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">A cart that lives in one server's memory, and the fix</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="cart-title">
+  <title id="cart-title">alice's requests are spread over three app servers that each keep carts in memory, so her cart splits and disappears; sticky sessions help until a server crashes; moving the cart to Redis lets any server answer and survive a server stopping</title>
+
+  <use href="#i-user" class="i-helm" x="28" y="112" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="48" y="168">alice</text>
+  <text class="k-t-sm k-t-c" x="48" y="188" data-text="1:sees: scarf;2:sees: shoes;3:sees: empty;4:sees: 2 items;5:sees: empty;6:sees: 2 items">sees: scarf</text>
+  <path class="k-line-helm" d="M70 132 H108" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-svc" x="110" y="100" width="110" height="64" rx="8"/>
+  <use href="#i-lb" x="150" y="104" width="30" height="30"/>
+  <text class="k-t-sm k-t-c" x="165" y="152" data-text="1:round robin;4:sticky: app1;5:sticky: app2;6:round robin">round robin</text>
+
+  <path class="k-line" d="M220 122 L298 62" marker-end="url(#k-arrow)" data-hl="1,4,6,8"/>
+  <path class="k-line" d="M220 132 H298" marker-end="url(#k-arrow)" data-hl="2,5,7"/>
+  <path class="k-line" d="M220 142 L298 202" marker-end="url(#k-arrow)" data-hl="3"/>
+
+  <rect class="k-pod" x="300" y="30" width="170" height="58" rx="8" data-cls="1:k-pod;5:k-pod-bad;6:k-pod"/>
+  <text class="k-t k-t-b" x="314" y="54">app1</text>
+  <text class="k-t-sm" x="314" y="74" data-text="1:cart: scarf;4:cart: scarf, shoes;5:crashed, cart lost;6:no local state">cart: scarf</text>
+  <use href="#i-server" x="432" y="44" width="28" height="28"/>
+
+  <rect class="k-pod" x="300" y="103" width="170" height="58" rx="8"/>
+  <text class="k-t k-t-b" x="314" y="127">app2</text>
+  <text class="k-t-sm" x="314" y="147" data-text="1:no cart;2:cart: shoes;4:no cart;5:cart: empty;6:no local state">no cart</text>
+  <use href="#i-server" x="432" y="117" width="28" height="28"/>
+
+  <rect class="k-pod" x="300" y="176" width="170" height="58" rx="8" data-cls="1:k-pod;8:k-pod-bad"/>
+  <text class="k-t k-t-b" x="314" y="200">app3</text>
+  <text class="k-t-sm" x="314" y="220" data-text="1:no cart;3:cart: empty;4:no cart;6:no local state;8:stopped">no cart</text>
+  <use href="#i-server" x="432" y="190" width="28" height="28"/>
+
+  <g data-show="6-">
+    <path class="k-line" d="M470 62 L558 110" marker-end="url(#k-arrow)" data-hl="6,8"/>
+    <path class="k-line" d="M470 132 H558" marker-end="url(#k-arrow)" data-hl="7"/>
+    <path class="k-line" d="M470 202 L558 154" marker-end="url(#k-arrow)"/>
+    <rect class="k-store" x="560" y="86" width="150" height="92" rx="8"/>
+    <use href="#i-db" x="574" y="96" width="32" height="32"/>
+    <text class="k-t k-t-b" x="616" y="118">Redis</text>
+    <text class="k-t-sm k-t-mono" x="574" y="148">cart:alice</text>
+    <text class="k-t-sm" x="574" y="166">scarf, shoes</text>
+  </g>
+
+  <rect class="k-box" x="20" y="266" width="680" height="32" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="287" data-text="1:Request 1 (add scarf): round robin picks app1, which keeps the cart in memory.;2:Request 2 (add shoes): app2 has never seen alice, so it starts a new cart.;3:Request 3 (view cart): app3 has no cart at all. alice sees an empty cart.;4:Sticky sessions: the balancer pins alice to app1, so both items land in one cart.;5:app1 crashes. The cart lived only in its memory, so it is gone.;6:Stateless servers: the cart lives in Redis under the key cart:alice.;7:The next request goes to app2, which reads the same cart from Redis.;8:app3 stops and nothing is lost: any server can serve any request.">Request 1 (add scarf): round robin picks app1, which keeps the cart in memory.</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice adds a scarf to her cart. The load balancer uses round robin, so request 1 goes to app1. app1 stores the cart in a dictionary in its own memory, which is the easiest thing to write and works perfectly on one server.</li>
+  <li>alice adds shoes. Round robin sends request 2 to app2, which has never seen alice. It creates a fresh cart holding only the shoes. alice now has two half-carts on two servers.</li>
+  <li>alice opens her cart. Request 3 lands on app3, which has no cart for her at all, so she sees an empty cart. This is the classic symptom of a stateful app behind a balancer: data that appears and disappears depending on which server answers.</li>
+  <li>Start again with <strong>sticky sessions</strong> (session affinity): the balancer sets a cookie, or hashes the client's address, so all of alice's requests go to app1. Both items land in one cart and everything seems fixed.</li>
+  <li>Then app1 crashes, or is replaced during a routine deploy. The balancer moves alice to app2, but her cart lived only in app1's memory and is gone. Stickiness also makes load uneven, because a busy user or a big office behind one address stays on one server.</li>
+  <li>The real fix is to make the servers <strong>stateless</strong>: every request reads and writes the cart in a shared store, here Redis under the key <code>cart:alice</code>. The balancer goes back to plain round robin. app1, replaced, has no local state to lose.</li>
+  <li>The next request goes to app2. It has never served alice before and does not need to: it reads <code>cart:alice</code> from Redis and sees both items.</li>
+  <li>app3 is stopped. Nothing is lost, because no server held anything only it knew. You can now add servers at peak, remove them at night and deploy one at a time without anyone noticing. The lab at the end of this module reproduces every step.</li>
+</ol>
+</figure>
+
+<h3 id="session-options">Three places to keep session state</h3>
+
+<p>Once you decide the servers will not hold session state, you have three main options. Real systems often combine them: a signed token for "who are you", a shared store for "what is in your cart".</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Sticky sessions (keep it on the server)</h4>
+    <p>The load balancer pins each user to one server, usually with a cookie it sets itself, sometimes by hashing the client's IP address. It needs no code changes, which is why it is popular for old applications. But state is lost when that server dies or is redeployed, load is uneven, and new servers only receive new users. Treat it as a stopgap, or as a performance hint (keeping a server's local cache warm), never as the only copy of anything. <a href="05-load-balancing.html">Load balancing</a> covers how balancers implement it.</p>
+  </div>
+  <div class="panel">
+    <h4>A shared session store</h4>
+    <p>Every server reads and writes session data in a fast shared store: Redis or Memcached keyed by a random session ID in a cookie, or a database table. Any server can serve any request, and a server crash loses nothing. The cost is a network round trip (well under a millisecond to Redis in the same data centre) and a new dependency that itself must be <a href="#redundancy">redundant</a>, or every login breaks when it fails. Most web frameworks ship a Redis session backend.</p>
+  </div>
+  <div class="panel">
+    <h4>A signed token (keep it on the client)</h4>
+    <p>The server puts the session data in a token, signs it, and gives it to the client as a cookie or an <code>Authorization</code> header; every request brings it back and any server can verify the signature with a shared key. JSON Web Tokens (JWTs) and signed cookies work this way. No store to run, but tokens are hard to revoke before they expire, they grow every request, and the client can read them unless you also encrypt them. Keep them small: identity and roles, not carts. See <a href="../security/05-oauth-oidc-jwt.html">OAuth, OIDC and JWT</a>.</p>
+  </div>
+  <div class="panel">
+    <h4>The database itself</h4>
+    <p>Data the business cares about after the visit, such as a saved cart, a wish list or an order, belongs in the main database anyway. A common split for the shop: identity in a signed cookie, the live cart in Redis with a 24-hour expiry, and the order in PostgreSQL once alice checks out.</p>
+  </div>
+</div>
+
+<table>
+  <thead><tr><th>Option</th><th>Survives a server crash</th><th>Extra latency</th><th>Revocation</th><th>Use for</th></tr></thead>
+  <tbody>
+    <tr><td>Sticky sessions</td><td>No</td><td>None</td><td>Easy (delete it)</td><td>Legacy apps, cache warmth</td></tr>
+    <tr><td>Shared store (Redis)</td><td>Yes, if the store is replicated</td><td>About 0.2 to 1 ms per call</td><td>Easy (delete the key)</td><td>Carts, logins, anything mutable</td></tr>
+    <tr><td>Signed token</td><td>Yes</td><td>None, but a bigger request</td><td>Hard before expiry</td><td>Identity, small read-only claims</td></tr>
+    <tr><td>Database</td><td>Yes</td><td>A few ms per query</td><td>Easy</td><td>Durable data the business keeps</td></tr>
+  </tbody>
+</table>
+
+<h3 id="hidden-state">Hidden state that breaks scaling out</h3>
+
+<p>Carts and logins are the obvious state. These are the ones that catch teams by surprise the first time they run a second copy:</p>
+
+<ul>
+  <li><strong>Files on local disk.</strong> A product photo uploaded to <code>/var/uploads</code> on app1 is missing on app2. Store files in object storage such as Amazon S3 (see <a href="07-databases.html">Choosing a database</a>).</li>
+  <li><strong>In-process caches that are treated as the truth.</strong> A cache is fine if every copy can rebuild it; it is a bug if a price change updates only one server's copy. See <a href="06-caching.html">Caching</a>.</li>
+  <li><strong>Scheduled jobs.</strong> A cron job that emails abandoned-cart reminders runs once per server, so with three servers alice gets three emails. Run it in one place: a job scheduler, a queue consumer or a leader chosen by <a href="09-consistency-consensus.html">leader election</a>.</li>
+  <li><strong>Local counters.</strong> A rate limit of 100 requests per minute kept in each server's memory allows 300 with three servers. Use a shared counter (<a href="13-resilience-patterns.html">Resilience and fault tolerance</a>).</li>
+  <li><strong>Long-lived connections.</strong> WebSockets and server-sent events are stateful by nature: a connection lives on one server. Keep the connection there but publish messages through a shared channel (Redis pub/sub, a message broker) so any server can reach any user. See <a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a>.</li>
+</ul>
+
+<p>The state has to live somewhere, so the stateful parts (databases, caches, queues) are scaled with different tools: <a href="08-replication-sharding.html">replication and sharding</a> rather than simple cloning. That is why the usual advice is "push state down": keep the many busy front-end tiers stateless and concentrate state in a few systems built to manage it. In Kubernetes, stateless apps run as <a href="../modules/07-deployments.html">Deployments</a> and stateful ones as <a href="../modules/08-statefulsets-daemonsets-jobs.html">StatefulSets</a>.</p>
+
+<h2 id="latency-throughput">Latency, throughput and bandwidth</h2>
+
+<p>Picture a motorway. The <strong>speed limit</strong> decides how long one car takes to get from one junction to the next. The <strong>number of lanes</strong> decides how many cars can pass a point every minute. Adding lanes does not make any single car faster, and raising the speed limit does not help much when the road is jammed. And when the road is nearly full, a single car braking causes a queue that takes far longer to clear than it took to form.</p>
+
+<p>Systems have the same three quantities, and people mix them up all the time:</p>
+
+<dl class="terms">
+  <dt>Latency</dt><dd>How long one request takes, the speed limit. Strictly it is the time spent waiting (in a queue, on the network) and <strong>response time</strong> is everything the client sees, including processing; in everyday use people say latency for both. Measured in milliseconds.</dd>
+  <dt>Throughput</dt><dd>How many requests the system completes per unit of time, the cars passing per minute. Measured in requests per second (RPS) or queries per second (QPS), or in bytes per second for data.</dd>
+  <dt>Bandwidth</dt><dd>The maximum rate a link can carry, the number of lanes: a 10 gigabit per second (Gbit/s) network card can move at most about 1.25 GB of data per second however clever the software is. Throughput is what you actually achieve; bandwidth is the ceiling.</dd>
+  <dt>Utilisation</dt><dd>The share of time a resource is busy. A server that spends 0.7 seconds of every second working is at 70 percent utilisation.</dd>
+  <dt>Percentiles</dt><dd>Latency is a distribution, not a number. The median (p50) is what a typical request sees; p95 and p99 are the values that 95 and 99 percent of requests beat. The slow end is called the <strong>tail</strong>, and it is what your unhappiest users experience.</dd>
+</dl>
+
+<p>Scaling out raises throughput; it does not lower the latency of an individual request, any more than a new lane makes your car faster. To make one request faster you remove work from its path: fewer round trips, a cache, a closer server, a better index. The two meet in <strong>Little's law</strong>: the average number of requests in a system equals throughput times average latency (L = &lambda; &times; W). At 35,000 requests per second and 50 ms each, the shop has about 1,750 requests in flight at any moment, and every one of them holds a thread, a connection or some memory. <a href="02-estimation.html">Back-of-the-envelope estimation</a> works through Little's law and the latency numbers every engineer should know.</p>
+
+<h3 id="queueing">Utilisation and queueing: the hockey stick</h3>
+
+<p>Why not run every server at 100 percent and save money? Because of queueing. Requests do not arrive evenly: some milliseconds bring five, others none. When a server is mostly idle, an arriving request almost always finds it free. When it is busy most of the time, requests often arrive while it is still working on earlier ones, and they wait. The busier it is, the longer the line, and the line grows much faster than the utilisation.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="hockey-title hockey-desc">
+  <title id="hockey-title">Response time as utilisation approaches 100 percent</title>
+  <desc id="hockey-desc">A curve of response time against utilisation for a server whose work takes 10 milliseconds. The curve is nearly flat up to about 70 percent, at 20 milliseconds at 50 percent utilisation and 50 milliseconds at 80 percent, then bends sharply upward: 100 milliseconds at 90 percent, 200 at 95 percent and about one second at 99 percent.</desc>
+
+  <rect class="s-good" x="80" y="12" width="392" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="276" y="27">plenty of headroom</text>
+  <rect class="s-warn" x="472" y="12" width="84" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="514" y="27">busy</text>
+  <rect class="s-bad" x="556" y="12" width="84" height="22" rx="4"/>
+  <text class="k-t-sm k-t-c" x="598" y="27">queues grow</text>
+
+  <path class="k-line" d="M80 260 V40"/>
+  <path class="k-line" d="M80 260 H648"/>
+  <path class="k-line" d="M74 150 H80 M74 40 H80"/>
+  <text class="k-t-sm k-t-e" x="70" y="264">0</text>
+  <text class="k-t-sm k-t-e" x="70" y="154">100 ms</text>
+  <text class="k-t-sm k-t-e" x="70" y="44">200 ms</text>
+  <path class="k-line" d="M360 260 V266 M472 260 V266 M556 260 V266 M640 260 V266"/>
+  <text class="k-t-sm k-t-c" x="80" y="280">0%</text>
+  <text class="k-t-sm k-t-c" x="360" y="280">50%</text>
+  <text class="k-t-sm k-t-c" x="472" y="280">70%</text>
+  <text class="k-t-sm k-t-c" x="556" y="280">85%</text>
+  <text class="k-t-sm k-t-c" x="640" y="280">100%</text>
+  <text class="k-t-sm k-t-c" x="360" y="302">utilisation: share of time the server is busy</text>
+  <text class="k-t-sm" x="92" y="58">response time</text>
+  <text class="k-t-sm" x="92" y="74">(work takes 10 ms)</text>
+
+  <path class="k-line-helm" d="M80 249 L136 247.8 L192 246.2 L248 244.3 L304 241.7 L360 238 L416 232.5 L472 223.3 L500 216 L528 205 L556 186.7 L572.8 168.3 L584 150 L595.2 122.5 L600.8 102.9 L606.4 76.7 L612 40"/>
+  <circle class="k-dot-helm" cx="360" cy="238" r="4"/>
+  <circle class="k-dot-helm" cx="528" cy="205" r="4"/>
+  <circle class="k-dot-helm" cx="584" cy="150" r="4"/>
+  <circle class="k-dot-bad" cx="612" cy="40" r="4"/>
+  <text class="k-t-sm k-t-c" x="360" y="226">20 ms</text>
+  <text class="k-t-sm k-t-e" x="518" y="200">50 ms</text>
+  <text class="k-t-sm k-t-e" x="574" y="150">100 ms</text>
+  <text class="k-t-sm k-t-e" x="602" y="48">200 ms</text>
+  <text class="k-t-sm k-t-bad k-t-e" x="712" y="84">at 99%: 1 second</text>
+</svg>
+<figcaption>The hockey stick. In the simplest queueing model (requests arriving at random, one server), response time is the service time divided by the idle share: R = S / (1 &minus; U). At 50 percent busy a 10 ms job takes 20 ms; at 90 percent, 100 ms; at 99 percent, a full second. Real systems differ in detail, but they all bend like this.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Utilisation</th><th>50%</th><th>70%</th><th>80%</th><th>90%</th><th>95%</th><th>99%</th></tr></thead>
+  <tbody>
+    <tr><td>Response time, as a multiple of the work itself</td><td>2&times;</td><td>3.3&times;</td><td>5&times;</td><td>10&times;</td><td>20&times;</td><td>100&times;</td></tr>
+  </tbody>
+</table>
+
+<p>Three practical lessons follow:</p>
+
+<ul>
+  <li><strong>Keep headroom.</strong> Plan for busy resources to run at roughly 50 to 70 percent at peak, not 95. The idle share is not waste: it is what absorbs bursts and keeps the tail short. It is also what lets the remaining servers absorb the load when one of them fails.</li>
+  <li><strong>The last few percent are the most expensive.</strong> Going from 80 to 90 percent utilisation doubles waiting time. A system that "suddenly" became slow often just crossed the knee of this curve after a modest rise in traffic.</li>
+  <li><strong>Variability makes it worse.</strong> The more uneven the arrivals and the job sizes, the earlier the curve bends. Smoothing the load (queues, rate limits, spreading batch jobs out) lets you run hotter safely.</li>
+</ul>
+
+<h3 id="amdahl">Amdahl's law: the serial part caps your speed-up</h3>
+
+<p>Ten people can paint a fence ten times faster than one, but not if they all have to wait for the one person who mixes the paint. In 1967 Gene Amdahl pointed out that if some fraction of a job cannot be parallelised, it limits the speed-up no matter how many workers you add. If a share <em>p</em> of the work can run in parallel on <em>N</em> workers and the rest must run one step at a time, the best speed-up is:</p>
+
+<pre class="diagram">speed-up(N) = 1 / ((1 - p) + p / N)        maximum, as N grows: 1 / (1 - p)</pre>
+
+<table>
+  <thead><tr><th>Parallel share <em>p</em></th><th>4 workers</th><th>16 workers</th><th>64 workers</th><th>Never more than</th></tr></thead>
+  <tbody>
+    <tr><td>50%</td><td>1.6&times;</td><td>1.9&times;</td><td>2.0&times;</td><td>2&times;</td></tr>
+    <tr><td>90%</td><td>3.1&times;</td><td>6.4&times;</td><td>8.8&times;</td><td>10&times;</td></tr>
+    <tr><td>95%</td><td>3.5&times;</td><td>9.1&times;</td><td>15.4&times;</td><td>20&times;</td></tr>
+    <tr><td>99%</td><td>3.9&times;</td><td>13.9&times;</td><td>39.3&times;</td><td>100&times;</td></tr>
+  </tbody>
+</table>
+
+<p>In a web system the "serial part" is anything every request must pass through one at a time: a single database primary, a global lock, a row that every order updates (a stock counter during the flash sale), a single-threaded component. Adding app servers does not help if each request spends most of its time queued behind one of those.</p>
+
+<h3 id="usl">The Universal Scalability Law: contention and coherence</h3>
+
+<p>Amdahl's law says throughput flattens. Real systems often do something worse: past a point, adding servers makes total throughput <em>fall</em>. Neil Gunther's <strong>Universal Scalability Law</strong> (USL) explains why with two costs:</p>
+
+<dl class="terms">
+  <dt>Contention (&alpha;, alpha)</dt><dd>Waiting for a shared resource: locks, a connection pool, one hot database row, a single disk. This is Amdahl's serial part, and it makes the curve flatten.</dd>
+  <dt>Coherence (&beta;, beta)</dt><dd>The cost of keeping copies in agreement: servers checking with each other, invalidating each other's caches, gossiping membership, coordinating transactions. Every pair of nodes may need to talk, so this cost grows with N &times; (N &minus; 1), roughly the square of the node count, and it makes the curve bend back down.</dd>
+</dl>
+
+<pre class="diagram">capacity(N) = N / (1 + &alpha;(N - 1) + &beta;N(N - 1))       peak near N = sqrt((1 - &alpha;) / &beta;)</pre>
+
+<p>With 5 percent contention and 0.1 percent coherence cost (&alpha; = 0.05, &beta; = 0.001), 8 servers give 5.7 times the capacity of one, 16 give 8.0, 32 give 9.0, and 64 give only 7.8: the peak is around 31 servers, and every server after that makes the system slower. With the same contention but no coherence cost, 64 servers would give 15.4. You can fit &alpha; and &beta; to measurements from a load test at a few cluster sizes and predict where the curve peaks before you get there.</p>
+
+<p>The design lessons: share as little as possible between requests (stateless servers, no global locks), and avoid designs where every node must talk to every other node. Sharding data so each node owns its own slice (<a href="08-replication-sharding.html">Replication and sharding</a>) is largely a way to cut both terms.</p>
+
+<h3 id="tail-latency">Fan-out and the tail</h3>
+
+<p>Scaling out has one more latency trap. When one user request fans out to many servers and must wait for all of them, the slowest one decides. If each server is slow (say over 1 second) for just 1 request in 100, a request that touches 100 servers sees at least one slow reply 63 percent of the time (1 &minus; 0.99<sup>100</sup>). The fixes are to fan out less, set tight timeouts and return partial results, and send a backup ("hedged") request to a second replica when the first is slow. <a href="13-resilience-patterns.html">Resilience and fault tolerance</a> covers timeouts, and <a href="14-observability-operations.html">Observability and operations</a> covers measuring percentiles correctly.</p>
+
+<h2 id="availability-reliability">Availability, reliability, durability and fault tolerance</h2>
+
+<p>Think of the corner shop where you buy milk. It is <em>available</em> if the door is open when you arrive. It is <em>reliable</em> if, once inside, you get the right milk and the right change every time. It is <em>durable</em> if the parcel you left there for collection is still there next week, even after a power cut. And it is <em>fault tolerant</em> if a broken till does not close the shop, because there is a second till. These four properties are related but different, and a system can have one without the others.</p>
+
+<dl class="terms">
+  <dt>Availability</dt><dd>The share of time (or of requests) for which the system does its job. Usually written as a percentage or a number of "nines": 99.9 percent is three nines. A shop that answers every request, slowly but correctly, is available; a shop that is down for maintenance is not.</dd>
+  <dt>Reliability</dt><dd>The probability that the system works <em>correctly</em> for a given period: no wrong answers, no lost orders, no double charges. A system can be highly available but unreliable (always up, sometimes returns someone else's cart) or reliable but poorly available (always right when it is up, but often down).</dd>
+  <dt>Durability</dt><dd>Once data is accepted, it is not lost. Object stores such as Amazon S3 are designed for eleven nines of durability (99.999999999 percent of objects kept per year) while promising only three or four nines of availability: your photo is almost never lost, but it is sometimes briefly unreachable.</dd>
+  <dt>Fault tolerance</dt><dd>The system keeps working, without interruption, when a component fails. It is the strongest form of resilience: a disk mirror (RAID 1) or an active-active pair keeps serving through a failure without anyone noticing.</dd>
+  <dt>High availability (HA)</dt><dd>The system recovers from failures quickly enough that users barely notice: a few seconds of errors during a failover is acceptable. Most systems aim for high availability rather than strict fault tolerance, because the latter is far more expensive.</dd>
+</dl>
+
+<table>
+  <thead><tr><th>Property</th><th>Question it answers</th><th>Typical measure</th><th>Shop example</th></tr></thead>
+  <tbody>
+    <tr><td>Availability</td><td>Is it up right now?</td><td>Percent of successful requests or minutes</td><td>99.95% of checkout requests succeed</td></tr>
+    <tr><td>Reliability</td><td>Does it do the right thing?</td><td>Failure rate, mean time between failures</td><td>No order is charged twice</td></tr>
+    <tr><td>Durability</td><td>Is the data still there?</td><td>Probability of keeping data per year</td><td>Accepted orders survive a disk failure</td></tr>
+    <tr><td>Fault tolerance</td><td>Does a failure interrupt service?</td><td>Failures survived without impact</td><td>Losing one app server is invisible</td></tr>
+  </tbody>
+</table>
+
+<h3 id="mtbf-mttr">MTBF, MTTR and the availability formula</h3>
+
+<p>Two numbers describe how often something breaks and how long it stays broken:</p>
+
+<dl class="terms">
+  <dt>MTBF (mean time between failures)</dt><dd>The average time a component runs before it fails. Higher is better: better hardware, fewer bugs, fewer risky changes.</dd>
+  <dt>MTTR (mean time to repair, or to recovery)</dt><dd>The average time from failure until service is restored: noticing the problem, deciding what to do, doing it. Lower is better.</dd>
+</dl>
+
+<pre class="diagram">availability = MTBF / (MTBF + MTTR)</pre>
+
+<p>Suppose the shop's single database server fails about once a month (MTBF 720 hours) and it takes an engineer an hour to notice, diagnose and restore it (MTTR 1 hour). Availability is 720 / 721 = 99.86 percent, about 12 hours of downtime a year. You could try to make failures rarer, but look what happens if you instead cut recovery to 6 minutes with automatic failover: 720 / 720.1 = 99.986 percent, an hour and ten minutes a year. Ten times less downtime without touching the failure rate.</p>
+
+<div class="callout tip">
+  <strong>Recovery time is usually the cheaper lever</strong>
+  <p>Failures will happen however careful you are. Fast detection (good alerts), automatic failover, quick rollbacks and practised runbooks shrink MTTR, and they help with every kind of failure, including the ones nobody predicted. This is why modern operations care so much about time to detect and time to recover.</p>
+</div>
+
+<h3 id="nines">The nines in one minute</h3>
+
+<p>Each extra nine divides the allowed downtime by ten:</p>
+
+<table>
+  <thead><tr><th>Availability</th><th>Downtime per year</th><th>Per 30-day month</th></tr></thead>
+  <tbody>
+    <tr><td>99% (two nines)</td><td>3.65 days</td><td>7.2 hours</td></tr>
+    <tr><td>99.9% (three nines)</td><td>8.77 hours</td><td>43.2 minutes</td></tr>
+    <tr><td>99.95%</td><td>4.38 hours</td><td>21.6 minutes</td></tr>
+    <tr><td>99.99% (four nines)</td><td>52.6 minutes</td><td>4.3 minutes</td></tr>
+    <tr><td>99.999% (five nines)</td><td>5.26 minutes</td><td>26 seconds</td></tr>
+  </tbody>
+</table>
+
+<p>Two rules matter for design. Components in <strong>series</strong> (a request needs all of them) multiply: a balancer, an app tier and a database at 99.9 percent each give 0.999<sup>3</sup> = 99.7 percent, worse than any single part. Components in <strong>parallel</strong> (any one of them is enough) fail together only when all of them fail: two independent copies at 99 percent give 1 &minus; 0.01<sup>2</sup> = 99.99 percent. Redundancy is how you buy nines; long chains of dependencies are how you lose them. <a href="02-estimation.html">Back-of-the-envelope estimation</a> works through the maths in detail.</p>
+
+<h2 id="spof">Single points of failure</h2>
+
+<p>An island connected to the mainland by one bridge has a problem: close the bridge for repairs, or let a lorry break down on it, and nobody gets on or off. A second bridge, or a ferry, fixes it. The bridge is a <strong>single point of failure</strong> (SPOF): one component whose failure stops the whole system. Every system starts full of them, and much of availability engineering is finding and removing them, starting with the ones that fail most often or hurt most.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="spof-title spof-desc">
+  <title id="spof-title">The shop before and after removing single points of failure</title>
+  <desc id="spof-desc">Before: shoppers reach one load balancer, one app server, one database and one payment provider, each marked with a red cross because each one alone can stop the shop. After: two balancers share a floating IP address, three app servers sit behind the active balancer, the database has a primary in zone A that replicates to a standby in zone B, and the app servers can use a main and a fallback payment provider.</desc>
+
+  <text class="k-t k-t-b" x="20" y="24">Before: every box is a single point of failure</text>
+  <use href="#i-user" class="i-helm" x="20" y="52" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="38" y="104">shoppers</text>
+  <path class="k-line-helm" d="M58 72 H98" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-svc" x="100" y="44" width="120" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="160" y="68">balancer</text>
+  <text class="k-t-sm k-t-c" x="160" y="88">one VM</text>
+  <path class="k-line" d="M220 72 H258" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="260" y="44" width="120" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="320" y="68">app server</text>
+  <text class="k-t-sm k-t-c" x="320" y="88">one VM</text>
+  <path class="k-line" d="M380 72 H418" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="420" y="44" width="120" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="480" y="68">database</text>
+  <text class="k-t-sm k-t-c" x="480" y="88">one disk</text>
+  <path class="k-line" d="M540 72 H578" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="580" y="44" width="120" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="640" y="68">payments</text>
+  <text class="k-t-sm k-t-c" x="640" y="88">one provider</text>
+  <use href="#i-cross" class="i-bad" x="206" y="32" width="22" height="22"/>
+  <use href="#i-cross" class="i-bad" x="366" y="32" width="22" height="22"/>
+  <use href="#i-cross" class="i-bad" x="526" y="32" width="22" height="22"/>
+  <use href="#i-cross" class="i-bad" x="686" y="32" width="22" height="22"/>
+
+  <path class="k-line k-dash" d="M20 126 H700"/>
+
+  <text class="k-t k-t-b" x="20" y="152">After: two of everything that matters</text>
+  <use href="#i-user" class="i-helm" x="20" y="218" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="38" y="270">shoppers</text>
+  <path class="k-line-helm" d="M58 228 L98 196" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line k-dash" d="M58 246 L98 278" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="100" y="166" width="120" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="160" y="187">balancer A</text>
+  <text class="k-t-sm k-t-c" x="160" y="205">active</text>
+  <text class="k-t-sm k-t-c" x="160" y="241">floating IP</text>
+  <rect class="k-svc" x="100" y="256" width="120" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="160" y="277">balancer B</text>
+  <text class="k-t-sm k-t-c" x="160" y="295">standby</text>
+
+  <path class="k-line" d="M220 186 H258" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M220 196 L258 234" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M220 206 L258 280" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="260" y="166" width="120" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="320" y="191">app 1</text>
+  <rect class="k-pod" x="260" y="216" width="120" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="320" y="241">app 2</text>
+  <rect class="k-pod" x="260" y="266" width="120" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="320" y="291">app 3</text>
+
+  <path class="k-line" d="M380 186 H418" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M380 282 L418 208" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="420" y="166" width="120" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="480" y="187">primary</text>
+  <text class="k-t-sm k-t-c" x="480" y="205">zone A</text>
+  <path class="k-line k-dash" d="M470 216 V252" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="420" y="256" width="120" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="480" y="277">standby</text>
+  <text class="k-t-sm k-t-c" x="480" y="295">zone B, in sync</text>
+
+  <path class="k-line" d="M380 236 H560"/>
+  <path class="k-line" d="M560 236 L578 196" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M560 236 L578 276" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="580" y="166" width="120" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="640" y="187">provider A</text>
+  <text class="k-t-sm k-t-c" x="640" y="205">main</text>
+  <rect class="k-box" x="580" y="256" width="120" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="640" y="277">provider B</text>
+  <text class="k-t-sm k-t-c" x="640" y="295">fallback</text>
+</svg>
+<figcaption>Walk the diagram box by box and line by line. Before: any one failure stops the shop. After: the balancers share a floating IP address, the app tier has spare copies, the database replicates to a standby in another availability zone (the dashed arrow), and checkout can fall back to a second payment provider. Each fix costs money and adds parts, so you start with the boxes that fail most often or hurt most.</figcaption>
+</figure>
+
+<h3 id="finding-spofs">How to find them: walk the diagram</h3>
+
+<p>Draw the system as it really runs, including the things nobody drew last time, then put your finger on each box and each line and ask three questions: <em>what happens if this dies? what happens if it gets slow? what happens if it returns wrong answers?</em> If the answer to the first is "the shop stops", you have found a SPOF. The obvious candidates are the boxes in the figure. The ones that bite in real outages are usually less obvious:</p>
+
+<ul>
+  <li><strong>DNS and certificates.</strong> One Domain Name System (DNS) provider, or a Transport Layer Security (TLS) certificate that expires at 3 a.m. with nobody watching (<a href="../security/08-tls-https.html">TLS and HTTPS</a>).</li>
+  <li><strong>Shared infrastructure.</strong> Both "redundant" servers in one rack, one availability zone or behind one network address translation (NAT) gateway; one shared configuration service; one message broker.</li>
+  <li><strong>Third parties.</strong> One payment provider, one email provider, one identity provider.</li>
+  <li><strong>Change itself.</strong> A configuration push that reaches every server at once is a SPOF in time: a bad change breaks all copies together. Roll changes out gradually (<a href="14-observability-operations.html">Observability and operations</a>).</li>
+  <li><strong>People and knowledge.</strong> The one engineer who knows how to restore the database. A runbook nobody has tried is close to no runbook.</li>
+</ul>
+
+<p>You will not remove every SPOF, and you should not try: each one costs money and complexity. Rank them by how likely the failure is and how much it hurts, remove the top few, and write down the rest as accepted risks.</p>
+
+<h2 id="redundancy">Redundancy and failover</h2>
+
+<p>A car carries a spare tyre: useless until a puncture, then it takes you ten minutes at the roadside to fit it. An airliner carries a second pilot who is already in the cockpit, awake and following the flight, ready to take the controls in seconds. And it has two engines that both work all the time; if one stops, the other carries the aircraft on its own. Those are the three shapes of redundancy: a cold spare, a hot standby, and active-active.</p>
+
+<p><strong>Redundancy</strong> means having more than one of a component so that a failure of one does not stop the system. <strong>Failover</strong> is the act of switching work from the failed copy to a healthy one, automatically or by hand. Redundancy without a working failover is just an expensive spare that nobody can use in time.</p>
+
+<h3 id="active-passive">Active-passive: cold, warm and hot standby</h3>
+
+<p>In an <strong>active-passive</strong> (primary-standby) setup one copy serves all the traffic and another waits to take over. How ready the waiting copy is decides how fast failover is and how much it costs:</p>
+
+<table>
+  <thead><tr><th>Standby</th><th>What is ready</th><th>Failover time</th><th>Data loss risk</th><th>Cost</th></tr></thead>
+  <tbody>
+    <tr><td>Cold</td><td>Backups and a plan; machines are created when needed</td><td>Hours</td><td>Since the last backup</td><td>Lowest: storage only</td></tr>
+    <tr><td>Warm</td><td>Machines running, data copied periodically or with lag, not serving</td><td>Minutes</td><td>Seconds to minutes of changes</td><td>Medium</td></tr>
+    <tr><td>Hot</td><td>A fully running copy receiving every change, ready to serve</td><td>Seconds</td><td>None with synchronous replication; a little with asynchronous</td><td>Highest: a second full set of machines doing no user work</td></tr>
+  </tbody>
+</table>
+
+<p>Active-passive is the natural shape for things that must have exactly one writer at a time, such as a PostgreSQL primary (with a streaming-replication standby managed by a tool like Patroni or a managed service such as Amazon RDS Multi-AZ), or a pair of load balancers sharing one floating IP address with keepalived. Its weakness is that the standby is rarely exercised, so problems with it are discovered at the worst moment.</p>
+
+<h3 id="active-active">Active-active</h3>
+
+<p>In <strong>active-active</strong> every copy serves traffic all the time, and the load balancer simply stops sending work to a copy that fails. Stateless app servers are active-active by nature: that is what the shop's three API servers are. Failover is nearly instant and you never wonder whether the spare works, because it is doing real work every second.</p>
+
+<p>Two catches. First, capacity: if two active servers each run at 70 percent and one fails, the survivor must carry 140 percent and falls over. Plan for <strong>N+1</strong> (enough capacity to lose one copy) or N+2 (to lose one during maintenance of another): with three servers at peak, each should run below about 60 percent. Second, state: active-active for data means several copies accepting writes at once, which brings conflicts and <a href="09-consistency-consensus.html">consistency</a> questions; <a href="08-replication-sharding.html">Replication and sharding</a> covers multi-leader and leaderless databases that do this.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Active-passive</h4>
+    <p>One copy works, one waits. Simple for stateful components with a single writer. Failover takes seconds to hours depending on how warm the standby is. Half the hardware sits idle, and the standby may not work when you need it unless you test it.</p>
+  </div>
+  <div class="panel">
+    <h4>Active-active</h4>
+    <p>All copies work. Uses all capacity, fails over almost instantly and proves every copy works all day. Needs spare headroom for N+1, and is easy for stateless tiers but hard for data that is written in several places.</p>
+  </div>
+</div>
+
+<h3 id="failover-mechanics">How a failover works</h3>
+
+<p>Every automatic failover has the same four parts:</p>
+
+<ol>
+  <li><strong>Detection.</strong> Something must notice the failure. Usually a <strong>heartbeat</strong>: the nodes, or a separate monitor, exchange "I am alive" messages every second or so, and a node is declared dead after several are missed. Load balancers do the same with health checks. The timeout is a trade-off: too short and a busy node or one dropped packet triggers a needless failover; too long and users wait.</li>
+  <li><strong>Decision.</strong> Something must decide to promote the standby, ideally a majority of independent observers so one confused node cannot decide alone (etcd, ZooKeeper, Patroni and Redis Sentinel all work this way).</li>
+  <li><strong>Promotion.</strong> The standby becomes the new primary and starts accepting writes. With asynchronous replication, changes the old primary had not yet sent are lost; how much you can afford to lose is your recovery point objective (RPO), covered in <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>.</li>
+  <li><strong>Redirection.</strong> Clients must find the new primary: a floating IP address moves, a DNS name is updated (slow if clients cache it), a load balancer's health check flips, or a smart client asks a discovery service. Clients must reconnect and retry.</li>
+</ol>
+
+<figure class="anim" data-interval="4000">
+<figcaption class="anim-title">Failover from a primary database to a hot standby</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="fo-title">
+  <title id="fo-title">The primary database db1 crashes, a monitor detects the missed heartbeats, the standby db2 is promoted, the database endpoint moves to db2 and writes succeed again, then db1 returns fenced as a standby</title>
+
+  <rect class="k-pod" x="20" y="108" width="120" height="64" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="80" y="134">api</text>
+  <text class="k-t-sm k-t-c" x="80" y="156" data-text="1:writes OK;2:write errors;5:writes OK" data-cls="1:k-t-ok;2:k-t-bad;5:k-t-ok">writes OK</text>
+  <path class="k-line" d="M140 140 H186" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="188" y="112" width="140" height="56" rx="8" data-hl="5"/>
+  <text class="k-t k-t-b k-t-c" x="258" y="134">db endpoint</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="258" y="154">db.shop.internal</text>
+
+  <path class="k-line" d="M328 130 L418 80" marker-end="url(#k-arrow)" data-show="1-4" data-cls="1:k-line;2:k-line-bad"/>
+  <path class="k-line-ok" d="M328 150 L418 220" marker-end="url(#k-arrow-ok)" data-show="5-" data-hl="5"/>
+
+  <rect class="k-store" x="420" y="40" width="180" height="72" rx="8" data-cls="1:k-store;2:k-pod-bad;6:k-store"/>
+  <text class="k-t k-t-b" x="436" y="66">db1</text>
+  <text class="k-t-sm" x="436" y="90" data-text="1:primary, zone A;2:down;6:fenced, now standby">primary, zone A</text>
+  <use href="#i-db" x="560" y="56" width="30" height="30"/>
+
+  <path class="k-line k-dash" d="M470 112 V184" marker-end="url(#k-arrow)" data-show="1"/>
+  <path class="k-line k-dash" d="M470 188 V116" marker-end="url(#k-arrow)" data-show="6-"/>
+  <text class="k-t-sm" x="480" y="153" data-show="1,6-">replication</text>
+
+  <rect class="k-store" x="420" y="188" width="180" height="72" rx="8" data-cls="1:k-store;4:k-pod" data-hl="4"/>
+  <text class="k-t k-t-b" x="436" y="214">db2</text>
+  <text class="k-t-sm" x="436" y="238" data-text="1:standby, zone B;4:primary, zone B">standby, zone B</text>
+  <use href="#i-db" x="560" y="204" width="30" height="30"/>
+
+  <text class="k-t-sm k-t-c" x="670" y="108">heartbeats</text>
+  <path class="k-line k-dash" d="M630 132 L600 92" data-cls="1:k-line;2:k-line-bad;6:k-line"/>
+  <path class="k-line k-dash" d="M630 148 L600 208"/>
+  <rect class="k-box" x="630" y="120" width="80" height="40" rx="6" data-hl="3"/>
+  <text class="k-t-sm k-t-c" x="670" y="144">monitor</text>
+  <text class="k-t-sm k-t-c" x="668" y="182" data-text="1:0 missed;2:1 missed;3:3 missed: dead;4:0 missed">0 missed</text>
+
+  <rect class="k-box" x="20" y="276" width="680" height="32" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="297" data-text="1:Normal: writes go to db1 through the endpoint. db2 copies every change.;2:db1 crashes. Heartbeats stop and every write fails.;3:After 3 missed heartbeats (3 s), the monitor declares db1 dead.;4:db2 is promoted to primary. Writes not yet copied to it may be lost.;5:The endpoint now points at db2. The api reconnects and writes succeed.;6:db1 returns. It is fenced so it cannot accept writes, and rejoins as a standby.;7:Failback is a separate, planned switchover, done later and on purpose.">Normal: writes go to db1 through the endpoint. db2 copies every change.</text>
+</svg>
+<ol class="anim-steps">
+  <li>Normal operation. The api writes to <code>db.shop.internal</code>, an endpoint (a floating IP address or a DNS name) that points at db1, the primary in availability zone A. db1 streams every change to db2, a hot standby in zone B. A monitor exchanges heartbeats with both every second.</li>
+  <li>db1 crashes: a kernel panic, a dead disk, or zone A losing power. Its heartbeats stop. The endpoint still points at it, so every write the api sends fails or times out. Reads from a cache may still work, which is why a failure often looks partial at first.</li>
+  <li>The monitor does not act on one missed heartbeat, because a busy node or a dropped packet looks the same. After three in a row (three seconds here) it declares db1 dead. In a real system several monitors vote, so one monitor with a bad network link cannot trigger a failover on its own.</li>
+  <li>db2 is promoted: it stops replaying changes and starts accepting writes as the new primary. If replication was asynchronous, the last few changes db1 accepted but had not yet sent are lost. Synchronous replication avoids that, at the price of slower writes.</li>
+  <li>Redirection: the endpoint moves to db2 (the floating IP address is claimed by db2's machine, or the DNS record changes). The api's connection pool notices broken connections, reconnects and retries. From the user's point of view, checkout failed for a few seconds and then worked again. That gap is the MTTR of this failure.</li>
+  <li>db1 comes back after a reboot. It must not believe it is still the primary: if it accepted writes, two databases would each hold different orders. So it is <strong>fenced</strong> (blocked from serving writes, or powered off) and then rebuilt as a standby that replicates from db2.</li>
+  <li><strong>Failback</strong>, returning the primary role to db1, is not automatic. It is a planned switchover done later, in a quiet hour, with replication fully caught up, or skipped entirely: the roles simply stay swapped. Automatic flip-flopping between two nodes ("flapping") causes more outages than it prevents.</li>
+</ol>
+</figure>
+
+<h3 id="split-brain">Split brain, in one paragraph</h3>
+
+<p>The dangerous failure is not a crashed primary but a primary that is alive and cut off. If the network between db1 and the monitor breaks while db1 still serves some clients, the monitor promotes db2 and now two nodes accept writes: <strong>split brain</strong>. The defences are majority voting (a quorum, so only the side with more than half the voters can elect a primary), fencing tokens that let storage reject an old leader, and shooting the old node down before promoting the new one. <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a> teaches them properly.</p>
+
+<h3 id="redundancy-math">How much redundancy buys you</h3>
+
+<p>Use the calculator to feel the numbers. Start with 99.95 percent, about 4.4 hours of downtime a year. Then set component A to 99 percent and the number of copies of A to 2 and 3: two independent copies of a mediocre server beat one excellent server. Then put three components in series and watch the chain become weaker than its weakest link.</p>
+
+<div class="play" data-play="nines" data-value="99.95"></div>
+
+<p>The parallel formula assumes the copies fail independently. They rarely do completely: two servers in one rack share a power supply, two zones in one region share a control plane, and every copy shares the same code, so one bad deploy breaks them all at once. Real systems spread copies across <strong>failure domains</strong> (racks, availability zones, regions) and roll changes out one domain at a time. Multi-zone and multi-region designs and disaster recovery plans are covered in <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>.</p>
+
+<div class="callout warn">
+  <strong>Common mistakes with redundancy</strong>
+  <p>A standby that has never been failed over to, and turns out to have stale configuration. Two copies that both depend on one shared thing. A standby too small to carry the full load. Health checks that test a dependency, so a database blip marks every app server dead at once. Failover timeouts so short that a garbage-collection pause triggers a promotion. And no alert when a redundant copy dies, so you run on one leg for weeks without knowing.</p>
+</div>
+
+<h2 id="sla-slo-sli">SLAs, SLOs and SLIs</h2>
+
+<p>Availability targets need precise words, because "the shop should be up" is not something you can measure or promise. Three terms, from most technical to most legal:</p>
+
+<dl class="terms">
+  <dt>SLI (service level indicator)</dt><dd>A measurement of how the service is doing, as a ratio of good events to all events. For the shop: the share of checkout requests that succeed in under 500 ms.</dd>
+  <dt>SLO (service level objective)</dt><dd>The target for an SLI over a window, set by the team: 99.9 percent of checkout requests succeed in under 500 ms over 30 days. The gap between the SLO and 100 percent (here 0.1 percent, about 43 minutes' worth a month) is the <strong>error budget</strong> you may spend on deploys, experiments and bad luck.</dd>
+  <dt>SLA (service level agreement)</dt><dd>A contract with customers that says what happens, usually service credits, if a level is not met. It is set looser than the SLO (say 99.5 percent), so the team gets warning before money is at stake.</dd>
+</dl>
+
+<p>Pick SLOs from what users need, not from what the system happens to achieve today, and remember the series rule: the shop cannot offer 99.99 percent if it depends on a payment provider that offers 99.9. <a href="14-observability-operations.html">Observability and operations</a> covers choosing SLIs, error budgets and burn-rate alerts.</p>
+
+<h2 id="scaling-journey">The scaling journey: from one server to millions</h2>
+
+<p>Nobody designs the final architecture on day one, and nobody should. Systems grow in steps, and each step is a response to something that broke or was about to: a full CPU, a slow page, an outage. The walkthrough follows the shop from its first customer to 10 million daily users. At every step, notice two things: what broke, and the smallest change that fixed it.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">The shop's scaling journey in eight steps</figcaption>
+<svg viewBox="0 0 720 350" role="img" aria-labelledby="journey-title">
+  <title id="journey-title">The shop grows from one server running everything, to a separate database, to bigger machines, to a load balancer with stateless app servers, then adds a cache, a CDN with object storage, read replicas, and finally shards, a queue and a second region</title>
+
+  <use href="#i-user" class="i-helm" x="14" y="150" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="34" y="206">shoppers</text>
+
+  <path class="k-line-helm" d="M56 170 H224" marker-end="url(#k-arrow-helm)" data-show="1-3"/>
+
+  <g data-show="1">
+    <rect class="k-pod" x="230" y="140" width="120" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="290" y="164">server</text>
+    <text class="k-t-sm k-t-c" x="290" y="184">web, app and DB</text>
+  </g>
+
+  <g data-show="2">
+    <rect class="k-pod" x="230" y="140" width="120" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="290" y="164">app server</text>
+    <text class="k-t-sm k-t-c" x="290" y="184">web and app</text>
+    <path class="k-line" d="M350 170 H398" marker-end="url(#k-arrow)"/>
+  </g>
+
+  <g data-show="3">
+    <rect class="k-pod" x="226" y="115" width="128" height="110" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="290" y="164">app server</text>
+    <text class="k-t-sm k-t-c" x="290" y="184">now 64 vCPU</text>
+    <path class="k-line" d="M354 170 H394" marker-end="url(#k-arrow)"/>
+    <rect class="k-store" x="396" y="115" width="128" height="110" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="460" y="164">database</text>
+    <text class="k-t-sm k-t-c" x="460" y="184">now 64 vCPU</text>
+  </g>
+
+  <g data-show="2,4-7">
+    <rect class="k-store" x="400" y="140" width="120" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="460" y="164">database</text>
+    <text class="k-t-sm k-t-c" x="460" y="184">PostgreSQL</text>
+  </g>
+
+  <g data-show="8" data-hl="8">
+    <rect class="k-store" x="400" y="140" width="120" height="60" rx="8"/>
+    <use href="#i-shards" x="408" y="152" width="36" height="36"/>
+    <text class="k-t k-t-b" x="452" y="166">4 shards</text>
+    <text class="k-t-sm" x="452" y="184">by user</text>
+  </g>
+
+  <g data-show="4-">
+    <path class="k-line-helm" d="M56 170 H78" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-svc" x="80" y="145" width="110" height="50" rx="8" data-hl="4"/>
+    <use href="#i-lb" x="88" y="156" width="28" height="28"/>
+    <text class="k-t-sm" x="122" y="174">balancer</text>
+    <path class="k-line" d="M190 170 H220" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="222" y="94" width="136" height="152" rx="8" data-hl="4"/>
+    <rect class="k-pod" x="230" y="100" width="120" height="40" rx="6"/>
+    <text class="k-t k-t-c" x="290" y="125">app 1</text>
+    <rect class="k-pod" x="230" y="150" width="120" height="40" rx="6"/>
+    <text class="k-t k-t-c" x="290" y="175">app 2</text>
+    <rect class="k-pod" x="230" y="200" width="120" height="40" rx="6"/>
+    <text class="k-t k-t-c" x="290" y="225">app 3</text>
+    <text class="k-t-sm k-t-c" x="290" y="264">stateless app tier</text>
+    <path class="k-line" d="M358 170 H398" marker-end="url(#k-arrow)"/>
+  </g>
+
+  <g data-show="5-">
+    <path class="k-line" d="M358 112 L398 74" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="400" y="40" width="120" height="50" rx="8" data-hl="5"/>
+    <text class="k-t k-t-b k-t-c" x="460" y="62">cache</text>
+    <text class="k-t-sm k-t-c" x="460" y="80">Redis</text>
+  </g>
+
+  <g data-show="6-" data-hl="6">
+    <path class="k-line-helm" d="M40 148 L92 94" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-svc" x="80" y="40" width="110" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="135" y="62">CDN</text>
+    <text class="k-t-sm k-t-c" x="135" y="80">static files</text>
+    <path class="k-line" d="M190 65 H228" marker-end="url(#k-arrow)"/>
+    <rect class="k-store" x="230" y="40" width="120" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="290" y="62">object store</text>
+    <text class="k-t-sm k-t-c" x="290" y="80">product images</text>
+  </g>
+
+  <g data-show="7-" data-hl="7">
+    <path class="k-line k-dash" d="M460 200 V238" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M358 230 L398 260" marker-end="url(#k-arrow)"/>
+    <rect class="k-store" x="400" y="240" width="120" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="460" y="261">replicas</text>
+    <text class="k-t-sm k-t-c" x="460" y="279">read-only copies</text>
+  </g>
+
+  <g data-show="8" data-hl="8">
+    <path class="k-line" d="M358 128 H558" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="560" y="104" width="140" height="48" rx="8"/>
+    <use href="#i-queue" x="568" y="113" width="30" height="30"/>
+    <text class="k-t k-t-b" x="606" y="125">queue</text>
+    <text class="k-t-sm" x="606" y="142">slow work</text>
+    <path class="k-line k-dash" d="M520 182 L558 206" marker-end="url(#k-arrow)"/>
+    <rect class="k-node" x="560" y="170" width="140" height="110" rx="8"/>
+    <use href="#i-globe" x="614" y="180" width="32" height="32"/>
+    <text class="k-t k-t-b k-t-c" x="630" y="232">region 2</text>
+    <text class="k-t-sm k-t-c" x="630" y="250">a full copy</text>
+    <text class="k-t-sm k-t-c" x="630" y="266">of the stack</text>
+  </g>
+
+  <rect class="k-box" x="20" y="306" width="680" height="32" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="327" data-text="1:1. One server runs web, app and database. Simple, but one big SPOF.;2:2. The database moves to its own machine, so each can be sized and tuned.;3:3. Scale up: bigger boxes buy time with no code change, but hit a ceiling.;4:4. A balancer and stateless app servers: scale out and survive a crash.;5:5. A cache in front of the database absorbs most repeated reads.;6:6. A CDN and object storage serve images close to shoppers.;7:7. Read replicas take the remaining reads off the primary.;8:8. Shards for writes, a queue for slow work, a second region for disasters.">1. One server runs web, app and database. Simple, but one big SPOF.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>One server.</strong> The shop launches on a single virtual machine running the web server, the application and PostgreSQL. For the first few hundred customers this is the right design: cheap, simple and quick to change. <em>What breaks:</em> the app and the database fight over the same CPU and memory, every deploy or reboot takes the whole shop down, and one dead disk loses everything since the last backup.</li>
+  <li><strong>Separate the database.</strong> The database moves to its own machine (or a managed service such as Amazon RDS), with automated backups. Each tier can now be sized, tuned and restarted on its own. <em>What breaks next:</em> traffic keeps growing and the app server's CPU sits at 90 percent every evening. <a href="07-databases.html">Choosing a database</a> covers what goes on that machine.</li>
+  <li><strong>Scale up.</strong> Both machines move to bigger instance types: an afternoon's work and no code change. This is a perfectly good step and buys months. <em>What breaks next:</em> at peak even the big app server is full, there is a ceiling in sight, and each machine is still a <a href="#spof">single point of failure</a>: every deploy is a small outage.</li>
+  <li><strong>Load balancer and stateless app servers.</strong> Session state moves to a shared store (<a href="#stateless-services">stateless services</a>), and a <a href="05-load-balancing.html">load balancer</a> spreads traffic over several identical app servers in different availability zones. Now the app tier scales out, deploys are rolling, and one crashed server costs a third of capacity, not the shop. <em>What breaks next:</em> every app server queries the one database, which now carries 100 reads for every write and is the bottleneck.</li>
+  <li><strong>Cache.</strong> A Redis cache in front of the database serves product pages, prices and sessions from memory. With a 90 percent hit ratio, nine in ten reads never reach the database. <a href="06-caching.html">Caching</a> covers cache-aside, invalidation and stampedes. <em>What breaks next:</em> bandwidth. The catalog holds 2 million products with 10 images of 500 KB each, about 10 TB, and shoppers far from the data centre wait for every image.</li>
+  <li><strong>CDN and object storage.</strong> Images and static files move to an object store such as Amazon S3, and a content delivery network (CDN) caches them at edge locations near shoppers. Most bytes now never touch the app servers. <a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a> covers how. <em>What breaks next:</em> reads the cache cannot serve (searches, order history, cache misses) still load the primary database.</li>
+  <li><strong>Read replicas.</strong> The primary streams its changes to read-only replicas, and read queries go to them. Reads now scale by adding replicas; the primary handles writes, and a replica can be promoted if it fails. <a href="08-replication-sharding.html">Replication and sharding</a> covers replication lag and its surprises. <em>What breaks next:</em> writes. 500,000 orders a day, flash sales and a growing data set are too much for one primary, slow work such as emails and payment calls sits in the request path, and the whole shop lives in one region.</li>
+  <li><strong>Shards, queues and a second region.</strong> The data is split by user ID across four primaries (<a href="08-replication-sharding.html">sharding</a>), each with its own replicas. Slow work goes onto a <a href="10-messaging-streaming.html">queue</a> and is processed in the background, so checkout answers quickly. A second region runs a full copy of the stack so a regional disaster does not end the business (<a href="13-resilience-patterns.html">Resilience and fault tolerance</a>). This is roughly where the shop serves 10 million daily users and 35,000 requests per second at peak, and also where operations, consistency and cost become the hard problems.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Step</th><th>Roughly when</th><th>What broke</th><th>What you add</th></tr></thead>
+  <tbody>
+    <tr><td>1. One server</td><td>Launch, hundreds of users</td><td>Nothing yet</td><td>Backups, monitoring</td></tr>
+    <tr><td>2. Separate database</td><td>Thousands of users</td><td>App and database fight for resources</td><td>A database machine or managed database</td></tr>
+    <tr><td>3. Scale up</td><td>Tens of thousands</td><td>CPU at peak</td><td>Bigger instances</td></tr>
+    <tr><td>4. Balancer and stateless apps</td><td>Hundreds of thousands, any need for uptime</td><td>Ceiling, every deploy is an outage</td><td>Load balancer, session store, 3+ app servers across zones</td></tr>
+    <tr><td>5. Cache</td><td>Database CPU high from reads</td><td>Repeated reads</td><td>Redis or Memcached</td></tr>
+    <tr><td>6. CDN and object storage</td><td>Bandwidth and distant users</td><td>Large static files</td><td>S3-style storage and a CDN</td></tr>
+    <tr><td>7. Read replicas</td><td>Reads that miss the cache</td><td>Primary overloaded by reads</td><td>Replicas, read/write routing</td></tr>
+    <tr><td>8. Shards, queues, regions</td><td>Millions of users</td><td>Writes, data size, slow work, regional outages</td><td>Sharding, message queues, multi-region</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <strong>Do not skip ahead</strong>
+  <p>Each step adds cost and parts that can fail. A three-person team that starts at step 8 spends its time running Kafka and shard rebalancing instead of building the shop. Use the estimates from <a href="02-estimation.html">Back-of-the-envelope estimation</a> to see which step your numbers call for, design so that the next step is possible (stateless servers from day one is cheap insurance), and take the step when measurements say so.</p>
+</div>
+
+<h2 id="scale-cube">The scale cube</h2>
+
+<p>A busy restaurant can grow in three different ways. It can open identical branches that each serve the full menu. It can split the kitchen into stations, so one cook does only grills and another only pastry, and add cooks to the busiest station. Or it can divide customers, so one branch takes bookings for surnames A to M and another for N to Z. The <strong>scale cube</strong>, from Martin Abbott and Michael Fisher's book <em>The Art of Scalability</em>, names these three axes for software.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="cube-title cube-desc">
+  <title id="cube-title">The scale cube: X clone, Y split by function, Z split by data</title>
+  <desc id="cube-desc">A cube with three axes starting from one corner labelled start here: one app on one box. The X axis means cloning the whole app behind a load balancer, shown as three identical app boxes. The Y axis means splitting by function into services such as catalog, orders and payments. The Z axis means splitting by data, so each copy owns a slice of the users, such as A to H, I to P and Q to Z. The far corner of the cube uses all three axes.</desc>
+
+  <path class="k-box" d="M80 120 H240 V280 H80 Z"/>
+  <path class="k-panel" d="M80 120 L150 60 H310 L240 120 Z"/>
+  <path class="k-panel" d="M240 120 L310 60 V220 L240 280 Z"/>
+  <circle class="k-dot" cx="80" cy="280" r="5"/>
+  <text class="k-t-sm" x="92" y="252">start here:</text>
+  <text class="k-t-sm" x="92" y="268">one app, one box</text>
+  <circle class="k-dot-helm" cx="310" cy="60" r="5"/>
+  <text class="k-t-sm" x="318" y="52">all three axes</text>
+
+  <path class="k-line-helm" d="M80 300 H230" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t k-t-b k-t-helm" x="242" y="305">X</text>
+  <path class="k-line-helm" d="M60 280 V132" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t k-t-b k-t-helm k-t-c" x="60" y="120">Y</text>
+  <path class="k-line-helm" d="M264 290 L322 240" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t k-t-b k-t-helm" x="330" y="238">Z</text>
+
+  <text class="k-t k-t-b" x="420" y="40">X axis: clone the whole app</text>
+  <text class="k-t-sm" x="420" y="58">identical copies behind a balancer</text>
+  <rect class="k-pod" x="420" y="68" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="465" y="88">app</text>
+  <rect class="k-pod" x="520" y="68" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="565" y="88">app</text>
+  <rect class="k-pod" x="620" y="68" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="665" y="88">app</text>
+
+  <text class="k-t k-t-b" x="420" y="130">Y axis: split by function</text>
+  <text class="k-t-sm" x="420" y="148">a service per job, each scaled alone</text>
+  <rect class="k-pod-new" x="420" y="158" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="465" y="178">catalog</text>
+  <rect class="k-pod-new" x="520" y="158" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="565" y="178">orders</text>
+  <rect class="k-pod-new" x="620" y="158" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="665" y="178">payments</text>
+
+  <text class="k-t k-t-b" x="420" y="220">Z axis: split by data</text>
+  <text class="k-t-sm" x="420" y="238">each copy owns a slice of the users</text>
+  <rect class="k-store" x="420" y="248" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="465" y="268">A to H</text>
+  <rect class="k-store" x="520" y="248" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="565" y="268">I to P</text>
+  <rect class="k-store" x="620" y="248" width="90" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="665" y="268">Q to Z</text>
+</svg>
+<figcaption>Every system starts in the near corner: one copy of one application. Moving along X clones it, along Y splits it into services by what they do, and along Z splits it by which data or customers it serves. Large systems move along all three.</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>X axis: horizontal duplication</dt><dd>Run N identical copies of the whole application behind a load balancer. Cheap and quick, and it is what the shop's step 4 did. It multiplies compute but not data: every copy still uses the same database, and every copy carries all the code, so memory and caches do not get more efficient.</dd>
+  <dt>Y axis: functional decomposition</dt><dd>Split the application by verb or noun: catalog, cart, orders, payments, search. Each service can be scaled, deployed and given a different database on its own; the catalog may need 40 copies at peak while payments needs 4. This is the move from a monolith to services, with all its costs (<a href="11-architecture-styles.html">Monoliths, microservices and serverless</a>).</dd>
+  <dt>Z axis: data partitioning</dt><dd>Run copies that each handle a slice of the data, chosen by a key such as user ID, region or tenant. Each copy has less data, so caches fit and queries stay fast, and a failure affects only one slice. Database sharding is a Z-axis split, and so are cell-based architectures that run a full copy of the stack per group of customers. It needs a routing layer that knows which slice owns each key (<a href="08-replication-sharding.html">Replication and sharding</a>).</dd>
+</dl>
+
+<p>The axes combine: the shop's final step clones each service (X), has separate services for catalog and orders (Y), and shards the orders database by user (Z). When someone proposes "scaling" a system, ask which axis they mean: they have very different costs.</p>
+
+<h2 id="elasticity">Elasticity and autoscaling</h2>
+
+<p>A theatre that can add seats for a sold-out night and remove them on a quiet Tuesday pays only for the audience it has. <strong>Elasticity</strong> is a system's ability to add and remove resources automatically as load changes, so capacity follows demand in both directions. Scalability says you <em>can</em> grow; elasticity says you do it on your own, and shrink again. The shop's traffic is three times higher in the evening peak than the average, so a fixed fleet sized for the peak sits two-thirds idle much of the day.</p>
+
+<p><strong>Autoscaling</strong> is the mechanism: a controller watches a metric, such as CPU utilisation, requests per second per instance or queue length, and adds or removes instances to keep it near a target, within a minimum and maximum. Cloud auto scaling groups and the Kubernetes Horizontal Pod Autoscaler work this way; the latter checks metrics every 15 seconds by default and waits five minutes of lower load before scaling down, so it does not flap. The things to get right:</p>
+
+<ul>
+  <li><strong>Scaling is not instant.</strong> A new virtual machine takes a minute or more to boot, a container image must be pulled, and a fresh instance starts with cold caches. Keep enough headroom to absorb load while new capacity arrives, and use <strong>scheduled scaling</strong> for peaks you know about: the flash sale gets its extra servers an hour before it starts, not five minutes into it.</li>
+  <li><strong>Only stateless tiers scale this easily.</strong> Adding a database replica takes a copy of all its data; adding a shard means moving data. Autoscaling the app tier into a database that cannot keep up just moves the queue.</li>
+  <li><strong>Pick the right metric.</strong> CPU works for CPU-bound services; for services that mostly wait on other services, requests in flight or latency is better; for background workers, queue depth.</li>
+  <li><strong>Set a maximum.</strong> An unbounded autoscaler turns a retry storm or a bot attack into a very large bill.</li>
+</ul>
+
+<p><a href="14-observability-operations.html">Observability and operations</a> covers autoscaling policies and capacity planning, and <a href="../modules/16-autoscaling.html">Autoscaling in Kubernetes</a> covers the Horizontal Pod Autoscaler, the Vertical Pod Autoscaler and the cluster autoscaler hands-on.</p>
+
+<h2 id="common-mistakes">Common mistakes</h2>
+
+<ul>
+  <li><strong>Scaling the wrong tier.</strong> Adding app servers when the database is the bottleneck. Find the constraint with measurements before you buy anything.</li>
+  <li><strong>State hidden in servers.</strong> In-memory sessions, local uploads, per-server cron jobs and counters break the moment you run a second copy.</li>
+  <li><strong>Running hot.</strong> Planning for 90 percent utilisation at peak puts you on the steep part of the hockey stick and leaves nothing for a failed server.</li>
+  <li><strong>Counting copies, not failure domains.</strong> Two servers in one zone, or two zones behind one shared dependency, are one failure away from zero.</li>
+  <li><strong>Untested failover.</strong> A standby that has never taken traffic is a hope, not a plan. Practise failovers on purpose (<a href="13-resilience-patterns.html">Resilience and fault tolerance</a>).</li>
+  <li><strong>Confusing averages with experience.</strong> An average latency of 50 ms can hide a p99 of 3 seconds. Measure percentiles.</li>
+  <li><strong>Building for step 8 on day one.</strong> Complexity costs availability too: every extra part is something else that can break.</li>
+</ul>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th><th>Use when</th></tr></thead>
+  <tbody>
+    <tr><td>Scale up</td><td>No code changes, one machine to run, simple consistency</td><td>A hard ceiling, steep top-end prices, a SPOF, restarts to resize</td><td>Early on, databases, quick relief</td></tr>
+    <tr><td>Scale out</td><td>No practical ceiling, even cost steps, survives a server failure</td><td>Statelessness, a load balancer, more to deploy and monitor</td><td>Web, API and worker tiers in production</td></tr>
+    <tr><td>Sticky sessions</td><td>Stateful apps work behind a balancer</td><td>State lost on failure, uneven load</td><td>Legacy apps, cache-warmth hints</td></tr>
+    <tr><td>Shared session store</td><td>Any server serves any request</td><td>A network hop and a dependency to make redundant</td><td>Carts, logins, mutable session data</td></tr>
+    <tr><td>Signed tokens</td><td>No server-side store</td><td>Hard revocation, larger requests</td><td>Identity and small claims</td></tr>
+    <tr><td>Low utilisation targets</td><td>Short queues, room for bursts and failures</td><td>Paying for idle capacity</td><td>Latency-sensitive paths</td></tr>
+    <tr><td>Cold standby</td><td>Cheap</td><td>Hours to recover, data since the last backup</td><td>Non-critical systems, disaster recovery</td></tr>
+    <tr><td>Hot standby</td><td>Failover in seconds</td><td>A second full copy doing no user work, split-brain risk</td><td>Single-writer databases</td></tr>
+    <tr><td>Active-active</td><td>All capacity used, near-instant failover</td><td>N+1 headroom, hard for written data</td><td>Stateless tiers, multi-region reads</td></tr>
+    <tr><td>Autoscaling</td><td>Pay for what you use, absorbs daily swings</td><td>Lag while scaling, cold caches, runaway cost without limits</td><td>Variable load on stateless tiers</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: scale out a stateful app, then make it stateless</h2>
+<p class="lab-goal">Run three copies of a small Python cart service behind nginx on the <code>sdlab</code> Docker network, measure what scaling out does to throughput and latency, watch an in-memory cart split and vanish as requests move between copies, see sticky sessions fail when a server dies, then move the cart to Redis and show that it survives a server being stopped. You need Docker, Python 3.10 or later, <code>curl</code> and <code>jq</code>; it takes about 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create a working folder and the shared Docker network (the second command does nothing if <code>sdlab</code> already exists from another lab).</p>
+<pre class="shell"><code>mkdir -p ~/sd-scale-lab/nginx &amp;&amp; cd ~/sd-scale-lab
+docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab</code></pre>
+</li>
+<li>
+<p>Save the cart service. It uses only the Python standard library. <code>GET /cart/USER</code> shows a cart and <code>POST /cart/USER/ITEM</code> adds an item; every reply names the server that answered. With <code>STORE=memory</code> (the default) carts live in a dictionary inside the process; with <code>STORE=redis</code> they live in a Redis list, through a tiny client for Redis's wire protocol (RESP) so no library is needed. Each request also does <code>WORK_MS</code> (20 ms) of pretend work, and the server handles one request at a time, so each copy can serve at most about 50 requests per second: a server with a known, fixed capacity.</p>
+<pre class="shell"><code>cat &gt; app.py &lt;&lt;'EOF'
+import json, os, re, signal, socket, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+NAME = os.environ.get("NAME", "app")
+PORT = int(os.environ.get("PORT", "8081"))
+STORE = os.environ.get("STORE", "memory")              # "memory" or "redis"
+REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
+WORK = float(os.environ.get("WORK_MS", "20")) / 1000   # pretend work per request
+WORD = re.compile(r"^[a-z0-9-]{1,32}$")
+carts = {}                                             # the in-memory store: user -&gt; items
+
+
+def redis(*args):
+    """Send one command to Redis in its wire protocol (RESP) and return the reply."""
+    request = b"*%d\r\n" % len(args)
+    for arg in args:
+        data = str(arg).encode()
+        request += b"$%d\r\n%s\r\n" % (len(data), data)
+    with socket.create_connection((REDIS_HOST, 6379), timeout=2) as conn:
+        conn.sendall(request)
+        with conn.makefile("rb") as reply:
+            return read_reply(reply)
+
+
+def read_reply(reply):
+    line = reply.readline().rstrip(b"\r\n")
+    kind, rest = line[:1], line[1:]
+    if kind == b"+":                                   # simple string, such as OK
+        return rest.decode()
+    if kind == b"-":                                   # an error from Redis
+        raise RuntimeError(rest.decode())
+    if kind == b":":                                   # an integer
+        return int(rest)
+    if kind == b"$":                                   # a string, or -1 for none
+        size = int(rest)
+        return None if size &lt; 0 else reply.read(size + 2)[:-2].decode()
+    if kind == b"*":                                   # a list of replies
+        return [read_reply(reply) for _ in range(int(rest))]
+    raise RuntimeError(f"unexpected reply {line!r}")
+
+
+def add_item(user, item):
+    if STORE == "redis":
+        redis("RPUSH", f"cart:{user}", item)
+        redis("EXPIRE", f"cart:{user}", 86400)         # carts expire after a day
+    else:
+        carts.setdefault(user, []).append(item)
+
+
+def get_items(user):
+    if STORE == "redis":
+        return redis("LRANGE", f"cart:{user}", 0, -1)
+    return carts.get(user, [])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):                      # keep the container logs quiet
+        pass
+
+    def reply(self, status, payload):
+        body = (json.dumps(payload) + "\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def route(self, method):
+        parts = self.path.strip("/").split("/")
+        if parts == ["healthz"]:
+            return self.reply(200, {"server": NAME, "healthy": True})
+        time.sleep(WORK)                               # the work every request costs
+        if parts == [""]:
+            return self.reply(200, {"server": NAME, "store": STORE})
+        if parts[0] != "cart" or len(parts) not in (2, 3) or not all(WORD.match(p) for p in parts[1:]):
+            return self.reply(404, {"error": "try GET /cart/USER or POST /cart/USER/ITEM"})
+        try:
+            if method == "POST" and len(parts) == 3:
+                add_item(parts[1], parts[2])
+            elif method != "GET" or len(parts) != 2:
+                return self.reply(405, {"error": "try GET /cart/USER or POST /cart/USER/ITEM"})
+            return self.reply(200, {"server": NAME, "user": parts[1], "items": get_items(parts[1])})
+        except (OSError, RuntimeError) as err:         # Redis down or unreachable
+            return self.reply(503, {"server": NAME, "error": str(err)})
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+
+class Server(HTTPServer):                              # one request at a time
+    request_queue_size = 64                            # room for waiting connections
+
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # stop promptly on docker stop
+print(f"{NAME} on :{PORT}, store={STORE}, {WORK * 1000:.0f} ms of work per request", flush=True)
+Server(("0.0.0.0", PORT), Handler).serve_forever()
+EOF</code></pre>
+</li>
+<li>
+<p>Start three copies with in-memory carts. Each listens on its own port (8081 to 8083), published to your laptop so you can also reach one directly, and they find each other by container name on <code>sdlab</code>.</p>
+<pre class="shell"><code>docker run -d --name app1 --network sdlab -p 8081:8081 -e NAME=app1 -e PORT=8081 -v "$PWD/app.py:/app/app.py:ro" python:3.13-slim python /app/app.py
+docker run -d --name app2 --network sdlab -p 8082:8082 -e NAME=app2 -e PORT=8082 -v "$PWD/app.py:/app/app.py:ro" python:3.13-slim python /app/app.py
+docker run -d --name app3 --network sdlab -p 8083:8083 -e NAME=app3 -e PORT=8083 -v "$PWD/app.py:/app/app.py:ro" python:3.13-slim python /app/app.py
+sleep 2
+curl -s http://127.0.0.1:8081/ | jq -c .</code></pre>
+<pre class="output"><code>{"server":"app1","store":"memory"}</code></pre>
+</li>
+<li>
+<p>Put nginx in front as a round-robin load balancer on port 8080. The <code>upstream</code> block lists the three copies; <code>zone</code> lets nginx's worker processes share one rotation; a failed connection (1 second timeout) makes nginx try the next server and skip the failed one for 10 seconds. The commented-out <code>ip_hash</code> line is for a later step. <a href="05-load-balancing.html">Load balancing</a> explains all of this in depth.</p>
+<pre class="shell"><code>cat &gt; nginx/shop.conf &lt;&lt;'EOF'
+upstream shop {
+    zone shop 64k;
+    # ip_hash;
+    server app1:8081 max_fails=1 fail_timeout=10s;
+    server app2:8082 max_fails=1 fail_timeout=10s;
+    server app3:8083 max_fails=1 fail_timeout=10s;
+}
+
+server {
+    listen 8080;
+
+    location / {
+        proxy_pass http://shop;
+        proxy_connect_timeout 1s;
+        proxy_next_upstream error timeout;
+    }
+}
+EOF
+docker run -d --name lb --network sdlab -p 8080:8080 -v "$PWD/nginx:/etc/nginx/conf.d:ro" nginx:1.27
+sleep 2
+for i in 1 2 3 4 5 6; do curl -s http://127.0.0.1:8080/ | jq -r .server; done</code></pre>
+<pre class="output"><code>app1
+app2
+app3
+app1
+app2
+app3</code></pre>
+<p>The folder is mounted rather than the single file, so edits you make later with <code>sed</code> are visible inside the container. Your rotation may start at a different server.</p>
+</li>
+<li>
+<p>Save a small load generator. It sends a number of requests, a fixed number at a time, and reports throughput, median (p50) and 95th percentile (p95) latency, and which servers answered.</p>
+<pre class="shell"><code>cat &gt; load.py &lt;&lt;'EOF'
+import json, math, sys, time, urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+URL = sys.argv[1] if len(sys.argv) &gt; 1 else "http://127.0.0.1:8080/"
+TOTAL = int(sys.argv[2]) if len(sys.argv) &gt; 2 else 300
+WORKERS = int(sys.argv[3]) if len(sys.argv) &gt; 3 else 20    # requests in flight at once
+
+
+def call(_):
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(URL, timeout=10) as reply:
+            server = json.loads(reply.read())["server"]
+    except OSError:                                        # refused, reset, timed out, 5xx
+        server = "error"
+    return server, (time.perf_counter() - start) * 1000
+
+
+def pct(values, p):                                        # nearest-rank percentile
+    values = sorted(values)
+    return values[max(0, math.ceil(p / 100 * len(values)) - 1)]
+
+
+started = time.perf_counter()
+with ThreadPoolExecutor(WORKERS) as pool:
+    results = list(pool.map(call, range(TOTAL)))
+elapsed = time.perf_counter() - started
+ms = [m for _, m in results]
+print(f"{TOTAL} requests, {WORKERS} at a time: {elapsed:.1f} s, {TOTAL / elapsed:.0f} per second")
+print(f"latency p50 {pct(ms, 50):.0f} ms, p95 {pct(ms, 95):.0f} ms")
+print("served by", dict(sorted(Counter(s for s, _ in results).items())))
+EOF</code></pre>
+</li>
+<li>
+<p>Measure what scaling out buys. First one request at a time against app1 directly, then 20 at a time against app1, then 20 at a time through the balancer to all three.</p>
+<pre class="shell"><code>python3 load.py http://127.0.0.1:8081/ 50 1
+python3 load.py http://127.0.0.1:8081/ 300 20
+python3 load.py http://127.0.0.1:8080/ 300 20</code></pre>
+<pre class="output"><code>50 requests, 1 at a time: 1.1 s, 46 per second
+latency p50 22 ms, p95 23 ms
+served by {'app1': 50}
+300 requests, 20 at a time: 6.4 s, 47 per second
+latency p50 423 ms, p95 437 ms
+served by {'app1': 300}
+300 requests, 20 at a time: 2.2 s, 137 per second
+latency p50 142 ms, p95 161 ms
+served by {'app1': 100, 'app2': 100, 'app3': 100}</code></pre>
+<p>Your numbers will differ a little; the shape will not. One copy tops out near 50 requests per second however hard you push it, and pushing harder only makes requests queue: with 20 in flight each one waits behind 19 others, so latency is about 20 &times; 20 ms = 400 ms. That is Little's law (in flight = throughput &times; latency) and the right-hand end of the <a href="#queueing">hockey stick</a>. Three copies give three times the throughput and a third of the queueing. This is horizontal scaling working exactly as advertised, because the copies share nothing they have to wait for. Yet.</p>
+</li>
+<li>
+<p>Now use the cart through the balancer. alice adds a scarf, then shoes, then looks at her cart.</p>
+<pre class="shell"><code>curl -s -X POST http://127.0.0.1:8080/cart/alice/scarf | jq -c .
+curl -s -X POST http://127.0.0.1:8080/cart/alice/shoes | jq -c .
+curl -s http://127.0.0.1:8080/cart/alice | jq -c .</code></pre>
+<pre class="output"><code>{"server":"app1","user":"alice","items":["scarf"]}
+{"server":"app2","user":"alice","items":["shoes"]}
+{"server":"app3","user":"alice","items":[]}</code></pre>
+<p>Each copy has its own private dictionary, so alice's cart is split across two servers and the third has never heard of her. Run the last command a few more times: the cart flickers between three different answers depending on which server you reach. This is the first half of the <a href="#stateless-services">cart walkthrough</a>.</p>
+</li>
+<li>
+<p>Try sticky sessions. Uncomment <code>ip_hash</code>, which picks the server from a hash of the client's IP address, so all your requests go to one copy. Check the configuration, reload nginx without dropping connections, and let bob shop.</p>
+<pre class="shell"><code>sed -i.bak 's/# ip_hash;/ip_hash;/' nginx/shop.conf
+docker exec lb nginx -t
+docker exec lb nginx -s reload
+STICKY=$(curl -s -X POST http://127.0.0.1:8080/cart/bob/hat | jq -r .server)
+echo "bob is pinned to $STICKY"
+curl -s -X POST http://127.0.0.1:8080/cart/bob/gloves | jq -c .
+curl -s http://127.0.0.1:8080/cart/bob | jq -c .</code></pre>
+<pre class="output"><code>nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+bob is pinned to app2
+{"server":"app2","user":"bob","items":["hat","gloves"]}
+{"server":"app2","user":"bob","items":["hat","gloves"]}</code></pre>
+<p>(<code>sed -i.bak</code> works with both the macOS and the GNU version of <code>sed</code>.) Everything works, because every request reaches the same copy. Now stop that copy, as a crash or a routine deploy would, and look again:</p>
+<pre class="shell"><code>docker stop "$STICKY"
+curl -s http://127.0.0.1:8080/cart/bob | jq -c .</code></pre>
+<pre class="output"><code>app2
+{"server":"app3","user":"bob","items":[]}</code></pre>
+<p>The request takes about a second (nginx's connect timeout), then nginx moves bob to another copy, which has no cart for him. Stickiness hid the problem until a server went away.</p>
+</li>
+<li>
+<p>Make the service stateless. Start Redis 7.4, then replace the three copies with new ones that keep carts in Redis (<code>STORE=redis</code>; they find it by the container name <code>redis</code>). Turn <code>ip_hash</code> off again and reload nginx, which also makes it look up the new containers' addresses.</p>
+<pre class="shell"><code>docker run -d --name redis --network sdlab -p 6379:6379 redis:7.4
+docker rm -f app1 app2 app3
+for n in 1 2 3; do docker run -d --name app$n --network sdlab -p 808$n:808$n -e NAME=app$n -e PORT=808$n -e STORE=redis -v "$PWD/app.py:/app/app.py:ro" python:3.13-slim python /app/app.py; done
+sed -i.bak 's/^    ip_hash;/    # ip_hash;/' nginx/shop.conf
+sleep 2
+docker exec lb nginx -s reload
+curl -s http://127.0.0.1:8080/ | jq -c .</code></pre>
+<pre class="output"><code>{"server":"app1","store":"redis"}</code></pre>
+</li>
+<li>
+<p>Repeat alice's shopping. Every request can now land anywhere and the cart is whole.</p>
+<pre class="shell"><code>curl -s -X POST http://127.0.0.1:8080/cart/alice/scarf | jq -c .
+curl -s -X POST http://127.0.0.1:8080/cart/alice/shoes | jq -c .
+curl -s http://127.0.0.1:8080/cart/alice | jq -c .
+docker exec redis redis-cli LRANGE cart:alice 0 -1
+docker exec redis redis-cli TTL cart:alice</code></pre>
+<pre class="output"><code>{"server":"app2","user":"alice","items":["scarf"]}
+{"server":"app3","user":"alice","items":["scarf","shoes"]}
+{"server":"app1","user":"alice","items":["scarf","shoes"]}
+scarf
+shoes
+86398</code></pre>
+<p>Three different servers, one cart: it lives in the Redis list <code>cart:alice</code>, which expires a day after the last item was added.</p>
+</li>
+<li>
+<p>Stop one copy and keep shopping, then run the load test again.</p>
+<pre class="shell"><code>docker stop app2
+for i in 1 2 3 4 5 6; do curl -s http://127.0.0.1:8080/cart/alice | jq -c .; done
+python3 load.py http://127.0.0.1:8080/ 300 20
+docker logs lb 2&gt;&amp;1 | grep -m 2 upstream</code></pre>
+<pre class="output"><code>app2
+{"server":"app1","user":"alice","items":["scarf","shoes"]}
+{"server":"app3","user":"alice","items":["scarf","shoes"]}
+{"server":"app1","user":"alice","items":["scarf","shoes"]}
+{"server":"app3","user":"alice","items":["scarf","shoes"]}
+{"server":"app1","user":"alice","items":["scarf","shoes"]}
+{"server":"app3","user":"alice","items":["scarf","shoes"]}
+300 requests, 20 at a time: 3.3 s, 92 per second
+latency p50 213 ms, p95 229 ms
+served by {'app1': 150, 'app3': 150}
+2026/12/16 10:15:02 [error] 29#29: *61 upstream timed out (110: Connection timed out) while connecting to upstream, client: 192.168.65.1, server: , request: "GET /cart/alice HTTP/1.1", upstream: "http://172.18.0.3:8082/cart/alice", host: "127.0.0.1:8080"
+2026/12/16 10:15:02 [warn] 29#29: *61 upstream server temporarily disabled while connecting to upstream, client: 192.168.65.1, server: , request: "GET /cart/alice HTTP/1.1", upstream: "http://172.18.0.3:8082/cart/alice", host: "127.0.0.1:8080"</code></pre>
+<p>No cart was lost and no request failed: nginx noticed the dead copy on the first connection that timed out, sent that request to the next server, and skipped app2 from then on, trying it again every 10 seconds (so the odd request still takes about a second). Capacity dropped by a third and latency rose, which is the <a href="#active-active">N+1</a> lesson: the survivors must have room for the failed copy's share. Bring app2 back and reload nginx so it picks up the container's address again:</p>
+<pre class="shell"><code>docker start app2
+sleep 2
+docker exec lb nginx -s reload</code></pre>
+</li>
+<li>
+<p>The state still lives somewhere, and that somewhere is now a dependency of every request. Stop Redis, look at the cart, then start Redis again.</p>
+<pre class="shell"><code>docker stop redis
+curl -s http://127.0.0.1:8080/cart/alice | jq -c .
+docker start redis
+sleep 2
+curl -s http://127.0.0.1:8080/cart/alice | jq -c .</code></pre>
+<pre class="output"><code>redis
+{"server":"app1","error":"[Errno -2] Name or service not known"}
+redis
+{"server":"app2","user":"alice","items":["scarf","shoes"]}</code></pre>
+<p>While Redis is down every copy answers <code>503</code> (the exact error text may differ). The cart comes back because Redis saved a snapshot to disk when it was stopped cleanly; a crash between snapshots would lose recent changes. That is why a production session store is itself made redundant (Redis replication with Sentinel, Redis Cluster or a managed service) and why you walk the diagram again after every change.</p>
+</li>
+<li>
+<p>Clean up: remove the five containers, the network (skip this if another lab still uses it) and the folder.</p>
+<pre class="shell"><code>docker rm -f lb app1 app2 app3 redis
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-scale-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network the lab's containers use to find each other by name.</td></tr>
+    <tr><td><code>docker run -d --name app1 --network sdlab -p 8081:8081 -e NAME=app1 -e PORT=8081 -v "$PWD/app.py:/app/app.py:ro" python:3.13-slim python /app/app.py</code></td><td>Run one copy of the cart service with in-memory carts.</td></tr>
+    <tr><td><code>docker run -d --name lb --network sdlab -p 8080:8080 -v "$PWD/nginx:/etc/nginx/conf.d:ro" nginx:1.27</code></td><td>Run nginx 1.27 as the load balancer with your configuration folder.</td></tr>
+    <tr><td><code>docker exec lb nginx -t</code></td><td>Check the nginx configuration before loading it.</td></tr>
+    <tr><td><code>docker exec lb nginx -s reload</code></td><td>Reload the configuration gracefully and look up the upstream names again.</td></tr>
+    <tr><td><code>curl -s -X POST http://127.0.0.1:8080/cart/alice/scarf | jq -c .</code></td><td>Add an item to alice's cart through the balancer and show which server answered.</td></tr>
+    <tr><td><code>python3 load.py http://127.0.0.1:8080/ 300 20</code></td><td>Send 300 requests, 20 at a time, and report throughput, p50, p95 and servers.</td></tr>
+    <tr><td><code>docker run -d --name redis --network sdlab -p 6379:6379 redis:7.4</code></td><td>Run Redis 7.4 as the shared session store.</td></tr>
+    <tr><td><code>docker exec redis redis-cli LRANGE cart:alice 0 -1</code></td><td>Show every item in the Redis list that holds alice's cart.</td></tr>
+    <tr><td><code>docker exec redis redis-cli TTL cart:alice</code></td><td>Seconds until the cart expires (<code>-1</code>: no expiry, <code>-2</code>: no such key).</td></tr>
+    <tr><td><code>docker stop app2</code></td><td>Stop one copy, as a crash or a deploy would.</td></tr>
+    <tr><td><code>docker logs lb 2&gt;&amp;1 | grep -m 2 upstream</code></td><td>Find the lines where nginx gave up on a server and tried the next one.</td></tr>
+    <tr><td><code>docker rm -f lb app1 app2 app3 redis</code></td><td>Stop and remove every container the lab created.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>The shop's PostgreSQL server runs at 85 percent CPU on 16 vCPUs at peak. A colleague proposes sharding it across four machines next quarter. What would you suggest first, and why?</summary>
+  <div><p>Scale up first: move to a 32 or 64 vCPU instance this week. It needs no code change, buys months of growth and costs far less engineering than sharding. Also look for cheaper wins (slow queries, missing indexes, a cache for hot reads, read replicas). Plan sharding for when the biggest sensible machine is no longer enough, but do not let the database sit on the steep part of the hockey stick while you wait.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>After moving from one app server to three behind a load balancer, users complain that they are randomly logged out. What is the likely cause, and what are two ways to fix it?</summary>
+  <div><p>Sessions are stored in each server's memory, so a request that reaches a different server finds no session. Fix it by storing sessions in a shared store such as Redis (keyed by a session ID cookie) or by putting the identity in a signed token that any server can verify. Sticky sessions would hide the symptom but lose sessions whenever a server restarts.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A service handles requests in 10 ms of work and runs at 50 percent utilisation, with 20 ms response times. Traffic grows by 80 percent. Roughly what happens to response time, using R = S / (1 &minus; U)?</summary>
+  <div><p>Utilisation rises to 90 percent, so response time becomes 10 / (1 &minus; 0.9) = 100 ms: five times worse for 80 percent more traffic. That is the knee of the hockey stick. Add capacity before you get there; planning for 50 to 70 percent at peak leaves room for bursts and for losing a server.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>95 percent of a batch job parallelises perfectly. What is the most speed-up you can ever get, and what does the Universal Scalability Law add to that picture?</summary>
+  <div><p>Amdahl's law caps it at 1 / (1 &minus; 0.95) = 20 times, however many workers you add (16 workers give about 9 times). The USL adds a coherence cost for keeping workers in agreement, which grows with the square of the worker count, so past some point adding workers makes throughput fall, not just flatten.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A component fails on average every 500 hours and takes 5 hours to restore. What is its availability, and which change helps more: doubling MTBF or cutting MTTR to 30 minutes?</summary>
+  <div><p>500 / 505 = 99.0 percent. Doubling MTBF gives 1000 / 1005 = 99.5 percent. Cutting MTTR to 0.5 hours gives 500 / 500.5 = 99.9 percent, five times less downtime. Faster detection and automatic recovery are usually the cheaper lever.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Two app servers each run at 70 percent CPU at peak behind a load balancer. Are they redundant?</summary>
+  <div><p>Not really. If one fails, the survivor must carry 140 percent of a server's capacity, so it overloads and the "redundant" pair fails together. For N+1 redundancy each of two servers must stay below 50 percent at peak, or you add a third server so that two can carry the load.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why should failback after a database failover usually be a planned, manual step rather than automatic?</summary>
+  <div><p>The old primary may hold writes that never reached the new one, may come back with stale data, or may be failing intermittently. Automatic failback can bounce the primary role back and forth (flapping) and risks two primaries. It is safer to fence the old node, rebuild it as a standby, and switch back deliberately in a quiet hour once replication has caught up, or simply keep the new roles.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Name the three axes of the scale cube and give a shop example of each.</summary>
+  <div><p>X, cloning: three identical API servers behind a load balancer. Y, splitting by function: separate catalog, orders and payments services, each scaled on its own. Z, splitting by data: orders sharded by user ID so each database owns a slice of the customers.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Scalability means handling more load by adding resources, with cost growing roughly in line. Say which load parameter you mean.</li>
+  <li>Scale up for quick, code-free relief and for databases; scale out for capacity beyond one machine, for surviving failures and for elastic tiers. Most systems do both.</li>
+  <li>Horizontal scaling needs stateless servers. Move session state to a shared store or a signed token, and hunt down hidden state: local files, cron jobs, local counters.</li>
+  <li>Latency is how long one request takes, throughput how many complete per second, bandwidth the ceiling of a link. Scaling out raises throughput, not single-request speed.</li>
+  <li>Queueing makes latency explode as utilisation nears 100 percent. Plan for headroom; contention and coherence (Amdahl, USL) cap what more servers can buy.</li>
+  <li>Availability = MTBF / (MTBF + MTTR). Cutting recovery time is often the cheapest way to add nines; components in series multiply, redundant copies in parallel add nines only if they fail independently.</li>
+  <li>Find single points of failure by walking the diagram, then add redundancy: cold, warm or hot standby, or active-active with N+1 capacity. Every failover needs detection, decision, promotion and redirection, and it must be tested.</li>
+  <li>Grow in steps: one server, separate database, bigger boxes, balancer and stateless apps, cache, CDN, replicas, then shards, queues and regions. Take each step when measurements call for it.</li>
+  <li>The scale cube names the three ways to grow: clone (X), split by function (Y) and split by data (Z).</li>
+</ul>
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

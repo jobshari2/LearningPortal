@@ -1,0 +1,1606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Techniques for scale | System Design | Field Guide</title>
+<meta name="description" content="Techniques for scale explained from zero: unique IDs (auto-increment, UUIDv4, UUIDv7, Snowflake, ULID, ticket servers), Bloom and cuckoo filters, HyperLogLog, count-min sketch and top-K, geohash, quadtrees, S2 and H3, inverted indexes with TF-IDF and BM25, Merkle trees, skip lists and reservoir sampling, with a Python and Redis lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="scale-techniques">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">15</p>
+  <h1>Techniques for scale</h1>
+  <p class="plate-lede">Learn the handful of algorithms and data structures that large systems reach for again and again: IDs without a central counter, Bloom filters, HyperLogLog, count-min sketches and top-K, geohashes and quadtrees, inverted indexes, Merkle trees and sorted sets. For each one you will know what it buys, what it gives up and when to use it.</p>
+</header>
+
+<p class="lede">Some problems only show up at scale. Handing out a billion unique order IDs a day without one counter that every server waits on. Asking "have we already crawled this URL?" across ten billion URLs. Counting unique visitors to every product page without storing every visitor. Finding the nearest warehouse or driver among millions of points. The same small set of techniques solves these problems in almost every large system, and each one makes the same kind of deal: it gives up a little accuracy or a little coordination in exchange for a lot of speed and memory. Knowing exactly what you gave up is what makes the deal safe.</p>
+
+<p>This module is a toolbox. Each section starts with an everyday picture, then shows how the technique works, what it costs, where real systems use it and the mistakes people make with it. The <a href="16-case-studies.html">classic design problems</a> in the next module use these tools: the URL shortener needs short IDs, the crawler needs a Bloom filter, ride hailing needs a geospatial index and autocomplete needs top-K. Examples use the shop from the rest of the track (<code>www.shop.example</code>, customers alice and bob, orders such as <code>ord_42</code>) and its shared numbers: 10 million daily active users, 2 million products and 500,000 orders a day.</p>
+
+<h2 id="toolbox">The toolbox at a glance</h2>
+
+<p>Every technique below answers one narrow question very cheaply. Read this table as a map of the module; you will come back to it when you design something.</p>
+
+<table>
+  <thead><tr><th>The question you need answered</th><th>Technique</th><th>What you give up</th></tr></thead>
+  <tbody>
+    <tr><td>A unique, roughly time-ordered ID, with no central counter</td><td>Snowflake, UUIDv7, ULID</td><td>Strict global order; you now depend on clocks</td></tr>
+    <tr><td>"Is this item in the set?" in a few bits per item</td><td>Bloom filter, cuckoo filter</td><td>Occasional false "yes" answers</td></tr>
+    <tr><td>"How many distinct items?" in a fixed 12 KB</td><td>HyperLogLog</td><td>About 0.81% error; you cannot list the items</td></tr>
+    <tr><td>"How often has this item appeared?" and "what are the top K?"</td><td>Count-min sketch, space-saving</td><td>Counts can be too high, never too low</td></tr>
+    <tr><td>"What is near this point?"</td><td>Geohash, quadtree, S2, H3</td><td>Edge effects at cell borders; extra neighbour lookups</td></tr>
+    <tr><td>"Which documents contain these words, best first?"</td><td>Inverted index with BM25</td><td>Index build time; the index lags the database</td></tr>
+    <tr><td>"Where exactly do these two copies differ?"</td><td>Merkle tree</td><td>Hashing work and a tree to maintain</td></tr>
+    <tr><td>"Keep this ranked, with fast inserts and range reads"</td><td>Skip list, Redis sorted set</td><td>Memory per element</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <strong>"Probabilistic" does not mean "unreliable"</strong>
+  <p>Several of these structures are <em>probabilistic</em>: their answers can be wrong in one known direction, by an amount you choose up front. A Bloom filter never says "no" to an item it holds; a count-min sketch never undercounts; HyperLogLog's error has a known standard deviation. You pick the memory budget from the error you can accept, and you design the rest of the system so that the rare wrong answer is harmless.</p>
+</div>
+
+<h2 id="unique-ids">Unique IDs without a central counter</h2>
+
+<p>Picture a deli with one roll of numbered tickets by the door. It works well: tickets are short, never repeat and show who came first. Now open fifty counters across town. If every customer has to phone the one ticket roll before being served, that phone line becomes the queue. The fix is to give every counter its own roll and print the counter's number and the time on each ticket. Tickets from different counters can never clash, and you can still sort them roughly by arrival time. That is the whole idea behind distributed ID generation.</p>
+
+<h3 id="auto-increment">Auto-increment, and why it stops scaling</h3>
+
+<p>On a single database, an auto-incrementing key is the right default. PostgreSQL's <code>GENERATED ALWAYS AS IDENTITY</code> (or the older <code>BIGSERIAL</code>) and MySQL's <code>AUTO_INCREMENT</code> hand out 1, 2, 3 and so on from a counter inside the database. The IDs are 8 bytes, in insertion order and perfectly unique, because exactly one primary hands them out. They break down in five ways as a system grows:</p>
+
+<ul>
+  <li><strong>Shards count independently.</strong> Once orders are split across several databases (<a href="08-replication-sharding.html">sharding</a>), every shard starts at 1, so <code>ord_42</code> exists on all of them. You can give each shard an offset and a step (MySQL's <code>auto_increment_offset</code> and <code>auto_increment_increment</code>: shard 1 issues 1, 3, 5 and shard 2 issues 2, 4, 6), but adding a third shard means changing every step.</li>
+  <li><strong>Several writers.</strong> With multi-leader or multi-region writes, two regions can both issue 1001.</li>
+  <li><strong>You need the ID before the row exists.</strong> A mobile app creating an order offline, a client that wants to retry a create safely with <code>PUT /v1/orders/{id}</code>, or an event that must carry its ID before it is stored.</li>
+  <li><strong>The counter is a hot spot.</strong> Every insert in the system goes through one sequence on one machine.</li>
+  <li><strong>Public sequential IDs leak.</strong> A competitor who orders on Monday and again on Friday learns your weekly order volume by subtracting. Sequential IDs also invite people to try <code>/orders/41</code> and <code>/orders/43</code>, which is only safe if every request is authorised object by object (<a href="../security/11-api-security.html#authorization">broken object level authorization</a>).</li>
+</ul>
+
+<p>One more property surprises people: database sequences are not transactional. A rolled-back insert still uses its number, so gaps are normal. Never build anything that needs gapless IDs (such as invoice numbers that must be consecutive) on a plain sequence.</p>
+
+<h3 id="id-requirements">What a good distributed ID needs</h3>
+
+<dl class="terms">
+  <dt>Unique without asking anyone</dt><dd>Each generator can mint IDs on its own, with no network call per ID.</dd>
+  <dt>Compact</dt><dd>64 bits fits a <code>BIGINT</code> column and a CPU register; 128 bits fits a <code>uuid</code> column. Smaller keys mean smaller indexes and more of them in memory.</dd>
+  <dt>Roughly time-ordered</dt><dd>Also called <em>k-sorted</em>: IDs made later are almost always larger. B-tree indexes then grow at their right-hand edge, and "newest first" becomes a cheap key-range scan.</dd>
+  <dt>Fast</dt><dd>Millions per second per generator, because some systems mint an ID for every event, not just every order.</dd>
+  <dt>Opaque enough when public</dt><dd>Hard to guess or enumerate, and revealing little about your business.</dd>
+</dl>
+
+<p>No scheme maximises all five; the rest of this section is the menu.</p>
+
+<h3 id="uuidv4">UUIDv4: random, and hard on indexes</h3>
+
+<p>A UUID (universally unique identifier) is a 128-bit value, usually written as 36 characters of hex in five groups: <code>8-4-4-4-12</code>. Version 4 fills 122 of the bits with random data (the other 6 mark the version and variant). Collisions are not a practical worry: by the birthday bound you would need about 2.7 &times; 10<sup>18</sup> of them for a 50% chance of a single duplicate, which is a billion IDs a second for 86 years. Any machine can mint one with no coordination, and nobody can guess the next one.</p>
+
+<p>The cost shows up in the database. A B-tree index keeps keys in sorted order across fixed-size pages. Random keys land on random pages, so every insert touches a different part of the index: the "hot" part of the index is the whole index, pages split and are left half full, and far more pages must be read from disk and written back. In MySQL's InnoDB the primary key <em>is</em> the table's physical order (a clustered index), so the table itself fragments. Time-ordered keys always land on the last page, which stays in memory:</p>
+
+<figure>
+<pre class="diagram">  random keys (UUIDv4)                     time-ordered keys (UUIDv7, Snowflake)
+  [page 1] [page 2] [page 3] [page 4]      [page 1] [page 2] [page 3] [page 4]
+     ^        ^  ^     ^        ^                                     ^^^^^^
+  each insert lands on a different page    every insert lands on the last page</pre>
+<figcaption>The same inserts, two key shapes. Random keys spread writes over the whole index; ordered keys append, like a log.</figcaption>
+</figure>
+
+<p>UUIDv4 is still the right choice when unpredictability matters more than insert speed: idempotency keys (<a href="../apis/05-reliability-performance.html#idempotency-keys">safe retries for POST</a>), password-reset tokens (use a cryptographically secure generator), and tables with modest insert rates. Store it in a native <code>uuid</code> column (16 bytes), never as 36 characters of text.</p>
+
+<h3 id="uuidv7">UUIDv7: the timestamp first, then randomness</h3>
+
+<p>RFC 9562 (May 2024, replacing RFC 4122) added UUID versions 6, 7 and 8. <strong>Version 7</strong> keeps the familiar 128-bit format but puts time first: a 48-bit Unix timestamp in milliseconds, then the 4-bit version (7), 12 bits that may be random or a counter, the 2-bit variant and 62 more random bits. Because the timestamp leads, UUIDv7 values sort by creation time as bytes and as strings, so they append to a B-tree like a sequence while still needing no coordination at all.</p>
+
+<pre class="code" data-lang="Text"><code>01a27d13-5ba0-7c1d-ae5f-9a3b7c4d1e8f
+\____________/ |\_/ |\______________/
+  48-bit ms    |  |  variant + 62 random bits
+  timestamp    |  12 random (or counter) bits
+               version 7</code></pre>
+
+<p>RFC 9562 also describes how to keep IDs increasing when several are made in the same millisecond (a counter in the random bits, or extra clock precision). Support is now widespread: PostgreSQL 18 has a built-in <code>uuidv7()</code> function (on PostgreSQL 17 you generate the value in the application), Python 3.14 added <code>uuid.uuid7()</code>, and every major language has a library. The trade-off: anyone holding the ID can read when it was created, to the millisecond. That is fine for orders, and not fine for, say, an anonymous report whose timing identifies the reporter.</p>
+
+<p>For new tables that want UUIDs, v7 is the sensible default. Use v4 where the ID must reveal nothing.</p>
+
+<h3 id="snowflake">Snowflake IDs: time, machine and counter in 64 bits</h3>
+
+<p>Twitter built Snowflake in 2010 when tweet volume outgrew MySQL auto-increment. It packs three numbers into one 64-bit integer, so IDs fit a <code>BIGINT</code>, sort by time and are minted locally at millions per second.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 262" role="img" aria-labelledby="snow-title snow-desc">
+  <title id="snow-title">The 64 bits of a Snowflake ID</title>
+  <desc id="snow-desc">A 64-bit integer split into four fields: one sign bit that is always zero, a 41-bit millisecond timestamp, a 10-bit machine ID and a 12-bit sequence number. Below, the ID 391444117818732545 is decoded into a time of 16 December 2026 04:19:10.368 UTC, machine 7 and sequence 1.</desc>
+  <text class="k-t-sm k-t-c" x="40" y="36">bit 63</text>
+  <text class="k-t-sm k-t-c" x="240" y="36">bits 62 to 22</text>
+  <text class="k-t-sm k-t-c" x="485" y="36">bits 21 to 12</text>
+  <text class="k-t-sm k-t-c" x="626" y="36">bits 11 to 0</text>
+
+  <rect class="k-box" x="20" y="46" width="40" height="60" rx="4"/>
+  <text class="k-t k-t-b k-t-c" x="40" y="81">0</text>
+  <rect class="s-trust" x="62" y="46" width="356" height="60" rx="4"/>
+  <text class="k-t k-t-b k-t-c" x="240" y="72">41-bit timestamp</text>
+  <text class="k-t-sm k-t-c" x="240" y="92">milliseconds since a custom epoch</text>
+  <rect class="s-warn" x="420" y="46" width="130" height="60" rx="4"/>
+  <text class="k-t k-t-b k-t-c" x="485" y="72">machine ID</text>
+  <text class="k-t-sm k-t-c" x="485" y="92">10 bits</text>
+  <rect class="s-good" x="552" y="46" width="148" height="60" rx="4"/>
+  <text class="k-t k-t-b k-t-c" x="626" y="72">sequence</text>
+  <text class="k-t-sm k-t-c" x="626" y="92">12 bits</text>
+
+  <text class="k-t-sm k-t-c" x="40" y="126">sign</text>
+  <text class="k-t-sm k-t-c" x="40" y="142">always 0</text>
+  <text class="k-t-sm k-t-c" x="240" y="126">2^41 ms is about 69.7 years</text>
+  <text class="k-t-sm k-t-c" x="240" y="142">counted from an epoch you choose</text>
+  <text class="k-t-sm k-t-c" x="485" y="126">1,024 generators</text>
+  <text class="k-t-sm k-t-c" x="485" y="142">often 5 + 5 bits</text>
+  <text class="k-t-sm k-t-c" x="626" y="126">4,096 IDs per ms</text>
+  <text class="k-t-sm k-t-c" x="626" y="142">per generator</text>
+
+  <rect class="k-panel" x="20" y="160" width="680" height="92" rx="8"/>
+  <text class="k-t k-t-b" x="34" y="182">Decoding one ID</text>
+  <text class="k-t-sm k-t-mono" x="34" y="204">391444117818732545 = (93327550368 &lt;&lt; 22) | (7 &lt;&lt; 12) | 1</text>
+  <text class="k-t-sm" x="34" y="224">timestamp: 93,327,550,368 ms after 2024-01-01, which is 2026-12-16 04:19:10.368 UTC</text>
+  <text class="k-t-sm" x="34" y="242">machine 7, sequence 1: the second ID that machine 7 issued in that millisecond</text>
+</svg>
+<figcaption>A Snowflake ID is three numbers side by side. The timestamp leads, so sorting IDs sorts them by time; the machine ID keeps generators apart; the sequence separates IDs made in the same millisecond. The lab's generator uses exactly this layout with an epoch of 1 January 2024.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Sign bit (1).</strong> Always 0, so the ID is a positive signed 64-bit integer in every language and database.</li>
+  <li><strong>Timestamp (41 bits).</strong> Milliseconds since a <em>custom epoch</em>. 2<sup>41</sup> ms is about 69.7 years, so pick an epoch near your launch date rather than 1970. Twitter's epoch is 1288834974657 (4 November 2010).</li>
+  <li><strong>Machine ID (10 bits).</strong> 1,024 generators, often split into 5 bits of data centre and 5 bits of worker.</li>
+  <li><strong>Sequence (12 bits).</strong> Counts IDs within one millisecond on one generator: 4,096 per millisecond, or about 4 million per second per generator.</li>
+</ul>
+
+<p>The generator's rules fit in a few lines (the lab has a complete version): read the clock; if it is the same millisecond as the last ID, add 1 to the sequence; if the sequence wraps past 4,095, wait for the next millisecond; if it is a new millisecond, reset the sequence to 0; then shift and OR the three fields together.</p>
+
+<p>Many companies use the same idea with different bit budgets. Discord uses Twitter's layout with an epoch of 1 January 2015. Instagram generated IDs inside PostgreSQL with 41 bits of milliseconds, 13 bits of logical shard ID and a 10-bit sequence, so the shard that owns a row can be read straight from its ID. Sony's Sonyflake uses 39 bits of time in 10 ms units, an 8-bit sequence and a 16-bit machine ID, trading per-machine speed for more machines and a longer lifetime.</p>
+
+<div class="callout warn">
+  <strong>Machine IDs must be unique, and JavaScript cannot hold the result</strong>
+  <p>Two generators with the same machine ID will issue identical IDs in the same millisecond. Assign machine IDs deliberately: from configuration, from a lease in a coordination service such as etcd or ZooKeeper (<a href="09-consistency-consensus.html">consensus and leases</a>), or from a stable ordinal such as a Kubernetes StatefulSet pod's index (<a href="../modules/08-statefulsets-daemonsets-jobs.html">StatefulSets</a>). And remember that JavaScript numbers are 64-bit floating point, exact only up to 2<sup>53</sup> &minus; 1 (9,007,199,254,740,991). Snowflake IDs are larger, so <code>JSON.parse</code> silently rounds them. Send 64-bit IDs as strings in JSON; Twitter's API added an <code>id_str</code> field for exactly this reason.</p>
+</div>
+
+<h3 id="ulid">ULID: a sortable ID as a short string</h3>
+
+<p>A ULID (universally unique lexicographically sortable identifier) is 128 bits like a UUID: a 48-bit millisecond timestamp followed by 80 random bits, written as 26 characters of Crockford's base32 (digits and capital letters without I, L, O and U, so it is easy to read aloud), for example <code>01M9YH6PX0HWX1RQMVFMG4D8E3</code>. The first 10 characters are the timestamp, so ULIDs sort correctly as plain strings, which is handy for log lines, object storage keys and URLs. Its "monotonic" mode increments the random part for IDs created in the same millisecond. ULID predates UUIDv7 and solves the same problem; choose UUIDv7 when your database has a <code>uuid</code> type, and ULID when you want a compact, case-insensitive string.</p>
+
+<h3 id="ticket-servers">Ticket servers and range allocation</h3>
+
+<p>If you want small numeric IDs and can tolerate one central service, you can keep a counter but call it rarely. In 2010 Flickr described its <strong>ticket servers</strong>: two MySQL servers whose only job was to hand out IDs, one issuing odd numbers and one even (an increment of 2 with offsets 1 and 2), using a one-row table and <code>REPLACE INTO Tickets64 (stub) VALUES ('a'); SELECT LAST_INSERT_ID();</code>. Either server could answer, so one could fail without stopping writes.</p>
+
+<p><strong>Range allocation</strong> (also called the hi/lo pattern) goes further: each application server reserves a block of, say, 1,000 IDs at once and hands them out from memory. One database round trip now covers 1,000 IDs:</p>
+
+<pre class="code" data-lang="SQL"><code>-- PostgreSQL: reserve the next block of 1,000 order IDs for this server
+UPDATE id_blocks SET next_id = next_id + 1000
+WHERE name = 'orders'
+RETURNING next_id - 1000 AS first_id, next_id - 1 AS last_id;</code></pre>
+
+<p>The costs: a server that crashes wastes the rest of its block (gaps again), and IDs from different servers interleave out of time order. Distributed SQL databases use both tricks internally: TiDB caches a batch of auto-increment values on each server, and CockroachDB's <code>unique_rowid()</code> builds an ID from a timestamp and the node's ID, Snowflake style.</p>
+
+<h3 id="clock-skew">When the clock goes backwards</h3>
+
+<p>Every time-based scheme assumes time only moves forward. Real clocks do not always: NTP (Network Time Protocol) may <em>step</em> a clock that has drifted, a virtual machine may resume from a pause or migrate to another host, and someone may set the time by hand. If the clock jumps back two seconds, a naive Snowflake generator reissues timestamps it already used, and if the sequence numbers line up, it issues duplicate IDs. Defences, from simplest to strongest:</p>
+
+<ol>
+  <li><strong>Remember the last timestamp.</strong> If the clock is behind it by a few milliseconds, wait until it catches up. If it is far behind, refuse to issue IDs and raise an alert; Twitter's original generator threw an exception. The lab's generator does both.</li>
+  <li><strong>Slew instead of step.</strong> Configure the time daemon (chrony, ntpd) to correct drift by running the clock slightly fast or slow rather than jumping, and to step only at boot.</li>
+  <li><strong>Survive restarts.</strong> A generator that restarts during a backwards step must not reuse its machine ID until its last timestamp has passed: persist it, or simply wait a few seconds at start-up.</li>
+</ol>
+
+<p>Even with good clocks, IDs from different machines are only <em>roughly</em> ordered, within the clock skew between them (usually a few milliseconds). If two events on different machines must be strictly ordered, compare something else: a single sequencer, a log offset, or a consensus protocol (<a href="09-consistency-consensus.html">clocks and ordering</a>).</p>
+
+<h3 id="id-comparison">Comparing the options</h3>
+
+<table>
+  <thead><tr><th>Scheme</th><th>Size</th><th>Sorted by time?</th><th>Coordination</th><th>Guessable?</th><th>Good for</th></tr></thead>
+  <tbody>
+    <tr><td>Auto-increment</td><td>64 bits</td><td>Yes, with one writer</td><td>A single primary</td><td>Very</td><td>One database, internal IDs</td></tr>
+    <tr><td>UUIDv4</td><td>128 bits</td><td>No</td><td>None</td><td>No</td><td>Tokens, idempotency keys, low insert rates</td></tr>
+    <tr><td>UUIDv7</td><td>128 bits</td><td>Yes, to the millisecond</td><td>None</td><td>Time is visible</td><td>The default for new distributed tables</td></tr>
+    <tr><td>Snowflake</td><td>64 bits</td><td>Roughly, within clock skew</td><td>Unique machine IDs</td><td>Partly</td><td>High volume, must fit a <code>BIGINT</code></td></tr>
+    <tr><td>ULID</td><td>128 bits, 26 characters</td><td>Yes, as strings</td><td>None</td><td>Time is visible</td><td>Sortable string IDs in URLs, logs and object keys</td></tr>
+    <tr><td>Ticket server or ranges</td><td>64 bits</td><td>Only within a block</td><td>A central counter, called rarely</td><td>Very</td><td>Compact numbers at moderate volume</td></tr>
+  </tbody>
+</table>
+
+<h3 id="short-codes">Short codes with base62</h3>
+
+<p>Sometimes the ID is read by people: a short link such as <code>https://sho.rt/Ab3dE9x</code>, a voucher code, an order reference. The usual trick is to take a numeric ID and write it in <strong>base62</strong>, using the 62 characters <code>0-9</code>, <code>A-Z</code> and <code>a-z</code>, which are all safe in URLs. Each character holds almost 6 bits: 6 characters give 62<sup>6</sup> &asymp; 56.8 billion codes and 7 give 62<sup>7</sup> &asymp; 3.5 trillion. A full 64-bit Snowflake ID needs at most 11 characters.</p>
+
+<p>Base62 is an encoding, not encryption: consecutive numbers give consecutive-looking codes. If codes must not be guessable, either scramble the number first with a reversible permutation (for example a small Feistel network over the ID space), or use random codes and check for collisions. The <a href="16-case-studies.html">URL shortener case study</a> weighs these options and builds one in its lab.</p>
+
+<h3 id="id-mistakes">Common mistakes with IDs</h3>
+
+<ul>
+  <li><strong>Random UUIDs as a clustered primary key</strong> on a busy table. Use UUIDv7, a Snowflake ID, or keep a <code>BIGINT</code> key and add the UUID as a secondary column.</li>
+  <li><strong>Sending 64-bit integers to JavaScript as numbers.</strong> Send them as strings.</li>
+  <li><strong>Assuming time-ordered IDs give a total order across machines.</strong> They are only roughly ordered.</li>
+  <li><strong>Picking shards with <code>id % N</code> on a Snowflake ID.</strong> The low bits are the sequence, which is usually 0 on a quiet generator, so most rows land on one shard. Hash the ID first (<a href="08-replication-sharding.html">sharding strategies</a>).</li>
+  <li><strong>Exposing sequential IDs publicly</strong> and relying on them being hard to guess.</li>
+</ul>
+
+<h2 id="bloom-filters">Bloom filters: a fast, tiny "definitely not"</h2>
+
+<p>Picture a wall of 16 light switches by the door of a members' club. When someone joins, a rule applied to their name picks three switches, and those are flipped on. To check a name at the door, the doorman applies the same rule and looks at those three switches. If any of them is off, this person has never joined: that answer is certain. If all three are on, they probably joined, but it is possible that other members happened to flip those same three. The wall never stores a single name, yet it answers "no" with certainty and "yes" with a small, predictable chance of being wrong.</p>
+
+<p>That wall is a <strong>Bloom filter</strong> (Burton Bloom, 1970): an array of <em>m</em> bits, all starting at 0, and <em>k</em> hash functions. To <strong>add</strong> an item, hash it <em>k</em> times and set those <em>k</em> bits to 1. To <strong>check</strong> an item, hash it the same way: if any of the <em>k</em> bits is 0, the item is <em>definitely not</em> in the set; if all are 1, it is <em>probably</em> in the set. A "yes" for an item that was never added is a <strong>false positive</strong>. There are never false negatives.</p>
+
+<p>Why bother? Because answering "is it in the set?" exactly means storing the items (or their hashes) and a Bloom filter does not. About 10 bits per item gives a 1% false-positive rate, whether the items are 8-byte IDs or 2,000-character URLs. That turns an expensive question (a disk read, a database query, a network call) into a check of a few bits in memory, which you only skip past when the answer is "probably yes".</p>
+
+<figure class="anim" data-autoplay data-interval="3600">
+<figcaption class="anim-title">A 16-bit Bloom filter with 3 hash functions: two inserts, a certain "no" and a false "yes"</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="bloom-title">
+  <title id="bloom-title">Inserting alice and bob into a 16-bit Bloom filter, then looking up carol, who is correctly rejected, and dave, who is a false positive</title>
+
+  <rect class="k-box" x="20" y="30" width="170" height="56" rx="8"/>
+  <text class="k-t-sm" x="34" y="50" data-text="1:the filter starts empty;2:insert;3:insert;4:look up;5:look up;6:after two inserts">the filter starts empty</text>
+  <text class="k-t k-t-b" x="34" y="72" data-text="1:16 bits, all 0;2:alice;3:bob;4:carol;5:dave;6:5 of 16 bits set">16 bits, all 0</text>
+  <path class="k-line" d="M190 58 H262" marker-end="url(#k-arrow)" data-show="2-5"/>
+
+  <rect class="k-cp" x="266" y="30" width="180" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="356" y="52">k = 3 hash functions</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="356" y="74" data-text="1:h1, h2, h3;2:alice → 1, 6, 11;3:bob → 3, 6, 14;4:carol → 2, 6, 11;5:dave → 1, 3, 14;6:n = 2, m = 16, k = 3">h1, h2, h3</text>
+
+  <rect class="k-box" x="476" y="30" width="224" height="56" rx="8" data-cls="1:k-box;4:s-good;5:s-bad;6:s-warn"/>
+  <text class="k-t k-t-b" x="490" y="52" data-text="1:Ready;2:Set 3 bits;3:Set 3 bits;4:Definitely not;5:Probably yes;6:False-positive rate">Ready</text>
+  <text class="k-t-sm" x="490" y="74" data-text="1:no items yet;2:bits 1, 6 and 11 become 1;3:bit 6 was already 1;4:bit 2 is 0: carol is not in it;5:all set, yet dave never joined;6:(5/16)^3: about 3% of lookups">no items yet</text>
+
+  <g data-show="2">
+    <path class="k-line-helm" d="M356 88 L97 186" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M356 88 L297 186" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M356 88 L497 186" marker-end="url(#k-arrow-helm)"/>
+  </g>
+  <g data-show="3">
+    <path class="k-line-helm" d="M356 88 L177 186" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M356 88 L297 186" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M356 88 L617 186" marker-end="url(#k-arrow-helm)"/>
+  </g>
+  <g data-show="4">
+    <path class="k-line-bad" d="M356 88 L137 186" marker-end="url(#k-arrow-bad)"/>
+    <path class="k-line-ok" d="M356 88 L297 186" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M356 88 L497 186" marker-end="url(#k-arrow-ok)"/>
+  </g>
+  <g data-show="5">
+    <path class="k-line-ok" d="M356 88 L97 186" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M356 88 L177 186" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M356 88 L617 186" marker-end="url(#k-arrow-ok)"/>
+  </g>
+
+  <rect class="k-box" x="40" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="57" y="212">0</text>
+  <rect class="k-box" x="80" y="190" width="34" height="34" rx="3" data-cls="1:k-box;2:s-trust" data-hl="2,5"/>
+  <text class="k-t k-t-b k-t-c" x="97" y="212" data-text="1:0;2:1">0</text>
+  <rect class="k-box" x="120" y="190" width="34" height="34" rx="3" data-cls="1:k-box;4:s-bad;5:k-box" data-hl="4"/>
+  <text class="k-t k-t-c" x="137" y="212">0</text>
+  <rect class="k-box" x="160" y="190" width="34" height="34" rx="3" data-cls="1:k-box;3:s-trust" data-hl="3,5"/>
+  <text class="k-t k-t-b k-t-c" x="177" y="212" data-text="1:0;3:1">0</text>
+  <rect class="k-box" x="200" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="217" y="212">0</text>
+  <rect class="k-box" x="240" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="257" y="212">0</text>
+  <rect class="k-box" x="280" y="190" width="34" height="34" rx="3" data-cls="1:k-box;2:s-trust" data-hl="2-4"/>
+  <text class="k-t k-t-b k-t-c" x="297" y="212" data-text="1:0;2:1">0</text>
+  <rect class="k-box" x="320" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="337" y="212">0</text>
+  <rect class="k-box" x="360" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="377" y="212">0</text>
+  <rect class="k-box" x="400" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="417" y="212">0</text>
+  <rect class="k-box" x="440" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="457" y="212">0</text>
+  <rect class="k-box" x="480" y="190" width="34" height="34" rx="3" data-cls="1:k-box;2:s-trust" data-hl="2,4"/>
+  <text class="k-t k-t-b k-t-c" x="497" y="212" data-text="1:0;2:1">0</text>
+  <rect class="k-box" x="520" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="537" y="212">0</text>
+  <rect class="k-box" x="560" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="577" y="212">0</text>
+  <rect class="k-box" x="600" y="190" width="34" height="34" rx="3" data-cls="1:k-box;3:s-trust" data-hl="3,5"/>
+  <text class="k-t k-t-b k-t-c" x="617" y="212" data-text="1:0;3:1">0</text>
+  <rect class="k-box" x="640" y="190" width="34" height="34" rx="3"/>
+  <text class="k-t k-t-c" x="657" y="212">0</text>
+
+  <text class="k-t-sm k-t-c" x="57" y="242">0</text>
+  <text class="k-t-sm k-t-c" x="97" y="242">1</text>
+  <text class="k-t-sm k-t-c" x="137" y="242">2</text>
+  <text class="k-t-sm k-t-c" x="177" y="242">3</text>
+  <text class="k-t-sm k-t-c" x="217" y="242">4</text>
+  <text class="k-t-sm k-t-c" x="257" y="242">5</text>
+  <text class="k-t-sm k-t-c" x="297" y="242">6</text>
+  <text class="k-t-sm k-t-c" x="337" y="242">7</text>
+  <text class="k-t-sm k-t-c" x="377" y="242">8</text>
+  <text class="k-t-sm k-t-c" x="417" y="242">9</text>
+  <text class="k-t-sm k-t-c" x="457" y="242">10</text>
+  <text class="k-t-sm k-t-c" x="497" y="242">11</text>
+  <text class="k-t-sm k-t-c" x="537" y="242">12</text>
+  <text class="k-t-sm k-t-c" x="577" y="242">13</text>
+  <text class="k-t-sm k-t-c" x="617" y="242">14</text>
+  <text class="k-t-sm k-t-c" x="657" y="242">15</text>
+  <text class="k-t-sm k-t-c" x="357" y="264">bit positions 0 to 15: the whole filter is these 16 bits (2 bytes)</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="357" y="288" data-show="6">p ≈ (1 − e^(−kn/m))^k = (1 − e^(−6/16))^3 ≈ 3%</text>
+</svg>
+<ol class="anim-steps">
+  <li>The filter is 16 bits, all 0, with three hash functions. Each hash maps an item to a position from 0 to 15. Real filters have millions of bits; the rules are the same.</li>
+  <li><strong>Insert alice.</strong> The three hashes give positions 1, 6 and 11, so those bits become 1. The filter does not store "alice" anywhere.</li>
+  <li><strong>Insert bob.</strong> His positions are 3, 6 and 14. Bit 6 is already set by alice: bits are shared between items, which is why the filter is small and why it cannot forget anyone.</li>
+  <li><strong>Look up carol</strong>, who was never added. Her positions are 2, 6 and 11. Bits 6 and 11 are set (by alice), but bit 2 is 0, so carol is <em>definitely not</em> in the set. A zero bit can only mean nobody set it.</li>
+  <li><strong>Look up dave</strong>, also never added. His positions 1, 3 and 14 were all set by alice and bob, so the filter answers "probably yes". This is a <strong>false positive</strong>: the price of not storing the items.</li>
+  <li>With 5 of 16 bits set, a random lookup finds all three of its bits set about (5/16)<sup>3</sup> &asymp; 3% of the time, matching the formula. More bits per item, or the right number of hashes, pushes that rate down.</li>
+</ol>
+</figure>
+
+<h3 id="bloom-maths">Sizing a Bloom filter</h3>
+
+<p>Three numbers describe a filter: <em>n</em>, the number of items you expect; <em>m</em>, the number of bits; and <em>k</em>, the number of hash functions. After <em>n</em> inserts, the chance that a given bit is still 0 is about e<sup>&minus;kn/m</sup>, so the false-positive rate is about:</p>
+
+<pre class="code" data-lang="Text"><code>p ≈ (1 − e^(−k·n/m))^k
+
+best number of hashes:   k = (m / n) · ln 2           ≈ 0.69 · bits per item
+bits needed for rate p:  m = −n · ln p / (ln 2)²      ≈ 1.44 · log2(1/p) bits per item</code></pre>
+
+<p>Each extra 4.8 bits per item cuts the false-positive rate by a factor of ten:</p>
+
+<table>
+  <thead><tr><th>False-positive rate</th><th>Bits per item</th><th>Hash functions (k)</th><th>1 billion URLs</th><th>2 million product IDs</th></tr></thead>
+  <tbody>
+    <tr><td>10%</td><td>4.8</td><td>3</td><td>600 MB</td><td>1.2 MB</td></tr>
+    <tr><td>1%</td><td>9.6</td><td>7</td><td>1.2 GB</td><td>2.4 MB</td></tr>
+    <tr><td>0.1%</td><td>14.4</td><td>10</td><td>1.8 GB</td><td>3.6 MB</td></tr>
+    <tr><td>0.01%</td><td>19.2</td><td>13</td><td>2.4 GB</td><td>4.8 MB</td></tr>
+  </tbody>
+</table>
+
+<p>Compare 1.2 GB with the 100 GB or so it would take to store a billion URLs themselves. In practice you do not need <em>k</em> independent hash functions: compute two good 64-bit hashes <em>h1</em> and <em>h2</em> and use <em>h1 + i&middot;h2</em> for <em>i</em> = 0 to <em>k</em>&minus;1 (Kirsch and Mitzenmacher showed this keeps the same error rate). Use a fast non-cryptographic hash such as MurmurHash3 or xxHash; the lab uses BLAKE2 from Python's standard library and measures the real rate against the formula.</p>
+
+<h3 id="bloom-uses">Where Bloom filters earn their keep</h3>
+
+<ul>
+  <li><strong>Cache penetration.</strong> Requests for IDs that do not exist (a bug, or someone requesting <code>/v1/products/p_999999999</code> in a loop) miss the cache every time and land on the database. A Bloom filter of every valid product ID, checked first, turns those into instant "not found" answers. <a href="06-caching.html">Caching</a> covers penetration and its other fixes.</li>
+  <li><strong>LSM-tree storage engines.</strong> Cassandra, RocksDB, HBase and LevelDB keep data in many immutable files (SSTables). Each file has a Bloom filter of its keys, so a read skips every file whose filter says "no" instead of searching it on disk. Cassandra's <code>bloom_filter_fp_chance</code> table option sets the rate (0.01 by default for most compaction strategies). <a href="07-databases.html">Choosing a database</a> explains LSM-trees.</li>
+  <li><strong>A crawler's "seen this URL?" check</strong> before adding a link to the queue; a false positive just skips one page. The <a href="16-case-studies.html">web crawler case study</a> uses this.</li>
+  <li><strong>"Has this user already seen this item?"</strong> A small filter per user of the articles or products already shown keeps a feed or recommendation list from repeating itself. A false positive hides one item the user had not seen, which nobody notices.</li>
+  <li><strong>Saving network trips.</strong> Send a compact filter of keys instead of the keys themselves, for example to tell another service or data centre which items you already have.</li>
+</ul>
+
+<p>Real tools: Redis 8 and Redis Stack include Bloom and cuckoo filters (<code>BF.ADD</code>, <code>BF.EXISTS</code>, <code>CF.ADD</code>) along with count-min sketch and top-K commands; the <code>redis:7.4</code> image in this track's labs does not, so the lab builds its own filter. PostgreSQL ships a <code>bloom</code> index extension for queries that test equality on many columns. Guava, Apache Commons and most languages have library versions.</p>
+
+<h3 id="bloom-deletes">Deleting items: counting Bloom filters and cuckoo filters</h3>
+
+<p>You cannot remove an item from a Bloom filter: its bits may be shared with other items, and clearing them would create false negatives. Two variants fix this:</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Counting Bloom filter</h4>
+    <p>Replace each bit with a small counter, typically 4 bits. Adding increments the <em>k</em> counters and deleting decrements them. It costs about four times the memory, and deleting something that was never added corrupts the filter, so only delete items you know are present.</p>
+  </div>
+  <div class="panel">
+    <h4>Cuckoo filter</h4>
+    <p>Stores a short <em>fingerprint</em> of each item (8 to 16 bits) in one of two candidate buckets of a hash table, moving existing fingerprints aside cuckoo-style when both are full. Lookups check two buckets, deletes remove one fingerprint, and for false-positive rates below about 3% it uses less space than a Bloom filter. Inserts start failing at around 95% full, so you must size it or grow it.</p>
+  </div>
+</div>
+
+<p>Related designs: a <strong>scalable Bloom filter</strong> adds a new, larger filter whenever the current one fills, for when you cannot predict <em>n</em>; <strong>blocked</strong> Bloom filters keep each item's bits inside one CPU cache line for speed; and static-set filters such as xor and ribbon filters (RocksDB offers ribbon filters) use less space when the set never changes after it is built.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Use a Bloom filter when</h4>
+    <p>Most lookups are for things that are <em>not</em> there, a false "yes" only costs a normal, slower lookup, and the set is large compared with the memory you can spend.</p>
+  </div>
+  <div class="panel">
+    <h4>Do not use one when</h4>
+    <p>A false "yes" is harmful (granting access, deduplicating payments), you need to list or count the members, or the set is small enough to hold exactly in a hash set.</p>
+  </div>
+</div>
+
+<p><strong>Common mistakes.</strong> Sizing for today's item count and then overfilling: the lab shows a filter sized for 100,000 items at 1% reaching 16% false positives at twice that. Forgetting that a filter built from a database drifts as rows are deleted; rebuild it periodically from the source of truth. Using a slow cryptographic hash in a hot path. Treating "probably yes" as "yes" for anything that matters. And keeping a separate filter in every process when the set changes often: store one shared filter in Redis (as a bitmap with <code>SETBIT</code> and <code>GETBIT</code>, or with Redis 8's <code>BF.*</code> commands) instead.</p>
+
+<h2 id="hyperloglog">HyperLogLog: counting distinct things in 12 KB</h2>
+
+<p>Imagine a friend flips a coin over and over, and after each run of heads they start again. They will not tell you how many runs they did, only the longest run of heads in a row they ever saw at the start. If the longest was 2, they probably did only a few runs. If it was 20, they must have done about a million, because 20 heads in a row comes up about once in 2<sup>20</sup> tries. One small number, the longest run, tells you roughly how many tries there were.</p>
+
+<p><strong>HyperLogLog</strong> (Flajolet and others, 2007) uses that idea to estimate <strong>cardinality</strong>, the number of <em>distinct</em> items in a stream, such as unique visitors to a product page. Counting distinct items exactly means remembering every item you have seen: a Redis set of a million visitor IDs takes tens of megabytes, and the shop would want one per product per day. HyperLogLog needs a fixed 12 KB however many items it sees, with an error of about 0.81% in Redis.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 314" role="img" aria-labelledby="hll-title hll-desc">
+  <title id="hll-title">How HyperLogLog turns hashes into a distinct count</title>
+  <desc id="hll-desc">Three items are hashed. The first four bits of each hash pick one of 16 registers, and the position of the first 1 bit in the rest of the hash is the item's rank. alice lands in register 11 with rank 4, bob in register 3 with rank 1, and carol in register 11 with rank 2, which does not beat 4. Each register keeps the highest rank it has seen, and a harmonic mean of all the registers gives the estimate.</desc>
+  <text class="k-t k-t-b" x="20" y="26">1. Hash each item and split the bits</text>
+  <text class="k-t k-t-b" x="430" y="26">2. Registers keep the max rank</text>
+
+  <text class="k-t-sm" x="20" y="48">item</text>
+  <text class="k-t-sm k-t-c" x="128" y="48">register</text>
+  <text class="k-t-sm k-t-c" x="226" y="48">rest of the hash</text>
+
+  <text class="k-t k-t-b" x="20" y="77">alice</text>
+  <rect class="s-warn" x="96" y="58" width="64" height="26" rx="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="128" y="76">1011</text>
+  <rect class="k-box" x="166" y="58" width="120" height="26" rx="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="226" y="76"><tspan class="k-t-bad k-t-b">0001</tspan> 0110 ...</text>
+  <text class="k-t-sm" x="296" y="76">register 11, rank 4</text>
+
+  <text class="k-t k-t-b" x="20" y="111">bob</text>
+  <rect class="s-warn" x="96" y="92" width="64" height="26" rx="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="128" y="110">0011</text>
+  <rect class="k-box" x="166" y="92" width="120" height="26" rx="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="226" y="110"><tspan class="k-t-bad k-t-b">1</tspan>010 0111 ...</text>
+  <text class="k-t-sm" x="296" y="110">register 3, rank 1</text>
+
+  <text class="k-t k-t-b" x="20" y="145">carol</text>
+  <rect class="s-warn" x="96" y="126" width="64" height="26" rx="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="128" y="144">1011</text>
+  <rect class="k-box" x="166" y="126" width="120" height="26" rx="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="226" y="144"><tspan class="k-t-bad k-t-b">01</tspan>00 1101 ...</text>
+  <text class="k-t-sm" x="296" y="144">register 11, rank 2</text>
+
+  <rect class="k-box" x="430" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="445" y="60">2</text>
+  <rect class="k-box" x="464" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="479" y="60">0</text>
+  <rect class="k-box" x="498" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="513" y="60">1</text>
+  <rect class="s-trust" x="532" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-b k-t-c" x="547" y="60">1</text>
+  <rect class="k-box" x="566" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="581" y="60">3</text>
+  <rect class="k-box" x="600" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="615" y="60">0</text>
+  <rect class="k-box" x="634" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="649" y="60">2</text>
+  <rect class="k-box" x="668" y="40" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="683" y="60">1</text>
+  <text class="k-t-sm k-t-c" x="445" y="84">0</text>
+  <text class="k-t-sm k-t-c" x="479" y="84">1</text>
+  <text class="k-t-sm k-t-c" x="513" y="84">2</text>
+  <text class="k-t-sm k-t-c" x="547" y="84">3</text>
+  <text class="k-t-sm k-t-c" x="581" y="84">4</text>
+  <text class="k-t-sm k-t-c" x="615" y="84">5</text>
+  <text class="k-t-sm k-t-c" x="649" y="84">6</text>
+  <text class="k-t-sm k-t-c" x="683" y="84">7</text>
+
+  <rect class="k-box" x="430" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="445" y="116">1</text>
+  <rect class="k-box" x="464" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="479" y="116">2</text>
+  <rect class="k-box" x="498" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="513" y="116">0</text>
+  <rect class="s-trust" x="532" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-b k-t-c" x="547" y="116">4</text>
+  <rect class="k-box" x="566" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="581" y="116">1</text>
+  <rect class="k-box" x="600" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="615" y="116">0</text>
+  <rect class="k-box" x="634" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="649" y="116">3</text>
+  <rect class="k-box" x="668" y="96" width="30" height="30" rx="3"/>
+  <text class="k-t k-t-c" x="683" y="116">2</text>
+  <text class="k-t-sm k-t-c" x="445" y="140">8</text>
+  <text class="k-t-sm k-t-c" x="479" y="140">9</text>
+  <text class="k-t-sm k-t-c" x="513" y="140">10</text>
+  <text class="k-t-sm k-t-c" x="547" y="140">11</text>
+  <text class="k-t-sm k-t-c" x="581" y="140">12</text>
+  <text class="k-t-sm k-t-c" x="615" y="140">13</text>
+  <text class="k-t-sm k-t-c" x="649" y="140">14</text>
+  <text class="k-t-sm k-t-c" x="683" y="140">15</text>
+  <text class="k-t-sm" x="430" y="162">alice set register 11 to 4;</text>
+  <text class="k-t-sm" x="430" y="178">carol's rank 2 did not beat it</text>
+
+  <rect class="k-panel" x="20" y="194" width="680" height="110" rx="8"/>
+  <text class="k-t k-t-b" x="34" y="216">3. Estimate from all the registers</text>
+  <text class="k-t-sm k-t-mono" x="34" y="238">E = α · m² / Σ 2^(−register[j])   (a harmonic mean over m registers)</text>
+  <text class="k-t-sm" x="34" y="258">A first 1 after r zeros turns up about once in 2^r distinct hashes, so a high rank hints at many items.</text>
+  <text class="k-t-sm" x="34" y="274">Duplicates hash the same, so they never move a register. Averaging many registers tames lucky outliers.</text>
+  <text class="k-t-sm k-t-b" x="34" y="294">Redis: m = 16,384 registers × 6 bits = 12 KB, standard error 1.04 / √m = 0.81%</text>
+</svg>
+<figcaption>A toy HyperLogLog with 16 registers. Each item touches exactly one register, and only ever raises it. Counting the same visitor twice changes nothing, which is what makes the count "distinct".</figcaption>
+</figure>
+
+<p>Step by step:</p>
+
+<ol>
+  <li><strong>Hash</strong> each item to 64 well-mixed bits. Equal items always give equal hashes, so repeats are invisible.</li>
+  <li><strong>Pick a register</strong> with the first <em>p</em> bits. Redis uses <em>p</em> = 14, so there are <em>m</em> = 2<sup>14</sup> = 16,384 registers.</li>
+  <li><strong>Rank</strong> the rest of the hash by the position of its first 1 bit. A rank of <em>r</em> happens with probability 1/2<sup><em>r</em></sup>, like <em>r</em>&minus;1 heads followed by tails.</li>
+  <li><strong>Keep the maximum</strong> rank seen in each register. Ranks fit in 6 bits, so 16,384 registers take 12,288 bytes.</li>
+  <li><strong>Estimate</strong> with a harmonic mean of 2<sup>register</sup> over all registers, times a correction constant. Splitting the stream across many registers and averaging is what turns one noisy "longest run" into a tight estimate. Extra corrections handle very small and very large counts.</li>
+</ol>
+
+<p>The standard error is 1.04/&radic;<em>m</em>: with Redis's 16,384 registers, 0.81%. About two thirds of estimates land within &plusmn;0.81% of the truth and about 95% within &plusmn;1.6%. Redis's implementation takes the register index from the low 14 bits and counts trailing zeros rather than leading ones, which is the same idea. It also stores small HyperLogLogs in a compact <em>sparse</em> form and converts to the 12 KB <em>dense</em> form once the sparse one passes <code>hll-sparse-max-bytes</code> (3,000 bytes by default), so a page with a handful of visitors costs only a few hundred bytes.</p>
+
+<h3 id="hll-merge">Merging, and what HyperLogLog cannot do</h3>
+
+<p>Two HyperLogLogs built with the same settings merge losslessly: take the maximum of each register pair. The result is exactly the sketch you would have got from seeing both streams. That makes rollups cheap: keep one sketch per product per day, then merge seven of them for weekly unique visitors, or merge across servers that each saw part of the traffic. In Redis:</p>
+
+<pre class="code" data-lang="Redis"><code>PFADD visitors:p_1:2026-12-15 alice bob
+PFADD visitors:p_1:2026-12-16 bob carol
+PFCOUNT visitors:p_1:2026-12-16                              # 2
+PFCOUNT visitors:p_1:2026-12-15 visitors:p_1:2026-12-16      # 3: the union, computed on the fly
+PFMERGE visitors:p_1:week-51 visitors:p_1:2026-12-15 visitors:p_1:2026-12-16</code></pre>
+
+<p>What it cannot do: list the members, remove one, or tell you whether a particular visitor was counted (that is a Bloom filter's job). Intersections ("visited on both days") can only be estimated as |A| + |B| &minus; |A &cup; B|, and when the overlap is small the errors of the three terms swamp it. Never use it where the exact number matters, such as billing.</p>
+
+<p>The idea is everywhere in analytics: Google's improved HyperLogLog++ powers BigQuery's <code>APPROX_COUNT_DISTINCT</code> and the <code>cardinality</code> aggregation in Elasticsearch and OpenSearch; Trino's <code>approx_distinct</code> uses a HyperLogLog with a default standard error of 2.3%; Apache Druid stores HyperLogLog columns; and the <code>postgresql-hll</code> extension adds a type to PostgreSQL. For the shop, one sketch per product per day is 2 million &times; 12 KB = 24 GB in the worst case, but most products get few visitors and stay sparse, so the real figure is far smaller.</p>
+
+<h2 id="count-min-sketch">Count-min sketch: how often, never too low</h2>
+
+<p>Picture a stadium where four volunteers keep tally sheets of which snacks are sold. Each sheet has only eight columns, far fewer than the number of snacks, so each volunteer uses a different rule to assign every snack to a column, and several snacks share each column. A sale adds one tick to the right column on every sheet. To ask how many mugs of cocoa were sold, read cocoa's column on each sheet. Every column holds cocoa's sales plus whatever shares it, so every reading is too high or exact, never too low. The smallest of the four readings is your best guess.</p>
+
+<p>A <strong>count-min sketch</strong> (Cormode and Muthukrishnan, 2005) is exactly those sheets: a grid of <em>d</em> rows of <em>w</em> counters, with one hash function per row. To <strong>add</strong> an item, increment one counter in each row. To <strong>estimate</strong> its count, take the minimum of its <em>d</em> counters. It answers "how often?" for millions of distinct items in kilobytes, where an exact hash map would hold every item.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="cms-title cms-desc">
+  <title id="cms-title">A count-min sketch and a top-K heap</title>
+  <desc id="cms-desc">A grid of 4 rows by 8 counters. The item mug maps to one counter in each row, holding 5, 9, 5 and 7, and its estimate is the minimum, 5. The row with 9 shares mug's counter with another item. On the right, a min-heap keeps the top three products: beans at 298 sits at the root as the smallest. A new item, tea, with an estimate of 305 beats the root and replaces beans.</desc>
+  <text class="k-t k-t-b" x="20" y="26">Count-min sketch: d = 4 rows, w = 8 counters</text>
+  <text class="k-t-sm" x="20" y="46">add(mug): +1 in one counter per row</text>
+
+  <text class="k-t-sm k-t-mono" x="20" y="81">h1</text>
+  <text class="k-t-sm k-t-mono" x="20" y="117">h2</text>
+  <text class="k-t-sm k-t-mono" x="20" y="153">h3</text>
+  <text class="k-t-sm k-t-mono" x="20" y="189">h4</text>
+
+  <rect class="k-box" x="50" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="66" y="80">3</text>
+  <rect class="k-box" x="86" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="102" y="80">0</text>
+  <rect class="s-trust" x="122" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-b k-t-c" x="138" y="80">5</text>
+  <rect class="k-box" x="158" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="174" y="80">2</text>
+  <rect class="k-box" x="194" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="210" y="80">8</text>
+  <rect class="k-box" x="230" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="246" y="80">1</text>
+  <rect class="k-box" x="266" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="282" y="80">4</text>
+  <rect class="k-box" x="302" y="60" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="318" y="80">6</text>
+
+  <rect class="k-box" x="50" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="66" y="116">1</text>
+  <rect class="k-box" x="86" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="102" y="116">7</text>
+  <rect class="k-box" x="122" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="138" y="116">2</text>
+  <rect class="k-box" x="158" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="174" y="116">4</text>
+  <rect class="k-box" x="194" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="210" y="116">0</text>
+  <rect class="k-box" x="230" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="246" y="116">3</text>
+  <rect class="s-warn" x="266" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-b k-t-c" x="282" y="116">9</text>
+  <rect class="k-box" x="302" y="96" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="318" y="116">3</text>
+
+  <rect class="s-trust" x="50" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-b k-t-c" x="66" y="152">5</text>
+  <rect class="k-box" x="86" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="102" y="152">2</text>
+  <rect class="k-box" x="122" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="138" y="152">3</text>
+  <rect class="k-box" x="158" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="174" y="152">6</text>
+  <rect class="k-box" x="194" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="210" y="152">1</text>
+  <rect class="k-box" x="230" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="246" y="152">4</text>
+  <rect class="k-box" x="266" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="282" y="152">1</text>
+  <rect class="k-box" x="302" y="132" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="318" y="152">7</text>
+
+  <rect class="k-box" x="50" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="66" y="188">2</text>
+  <rect class="k-box" x="86" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="102" y="188">4</text>
+  <rect class="k-box" x="122" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="138" y="188">1</text>
+  <rect class="k-box" x="158" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="174" y="188">3</text>
+  <rect class="k-box" x="194" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="210" y="188">6</text>
+  <rect class="s-trust" x="230" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-b k-t-c" x="246" y="188">7</text>
+  <rect class="k-box" x="266" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="282" y="188">5</text>
+  <rect class="k-box" x="302" y="168" width="32" height="30" rx="3"/><text class="k-t k-t-c" x="318" y="188">1</text>
+
+  <text class="k-t-sm k-t-mono" x="20" y="226">estimate(mug) = min(5, 9, 5, 7) = 5</text>
+  <text class="k-t-sm" x="20" y="246">each row gets 1 per event, so every row sums to N = 29</text>
+  <text class="k-t-sm" x="20" y="264">sharing a counter only adds: never too low</text>
+  <text class="k-t-sm" x="20" y="282">the 9 is mug plus another item that hashed there</text>
+
+  <rect class="k-panel" x="384" y="12" width="316" height="280" rx="8"/>
+  <text class="k-t k-t-b" x="398" y="36">Top-K with a min-heap (K = 3)</text>
+  <rect class="s-warn" x="500" y="54" width="104" height="30" rx="5"/>
+  <text class="k-t k-t-b k-t-c" x="552" y="74">beans 298</text>
+  <text class="k-t-sm" x="612" y="74">smallest</text>
+  <path class="k-line" d="M538 84 L472 118"/>
+  <path class="k-line" d="M566 84 L628 118"/>
+  <rect class="k-box" x="420" y="118" width="104" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="472" y="138">mug 512</text>
+  <rect class="k-box" x="576" y="118" width="104" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="628" y="138">kettle 340</text>
+  <rect class="s-good" x="420" y="176" width="260" height="30" rx="5"/>
+  <text class="k-t k-t-c" x="550" y="196">new: tea, estimate 305</text>
+  <path class="k-line-helm k-dash" d="M550 174 V90" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm" x="398" y="230">305 beats 298 at the root: tea replaces beans</text>
+  <text class="k-t-sm" x="398" y="248">anything smaller than the root is ignored</text>
+  <text class="k-t-sm" x="398" y="266">cost per event: O(d) + O(log K)</text>
+</svg>
+<figcaption>Left: mug's four counters read 5, 9, 5 and 7; the minimum, 5, is its count, because counters only gain from collisions. Right: a min-heap holds the current top three with the smallest at the root, so deciding whether a new item belongs in the top K is one comparison.</figcaption>
+</figure>
+
+<p>Two parameters control the error. With <em>w</em> = &lceil;e/&epsilon;&rceil; counters per row and <em>d</em> = &lceil;ln(1/&delta;)&rceil; rows, every estimate is at most the true count plus &epsilon;<em>N</em>, with probability at least 1 &minus; &delta;, where <em>N</em> is the total of all counts. For example, during the shop's flash sale, 2 million shoppers might generate 20 million product views. With &epsilon; = 0.0001 and &delta; = 0.01 you get <em>w</em> = 27,183 and <em>d</em> = 5: about 136,000 counters, or 544 KB with 4-byte counters, and every product's view count is overstated by at most 2,000 with 99% confidence.</p>
+
+<p>Notice that the error is relative to the <em>total</em>, not to the item. For a product with 500,000 views, &plusmn;2,000 is excellent; for one with 300 views, the estimate is meaningless. That is exactly the right shape for finding <strong>heavy hitters</strong>, the few items that account for most of the traffic. A common refinement, <em>conservative update</em>, increments only the counters that currently hold the minimum, which reduces overcounting. Sketches with the same width, depth and hash functions merge by adding their counters, so each server can keep its own and a collector sums them.</p>
+
+<h3 id="top-k">Top-K and heavy hitters</h3>
+
+<p>"Top 10 products viewed in the last five minutes", "trending searches" and "which cache keys are hot right now" are all <strong>top-K</strong> questions. Three ways to answer them:</p>
+
+<ul>
+  <li><strong>Exact, in batch.</strong> Count everything (<code>GROUP BY</code> in SQL, a MapReduce or Spark job), then keep a min-heap of size K while scanning the counts: O(n log K) time and memory for every distinct item. Fine for a nightly report.</li>
+  <li><strong>Count-min sketch plus a heap</strong> (in the figure). For each event, update the sketch and read the item's estimate. If the item is already in the heap, update its count; otherwise, if its estimate beats the heap's root (the smallest of the current top K), it replaces the root. Memory is the sketch plus K entries.</li>
+  <li><strong>Space-saving</strong> (Metwally, Agrawal and El Abbadi, 2005). Keep exactly K counters, each with an item. A tracked item increments its counter. An untracked item takes over the counter with the <em>smallest</em> count <em>c</em> and starts at <em>c</em> + 1, remembering <em>c</em> as its maximum possible overcount. Any item that really occurs more than N/K times is guaranteed to be in the list. The related Misra-Gries algorithm decrements all counters instead.</li>
+</ul>
+
+<p>For "trending now" rather than "top of all time", keep one sketch per minute and combine the last five, or decay old counts exponentially. Redis 8 and Redis Stack offer <code>TOPK.ADD</code> and <code>TOPK.LIST</code> (based on the HeavyKeeper algorithm) and <code>CMS.INCRBY</code> and <code>CMS.QUERY</code>. Stream processors such as Flink run the same algorithms over windows (<a href="10-messaging-streaming.html">stream processing</a>), and <a href="06-caching.html">caching</a> uses heavy-hitter detection to find and spread hot keys.</p>
+
+<h2 id="geospatial">Geospatial indexing: what is near me?</h2>
+
+<p>"Warehouses within 150 km of alice", "drivers within 2 km of this rider", "restaurants in view on this map". These are <strong>proximity queries</strong>, and ordinary indexes handle them badly. A B-tree index on latitude can find every point between 51.5&deg; and 51.6&deg; north, but that is a thin band around the whole planet; an index on longitude gives another band; intersecting two huge result sets is slow. The trick behind every geospatial index is to map two dimensions onto one, so that points that are close on the map usually get keys that are close in the index, and then use ordinary sorted indexes or trees.</p>
+
+<h3 id="geohash">Geohash: a postcode you can compute</h3>
+
+<p>Postcodes work because they are hierarchical: everyone whose code starts with the same letters lives in the same area, and every extra character narrows it down. A <strong>geohash</strong> is a postcode you can compute from coordinates. Start with the whole world. Split the longitude range (&minus;180&deg; to 180&deg;) in half and write 1 if the point is in the eastern half, 0 if western. Then split the latitude range (&minus;90&deg; to 90&deg;) and write 1 for north, 0 for south. Keep alternating, halving the remaining range each time. Every 5 bits become one character from a base32 alphabet (<code>0123456789bcdefghjkmnpqrstuvwxyz</code>, which drops a, i, l and o).</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="gh-title gh-desc">
+  <title id="gh-title">Geohash cells, prefixes and the boundary problem</title>
+  <desc id="gh-desc">Left, the world divided into the 32 level-one geohash cells, from 0 in the south-west to z in the north-east, with cells g and u either side of the Greenwich meridian. Right, the geohash of Trafalgar Square in London gains one character at a time, from g, about 3,100 by 5,000 km, down to gcpvj0, about 760 by 610 metres. Bottom left, two points 70 metres apart either side of the meridian have geohashes gcpuzgr8s and u10hb522e with no common prefix. Bottom right, the cell gcpvj0 and its eight neighbours, five of which start with a different prefix.</desc>
+  <text class="k-t k-t-b" x="20" y="24">Level 1: the world in 32 cells</text>
+
+  <rect class="k-box" x="20" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="40" y="58">b</text>
+  <rect class="k-box" x="60" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="80" y="58">c</text>
+  <rect class="k-box" x="100" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="120" y="58">f</text>
+  <rect class="s-trust" x="140" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-b k-t-c" x="160" y="58">g</text>
+  <rect class="s-warn" x="180" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-b k-t-c" x="200" y="58">u</text>
+  <rect class="k-box" x="220" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="240" y="58">v</text>
+  <rect class="k-box" x="260" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="280" y="58">y</text>
+  <rect class="k-box" x="300" y="34" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="320" y="58">z</text>
+
+  <rect class="k-box" x="20" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="40" y="96">8</text>
+  <rect class="k-box" x="60" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="80" y="96">9</text>
+  <rect class="k-box" x="100" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="120" y="96">d</text>
+  <rect class="k-box" x="140" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="160" y="96">e</text>
+  <rect class="k-box" x="180" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="200" y="96">s</text>
+  <rect class="k-box" x="220" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="240" y="96">t</text>
+  <rect class="k-box" x="260" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="280" y="96">w</text>
+  <rect class="k-box" x="300" y="72" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="320" y="96">x</text>
+
+  <rect class="k-box" x="20" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="40" y="134">2</text>
+  <rect class="k-box" x="60" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="80" y="134">3</text>
+  <rect class="k-box" x="100" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="120" y="134">6</text>
+  <rect class="k-box" x="140" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="160" y="134">7</text>
+  <rect class="k-box" x="180" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="200" y="134">k</text>
+  <rect class="k-box" x="220" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="240" y="134">m</text>
+  <rect class="k-box" x="260" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="280" y="134">q</text>
+  <rect class="k-box" x="300" y="110" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="320" y="134">r</text>
+
+  <rect class="k-box" x="20" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="40" y="172">0</text>
+  <rect class="k-box" x="60" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="80" y="172">1</text>
+  <rect class="k-box" x="100" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="120" y="172">4</text>
+  <rect class="k-box" x="140" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="160" y="172">5</text>
+  <rect class="k-box" x="180" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="200" y="172">h</text>
+  <rect class="k-box" x="220" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="240" y="172">j</text>
+  <rect class="k-box" x="260" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="280" y="172">n</text>
+  <rect class="k-box" x="300" y="148" width="40" height="38"/><text class="k-t k-t-mono k-t-c" x="320" y="172">p</text>
+
+  <path class="k-line-bad k-dash" d="M180 28 V192"/>
+  <text class="k-t-sm" x="20" y="206">180° W</text>
+  <text class="k-t-sm k-t-bad k-t-c" x="180" y="206">0° (Greenwich)</text>
+  <text class="k-t-sm k-t-e" x="340" y="206">180° E</text>
+
+  <rect class="k-box" x="20" y="222" width="320" height="106" rx="8"/>
+  <text class="k-t k-t-b" x="34" y="244">Edge case: close, but no shared prefix</text>
+  <text class="k-t-sm k-t-mono" x="34" y="268">51.4779, −0.0005   gcpuzgr8s</text>
+  <text class="k-t-sm k-t-mono" x="34" y="288">51.4779, +0.0005   u10hb522e</text>
+  <text class="k-t-sm" x="34" y="312">70 m apart, either side of the meridian</text>
+
+  <text class="k-t k-t-b" x="380" y="24">Each character adds 5 bits</text>
+  <text class="k-t-sm" x="380" y="42">Trafalgar Square, London: 51.5080, −0.1281</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="380" y="66">g</text>
+  <text class="k-t-sm" x="460" y="66">about 3,100 km x 5,000 km</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="380" y="88">gc</text>
+  <text class="k-t-sm" x="460" y="88">about 780 km x 630 km</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="380" y="110">gcp</text>
+  <text class="k-t-sm" x="460" y="110">about 97 km x 157 km</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="380" y="132">gcpv</text>
+  <text class="k-t-sm" x="460" y="132">about 24 km x 20 km</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="380" y="154">gcpvj</text>
+  <text class="k-t-sm" x="460" y="154">about 3 km x 4.9 km</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="380" y="176">gcpvj0</text>
+  <text class="k-t-sm" x="460" y="176">about 760 m x 610 m</text>
+  <text class="k-t-sm" x="380" y="198">g = 01111: bits for lon, lat, lon, lat, lon</text>
+
+  <text class="k-t k-t-b" x="400" y="228">Search a cell and its 8 neighbours</text>
+  <rect class="s-warn" x="404" y="238" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="451" y="257">gcpvhc</text>
+  <rect class="k-box" x="502" y="238" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="549" y="257">gcpvj1</text>
+  <rect class="k-box" x="600" y="238" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="647" y="257">gcpvj3</text>
+  <rect class="s-warn" x="404" y="270" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="451" y="289">gcpvhb</text>
+  <rect class="s-trust" x="502" y="270" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-b k-t-c" x="549" y="289">gcpvj0</text>
+  <rect class="k-box" x="600" y="270" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="647" y="289">gcpvj2</text>
+  <rect class="s-warn" x="404" y="302" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="451" y="321">gcpuuz</text>
+  <rect class="s-warn" x="502" y="302" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="549" y="321">gcpuvp</text>
+  <rect class="s-warn" x="600" y="302" width="94" height="28" rx="3"/><text class="k-t-sm k-t-mono k-t-c" x="647" y="321">gcpuvr</text>
+</svg>
+<figcaption>Longer shared prefixes mean smaller shared cells, so a prefix search finds nearby points. But closeness does not guarantee a shared prefix: points either side of a cell border can differ from the first character. That is why proximity searches always look at the eight neighbouring cells too (yellow cells start with a different prefix from the centre).</figcaption>
+</figure>
+
+<p>Each extra character shrinks the cell by a factor of 32 in area. At London's latitude, 5 characters is a cell of about 3 &times; 5 km, 6 characters about 760 &times; 610 m and 7 characters about 95 &times; 150 m. Because a geohash is just a string, nearby points can be found with a <em>prefix</em> query on an ordinary sorted index: <code>WHERE geohash LIKE 'gcpvj%'</code> uses a B-tree, and so does a range scan in a key-value store.</p>
+
+<p>Two edge cases make the simple version wrong:</p>
+
+<ul>
+  <li><strong>The boundary problem.</strong> Two points 70 metres apart on either side of the Greenwich meridian share no prefix at all, and neither do points either side of the equator or of any cell border. A proximity query must therefore search the target cell <em>and its eight neighbours</em>: choose a precision whose cells are at least as big as the search radius, compute the nine geohashes, run nine prefix queries, then filter the results by real distance.</li>
+  <li><strong>Cells are not squares.</strong> A degree of longitude shrinks towards the poles (from 111 km at the equator to about 69 km at London), and odd and even lengths alternate between wide and tall cells. Always filter by computed distance; never treat "same cell" as "within <em>x</em> km".</li>
+</ul>
+
+<p>Redis's geospatial commands are built exactly this way: <code>GEOADD</code> stores each member in a sorted set whose score is a 52-bit geohash, and <code>GEOSEARCH</code> picks a precision from the radius, scans the centre cell and its neighbours, and filters by distance. The lab uses them to find the shop's nearest warehouses.</p>
+
+<h3 id="quadtree">Quadtrees: split where it is crowded</h3>
+
+<p>Imagine dividing a city among delivery drivers so that nobody has more than a few stops. In the suburbs one driver covers a huge area; downtown, the same number of stops fits in a few streets. You get that by repeatedly splitting any area with too many stops into four equal quarters. A <strong>quadtree</strong> is that rule as a data structure: each node covers a rectangle and holds up to a fixed number of points; when one more arrives, the node splits into four children (north-west, north-east, south-west, south-east) and hands its points down. Dense areas end up deep and finely divided, empty areas stay as one big leaf.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Building and searching a quadtree of drivers, with at most 4 drivers per leaf</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="qt-title">
+  <title id="qt-title">Drivers are added to a quadtree, which splits crowded quadrants, and a rider's search only visits the leaves near the rider</title>
+  <text class="k-t k-t-b" x="20" y="20">The map</text>
+  <text class="k-t k-t-b" x="340" y="20">The tree</text>
+  <rect class="k-panel" x="20" y="30" width="280" height="280"/>
+
+  <path class="k-line" d="M160 30 V310 M20 170 H300" data-show="3-"/>
+  <path class="k-line" d="M230 30 V170 M160 100 H300" data-show="4-"/>
+  <path class="k-line" d="M195 100 V170 M160 135 H230" data-show="5-"/>
+
+  <circle class="k-ghost" cx="210" cy="125" r="30" data-show="6-"/>
+  <circle class="k-dot-helm" cx="210" cy="125" r="6" data-show="6-"/>
+
+  <circle class="k-dot" cx="70" cy="70" r="5" data-show="2-"/>
+  <circle class="k-dot" cx="90" cy="250" r="5" data-show="2-"/>
+  <circle class="k-dot" cx="250" cy="260" r="5" data-show="2-"/>
+  <circle class="k-dot" cx="205" cy="147" r="5" data-show="2-" data-hl="7"/>
+  <circle class="k-dot" cx="220" cy="145" r="5" data-show="3-" data-hl="7"/>
+  <circle class="k-dot" cx="187" cy="120" r="5" data-show="4-" data-hl="7"/>
+  <circle class="k-dot" cx="205" cy="108" r="5" data-show="4-" data-hl="7"/>
+  <circle class="k-dot" cx="178" cy="156" r="5" data-show="4-"/>
+  <circle class="k-dot" cx="262" cy="58" r="5" data-show="4-"/>
+
+  <rect class="k-box" x="495" y="34" width="50" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+  <text class="k-t-sm k-t-b k-t-c" x="520" y="50">city</text>
+
+  <g data-show="3-">
+    <path class="k-line" d="M520 58 L395 92 M520 58 L475 92 M520 58 L565 92 M520 58 L645 92"/>
+    <rect class="k-box" x="373" y="92" width="44" height="24" rx="4" data-cls="1:k-box;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="395" y="108">NW</text>
+    <rect class="k-box" x="453" y="92" width="44" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="475" y="108">NE</text>
+    <rect class="k-box" x="543" y="92" width="44" height="24" rx="4" data-cls="1:k-box;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="565" y="108">SW</text>
+    <rect class="k-box" x="623" y="92" width="44" height="24" rx="4" data-cls="1:k-box;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="645" y="108">SE</text>
+  </g>
+  <g data-show="4-">
+    <path class="k-line" d="M475 116 L400 152 M475 116 L450 152 M475 116 L500 152 M475 116 L550 152"/>
+    <rect class="k-box" x="378" y="152" width="44" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="400" y="168">NW</text>
+    <rect class="k-box" x="428" y="152" width="44" height="24" rx="4" data-cls="1:k-box;6:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="450" y="168">NE</text>
+    <rect class="k-box" x="478" y="152" width="44" height="24" rx="4" data-cls="1:k-box;4:s-bad;5:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="500" y="168">SW</text>
+    <rect class="k-box" x="528" y="152" width="44" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="550" y="168">SE</text>
+  </g>
+  <g data-show="5-">
+    <path class="k-line" d="M500 176 L425 212 M500 176 L475 212 M500 176 L525 212 M500 176 L575 212"/>
+    <rect class="k-box" x="403" y="212" width="44" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="425" y="228">NW</text>
+    <rect class="k-box" x="453" y="212" width="44" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="475" y="228">NE</text>
+    <rect class="k-box" x="503" y="212" width="44" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="525" y="228">SW</text>
+    <rect class="k-box" x="553" y="212" width="44" height="24" rx="4" data-cls="1:k-box;6:s-trust"/>
+    <text class="k-t-sm k-t-c" x="575" y="228">SE</text>
+  </g>
+
+  <text class="k-t k-t-b" x="340" y="276" data-text="1:1 leaf, no drivers;2:1 leaf, 4 drivers;3:4 leaves;4:7 leaves;5:10 leaves, none over 4;6:6 of 10 leaves searched;7:4 drivers within range">1 leaf, no drivers</text>
+  <text class="k-t-sm" x="340" y="298" data-text="1:each leaf holds at most 4 drivers;2:full, but not over the limit;3:a 5th driver forced the first split;4:NE split, but its SW quarter holds 5;5:small cells downtown, big ones outside;6:NW, SW, SE and NE-NE are skipped;7:sort them by real distance, nearest first">each leaf holds at most 4 drivers</text>
+</svg>
+<ol class="anim-steps">
+  <li>The root node covers the whole city and may hold up to 4 drivers before it splits. Real systems use a limit of around 100 points per leaf; 4 keeps the picture readable.</li>
+  <li>Four drivers come online, scattered across the city. The root holds all four: full, but not over the limit, so it stays a single leaf.</li>
+  <li>A fifth driver appears downtown. The root splits into four quadrants and moves each driver into the one that contains it. Now every leaf holds one or two drivers.</li>
+  <li>Rush hour: four more drivers arrive, three of them downtown. The north-east quadrant now holds 6 and splits; even so, its south-west quarter (in red) still holds 5.</li>
+  <li>So that quarter splits too. The tree is deep where drivers are dense and shallow where they are sparse, which a fixed grid such as geohash cannot do on its own.</li>
+  <li>A rider (blue) asks for drivers within the dashed circle. The search starts at the root and descends only into nodes whose rectangles touch the circle: 6 of the 10 leaves. The north-west, south-west, south-east and north-east-north-east leaves are skipped without looking at their drivers.</li>
+  <li>Four drivers inside the visited leaves are within range. Sort them by real distance and offer the nearest first. As drivers move, each location update is a delete and an insert, and the tree is rebuilt or rebalanced periodically.</li>
+</ol>
+</figure>
+
+<p>Quadtrees shine for in-memory indexes of points that are unevenly spread and change often, such as drivers in a ride-hailing service: a single server can hold millions of points, answer a radius search in microseconds and absorb many location updates per second (the <a href="16-case-studies.html">ride-hailing case study</a> designs one). Their weaknesses are that they live in memory, so each server needs a strategy for rebuilding after a restart, and that a tree is harder to shard across machines than a string key. The three-dimensional version is the <em>octree</em>; the k-d tree and the R-tree (used for rectangles and shapes, and behind PostGIS's GiST indexes) are related ideas.</p>
+
+<h3 id="s2-h3">S2 and H3: cells on a sphere</h3>
+
+<p>Geohash treats the Earth as a flat rectangle, which distorts cells near the poles and jumps at the date line. Two widely used libraries model the sphere instead:</p>
+
+<dl class="terms">
+  <dt>S2 (Google)</dt>
+  <dd>Projects the sphere onto the six faces of a cube and numbers the cells along a <em>Hilbert curve</em>, a space-filling curve that keeps nearby cells numerically closer than geohash's Z-order. Every cell is a 64-bit integer at one of 31 levels, from a whole cube face down to about a square centimetre. Any region can be approximated by a handful of cells, which become a handful of integer ranges to scan. Google Maps uses it, and MongoDB's <code>2dsphere</code> index is built on it.</dd>
+  <dt>H3 (Uber, open-sourced in 2018)</dt>
+  <dd>Tiles the globe with hexagons at 16 resolutions, from continent-sized down to under a square metre (at resolution 9 a hexagon is about 0.1 km&sup2;). A hexagon's six neighbours are all the same distance from its centre, unlike a square's edge and corner neighbours, which makes "everything within two rings" and smoothing across areas simple. It is a favourite for aggregation, such as counting supply and demand per hexagon to set surge prices.</dd>
+</dl>
+
+<h3 id="geo-tools">Geospatial queries in real tools</h3>
+
+<p>You rarely implement these by hand. Redis has <code>GEOADD</code>, <code>GEOSEARCH</code> (radius or box, since Redis 6.2), <code>GEODIST</code> and <code>GEOHASH</code>, good for hot, in-memory data such as live locations. PostgreSQL with the PostGIS extension handles shapes, polygons and exact distances on the spheroid, with a GiST index:</p>
+
+<pre class="code" data-lang="SQL"><code>-- PostGIS: warehouses within 150 km of alice in Oxford, nearest first
+CREATE TABLE warehouses (id text PRIMARY KEY, location geography(Point, 4326));
+CREATE INDEX ON warehouses USING gist (location);
+
+SELECT id, round(ST_Distance(location, ST_MakePoint(-1.2577, 51.7520)::geography) / 1000) AS km
+FROM warehouses
+WHERE ST_DWithin(location, ST_MakePoint(-1.2577, 51.7520)::geography, 150000)
+ORDER BY location &lt;-&gt; ST_MakePoint(-1.2577, 51.7520)::geography
+LIMIT 3;</code></pre>
+
+<p>Elasticsearch and OpenSearch have <code>geo_point</code> fields and <code>geo_distance</code> queries, and MongoDB has <code>$near</code> on a <code>2dsphere</code> index.</p>
+
+<table>
+  <thead><tr><th></th><th>Geohash</th><th>Quadtree</th><th>S2 / H3</th></tr></thead>
+  <tbody>
+    <tr><td>Key</td><td>A string or integer; prefix means area</td><td>A path in an in-memory tree</td><td>A 64-bit cell ID</td></tr>
+    <tr><td>Adapts to density</td><td>No: fixed precision per query</td><td>Yes: splits where crowded</td><td>Pick a level per use; region coverings mix levels</td></tr>
+    <tr><td>Storage</td><td>Any sorted index, database or key-value store</td><td>Memory of one process</td><td>Any sorted index</td></tr>
+    <tr><td>Edge effects</td><td>Strong: search 9 cells</td><td>Handled by the tree walk</td><td>Milder; hexagons have uniform neighbours</td></tr>
+    <tr><td>Typical use</td><td>Redis GEO, simple proximity in any database</td><td>Live driver or vehicle locations</td><td>Maps, analytics, pricing by area</td></tr>
+  </tbody>
+</table>
+
+<p><strong>Common mistakes.</strong> Mixing up the order of coordinates: GeoJSON, PostGIS's <code>ST_MakePoint</code> and Redis all take <em>longitude first</em>, while most people and many map APIs say "latitude, longitude". Searching only one cell and missing neighbours across the border. Computing distance with Pythagoras on raw degrees. And using one precision everywhere, so city-centre cells overflow while rural ones are empty.</p>
+
+<h2 id="inverted-index">Search: inverted indexes</h2>
+
+<p>The index at the back of a book lists each important word with the pages it appears on. To find every page about "caching", you do not read the book; you look up one word and get a list of page numbers. An <strong>inverted index</strong> is exactly that for documents: a map from each <em>term</em> to its <strong>postings list</strong>, the sorted IDs of the documents that contain it (often with how many times and at which positions). It is "inverted" because a document maps to its words, while the index maps words to documents.</p>
+
+<p>Why not just use the database? <code>WHERE title LIKE '%mug%'</code> cannot use a B-tree index (the leading wildcard defeats it), so it scans every row; it does not know that "mugs" and "Mug" are the same word; and it cannot say which match is best. The shop's 2 million product titles need all three.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Building an inverted index for three product titles, then querying and ranking it</figcaption>
+<svg viewBox="0 0 720 316" role="img" aria-labelledby="ii-title">
+  <title id="ii-title">Three product titles are tokenised, normalised and stemmed into an inverted index, which then answers an AND query by intersecting postings lists and ranks an OR query with BM25</title>
+  <text class="k-t k-t-b" x="20" y="26">Documents</text>
+  <text class="k-t k-t-b" x="300" y="26">Inverted index: term → postings</text>
+
+  <rect class="k-box" x="20" y="38" width="250" height="44" rx="6"/>
+  <text class="k-t-sm k-t-b" x="30" y="54">d1</text>
+  <text class="k-t" x="30" y="73" data-text="1:Blue coffee mug;2:Blue | coffee | mug;3:blue | coffee | mug">Blue coffee mug</text>
+  <rect class="k-box" x="20" y="90" width="250" height="44" rx="6"/>
+  <text class="k-t-sm k-t-b" x="30" y="106">d2</text>
+  <text class="k-t" x="30" y="125" data-text="1:Coffee beans, dark roast;2:Coffee | beans | dark | roast;3:coffee | bean | dark | roast">Coffee beans, dark roast</text>
+  <rect class="k-box" x="20" y="142" width="250" height="44" rx="6"/>
+  <text class="k-t-sm k-t-b" x="30" y="158">d3</text>
+  <text class="k-t" x="30" y="177" data-text="1:Blue mugs for tea;2:Blue | mugs | for | tea;3:blue | mug | tea">Blue mugs for tea</text>
+  <text class="k-t-sm" x="20" y="206" data-text="1:raw product titles;2:split into tokens;3:lowercase, stem, drop the stop word for;4:analysed text, ready to index">raw product titles</text>
+
+  <path class="k-line" d="M274 112 H294" marker-end="url(#k-arrow)" data-show="4-"/>
+  <g data-show="1-3">
+    <rect class="k-ghost" x="300" y="38" width="400" height="180" rx="6"/>
+    <text class="k-t-sm k-t-c" x="500" y="132">(the index is built in step 4)</text>
+  </g>
+
+  <g data-show="4-">
+    <g data-hl="5">
+      <rect class="k-box" x="300" y="38" width="90" height="22" rx="3"/><text class="k-t-sm k-t-mono" x="310" y="54">blue</text>
+      <rect class="s-trust" x="400" y="38" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="413" y="54">1</text>
+      <rect class="s-trust" x="432" y="38" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="445" y="54">3</text>
+      <text class="k-t-sm" x="560" y="54">df 2</text>
+    </g>
+    <g data-hl="6">
+      <rect class="k-box" x="300" y="64" width="90" height="22" rx="3"/><text class="k-t-sm k-t-mono" x="310" y="80">coffee</text>
+      <rect class="s-trust" x="400" y="64" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="413" y="80">1</text>
+      <rect class="s-trust" x="432" y="64" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="445" y="80">2</text>
+      <text class="k-t-sm" x="560" y="80">df 2</text>
+    </g>
+    <g data-hl="5,6">
+      <rect class="k-box" x="300" y="90" width="90" height="22" rx="3"/><text class="k-t-sm k-t-mono" x="310" y="106">mug</text>
+      <rect class="s-trust" x="400" y="90" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="413" y="106">1</text>
+      <rect class="s-trust" x="432" y="90" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="445" y="106">3</text>
+      <text class="k-t-sm" x="560" y="106">df 2</text>
+    </g>
+    <rect class="k-box" x="300" y="116" width="90" height="22" rx="3"/><text class="k-t-sm k-t-mono" x="310" y="132">bean</text>
+    <rect class="s-trust" x="400" y="116" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="413" y="132">2</text>
+    <text class="k-t-sm" x="560" y="132">df 1</text>
+    <rect class="k-box" x="300" y="142" width="90" height="22" rx="3"/><text class="k-t-sm k-t-mono" x="310" y="158">dark</text>
+    <rect class="s-trust" x="400" y="142" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="413" y="158">2</text>
+    <text class="k-t-sm" x="560" y="158">df 1</text>
+    <rect class="k-box" x="300" y="168" width="90" height="22" rx="3"/><text class="k-t-sm k-t-mono" x="310" y="184">roast</text>
+    <rect class="s-trust" x="400" y="168" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="413" y="184">2</text>
+    <text class="k-t-sm" x="560" y="184">df 1</text>
+    <rect class="k-box" x="300" y="194" width="90" height="22" rx="3"/><text class="k-t-sm k-t-mono" x="310" y="210">tea</text>
+    <rect class="s-trust" x="400" y="194" width="26" height="22" rx="3"/><text class="k-t-sm k-t-c" x="413" y="210">3</text>
+    <text class="k-t-sm" x="560" y="210">df 1</text>
+  </g>
+
+  <g data-show="5-">
+    <rect class="k-box" x="20" y="236" width="270" height="64" rx="8"/>
+    <text class="k-t-sm" x="34" y="258" data-text="5:query: blue mugs;6:query: coffee mug (any word)">query: blue mugs</text>
+    <text class="k-t-sm k-t-mono" x="34" y="282" data-text="5:→ blue AND mug;6:→ coffee OR mug">→ blue AND mug</text>
+    <rect class="s-good" x="310" y="236" width="390" height="64" rx="8"/>
+    <text class="k-t k-t-b" x="324" y="258" data-text="5:[1, 3] ∩ [1, 3] = d1, d3;6:BM25: d1 0.98, d3 0.49, d2 0.43">[1, 3] ∩ [1, 3] = d1, d3</text>
+    <text class="k-t-sm" x="324" y="282" data-text="5:intersect sorted lists in one merge pass;6:d3 beats d2: same match, shorter title">intersect sorted lists in one merge pass</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Three product titles arrive: the documents d1, d2 and d3. A real index would hold the shop's 2 million products, with titles, descriptions and categories as separate fields.</li>
+  <li><strong>Tokenise:</strong> split the text into words (tokens) at spaces and punctuation. "Coffee beans, dark roast" becomes four tokens.</li>
+  <li><strong>Normalise:</strong> lowercase everything, drop very common <em>stop words</em> such as "for", and <em>stem</em> words to a common root so "mugs" matches "mug" and "beans" matches "bean". The same analysis runs on queries later, so both sides agree.</li>
+  <li><strong>Build postings:</strong> for each term, the sorted list of documents that contain it. <em>df</em> (document frequency) counts them; rare terms are better evidence of relevance than common ones.</li>
+  <li><strong>Query</strong> "blue mugs": analyse it the same way into blue AND mug, fetch both postings lists and intersect them. Because the lists are sorted, one pass that walks both at once finds d1 and d3, even if the lists hold millions of IDs.</li>
+  <li><strong>Rank</strong> "coffee mug" with BM25 (k1 = 1.2, b = 0.75). d1 contains both words and wins. d3 and d2 each contain one word with the same document frequency, but d3's title is shorter, so its match counts for more.</li>
+</ol>
+</figure>
+
+<h3 id="ranking">Ranking: TF-IDF and BM25 in plain words</h3>
+
+<p>Finding the matching documents is half the job; ordering them is the other half. Two classic scores:</p>
+
+<ul>
+  <li><strong>TF-IDF</strong> multiplies <em>term frequency</em> (how often the word appears in this document: more is better) by <em>inverse document frequency</em>, log(N / df) (how rare the word is across all N documents: rarer is better). "the" appears everywhere and scores nothing; "kettle" is rare and scores high.</li>
+  <li><strong>BM25</strong> ("best matching", the default in Lucene, and so in Elasticsearch, OpenSearch and Solr) refines TF-IDF in two ways. Term frequency <em>saturates</em>: the third "mug" in a description adds much less than the first, controlled by <code>k1</code> (default 1.2). And it normalises for <em>length</em>: a match in a short title is stronger evidence than the same match in a long page, controlled by <code>b</code> (default 0.75).</li>
+</ul>
+
+<p>Real shops then blend the text score with business signals (popularity, stock, margin, the shopper's history), often with a learned ranking model, and increasingly combine keyword search with vector (semantic) search, which finds "cup" for a "mug" query without a synonym list.</p>
+
+<h3 id="search-engines">Elasticsearch and OpenSearch at scale</h3>
+
+<p>Elasticsearch and OpenSearch (a fork of Elasticsearch 7.10 from 2021) are distributed search engines built on the Lucene library. The parts that matter for design:</p>
+
+<ul>
+  <li><strong>Shards.</strong> An index is split into <em>primary shards</em>, each a complete Lucene index. A document goes to shard <code>hash(routing) % number_of_primary_shards</code>, where the routing value defaults to the document ID. Because of that formula the primary count is fixed when the index is created (since Elasticsearch 7 the default is 1); changing it means the split or shrink APIs, or reindexing. A common guideline is 10 to 50 GB per shard.</li>
+  <li><strong>Replicas.</strong> Each primary has copies (1 by default) on other nodes, for failover and for spreading reads.</li>
+  <li><strong>Scatter-gather.</strong> A search goes to one copy of every shard; each returns its best hits, and the coordinating node merges them into the final top results, then fetches the documents (the "query then fetch" phases). More shards means more parallelism, but also more work per query.</li>
+  <li><strong>Near real time.</strong> New documents become searchable after a <em>refresh</em>, every 1 second by default, which writes a new immutable segment; segments are merged in the background, much like an LSM-tree.</li>
+  <li><strong>Not the source of truth.</strong> Keep products in the database and feed changes into the search index with change data capture or an outbox (<a href="12-distributed-data-patterns.html">distributed data patterns</a>), so you can always rebuild the index. Search results lag the database by seconds.</li>
+</ul>
+
+<p>For a catalogue of 2 million products, PostgreSQL's built-in full-text search (<code>tsvector</code> columns with a GIN index, which is itself an inverted index) may be enough; reach for a search engine when you need relevance tuning, facets, typo tolerance and high query volumes.</p>
+
+<h3 id="tries">Prefix search with tries</h3>
+
+<p>Typing "co" and seeing "coffee", "coffee grinder" and "cocoa" is a <em>prefix</em> search. A <strong>trie</strong> (prefix tree) stores strings one character per edge, so all words that start with "co" sit under a single node, reached in two steps however many words there are. Autocomplete systems store the top few suggestions at every node so a keystroke is one lookup, and rebuild the trie offline from query logs. The <a href="16-case-studies.html">autocomplete case study</a> designs this end to end; search engines offer the same with edge n-grams or Lucene's completion suggester, an in-memory finite-state transducer.</p>
+
+<p><strong>Common mistakes.</strong> Analysing queries differently from documents, so "Mugs" finds nothing. Treating the search index as the database. Creating too many small shards. And forgetting that deletes and updates in Lucene are "mark old, write new", so heavily updated indexes need merges and headroom.</p>
+
+<h2 id="merkle-trees">Merkle trees: find the difference without sending everything</h2>
+
+<p>Two librarians in different cities want to check that their copies of a huge catalogue match, over a slow phone line. Reading out every entry would take days. Instead, each adds up a checksum for each shelf, then for each bookcase, then for the whole library. They compare the library totals: equal means done. If not, they compare bookcase totals and only open the bookcase that differs, then its shelves, until they find the one shelf to read aloud.</p>
+
+<p>A <strong>Merkle tree</strong> (hash tree, Ralph Merkle, 1979) does this with hashes. Each leaf is the hash of a block of data, such as one range of keys; each parent is the hash of its children's hashes; the root summarises everything. Change one byte anywhere and the hashes on the path from that leaf to the root all change. Two replicas compare roots first, then walk down only into subtrees whose hashes differ, finding <em>d</em> differences among <em>n</em> ranges with about <em>d</em> &times; log<sub>2</sub> <em>n</em> hash comparisons instead of sending <em>n</em> ranges.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Two replicas find their one difference by comparing Merkle trees from the root down</figcaption>
+<svg viewBox="0 0 720 324" role="img" aria-labelledby="mk-title">
+  <title id="mk-title">Replicas A and B compare hash trees over eight key ranges, descend only into differing subtrees, find that range 5 differs and copy only that range</title>
+  <text class="k-t k-t-b k-t-c" x="183" y="24">replica A</text>
+  <text class="k-t k-t-b k-t-c" x="533" y="24">replica B</text>
+
+  <path class="k-line" d="M183 70 L103 106 M183 70 L263 106 M103 130 L63 166 M103 130 L143 166 M263 130 L223 166 M263 130 L303 166 M63 192 L43 222 M63 192 L83 222 M143 192 L123 222 M143 192 L163 222 M223 192 L203 222 M223 192 L243 222 M303 192 L283 222 M303 192 L323 222"/>
+  <path class="k-line" d="M533 70 L453 106 M533 70 L613 106 M453 130 L413 166 M453 130 L493 166 M613 130 L573 166 M613 130 L653 166 M413 192 L393 222 M413 192 L433 222 M493 192 L473 222 M493 192 L513 222 M573 192 L553 222 M573 192 L593 222 M653 192 L633 222 M653 192 L673 222"/>
+
+  <rect class="k-box" x="148" y="46" width="70" height="24" rx="4" data-cls="1:k-box;2:s-bad;6:s-good" data-hl="2"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="183" y="62">7c2e</text>
+  <rect class="k-box" x="73" y="106" width="60" height="24" rx="4" data-cls="1:k-box;3:s-good" data-hl="3"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="103" y="122">3a1f</text>
+  <rect class="k-box" x="233" y="106" width="60" height="24" rx="4" data-cls="1:k-box;3:s-bad;6:s-good" data-hl="3"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="263" y="122">c09b</text>
+  <rect class="k-box" x="35" y="166" width="56" height="26" rx="4" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="63" y="183">44e1</text>
+  <rect class="k-box" x="115" y="166" width="56" height="26" rx="4" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="143" y="183">b7a0</text>
+  <rect class="k-box" x="195" y="166" width="56" height="26" rx="4" data-cls="1:k-box;4:s-bad;6:s-good" data-hl="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="223" y="183">5d20</text>
+  <rect class="k-box" x="275" y="166" width="56" height="26" rx="4" data-cls="1:k-box;4:s-good" data-hl="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="303" y="183">e95b</text>
+
+  <rect class="k-box" x="26" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="43" y="236">r0</text><text class="k-t-sm k-t-mono k-t-c" x="43" y="252">1c4</text>
+  <rect class="k-box" x="66" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="83" y="236">r1</text><text class="k-t-sm k-t-mono k-t-c" x="83" y="252">8e0</text>
+  <rect class="k-box" x="106" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="123" y="236">r2</text><text class="k-t-sm k-t-mono k-t-c" x="123" y="252">2b9</text>
+  <rect class="k-box" x="146" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="163" y="236">r3</text><text class="k-t-sm k-t-mono k-t-c" x="163" y="252">f31</text>
+  <rect class="k-box" x="186" y="222" width="34" height="36" rx="3" data-cls="1:k-box;5:s-good" data-hl="5"/>
+  <text class="k-t-sm k-t-c" x="203" y="236">r4</text><text class="k-t-sm k-t-mono k-t-c" x="203" y="252">6d2</text>
+  <rect class="k-box" x="226" y="222" width="34" height="36" rx="3" data-cls="1:k-box;5:s-bad;6:s-good" data-hl="5,6"/>
+  <text class="k-t-sm k-t-c" x="243" y="236">r5</text><text class="k-t-sm k-t-mono k-t-c" x="243" y="252">a07</text>
+  <rect class="k-box" x="266" y="222" width="34" height="36" rx="3" data-cls="1:k-box;4:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="283" y="236">r6</text><text class="k-t-sm k-t-mono k-t-c" x="283" y="252">3e8</text>
+  <rect class="k-box" x="306" y="222" width="34" height="36" rx="3" data-cls="1:k-box;4:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="323" y="236">r7</text><text class="k-t-sm k-t-mono k-t-c" x="323" y="252">94b</text>
+
+  <rect class="k-box" x="498" y="46" width="70" height="24" rx="4" data-cls="1:k-box;2:s-bad;6:s-good" data-hl="2"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="533" y="62" data-text="1:91d4;6:7c2e">91d4</text>
+  <rect class="k-box" x="423" y="106" width="60" height="24" rx="4" data-cls="1:k-box;3:s-good" data-hl="3"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="453" y="122">3a1f</text>
+  <rect class="k-box" x="583" y="106" width="60" height="24" rx="4" data-cls="1:k-box;3:s-bad;6:s-good" data-hl="3"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="613" y="122" data-text="1:e217;6:c09b">e217</text>
+  <rect class="k-box" x="385" y="166" width="56" height="26" rx="4" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="413" y="183">44e1</text>
+  <rect class="k-box" x="465" y="166" width="56" height="26" rx="4" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="493" y="183">b7a0</text>
+  <rect class="k-box" x="545" y="166" width="56" height="26" rx="4" data-cls="1:k-box;4:s-bad;6:s-good" data-hl="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="573" y="183" data-text="1:0f6c;6:5d20">0f6c</text>
+  <rect class="k-box" x="625" y="166" width="56" height="26" rx="4" data-cls="1:k-box;4:s-good" data-hl="4"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="653" y="183">e95b</text>
+
+  <rect class="k-box" x="376" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="393" y="236">r0</text><text class="k-t-sm k-t-mono k-t-c" x="393" y="252">1c4</text>
+  <rect class="k-box" x="416" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="433" y="236">r1</text><text class="k-t-sm k-t-mono k-t-c" x="433" y="252">8e0</text>
+  <rect class="k-box" x="456" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="473" y="236">r2</text><text class="k-t-sm k-t-mono k-t-c" x="473" y="252">2b9</text>
+  <rect class="k-box" x="496" y="222" width="34" height="36" rx="3" data-cls="1:k-box;3:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="513" y="236">r3</text><text class="k-t-sm k-t-mono k-t-c" x="513" y="252">f31</text>
+  <rect class="k-box" x="536" y="222" width="34" height="36" rx="3" data-cls="1:k-box;5:s-good" data-hl="5"/>
+  <text class="k-t-sm k-t-c" x="553" y="236">r4</text><text class="k-t-sm k-t-mono k-t-c" x="553" y="252">6d2</text>
+  <rect class="k-box" x="576" y="222" width="34" height="36" rx="3" data-cls="1:k-box;5:s-bad;6:s-good" data-hl="5,6"/>
+  <text class="k-t-sm k-t-c" x="593" y="236">r5</text><text class="k-t-sm k-t-mono k-t-c" x="593" y="252" data-text="1:5f3;6:a07">5f3</text>
+  <rect class="k-box" x="616" y="222" width="34" height="36" rx="3" data-cls="1:k-box;4:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="633" y="236">r6</text><text class="k-t-sm k-t-mono k-t-c" x="633" y="252">3e8</text>
+  <rect class="k-box" x="656" y="222" width="34" height="36" rx="3" data-cls="1:k-box;4:k-ghost;6:k-box"/>
+  <text class="k-t-sm k-t-c" x="673" y="236">r7</text><text class="k-t-sm k-t-mono k-t-c" x="673" y="252">94b</text>
+
+  <path class="k-line-ok" d="M243 260 V284 H593 V264" marker-end="url(#k-arrow-ok)" data-show="6"/>
+  <text class="k-t-sm k-t-c" x="360" y="310" data-text="1:same 8 key ranges on both, B missed one write in range r5;2:compare the roots: 7c2e vs 91d4, something differs;3:left halves match: skip r0 to r3 without reading them;4:the r4-r5 subtree differs, the r6-r7 subtree matches;5:r5 is the only range that differs;6:copy r5 to B and rehash its path: 7 comparisons, 1 range sent">same 8 key ranges on both, B missed one write in range r5</text>
+</svg>
+<ol class="anim-steps">
+  <li>Replicas A and B hold the same keys, split into 8 ranges (r0 to r7). B missed one write in r5. Each builds a tree: leaves hash their range's data, parents hash their two children. Hashes are shortened to a few hex digits here.</li>
+  <li>Compare the roots: one hash each. They differ, so somewhere below, at least one range differs.</li>
+  <li>Compare the two children. The left subtrees match, so ranges r0 to r3 are identical and are never read or sent. The right subtrees differ.</li>
+  <li>Go down the right side only. The r4-r5 subtree differs; the r6-r7 subtree matches and is skipped.</li>
+  <li>Compare the last two leaves: r4 matches, r5 differs. Only r5 needs repair.</li>
+  <li>A streams range r5 to B. B rehashes the path from r5 to its root, and the roots now match. Seven hash comparisons replaced sending all eight ranges, and with a million ranges it would take about 20 per difference.</li>
+</ol>
+</figure>
+
+<p>Where you meet Merkle trees:</p>
+
+<ul>
+  <li><strong>Anti-entropy repair</strong> in leaderless databases. Dynamo-style stores such as Cassandra and Riak use Merkle trees in the background to find and fix replicas that drifted apart after missed writes; Cassandra's <code>nodetool repair</code> builds them on demand. Replication and its repair mechanisms are in <a href="08-replication-sharding.html">replication and sharding</a>.</li>
+  <li><strong>Git.</strong> Every file (blob), directory (tree) and commit is stored under the hash of its content, and a tree's hash covers the hashes of everything inside it. Two repositories compare commit hashes to know instantly whether they hold the same history, and fetch only the objects they lack.</li>
+  <li><strong>Certificate transparency.</strong> Public logs of every issued TLS certificate are append-only Merkle trees, so anyone can verify with a short <em>inclusion proof</em> that a certificate is in the log, and that the log was only ever appended to (<a href="../security/07-pki-certificates.html#certificate-transparency">certificate transparency</a>).</li>
+  <li><strong>Others:</strong> ZFS and Btrfs checksum trees, BitTorrent v2 pieces, IPFS content addressing and blockchains.</li>
+</ul>
+
+<p>An <strong>inclusion proof</strong> is the other superpower: to prove one leaf is part of a tree with a known root, you only need the sibling hashes along its path, log<sub>2</sub> <em>n</em> of them (20 hashes for a million leaves). The trade-offs are the cost of keeping the tree up to date as data changes (Cassandra rebuilds its trees during repair, which is heavy disk and CPU work), choosing the range size (smaller ranges mean bigger trees but less data resent per difference) and choosing the hash: a fast non-cryptographic hash is fine between your own replicas, while anything an attacker might tamper with needs a cryptographic hash such as SHA-256 (<a href="../security/02-cryptography.html#hashing">hashing</a>).</p>
+
+<h2 id="sorted-sets">Skip lists and sorted sets: leaderboards and windows</h2>
+
+<p>A city's metro has local trains that stop everywhere and express trains that stop only at major stations. To reach a small station far away, you ride the express to the nearest major stop, then switch to the local. A <strong>skip list</strong> is a sorted linked list with express lanes stacked on top: each element is promoted to the next lane up with some probability (Redis uses 1 in 4), so each lane skips over more elements. A search starts in the top lane and drops down a lane whenever the next step would overshoot, which takes O(log n) steps on average, as fast as a balanced tree but much simpler to write and to make safe for concurrent access.</p>
+
+<figure>
+<pre class="diagram">level 3:  head ----------------------------&gt; 42 -------------------------&gt; nil
+level 2:  head ------------&gt; 17 -----------&gt; 42 ------------&gt; 71 --------&gt; nil
+level 1:  head --&gt; 5 --&gt; 17 --&gt; 23 --&gt; 42 --&gt; 50 --&gt; 71 --&gt; 88 ---------&gt; nil
+
+find 50:  level 3 to 42, then 71 would overshoot, drop down; level 1: 42 -&gt; 50</pre>
+<figcaption>A skip list: the bottom level holds everything in order; higher levels are express lanes over a random subset.</figcaption>
+</figure>
+
+<p>Skip lists are inside more systems than their fame suggests: the in-memory write buffer (memtable) of LevelDB and RocksDB, Java's <code>ConcurrentSkipListMap</code>, and above all <strong>Redis sorted sets</strong>, which pair a skip list (ordered by score) with a hash table (member to score). Small sorted sets use a compact listpack instead, until they pass 128 members by default. The result is a structure where adding, updating, ranking and range-reading are all O(log n), which makes two patterns trivial:</p>
+
+<ul>
+  <li><strong>Leaderboards.</strong> Best-selling products during the flash sale: <code>ZINCRBY sales:today 1 p_1</code> on every order, <code>ZRANGE sales:today 0 9 REV WITHSCORES</code> for the top ten, and <code>ZREVRANK sales:today p_1</code> for one product's position. Unlike a count-min sketch this is exact, at the cost of memory per member.</li>
+  <li><strong>Sliding windows.</strong> A sliding-window-log rate limiter stores each request's timestamp as a score: <code>ZADD</code> the new one, <code>ZREMRANGEBYSCORE</code> everything older than the window, then <code>ZCARD</code> to count what is left. The algorithms are compared in <a href="13-resilience-patterns.html">resilience patterns</a>, and a shared rate-limiting service is designed in <a href="16-case-studies.html">classic design problems</a>.</li>
+</ul>
+
+<h3 id="reservoir-sampling">Reservoir sampling</h3>
+
+<p>Sometimes you want a fair random sample from a stream whose length you do not know in advance: 1,000 search queries from today's logs to build autocomplete suggestions or to review by hand, 100 requests per minute to trace in detail. <strong>Reservoir sampling</strong> keeps the first <em>k</em> items, then replaces a random slot with the <em>i</em>-th item with probability <em>k</em>/<em>i</em>. At every moment, each item seen so far has the same chance, <em>k</em>/<em>i</em>, of being in the sample, using memory for only <em>k</em> items:</p>
+
+<pre class="code" data-lang="Python"><code>import random
+
+def reservoir(stream, k):
+    sample = []
+    for i, item in enumerate(stream, start=1):
+        if i &lt;= k:
+            sample.append(item)
+        else:
+            j = random.randrange(i)          # 0 .. i-1
+            if j &lt; k:
+                sample[j] = item             # keep item i with probability k/i
+    return sample</code></pre>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Technique</th><th>Answers</th><th>Memory</th><th>Error</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>UUIDv7, Snowflake, ULID</td><td>A unique, time-ordered ID</td><td>8 or 16 bytes per ID</td><td>None (unique), order only rough across machines</td><td>Clock steps, duplicate machine IDs, 64-bit IDs in JavaScript</td></tr>
+    <tr><td>Bloom filter</td><td>Is <em>x</em> in the set?</td><td>About 9.6 bits per item for 1%</td><td>False positives only</td><td>Overfilling, no deletes, rebuilding as the source changes</td></tr>
+    <tr><td>Cuckoo filter</td><td>Is <em>x</em> in the set, with deletes</td><td>Slightly less than Bloom below 3%</td><td>False positives only</td><td>Inserts fail near full</td></tr>
+    <tr><td>HyperLogLog</td><td>How many distinct?</td><td>12 KB in Redis, fixed</td><td>0.81% standard error</td><td>No membership, no intersections, not for billing</td></tr>
+    <tr><td>Count-min sketch</td><td>How often has <em>x</em> appeared?</td><td>w &times; d counters, kilobytes</td><td>Overcounts by at most &epsilon;N</td><td>Useless for rare items</td></tr>
+    <tr><td>Space-saving or sketch + heap</td><td>Top K items</td><td>K entries (plus the sketch)</td><td>Approximate counts, heavy hitters guaranteed</td><td>Needs windows or decay for "trending"</td></tr>
+    <tr><td>Geohash</td><td>What is near this point?</td><td>A short string per point</td><td>None after distance filtering</td><td>Cell borders: always search the 9 neighbours</td></tr>
+    <tr><td>Quadtree</td><td>What is near this point, with uneven density?</td><td>A tree in memory</td><td>None</td><td>Rebuild after restarts, harder to shard</td></tr>
+    <tr><td>Inverted index</td><td>Which documents match, best first?</td><td>Often similar to the text itself</td><td>Ranking quality, staleness</td><td>Analysis mismatch, too many shards, it is not the database</td></tr>
+    <tr><td>Merkle tree</td><td>Where do two copies differ?</td><td>One hash per range and per node</td><td>None</td><td>Cost of building trees, choice of range size and hash</td></tr>
+    <tr><td>Skip list / sorted set</td><td>Ranked order, ranges, rank of <em>x</em></td><td>Tens of bytes per member</td><td>None</td><td>Memory for very large sets</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: build the sketches, then use Redis's</h2>
+<p class="lab-goal">Goal: write a Snowflake ID generator and decode its IDs, measure a Bloom filter's real false-positive rate against the formula, encode geohashes and see the boundary problem, then use Redis 7.4 to count a million visitors in 12 KB and find the shop's nearest warehouses. You need Python 3.10 or later (standard library only) and Docker. It takes about 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create a working folder and check your tools.</p>
+<pre class="shell"><code>mkdir -p ~/sd-scale-lab &amp;&amp; cd ~/sd-scale-lab
+python3 --version
+docker --version</code></pre>
+</li>
+<li>
+<p>Save the Snowflake generator. It uses the layout from the figure (41-bit milliseconds since 1 January 2024, 10-bit machine ID, 12-bit sequence), waits out small backwards clock steps and refuses large ones.</p>
+<pre class="shell"><code>cat &gt; snowflake.py &lt;&lt;'EOF'
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+EPOCH_MS = 1_704_067_200_000          # custom epoch: 2024-01-01T00:00:00Z
+MACHINE_BITS, SEQ_BITS = 10, 12
+MAX_MACHINE = (1 &lt;&lt; MACHINE_BITS) - 1  # 1023
+MAX_SEQ = (1 &lt;&lt; SEQ_BITS) - 1          # 4095
+BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def wall_ms():
+    return time.time_ns() // 1_000_000
+
+
+class Snowflake:
+    def __init__(self, machine_id, clock=wall_ms, max_wait_ms=10):
+        if not 0 &lt;= machine_id &lt;= MAX_MACHINE:
+            raise ValueError("machine id must be 0 to 1023")
+        self.machine_id, self.clock, self.max_wait_ms = machine_id, clock, max_wait_ms
+        self.last_ms, self.seq = -1, 0
+        self.lock = threading.Lock()
+
+    def next_id(self):
+        with self.lock:
+            now = self.clock()
+            if now &lt; self.last_ms:
+                behind = self.last_ms - now
+                if behind &gt; self.max_wait_ms:
+                    raise RuntimeError(f"clock moved back {behind} ms: refusing to issue IDs")
+                while now &lt; self.last_ms:          # small step back: wait it out
+                    now = self.clock()
+            if now == self.last_ms:
+                self.seq = (self.seq + 1) &amp; MAX_SEQ
+                if self.seq == 0:                  # 4,096 IDs this millisecond: wait for the next one
+                    while now &lt;= self.last_ms:
+                        now = self.clock()
+            else:
+                self.seq = 0
+            self.last_ms = now
+            return ((now - EPOCH_MS) &lt;&lt; (MACHINE_BITS + SEQ_BITS)) | (self.machine_id &lt;&lt; SEQ_BITS) | self.seq
+
+
+def decode(snowflake_id):
+    ms = (snowflake_id &gt;&gt; (MACHINE_BITS + SEQ_BITS)) + EPOCH_MS
+    machine = (snowflake_id &gt;&gt; SEQ_BITS) &amp; MAX_MACHINE
+    seq = snowflake_id &amp; MAX_SEQ
+    when = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat(timespec="milliseconds")
+    return when, machine, seq
+
+
+def base62(n):
+    out = ""
+    while n:
+        n, r = divmod(n, 62)
+        out = BASE62[r] + out
+    return out or "0"
+
+
+if __name__ == "__main__":
+    if len(sys.argv) &gt; 1:                           # decode an ID given on the command line
+        when, machine, seq = decode(int(sys.argv[1]))
+        print(f"time={when} machine={machine} seq={seq}")
+        sys.exit()
+
+    gen = Snowflake(machine_id=7)
+    ids = [gen.next_id() for _ in range(4)]
+    for i in ids:
+        when, machine, seq = decode(i)
+        print(f"{i}  base62={base62(i)}  time={when} machine={machine} seq={seq}")
+    b = f"{ids[0]:064b}"
+    print("bits:", b[0], b[1:42], b[42:52], b[52:])
+
+    start = time.perf_counter()
+    many = [gen.next_id() for _ in range(1_000_000)]
+    took = time.perf_counter() - start
+    print(f"1,000,000 IDs in {took:.2f} s, all unique: {len(set(many)) == len(many)},"
+          f" already sorted: {many == sorted(many)}")
+
+    fake_now = [wall_ms()]                          # a clock we can move by hand
+    gen2 = Snowflake(machine_id=8, clock=lambda: fake_now[0])
+    gen2.next_id()
+    fake_now[0] -= 2_000                            # NTP steps the clock back 2 seconds
+    try:
+        gen2.next_id()
+    except RuntimeError as err:
+        print("clock test:", err)
+EOF</code></pre>
+</li>
+<li>
+<p>Run it. It prints four IDs with their base62 form and decoded parts, the bits of the first one split into sign, timestamp, machine and sequence, then makes a million IDs and checks they are unique and already in order. Finally it fakes a clock that jumps back two seconds. Your IDs and times will differ.</p>
+<pre class="shell"><code>python3 snowflake.py</code></pre>
+<pre class="output"><code>391444117818732544  base62=SuojCxHzsG  time=2026-12-16T04:19:10.368+00:00 machine=7 seq=0
+391444117818732545  base62=SuojCxHzsH  time=2026-12-16T04:19:10.368+00:00 machine=7 seq=1
+391444117818732546  base62=SuojCxHzsI  time=2026-12-16T04:19:10.368+00:00 machine=7 seq=2
+391444117818732547  base62=SuojCxHzsJ  time=2026-12-16T04:19:10.368+00:00 machine=7 seq=3
+bits: 0 00001010110111010110000010110011110100000 0000000111 000000000000
+1,000,000 IDs in 0.36 s, all unique: True, already sorted: True
+clock test: clock moved back 2000 ms: refusing to issue IDs</code></pre>
+<p>All four IDs share a millisecond, so only the sequence changes. A million IDs in about a third of a second is roughly 3 million per second from one Python thread, close to the layout's ceiling of 4,096 per millisecond. Now decode an ID, such as the one from the figure; paste one of yours to see its time.</p>
+<pre class="shell"><code>python3 snowflake.py 391444117818732545</code></pre>
+<pre class="output"><code>time=2026-12-16T04:19:10.368+00:00 machine=7 seq=1</code></pre>
+</li>
+<li>
+<p>Save the Bloom filter. It sizes itself from the item count <em>n</em> and the target rate <em>p</em>, uses double hashing over a BLAKE2 digest, then checks 200,000 URLs it never added and counts how many it wrongly accepts.</p>
+<pre class="shell"><code>cat &gt; bloom.py &lt;&lt;'EOF'
+import hashlib
+import math
+
+
+class BloomFilter:
+    def __init__(self, n, p):
+        """Size the filter for n items at false-positive rate p."""
+        self.m = math.ceil(-n * math.log(p) / math.log(2) ** 2)   # bits
+        self.k = max(1, round(self.m / n * math.log(2)))            # hash functions
+        self.bits = bytearray((self.m + 7) // 8)
+
+    def _positions(self, item):
+        # Double hashing: two 64-bit hashes make all k positions (Kirsch and Mitzenmacher).
+        digest = hashlib.blake2b(item.encode(), digest_size=16).digest()
+        h1 = int.from_bytes(digest[:8], "big")
+        h2 = int.from_bytes(digest[8:], "big") | 1
+        return [(h1 + i * h2) % self.m for i in range(self.k)]
+
+    def add(self, item):
+        for pos in self._positions(item):
+            self.bits[pos // 8] |= 1 &lt;&lt; (pos % 8)
+
+    def __contains__(self, item):
+        return all(self.bits[pos // 8] &gt;&gt; (pos % 8) &amp; 1 for pos in self._positions(item))
+
+
+def predicted(k, n, m):
+    return (1 - math.exp(-k * n / m)) ** k
+
+
+N, TRIALS = 100_000, 200_000
+print(f"{'target':&gt;7} {'bits/item':&gt;9} {'k':&gt;3} {'size':&gt;9} {'predicted':&gt;10} {'measured':&gt;9}")
+for p in (0.1, 0.01, 0.001):
+    bf = BloomFilter(N, p)
+    for i in range(N):
+        bf.add(f"https://www.shop.example/p/{i}")
+    assert all(f"https://www.shop.example/p/{i}" in bf for i in range(N))   # never a false negative
+    false_hits = sum(f"https://www.shop.example/q/{i}" in bf for i in range(TRIALS))
+    print(f"{p:&gt;7.1%} {bf.m / N:&gt;9.1f} {bf.k:&gt;3} {len(bf.bits) / 1024:&gt;6.0f} KB"
+          f" {predicted(bf.k, N, bf.m):&gt;10.3%} {false_hits / TRIALS:&gt;9.3%}")
+
+print("\nOverfilled: sized for 100,000 items at 1%, then given more")
+bf = BloomFilter(N, 0.01)
+inserted = 0
+for extra in (N, 2 * N, 4 * N):
+    while inserted &lt; extra:
+        bf.add(f"https://www.shop.example/p/{inserted}")
+        inserted += 1
+    false_hits = sum(f"https://www.shop.example/q/{i}" in bf for i in range(TRIALS))
+    print(f"  {inserted:&gt;7,} items: measured false positives {false_hits / TRIALS:.1%}")
+EOF
+python3 bloom.py</code></pre>
+<pre class="output"><code> target bits/item   k      size  predicted  measured
+  10.0%       4.8   3     59 KB    10.071%   10.037%
+   1.0%       9.6   7    117 KB     1.004%    0.985%
+   0.1%      14.4  10    176 KB     0.100%    0.112%
+
+Overfilled: sized for 100,000 items at 1%, then given more
+  100,000 items: measured false positives 1.0%
+  200,000 items: measured false positives 15.8%
+  400,000 items: measured false positives 68.1%</code></pre>
+<p>The hashes are deterministic, so you should see exactly these numbers. The measured rates match the formula closely, and 100,000 URLs fit in 117 KB at 1%. The second table is the classic mistake: the same 117 KB given twice the planned items is wrong one time in six, and at four times, two times in three.</p>
+</li>
+<li>
+<p>Save the geohash encoder and run it. It prints Trafalgar Square's geohash one character at a time with the cell size, the Greenwich boundary problem, a cell's eight neighbours, and three warehouses to compare with Redis later.</p>
+<pre class="shell"><code>cat &gt; geohash.py &lt;&lt;'EOF'
+import math
+import sys
+
+BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"   # no a, i, l or o
+
+
+def encode(lat, lon, length=9):
+    """Halve the longitude and latitude ranges in turn; every 5 bits become one character."""
+    lat_lo, lat_hi, lon_lo, lon_hi = -90.0, 90.0, -180.0, 180.0
+    chars, value, nbits, lon_turn = [], 0, 0, True
+    while len(chars) &lt; length:
+        if lon_turn:
+            mid = (lon_lo + lon_hi) / 2
+            bit = lon &gt;= mid
+            lon_lo, lon_hi = (mid, lon_hi) if bit else (lon_lo, mid)
+        else:
+            mid = (lat_lo + lat_hi) / 2
+            bit = lat &gt;= mid
+            lat_lo, lat_hi = (mid, lat_hi) if bit else (lat_lo, mid)
+        value = value * 2 + bit
+        nbits += 1
+        lon_turn = not lon_turn
+        if nbits == 5:
+            chars.append(BASE32[value])
+            value, nbits = 0, 0
+    return "".join(chars)
+
+
+def bbox(gh):
+    """The cell a geohash names: (lat_lo, lat_hi, lon_lo, lon_hi)."""
+    lat_lo, lat_hi, lon_lo, lon_hi = -90.0, 90.0, -180.0, 180.0
+    lon_turn = True
+    for ch in gh:
+        value = BASE32.index(ch)
+        for shift in range(4, -1, -1):
+            bit = (value &gt;&gt; shift) &amp; 1
+            if lon_turn:
+                mid = (lon_lo + lon_hi) / 2
+                lon_lo, lon_hi = (mid, lon_hi) if bit else (lon_lo, mid)
+            else:
+                mid = (lat_lo + lat_hi) / 2
+                lat_lo, lat_hi = (mid, lat_hi) if bit else (lat_lo, mid)
+            lon_turn = not lon_turn
+    return lat_lo, lat_hi, lon_lo, lon_hi
+
+
+def neighbours(gh):
+    """The 8 cells around gh, found by stepping one cell width from its centre."""
+    lat_lo, lat_hi, lon_lo, lon_hi = bbox(gh)
+    dlat, dlon = lat_hi - lat_lo, lon_hi - lon_lo
+    clat, clon = (lat_lo + lat_hi) / 2, (lon_lo + lon_hi) / 2
+    steps = {"nw": (1, -1), "n": (1, 0), "ne": (1, 1), "w": (0, -1),
+             "e": (0, 1), "sw": (-1, -1), "s": (-1, 0), "se": (-1, 1)}
+    return {name: encode(clat + dy * dlat, (clon + dx * dlon + 180) % 360 - 180, len(gh))
+            for name, (dy, dx) in steps.items()}
+
+
+if __name__ == "__main__":
+    lat, lon = 51.5080, -0.1281          # Trafalgar Square, London
+    print("Trafalgar Square, one more character at a time:")
+    for n in range(1, 10):
+        gh = encode(lat, lon, n)
+        lat_lo, lat_hi, lon_lo, lon_hi = bbox(gh)
+        km_tall = (lat_hi - lat_lo) * 111.32
+        km_wide = (lon_hi - lon_lo) * 111.32 * math.cos(math.radians(lat))
+        print(f"  {n}  {gh:&lt;9}  cell about {km_wide:9.3f} km wide x {km_tall:8.3f} km tall")
+
+    print("\nTwo points 70 m apart, either side of the Greenwich meridian:")
+    for side in (-0.0005, 0.0005):
+        print(f"  lon {side:+.4f}  {encode(51.4779, side)}")
+
+    cell = encode(lat, lon, 6)
+    print(f"\nNeighbours of {cell}:")
+    nb = neighbours(cell)
+    for row in (("nw", "n", "ne"), ("w", None, "e"), ("sw", "s", "se")):
+        print("  " + "  ".join(nb[k] if k else cell.upper() for k in row))
+
+    print("\nShop warehouses (compare with Redis GEOHASH):")
+    for name, wlon, wlat in [("wh-london", -0.2750, 51.5300), ("wh-birmingham", -1.8904, 52.4862),
+                             ("wh-bristol", -2.5879, 51.4545)]:
+        print(f"  {name:&lt;14} {encode(wlat, wlon, 9)}")
+EOF
+python3 geohash.py</code></pre>
+<pre class="output"><code>Trafalgar Square, one more character at a time:
+  1  g          cell about  3117.877 km wide x 5009.400 km tall
+  2  gc         cell about   779.469 km wide x  626.175 km tall
+  3  gcp        cell about    97.434 km wide x  156.544 km tall
+  4  gcpv       cell about    24.358 km wide x   19.568 km tall
+  5  gcpvj      cell about     3.045 km wide x    4.892 km tall
+  6  gcpvj0     cell about     0.761 km wide x    0.611 km tall
+  7  gcpvj0d    cell about     0.095 km wide x    0.153 km tall
+  8  gcpvj0dx   cell about     0.024 km wide x    0.019 km tall
+  9  gcpvj0dxz  cell about     0.003 km wide x    0.005 km tall
+
+Two points 70 m apart, either side of the Greenwich meridian:
+  lon -0.0005  gcpuzgr8s
+  lon +0.0005  u10hb522e
+
+Neighbours of gcpvj0:
+  gcpvhc  gcpvj1  gcpvj3
+  gcpvhb  GCPVJ0  gcpvj2
+  gcpuuz  gcpuvp  gcpuvr
+
+Shop warehouses (compare with Redis GEOHASH):
+  wh-london      gcpv1szb0
+  wh-birmingham  gcqdsfz6q
+  wh-bristol     gcnhtp581</code></pre>
+<p>Notice that cells alternate between wide and tall, that 70 metres can change the very first character, and that five of the eight neighbours of <code>gcpvj0</code> do not start with <code>gcpvj</code>.</p>
+</li>
+<li>
+<p>Start Redis 7.4 on the track's shared Docker network and check that it answers.</p>
+<pre class="shell"><code>docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab
+docker run -d --name sdlab-redis --network sdlab -p 6379:6379 redis:7.4
+docker exec sdlab-redis redis-cli PING</code></pre>
+<pre class="output"><code>5f0c3e9d8b7a6c1e2d4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d
+PONG</code></pre>
+</li>
+<li>
+<p>Load Monday's visitors: one million users, <code>user:1</code> to <code>user:1000000</code>, into a HyperLogLog and, for comparison, into an exact set. The script writes Redis commands in RESP, the protocol <code>redis-cli --pipe</code> streams to the server, 1,000 users per command.</p>
+<pre class="shell"><code>cat &gt; load_visitors.py &lt;&lt;'EOF'
+import sys
+
+# Usage: python3 load_visitors.py KEY FIRST LAST [SETKEY]
+# Prints PFADD commands (and SADD commands when SETKEY is given) for user:FIRST .. user:LAST
+# in RESP, the wire format that redis-cli --pipe streams to the server.
+key, first, last = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+set_key = sys.argv[4] if len(sys.argv) &gt; 4 else None
+
+
+def resp(*args):
+    parts = [f"*{len(args)}\r\n"]
+    for arg in args:
+        parts.append(f"${len(arg.encode())}\r\n{arg}\r\n")
+    return "".join(parts)
+
+
+BATCH = 1000
+out = sys.stdout
+for start in range(first, last + 1, BATCH):
+    users = [f"user:{i}" for i in range(start, min(start + BATCH, last + 1))]
+    out.write(resp("PFADD", key, *users))
+    if set_key:
+        out.write(resp("SADD", set_key, *users))
+EOF
+python3 load_visitors.py visitors:mon 1 1000000 visitors:mon:exact | docker exec -i sdlab-redis redis-cli --pipe</code></pre>
+<pre class="output"><code>All data transferred. Waiting for the last reply...
+Last reply received from server.
+errors: 0, replies: 2000</code></pre>
+</li>
+<li>
+<p>Compare the two. <code>PFCOUNT</code> estimates the distinct count and <code>SCARD</code> gives the exact one. <code>STRLEN</code> shows the HyperLogLog is just a 12,304-byte string: a 16-byte header plus 16,384 six-bit registers. <code>MEMORY USAGE</code> with <code>SAMPLES 0</code> measures every element of the set instead of estimating from a sample.</p>
+<pre class="shell"><code>docker exec sdlab-redis redis-cli PFCOUNT visitors:mon
+docker exec sdlab-redis redis-cli SCARD visitors:mon:exact
+docker exec sdlab-redis redis-cli STRLEN visitors:mon
+docker exec sdlab-redis redis-cli MEMORY USAGE visitors:mon
+docker exec sdlab-redis redis-cli MEMORY USAGE visitors:mon:exact SAMPLES 0</code></pre>
+<pre class="output"><code>999674
+1000000
+12304
+14392
+48388760</code></pre>
+<p>The estimate is 0.03% low, well inside the 0.81% standard error, and Redis's hash is fixed, so you should see the same estimate. The memory figures depend a little on the build and allocator, but the ratio will not: about 14 KB against about 48 MB, more than 3,000 times smaller.</p>
+</li>
+<li>
+<p>Add Tuesday's visitors (users 500,001 to 1,500,000, so half of them came on Monday too), then count the two days together and merge them into a weekly sketch. The true union is 1,500,000.</p>
+<pre class="shell"><code>python3 load_visitors.py visitors:tue 500001 1500000 | docker exec -i sdlab-redis redis-cli --pipe
+docker exec sdlab-redis redis-cli PFCOUNT visitors:tue
+docker exec sdlab-redis redis-cli PFCOUNT visitors:mon visitors:tue
+docker exec sdlab-redis redis-cli PFMERGE visitors:week visitors:mon visitors:tue
+docker exec sdlab-redis redis-cli PFCOUNT visitors:week</code></pre>
+<pre class="output"><code>All data transferred. Waiting for the last reply...
+Last reply received from server.
+errors: 0, replies: 1000
+998616
+1517191
+OK
+1517191</code></pre>
+<p>Each estimate is within about 1% of the truth, and counting the union on the fly gives the same answer as the merged sketch, because merging is just the maximum of each register.</p>
+</li>
+<li>
+<p>Now the warehouses. Add six of them (longitude first, then latitude), then ask for those within 150 km of alice in Oxford, nearest first. <code>--no-raw</code> makes <code>redis-cli</code> print nested replies readably even though Docker gives it no terminal.</p>
+<pre class="shell"><code>docker exec sdlab-redis redis-cli GEOADD warehouses -0.2750 51.5300 wh-london -1.8904 52.4862 wh-birmingham -2.2426 53.4808 wh-manchester -2.5879 51.4545 wh-bristol -1.5491 53.8008 wh-leeds -4.2518 55.8642 wh-glasgow
+docker exec sdlab-redis redis-cli --no-raw GEOSEARCH warehouses FROMLONLAT -1.2577 51.7520 BYRADIUS 150 km ASC WITHDIST</code></pre>
+<pre class="output"><code>6
+1) 1) "wh-london"
+   2) "72.1853"
+2) 1) "wh-birmingham"
+   2) "92.3892"
+3) 1) "wh-bristol"
+   2) "97.6685"</code></pre>
+</li>
+<li>
+<p>A few more geo commands: the single nearest warehouse, a distance, and the geohashes Redis stores. Compare the geohashes with your encoder's output: the first nine characters match. Redis returns 11 characters, of which only the first 10 carry information (it stores 52 bits); the 10th can differ from a fresh encoding because Redis re-encodes the slightly rounded position it stored. Finally, see that a geo key is an ordinary sorted set whose score is that 52-bit geohash.</p>
+<pre class="shell"><code>docker exec sdlab-redis redis-cli GEOSEARCH warehouses FROMLONLAT -1.2577 51.7520 BYRADIUS 500 km ASC COUNT 1
+docker exec sdlab-redis redis-cli GEODIST warehouses wh-london wh-bristol km
+docker exec sdlab-redis redis-cli GEOHASH warehouses wh-london wh-birmingham wh-bristol
+docker exec sdlab-redis redis-cli TYPE warehouses
+docker exec sdlab-redis redis-cli ZSCORE warehouses wh-london</code></pre>
+<pre class="output"><code>wh-london
+160.3858
+gcpv1szb000
+gcqdsfz6q30
+gcnhtp581w0
+zset
+2163555671139600</code></pre>
+</li>
+<li>
+<p>Clean up: remove the container, the network (if no other lab is using it) and the folder.</p>
+<pre class="shell"><code>docker rm -f sdlab-redis
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-scale-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 snowflake.py</code></td><td>Generate Snowflake IDs, check a million for uniqueness and order, and test a clock step.</td></tr>
+    <tr><td><code>python3 snowflake.py 391444117818732545</code></td><td>Decode an ID into its time, machine and sequence.</td></tr>
+    <tr><td><code>python3 bloom.py</code></td><td>Measure Bloom filter false-positive rates against the formula.</td></tr>
+    <tr><td><code>python3 geohash.py</code></td><td>Encode geohashes, show cell sizes, the boundary problem and neighbours.</td></tr>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network for the track's labs.</td></tr>
+    <tr><td><code>docker run -d --name sdlab-redis --network sdlab -p 6379:6379 redis:7.4</code></td><td>Start Redis 7.4 on port 6379.</td></tr>
+    <tr><td><code>python3 load_visitors.py visitors:mon 1 1000000 visitors:mon:exact | docker exec -i sdlab-redis redis-cli --pipe</code></td><td>Bulk-load a million visitors into a HyperLogLog and a set.</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli PFADD visitors:mon alice bob</code></td><td>Add items to a HyperLogLog.</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli PFCOUNT visitors:mon visitors:tue</code></td><td>Estimate the distinct count of one or more HyperLogLogs (their union).</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli PFMERGE visitors:week visitors:mon visitors:tue</code></td><td>Merge HyperLogLogs into a new one.</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli MEMORY USAGE visitors:mon:exact SAMPLES 0</code></td><td>Measure the bytes a key uses, counting every element.</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli GEOADD warehouses -0.2750 51.5300 wh-london</code></td><td>Add a point: longitude, latitude, name.</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli GEOSEARCH warehouses FROMLONLAT -1.2577 51.7520 BYRADIUS 150 km ASC WITHDIST</code></td><td>Find points within a radius, nearest first, with distances.</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli GEODIST warehouses wh-london wh-bristol km</code></td><td>Distance between two stored points.</td></tr>
+    <tr><td><code>docker exec sdlab-redis redis-cli GEOHASH warehouses wh-london</code></td><td>Show a stored point's geohash.</td></tr>
+    <tr><td><code>docker rm -f sdlab-redis</code></td><td>Stop and remove the Redis container.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Your orders table uses a random UUIDv4 primary key and inserts have slowed down as it grew. Why, and what would you change?</summary>
+  <div><p>Random keys land on random pages of the B-tree index, so every insert touches a different page, pages split half full and the whole index has to stay in memory to keep inserts fast. Switch to a time-ordered key such as UUIDv7 (same type and size) or a 64-bit Snowflake ID, so new rows append at the right-hand edge of the index. If the UUID must stay for external use, keep it as a secondary column with a time-ordered primary key.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A Snowflake generator restarts just after NTP stepped the machine's clock back three seconds. What can go wrong, and how do you prevent it?</summary>
+  <div><p>The generator may reissue timestamps it already used before the restart, and with the same machine ID and sequence numbers it would produce duplicate IDs. Prevent it by refusing to issue IDs while the clock is behind the last timestamp used (persist that timestamp, or wait a few seconds at start-up), by configuring the time daemon to slew rather than step, and by alerting when the generator refuses.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A Bloom filter of valid product IDs says "no" for p_7 and "yes" for p_9. What do you know about each?</summary>
+  <div><p>p_7 is definitely not in the set: at least one of its bits is 0, and only an insert sets bits. p_9 is only <em>probably</em> in the set: its bits could all have been set by other products, so you still look it up in the database. Bloom filters have false positives but never false negatives.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A filter sized for 1 million items at a 1% false-positive rate now holds 2 million. What happens, and what should you do?</summary>
+  <div><p>The bits fill up and the false-positive rate climbs far past 1%; in the lab, doubling the items took it to about 16%. Size filters for the largest expected count with headroom, monitor how many items or bits are set, and rebuild a bigger filter from the source of truth (or use a scalable Bloom filter that adds layers) when you approach the limit.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>You keep one HyperLogLog of visitors per day. How do you get the week's unique visitors, and can you get the number who visited on both Monday and Tuesday?</summary>
+  <div><p>Merge the seven daily sketches (<code>PFMERGE</code>, or <code>PFCOUNT</code> with seven keys): the register-wise maximum is exactly the sketch of the combined stream, so the weekly figure has the same 0.81% error. The intersection can only be estimated as |Mon| + |Tue| &minus; |Mon &cup; Tue|, and because each term carries its own error the result is unreliable when the overlap is small. If you need intersections, keep exact sets for the relevant segment or use a sketch designed for set operations.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why can a count-min sketch overcount but never undercount, and why is it poor at counting rare items?</summary>
+  <div><p>Every occurrence of an item adds 1 to each of its counters, and other items can only add more where they collide, so every counter is at least the true count, and so is their minimum. The overcount is bounded by &epsilon; times the total number of events, which is small next to a heavy hitter's count but can dwarf a rare item's true count.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Two shoppers 70 metres apart have geohashes with no common prefix. How is that possible, and how does a proximity search still find one from the other?</summary>
+  <div><p>They are on opposite sides of a cell border; at the Greenwich meridian even the first character differs (g versus u). A correct search picks a precision whose cell is at least the search radius, queries the target cell and its eight neighbours, then filters the candidates by the real distance. Redis's <code>GEOSEARCH</code> does this for you.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Two replicas each hold a million key ranges and exactly one range differs. Roughly how many hash comparisons does a Merkle tree need to find it?</summary>
+  <div><p>About one per level of a binary tree: log<sub>2</sub> of a million is about 20 levels, so around 20 comparisons (each comparing a pair of children), instead of transferring or comparing all million ranges. Only the differing range is then sent.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Large systems lean on a small toolbox of techniques that trade a little accuracy or coordination for large savings in memory, time and network traffic; know exactly what each gives up.</li>
+  <li>Use time-ordered IDs (UUIDv7, Snowflake, ULID) for distributed writes: no central counter, and indexes append instead of fragmenting. Guard against clock steps and duplicate machine IDs, and send 64-bit IDs to JavaScript as strings.</li>
+  <li>A Bloom filter answers "definitely not" or "probably yes" in about 10 bits per item at 1%; size it for the largest expected count, and use a cuckoo or counting filter when you need deletes.</li>
+  <li>HyperLogLog counts distinct items in 12 KB with 0.81% error and merges losslessly; it cannot list members or measure small intersections.</li>
+  <li>A count-min sketch never undercounts and suits heavy hitters; combine it with a min-heap, or use space-saving, for top-K, and use windows or decay for "trending".</li>
+  <li>Geospatial indexes map two dimensions onto one: geohash prefixes for any sorted store, quadtrees for uneven, moving points in memory, S2 and H3 for the sphere. Always search neighbouring cells and filter by real distance.</li>
+  <li>Search engines are inverted indexes: analyse text the same way at index and query time, rank with BM25, shard and replicate, and feed them from the database rather than treating them as one.</li>
+  <li>Merkle trees find differences between replicas in about log n comparisons and prove membership with log n hashes; Git, Cassandra repair and certificate transparency rely on them.</li>
+  <li>Redis sorted sets (a skip list plus a hash table) make exact leaderboards and sliding windows easy; reservoir sampling gives a fair sample of an unbounded stream.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

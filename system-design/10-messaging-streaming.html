@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Queues, pub/sub and event streaming | System Design | Field Guide</title>
+<meta name="description" content="Message queues, publish-subscribe and event streaming explained from zero: load levelling, RabbitMQ exchanges and acknowledgements, Amazon SQS visibility timeouts, Kafka topics, partitions, offsets, replication and consumer groups, delivery guarantees and idempotent consumers, ordering keys, back-pressure, retries and dead-letter queues, schemas, stream processing windows and watermarks, with a hands-on Redpanda lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="messaging-streaming">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">10</p>
+  <h1>Queues, pub/sub and event streaming</h1>
+  <p class="plate-lede">Learn when to put a message broker between two services, how queues, publish-subscribe and event logs differ, how Kafka partitions and consumer groups scale, what at-least-once and exactly-once really mean, and how to handle lag, retries, poison messages and stream windows.</p>
+</header>
+
+<p class="lede">When 2 million shoppers hit checkout in the first minute of a flash sale, the shop cannot charge cards, reserve stock, send emails and update analytics inside each HTTP request without falling over. Messaging lets the checkout say "order placed" once and move on, while other services do their part at their own pace, survive each other's outages and replay history when something goes wrong. It also brings new failure modes (duplicates, reordering, lag and poison messages) that you have to design for from the start.</p>
+
+<p>This module builds on <a href="03-scalability-availability.html">Scalability, availability and reliability</a> and on the asynchronous API styles in the APIs track (<a href="../apis/02-api-styles.html#events">events and brokers</a>). The patterns that keep data correct across services that talk through messages (the transactional outbox, sagas, change data capture, event sourcing) are taught in <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>, and timeouts, retries and circuit breakers for synchronous calls in <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>. The examples use the shop: <code>api.shop.example</code>, customers alice and bob, orders such as <code>ord_42</code>, 500,000 orders a day and the flash sale of 10,000 units.</p>
+
+<h2 id="why-messaging">Order tickets on a rail</h2>
+
+<p>In a busy restaurant the waiter does not stand in the kitchen waiting for each dish. They write the order on a ticket, clip it to the rail above the pass and go back to the tables. The chefs take tickets from the rail in order, as fast as they can cook. When a coach party arrives, the rail fills up, but the waiters keep taking orders and the kitchen keeps cooking at full speed until the rail is clear. If one chef goes on a break, the tickets wait for someone else. The rail is a <strong>message queue</strong>: it separates the part of the work that must happen now (taking the order) from the part that can happen a little later (cooking it).</p>
+
+<h3 id="sync-vs-async">Synchronous and asynchronous communication</h3>
+
+<div class="grid-2">
+  <div class="panel"><h4>Synchronous: request and response</h4><p>The caller sends a request (HTTP, gRPC) and waits for the answer. Simple to write and to reason about, and the caller learns the result immediately. But the caller is only as available as everything it calls: if checkout calls payments, stock, email and analytics in sequence, all five must be up and fast at the same moment, and latencies add up. This is <strong>temporal coupling</strong>.</p></div>
+  <div class="panel"><h4>Asynchronous: send a message and move on</h4><p>The producer hands a message to a <strong>broker</strong> (a server that stores and forwards messages) and continues. Consumers process it later, when they are ready. Producer and consumer no longer need to be up at the same time or run at the same speed. The price: the producer does not learn the outcome right away, the system is eventually consistent, and you must handle duplicates, ordering and failures that happen out of sight.</p></div>
+</div>
+
+<p>Most real systems mix both. Use a synchronous call when the caller cannot continue without the answer ("is this card valid?", "how many mugs are left?"), and a message when the work can finish after the response ("send the confirmation email", "update the search index", "recalculate recommendations"). A common shape for the shop: the checkout API validates the request and reserves stock synchronously, writes the order, answers <code>201 Created</code> or <code>202 Accepted</code>, and publishes an <code>OrderPlaced</code> event that billing, shipping, email and analytics consume on their own.</p>
+
+<dl class="terms">
+  <dt>Message</dt>
+  <dd>A self-contained piece of data sent from one component to another: a body (JSON, Avro, Protobuf bytes) plus metadata such as an ID, a key, headers and a timestamp.</dd>
+  <dt>Producer (publisher) and consumer (subscriber)</dt>
+  <dd>The code that sends messages and the code that receives and processes them. One service is often both.</dd>
+  <dt>Broker</dt>
+  <dd>The server, or cluster of servers, that receives, stores and delivers messages: RabbitMQ, Kafka, Redpanda, NATS, Amazon SQS, Google Pub/Sub.</dd>
+  <dt>Acknowledgement (ack)</dt>
+  <dd>The consumer's signal that it has finished with a message, so the broker can delete it or move the consumer's position forward. Everything about delivery guarantees comes down to when the ack happens.</dd>
+</dl>
+
+<h3 id="why-queues">What a queue buys you</h3>
+
+<ul>
+  <li><strong>Decoupling.</strong> The checkout does not know or care which services consume <code>OrderPlaced</code>. Adding a fraud check next month means adding a consumer, not changing checkout. A consumer can be down for an hour for a deploy, and the messages wait for it.</li>
+  <li><strong>Buffering and load levelling.</strong> Traffic arrives in spikes; workers process at a steady rate. The queue absorbs the difference, so you size workers for the average load plus a margin, not for the peak (figure below).</li>
+  <li><strong>Fan-out.</strong> One event reaches many independent consumers, each processing at its own speed, without the producer sending it several times.</li>
+  <li><strong>Retries without blocking the user.</strong> If the email provider is down, the message stays in the queue and is retried later; the customer's checkout already succeeded.</li>
+  <li><strong>Scaling out.</strong> Add workers to drain a queue faster. Queue depth (or consumer lag) is an excellent autoscaling signal.</li>
+</ul>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="level-title level-desc">
+  <title id="level-title">A queue absorbs a traffic spike so workers can run at a steady pace</title>
+  <desc id="level-desc">Shoppers send orders to the checkout API, which puts them on an orders queue read by a fixed pool of workers. A chart below shows orders arriving with a large spike at 12:00, while orders processed rise only to the workers' capacity and stay there. The excess during the spike fills the queue, and after the spike the workers keep running at capacity until the queue has drained.</desc>
+
+  <use href="#i-browser" class="i-helm" x="30" y="30" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="48" y="84">shoppers</text>
+  <path class="k-line-helm" d="M72 48 H126" marker-end="url(#k-arrow-helm)"/>
+  <use href="#i-server" x="134" y="30" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="152" y="84">checkout API</text>
+  <path class="k-line-helm" d="M178 48 H300" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="238" y="40">enqueue, then 202</text>
+  <rect class="k-box" x="306" y="26" width="180" height="44" rx="6"/>
+  <rect class="k-pod-new" x="316" y="36" width="14" height="24" rx="3"/>
+  <rect class="k-pod-new" x="336" y="36" width="14" height="24" rx="3"/>
+  <rect class="k-pod-new" x="356" y="36" width="14" height="24" rx="3"/>
+  <rect class="k-pod-new" x="376" y="36" width="14" height="24" rx="3"/>
+  <rect class="k-pod-new" x="396" y="36" width="14" height="24" rx="3"/>
+  <rect class="k-pod-new" x="416" y="36" width="14" height="24" rx="3"/>
+  <rect class="k-ghost" x="436" y="36" width="14" height="24" rx="3"/>
+  <rect class="k-ghost" x="456" y="36" width="14" height="24" rx="3"/>
+  <text class="k-t-sm k-t-c" x="396" y="84">orders queue</text>
+  <path class="k-line-ok" d="M486 48 H560" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm k-t-c" x="523" y="40">steady pace</text>
+  <use href="#i-gear" x="566" y="32" width="32" height="32"/>
+  <use href="#i-gear" x="606" y="32" width="32" height="32"/>
+  <use href="#i-gear" x="646" y="32" width="32" height="32"/>
+  <text class="k-t-sm k-t-c" x="622" y="84">order workers</text>
+
+  <path class="k-line" d="M80 112 V270 H690"/>
+  <text class="k-t-sm" x="86" y="120">orders per second</text>
+  <path class="s-warn" d="M211 200 L230 130 H320 L339 200 Z"/>
+  <text class="k-t-sm k-t-b k-t-c" x="275" y="176">queue fills</text>
+  <rect class="s-good" x="339" y="200" width="131" height="40"/>
+  <text class="k-t-sm k-t-b k-t-c" x="405" y="224">queue drains</text>
+  <path class="k-line k-dash" d="M80 200 H690"/>
+  <text class="k-t-sm k-t-e" x="690" y="194">worker capacity</text>
+  <path class="k-line-bad" d="M80 240 H200 L230 130 H320 L350 240 H690"/>
+  <path class="k-line-ok" d="M80 242 H211 V200 H470 V242 H690"/>
+  <text class="k-t-sm k-t-c" x="211" y="286">12:00</text>
+  <text class="k-t-sm k-t-e" x="690" y="286">time</text>
+
+  <path class="k-line-bad" d="M520 134 H548"/>
+  <text class="k-t-sm" x="556" y="138">orders arriving</text>
+  <path class="k-line-ok" d="M520 154 H548"/>
+  <text class="k-t-sm" x="556" y="158">orders processed</text>
+</svg>
+<figcaption>Load levelling. The flash sale sends far more orders than the workers can handle, but the checkout only has to enqueue them, which is cheap. The excess waits in the queue (yellow) and the workers drain it at full capacity after the peak (green). Customers wait seconds or minutes for their confirmation email instead of getting errors. The queue must be durable and large enough to hold the whole backlog.</figcaption>
+</figure>
+
+<p>Queues are not free. Every message adds a hop of latency (usually milliseconds), the broker is one more system to run, secure and monitor, and debugging a flow that crosses three queues needs good tracing (<a href="14-observability-operations.html">Observability, deployment and operations</a>). A queue also hides overload instead of removing it: if consumers are slower than producers for longer than the spike, the backlog grows until messages expire or the disk fills. Do not use a queue when the caller genuinely needs the result now, or when one synchronous call to one reliable service would do.</p>
+
+<h2 id="messaging-models">Queues, publish-subscribe and event streams</h2>
+
+<p>Three delivery models cover almost every broker. A to-do list shared by a team is a <strong>queue</strong>: each task is done by one person and then crossed off. A newsletter is <strong>publish-subscribe</strong>: every subscriber gets their own copy. A ship's logbook is an <strong>event stream</strong>: entries are written in order, never torn out, and anyone can read from any page, today or next year.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="models-title models-desc">
+  <title id="models-title">Point-to-point queue, publish-subscribe and event stream compared</title>
+  <desc id="models-desc">Left: a producer sends messages to one queue read by three competing consumers; each message goes to exactly one of them and is deleted when acknowledged. Middle: a publisher sends to a topic that copies each message into three subscriptions, billing, email and analytics. Right: a producer appends to a log with numbered offsets; consumer group billing is at offset 5 and group analytics at offset 2, and messages stay until the retention period ends.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="226" height="310" rx="8"/>
+  <text class="k-t k-t-b" x="22" y="34">Point-to-point queue</text>
+  <text class="k-t-sm" x="22" y="52">work distribution</text>
+  <use href="#i-server" x="107" y="64" width="32" height="32"/>
+  <text class="k-t-sm k-t-c" x="123" y="110">producer</text>
+  <path class="k-line" d="M123 114 V138" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="43" y="142" width="160" height="32" rx="5"/>
+  <rect class="k-pod-new" x="55" y="148" width="20" height="20" rx="3"/>
+  <rect class="k-pod-new" x="83" y="148" width="20" height="20" rx="3"/>
+  <rect class="k-pod-new" x="111" y="148" width="20" height="20" rx="3"/>
+  <rect class="k-pod-new" x="139" y="148" width="20" height="20" rx="3"/>
+  <rect class="k-ghost" x="167" y="148" width="20" height="20" rx="3"/>
+  <text class="k-t-sm" x="132" y="132">queue</text>
+  <path class="k-line" d="M123 174 L58 218" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M123 174 V218" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M123 174 L188 218" marker-end="url(#k-arrow)"/>
+  <use href="#i-gear" x="38" y="222" width="30" height="30"/>
+  <use href="#i-gear" x="108" y="222" width="30" height="30"/>
+  <use href="#i-gear" x="173" y="222" width="30" height="30"/>
+  <text class="k-t-sm k-t-c" x="53" y="266">worker 1</text>
+  <text class="k-t-sm k-t-c" x="123" y="266">worker 2</text>
+  <text class="k-t-sm k-t-c" x="188" y="266">worker 3</text>
+  <text class="k-t-sm k-t-b" x="22" y="292">each message to one consumer</text>
+  <text class="k-t-sm" x="22" y="308">deleted once acknowledged</text>
+
+  <rect class="k-panel" x="246" y="10" width="226" height="310" rx="8"/>
+  <text class="k-t k-t-b" x="258" y="34">Publish-subscribe</text>
+  <text class="k-t-sm" x="258" y="52">fan-out of notifications</text>
+  <use href="#i-server" x="343" y="64" width="32" height="32"/>
+  <text class="k-t-sm k-t-c" x="359" y="110">publisher</text>
+  <path class="k-line" d="M359 114 V128" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="309" y="132" width="100" height="28" rx="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="359" y="150">topic</text>
+  <path class="k-line" d="M359 160 L289 182" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M359 160 V182" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M359 160 L429 182" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="259" y="186" width="60" height="26" rx="4"/>
+  <rect class="k-pod-new" x="282" y="191" width="14" height="16" rx="2"/>
+  <rect class="k-box" x="329" y="186" width="60" height="26" rx="4"/>
+  <rect class="k-pod-new" x="352" y="191" width="14" height="16" rx="2"/>
+  <rect class="k-box" x="399" y="186" width="60" height="26" rx="4"/>
+  <rect class="k-pod-new" x="422" y="191" width="14" height="16" rx="2"/>
+  <text class="k-t-sm k-t-c" x="289" y="228">billing</text>
+  <text class="k-t-sm k-t-c" x="359" y="228">email</text>
+  <text class="k-t-sm k-t-c" x="429" y="228">analytics</text>
+  <use href="#i-gear" x="274" y="236" width="30" height="30"/>
+  <use href="#i-gear" x="344" y="236" width="30" height="30"/>
+  <use href="#i-gear" x="414" y="236" width="30" height="30"/>
+  <text class="k-t-sm k-t-b" x="258" y="292">every subscription gets a copy</text>
+  <text class="k-t-sm" x="258" y="308">each copy deleted once handled</text>
+
+  <rect class="k-panel" x="482" y="10" width="226" height="310" rx="8"/>
+  <text class="k-t k-t-b" x="494" y="34">Event stream (log)</text>
+  <text class="k-t-sm" x="494" y="52">history you can replay</text>
+  <use href="#i-server" x="530" y="64" width="32" height="32"/>
+  <text class="k-t-sm k-t-c" x="546" y="110">producer</text>
+  <path class="k-line" d="M566 96 L672 140" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm" x="502" y="136">append-only log</text>
+  <rect class="k-pod" x="498" y="144" width="24" height="28" rx="3"/>
+  <rect class="k-pod" x="526" y="144" width="24" height="28" rx="3"/>
+  <rect class="k-pod" x="554" y="144" width="24" height="28" rx="3"/>
+  <rect class="k-pod" x="582" y="144" width="24" height="28" rx="3"/>
+  <rect class="k-pod" x="610" y="144" width="24" height="28" rx="3"/>
+  <rect class="k-pod" x="638" y="144" width="24" height="28" rx="3"/>
+  <rect class="k-pod-new" x="666" y="144" width="24" height="28" rx="3"/>
+  <text class="k-t-sm k-t-c" x="510" y="163">0</text>
+  <text class="k-t-sm k-t-c" x="538" y="163">1</text>
+  <text class="k-t-sm k-t-c" x="566" y="163">2</text>
+  <text class="k-t-sm k-t-c" x="594" y="163">3</text>
+  <text class="k-t-sm k-t-c" x="622" y="163">4</text>
+  <text class="k-t-sm k-t-c" x="650" y="163">5</text>
+  <text class="k-t-sm k-t-c" x="678" y="163">6</text>
+  <path class="k-line-helm" d="M566 206 V176" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M650 206 V176" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-b k-t-c" x="566" y="222">analytics at 2</text>
+  <text class="k-t-sm k-t-b k-t-c" x="650" y="242">billing at 5</text>
+  <text class="k-t-sm" x="494" y="268">offsets are positions, not deletions</text>
+  <text class="k-t-sm k-t-b" x="494" y="292">kept for days, not just until read</text>
+  <text class="k-t-sm" x="494" y="308">each group reads at its own offset</text>
+</svg>
+<figcaption>A queue spreads work: each message is handled once by one of several competing workers. Publish-subscribe broadcasts: each subscription receives every message. An event stream keeps an ordered history: consumers track their own position (offset), several groups read the same data independently, and any of them can rewind and replay.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th></th><th>Point-to-point queue</th><th>Publish-subscribe</th><th>Event stream (log)</th></tr></thead>
+  <tbody>
+    <tr><td>Who gets a message</td><td>One consumer</td><td>Every subscriber</td><td>Every consumer group, each at its own pace</td></tr>
+    <tr><td>After processing</td><td>Deleted</td><td>Deleted from that subscription</td><td>Kept until retention expires (time or size)</td></tr>
+    <tr><td>Replay</td><td>No</td><td>No (some cloud services keep acked messages briefly)</td><td>Yes: reset an offset</td></tr>
+    <tr><td>Ordering</td><td>Roughly FIFO; lost with many consumers and retries</td><td>Per subscription, as for queues</td><td>Strict within a partition</td></tr>
+    <tr><td>Typical tools</td><td>RabbitMQ queues, Amazon SQS, Redis lists</td><td>Amazon SNS, Google Pub/Sub, RabbitMQ fanout exchanges, NATS</td><td>Kafka, Redpanda, Amazon Kinesis, Azure Event Hubs, Pulsar, Redis Streams</td></tr>
+    <tr><td>Shop example</td><td>Resize uploaded product images</td><td>"Price changed" to cache, search and email</td><td>Every <code>OrderPlaced</code> event, replayed to build a new reporting database</td></tr>
+  </tbody>
+</table>
+
+<p>The lines blur in practice: RabbitMQ builds pub/sub from exchanges and queues, Google Pub/Sub can replay retained messages, and a Kafka consumer group behaves like a set of competing consumers on one topic. Think about which behaviour each flow needs rather than which product you have.</p>
+
+<h2 id="rabbitmq">RabbitMQ and the AMQP model</h2>
+
+<p>A post office sorts letters by the address on the envelope: the sorting room reads the postcode and drops each letter into the right pigeonholes, and the postman for each round takes letters out of their own pigeonhole. RabbitMQ, the most widely deployed open-source message broker, works the same way using AMQP 0-9-1 (Advanced Message Queuing Protocol). Producers never write to a queue directly: they publish to an <strong>exchange</strong> with a <strong>routing key</strong>, and the exchange copies the message into every queue whose <strong>binding</strong> matches. Consumers read from queues.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="amqp-title amqp-desc">
+  <title id="amqp-title">RabbitMQ topic exchange routing an order event to matching queues</title>
+  <desc id="amqp-desc">The checkout API publishes a message with routing key order.placed.eu to the orders topic exchange. Bindings order.placed.*, order.*.eu and order.# match, so the message is copied to the billing, shipping-eu and audit queues, each read by its own consumer. The binding order.*.us does not match, so the shipping-us queue receives nothing.</desc>
+
+  <use href="#i-server" x="24" y="118" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="42" y="170">checkout API</text>
+  <text class="k-t-sm k-t-c" x="42" y="186">publishes</text>
+  <path class="k-line-helm" d="M64 136 H176" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="120" y="126">order.placed.eu</text>
+
+  <rect class="k-svc" x="180" y="98" width="130" height="76" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="245" y="130">orders</text>
+  <text class="k-t-sm k-t-c" x="245" y="148">topic exchange</text>
+
+  <path class="k-line-ok" d="M310 136 H340 V40 H462" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M340 104 H462" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line k-dash" d="M340 136 V168 H462"/>
+  <path class="k-line-ok" d="M340 168 V232 H462" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="404" y="33">order.placed.*</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="404" y="97">order.*.eu</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="404" y="161">order.*.us</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="404" y="225">order.#</text>
+
+  <rect class="k-box" x="466" y="16" width="130" height="48" rx="6"/>
+  <text class="k-t k-t-b" x="478" y="37">billing</text>
+  <text class="k-t-sm k-t-ok" x="478" y="54">copy delivered</text>
+  <rect class="k-box" x="466" y="80" width="130" height="48" rx="6"/>
+  <text class="k-t k-t-b" x="478" y="101">shipping-eu</text>
+  <text class="k-t-sm k-t-ok" x="478" y="118">copy delivered</text>
+  <rect class="k-ghost" x="466" y="144" width="130" height="48" rx="6"/>
+  <text class="k-t k-t-b" x="478" y="165">shipping-us</text>
+  <text class="k-t-sm" x="478" y="182">no match</text>
+  <rect class="k-box" x="466" y="208" width="130" height="48" rx="6"/>
+  <text class="k-t k-t-b" x="478" y="229">audit</text>
+  <text class="k-t-sm k-t-ok" x="478" y="246">copy delivered</text>
+
+  <path class="k-line" d="M596 40 H646" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M596 104 H646" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M596 232 H646" marker-end="url(#k-arrow)"/>
+  <use href="#i-gear" x="652" y="24" width="32" height="32"/>
+  <use href="#i-gear" x="652" y="88" width="32" height="32"/>
+  <use href="#i-gear" x="652" y="216" width="32" height="32"/>
+
+  <text class="k-t-sm k-t-c" x="360" y="286">In binding keys, * matches exactly one word and # matches zero or more words.</text>
+</svg>
+<figcaption>The producer only names an exchange and a routing key; the bindings decide which queues get a copy. Adding a new consumer (say, a fraud check bound to <code>order.placed.*</code>) needs no change to the producer. Each consumer acknowledges messages from its own queue.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Exchange type</th><th>Routes a message to</th><th>Shop example</th></tr></thead>
+  <tbody>
+    <tr><td><code>direct</code></td><td>Queues bound with exactly the routing key</td><td>Key <code>resize</code> to the image-resize work queue</td></tr>
+    <tr><td><code>topic</code></td><td>Queues whose binding pattern matches the dotted key (<code>*</code> one word, <code>#</code> zero or more)</td><td><code>order.placed.eu</code> to billing, EU shipping and audit</td></tr>
+    <tr><td><code>fanout</code></td><td>Every bound queue, ignoring the key</td><td>"Price changed" to every cache and search indexer</td></tr>
+    <tr><td><code>headers</code></td><td>Queues whose binding matches message header values</td><td>Route by <code>x-tenant</code> header; rarely needed</td></tr>
+  </tbody>
+</table>
+
+<p>The details that decide whether messages survive and how fast they flow:</p>
+
+<ul>
+  <li><strong>Acknowledgements.</strong> With manual acks, RabbitMQ delivers a message, marks it unacknowledged and waits. The consumer sends <code>basic.ack</code> after processing; <code>basic.nack</code> or <code>basic.reject</code> with requeue puts it back, and without requeue it is dropped or dead-lettered. If the consumer's connection dies with messages unacknowledged, they are redelivered to another consumer with the <code>redelivered</code> flag set. Auto-ack mode acknowledges on delivery, so a crash loses messages: at-most-once.</li>
+  <li><strong>Prefetch.</strong> <code>basic.qos</code> with a prefetch count limits how many unacknowledged messages a consumer may hold. Without it, RabbitMQ pushes as many as it can, one slow consumer hoards the queue and the others sit idle. A prefetch between 10 and a few hundred is typical; it is RabbitMQ's back-pressure mechanism.</li>
+  <li><strong>Durability.</strong> A message survives a broker restart only if the queue is durable <em>and</em> the message is published as persistent. Use <strong>publisher confirms</strong> so the producer knows the broker has stored the message, and retry if it has not.</li>
+  <li><strong>Queue types.</strong> RabbitMQ 4.0 offers classic queues (single node), <strong>quorum queues</strong> (replicated with Raft across three or five nodes, the recommended choice for data that matters, and the only replicated queue type now that classic mirrored queues were removed in 4.0) and <strong>streams</strong> (an append-only log with replay, added in 3.9, for Kafka-like use). Quorum queues track delivery attempts and, in 4.0, dead-letter or drop a message after 20 failed deliveries by default.</li>
+  <li><strong>Ordering.</strong> A single queue with a single consumer is FIFO. Several consumers, prefetch and requeues mean messages are processed out of order. If order matters per customer, use one queue per partition key (the consistent-hash exchange plugin helps) or a single active consumer.</li>
+</ul>
+
+<h3 id="sqs">Amazon SQS and SNS</h3>
+
+<p>Amazon SQS (Simple Queue Service) is a fully managed queue with no servers to run. It is pull-based: consumers call <code>ReceiveMessage</code>, ideally with long polling (<code>WaitTimeSeconds</code> up to 20 seconds) so they do not spin on empty responses. Its key idea is the <strong>visibility timeout</strong>: a received message is not deleted but hidden from other consumers for a period (30 seconds by default, up to 12 hours). If the consumer calls <code>DeleteMessage</code> in time, it is gone; if the consumer crashes or is too slow, the message reappears and someone else receives it. Set the timeout comfortably longer than your processing time, and extend it with <code>ChangeMessageVisibility</code> for long jobs, or a slow consumer will be raced by a second one.</p>
+
+<ul>
+  <li><strong>Standard queues</strong> scale to nearly unlimited throughput but deliver at least once and only roughly in order: occasional duplicates and reordering are normal.</li>
+  <li><strong>FIFO queues</strong> keep strict order within a <strong>message group ID</strong> (the equivalent of a partition key, such as the customer ID) and drop duplicates sent with the same deduplication ID within a 5-minute window. They are limited to 300 API calls per second per action, or 3,000 messages per second with batches of 10, more in high-throughput mode.</li>
+  <li>Messages are kept for 4 days by default (1 minute to 14 days). A <strong>redrive policy</strong> moves a message to a dead-letter queue after <code>maxReceiveCount</code> failed receives.</li>
+  <li><strong>Amazon SNS</strong> (Simple Notification Service) is the pub/sub half: publish once to an SNS topic and it fans out to SQS queues, Lambda functions, HTTP endpoints, email or SMS, with optional filter policies per subscription. SNS to several SQS queues is the AWS version of a fanout exchange.</li>
+</ul>
+
+<h2 id="kafka">The Kafka model: a partitioned, replicated log</h2>
+
+<p>Apache Kafka, built at LinkedIn and open-sourced in 2011, treats messages not as tasks to hand out and delete but as a <strong>log</strong>: an append-only, ordered file of records that many readers scan at their own pace, like several people reading the same ship's logbook, each with their own bookmark. Redpanda (used in the lab), Amazon MSK, Confluent Cloud, Azure Event Hubs' Kafka endpoint and WarpStream all speak the same Kafka protocol, so the model below applies to all of them.</p>
+
+<dl class="terms">
+  <dt>Topic</dt>
+  <dd>A named stream of records, such as <code>orders</code>. Producers write to topics; consumers read from them.</dd>
+  <dt>Partition</dt>
+  <dd>A topic is split into partitions, each an independent, ordered log stored on disk in segment files. Partitions are the unit of parallelism (different partitions live on different brokers and are read by different consumers) and the unit of ordering.</dd>
+  <dt>Offset</dt>
+  <dd>A record's position within its partition: 0, 1, 2 and so on. Offsets never change and are never reused. A consumer's progress is just "the next offset I will read" per partition.</dd>
+  <dt>Record key</dt>
+  <dd>An optional value the producer attaches to each record. The default partitioner hashes the key (murmur2) modulo the number of partitions, so all records with the same key land in the same partition, in the order they were sent. Records without a key are spread across partitions.</dd>
+  <dt>Retention and log compaction</dt>
+  <dd>Records are deleted by age or size, not when they are read: 7 days by default (<code>retention.ms</code> of 604,800,000). A <strong>compacted</strong> topic (<code>cleanup.policy=compact</code>) instead keeps at least the latest record for every key, deleting older versions in the background, and a record with a null value (a <strong>tombstone</strong>) eventually deletes the key. Compaction turns a topic into a durable table of "current value per key", such as each product's current price.</dd>
+</dl>
+
+<h3 id="kafka-replication">Replication, leaders and acks</h3>
+
+<p>Each partition is replicated to several brokers (the <strong>replication factor</strong>, typically 3). One replica is the partition's <strong>leader</strong> and handles all writes (and by default all reads); the others are <strong>followers</strong> that copy the leader's log. Followers that are caught up form the <strong>in-sync replica set</strong> (ISR). If the leader's broker fails, the cluster controller makes an in-sync follower the new leader. The producer's <code>acks</code> setting decides when a write counts as done:</p>
+
+<table>
+  <thead><tr><th><code>acks</code></th><th>The producer waits for</th><th>Risk</th></tr></thead>
+  <tbody>
+    <tr><td><code>0</code></td><td>Nothing: fire and forget</td><td>Any failure loses the record silently</td></tr>
+    <tr><td><code>1</code></td><td>The leader to write it</td><td>Lost if the leader dies before followers copy it</td></tr>
+    <tr><td><code>all</code> (the default since Kafka 3.0)</td><td>Every replica in the ISR to have it</td><td>Safe, if the ISR cannot shrink to just the leader: set <code>min.insync.replicas=2</code> with replication factor 3</td></tr>
+  </tbody>
+</table>
+
+<p>With <code>acks=all</code>, <code>min.insync.replicas=2</code>, replication factor 3 and <code>unclean.leader.election.enable=false</code> (the default), an acknowledged record survives the loss of any one broker, and a partition that falls below two in-sync replicas refuses writes rather than risk losing them: a CP choice in the sense of <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>. Cluster metadata (which broker leads which partition) is itself kept by a Raft quorum of controllers, called KRaft; Kafka 4.0 removed the older ZooKeeper mode.</p>
+
+<h3 id="consumer-groups">Consumer groups and rebalancing</h3>
+
+<p>Consumers that share a <code>group.id</code> form a <strong>consumer group</strong> and split the topic's partitions between them: each partition is read by exactly one member of the group at a time, so the group processes every record once, in parallel across partitions and in order within each. Different groups are independent: <code>billing</code> and <code>analytics</code> both read every order, each tracking its own offsets. Members commit their offsets to an internal topic, <code>__consumer_offsets</code>, so a replacement can resume where the last one stopped. A new group with no committed offsets starts at the end of the log by default (<code>auto.offset.reset=latest</code>); set it to <code>earliest</code> to read the history.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">The shop's orders topic: three partitions and a consumer group growing from one consumer to four</figcaption>
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="cg-title">
+  <title id="cg-title">An orders topic with three partitions keyed by customer. Consumers join group billing one by one, partitions are rebalanced between them, a fourth consumer stays idle, offsets are committed, and when a consumer crashes the idle one takes over its partition from the committed offset.</title>
+
+  <use href="#i-server" x="26" y="122" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="44" y="174">producer</text>
+  <path class="k-line" d="M66 132 L116 62" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M66 140 H116" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M66 148 L116 218" marker-end="url(#k-arrow)"/>
+  <text class="k-t k-t-b" x="124" y="24">orders topic, 3 partitions</text>
+
+  <text class="k-t k-t-b" x="124" y="57">P0</text>
+  <text class="k-t-sm" x="124" y="73">alice, bob</text>
+  <rect class="k-pod" x="200" y="42" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="230" y="42" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="260" y="42" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="290" y="42" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="320" y="42" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="350" y="42" width="26" height="36" rx="3" data-hl="6-"/>
+  <rect class="k-ghost" x="380" y="42" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="410" y="42" width="26" height="36" rx="3"/>
+  <text class="k-t-sm k-t-c" x="213" y="64">0</text>
+  <text class="k-t-sm k-t-c" x="243" y="64">1</text>
+  <text class="k-t-sm k-t-c" x="273" y="64">2</text>
+  <text class="k-t-sm k-t-c" x="303" y="64">3</text>
+  <text class="k-t-sm k-t-c" x="333" y="64">4</text>
+  <text class="k-t-sm k-t-c" x="363" y="64">5</text>
+
+  <text class="k-t k-t-b" x="124" y="137">P1</text>
+  <text class="k-t-sm" x="124" y="153">dave</text>
+  <rect class="k-pod" x="200" y="122" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="230" y="122" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="260" y="122" width="26" height="36" rx="3" data-hl="6-"/>
+  <rect class="k-ghost" x="290" y="122" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="320" y="122" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="350" y="122" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="380" y="122" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="410" y="122" width="26" height="36" rx="3"/>
+  <text class="k-t-sm k-t-c" x="213" y="144">0</text>
+  <text class="k-t-sm k-t-c" x="243" y="144">1</text>
+  <text class="k-t-sm k-t-c" x="273" y="144">2</text>
+
+  <text class="k-t k-t-b" x="124" y="217">P2</text>
+  <text class="k-t-sm" x="124" y="233">carol</text>
+  <rect class="k-pod" x="200" y="202" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="230" y="202" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="260" y="202" width="26" height="36" rx="3"/>
+  <rect class="k-pod" x="290" y="202" width="26" height="36" rx="3" data-hl="6-"/>
+  <rect class="k-ghost" x="320" y="202" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="350" y="202" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="380" y="202" width="26" height="36" rx="3"/>
+  <rect class="k-ghost" x="410" y="202" width="26" height="36" rx="3"/>
+  <text class="k-t-sm k-t-c" x="213" y="224">0</text>
+  <text class="k-t-sm k-t-c" x="243" y="224">1</text>
+  <text class="k-t-sm k-t-c" x="273" y="224">2</text>
+  <text class="k-t-sm k-t-c" x="303" y="224">3</text>
+
+  <text class="k-t k-t-b" x="520" y="18">group billing</text>
+  <path class="k-line-helm" d="M440 60 L516 51" marker-end="url(#k-arrow-helm)" data-show="2-"/>
+  <path class="k-line-helm" d="M440 140 L516 54" marker-end="url(#k-arrow-helm)" data-show="2-3"/>
+  <path class="k-line-helm" d="M440 220 L516 57" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-helm" d="M440 220 L516 117" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+  <path class="k-line-helm" d="M440 140 L516 183" marker-end="url(#k-arrow-helm)" data-show="4-6"/>
+  <path class="k-line-helm" d="M440 140 L516 249" marker-end="url(#k-arrow-helm)" data-show="7"/>
+
+  <g data-show="2-">
+    <rect class="k-box" x="520" y="26" width="180" height="50" rx="8" data-hl="2"/>
+    <use href="#i-gear" x="532" y="37" width="28" height="28"/>
+    <text class="k-t k-t-b" x="568" y="48">consumer 1</text>
+    <text class="k-t-sm" x="568" y="66" data-text="2:owns P0, P1, P2;3:owns P0, P1;4:owns P0">owns P0, P1, P2</text>
+  </g>
+  <g data-show="3-">
+    <rect class="k-box" x="520" y="92" width="180" height="50" rx="8" data-hl="3"/>
+    <use href="#i-gear" x="532" y="103" width="28" height="28"/>
+    <text class="k-t k-t-b" x="568" y="114">consumer 2</text>
+    <text class="k-t-sm" x="568" y="132">owns P2</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-box" x="520" y="158" width="180" height="50" rx="8" data-cls="4:k-box;7:k-pod-bad" data-hl="4"/>
+    <use href="#i-gear" x="532" y="169" width="28" height="28"/>
+    <text class="k-t k-t-b" x="568" y="180">consumer 3</text>
+    <text class="k-t-sm" x="568" y="198" data-text="4:owns P1;7:crashed">owns P1</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-box" x="520" y="224" width="180" height="50" rx="8" data-cls="5:k-ghost;7:k-box" data-hl="5,7"/>
+    <use href="#i-gear" x="532" y="235" width="28" height="28"/>
+    <text class="k-t k-t-b" x="568" y="246">consumer 4</text>
+    <text class="k-t-sm" x="568" y="264" data-text="5:idle, no partition;7:took over P1">idle, no partition</text>
+  </g>
+
+  <rect class="k-box" x="20" y="286" width="680" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="306" data-text="1:The orders topic has three partitions, each an append-only log;2:Consumer 1 joins group billing and gets all three partitions;3:Consumer 2 joins: the group rebalances and P2 moves to it;4:Consumer 3 joins: P1 moves, and each consumer owns one partition;5:Consumer 4 joins and gets nothing: it sits idle;6:Each consumer commits its offset: the next record it will read;7:Consumer 3 crashes: after a rebalance, consumer 4 takes over P1">The orders topic has three partitions, each an append-only log</text>
+  <text class="k-t-sm k-t-c" x="360" y="325" data-text="1:the producer hashes each key: alice and bob land in P0, dave in P1, carol in P2;2:a partition is read by one member of a group, so this consumer reads everything;3:with the cooperative-sticky assignor only the moved partition pauses;4:three partitions, three consumers: the most this group can use;5:extra consumers are standby capacity, not extra throughput;6:highlighted: the committed offsets, 5 in P0, 2 in P1 and 3 in P2, the next records to read;7:it resumes at the committed offset 2 of P1, re-reading anything processed after the last commit">the producer hashes each key: alice and bob land in P0, dave in P1, carol in P2</text>
+</svg>
+<ol class="anim-steps">
+  <li>The <code>orders</code> topic has three partitions. The producer uses the customer as the record key, so the default partitioner sends alice's and bob's records to P0, dave's to P1 and carol's to P2. Each partition is its own ordered log with its own offsets. (These are the real assignments; the lab predicts and checks them.)</li>
+  <li>Consumer 1 starts with <code>group.id=billing</code>. It is the only member, so the group coordinator (a broker) assigns it all three partitions.</li>
+  <li>Consumer 2 joins the same group. A <strong>rebalance</strong> redistributes partitions: P2 moves to consumer 2. With the older eager protocol every member stopped and gave up all its partitions during a rebalance; the cooperative-sticky assignor (the default in rpk, and available in the Java client) moves only the partitions that change owner.</li>
+  <li>Consumer 3 joins and takes P1. Now each consumer owns one partition and the group reads three times as fast as one consumer could.</li>
+  <li>Consumer 4 joins and receives no partition. A partition is never split between members of one group, so <strong>the number of partitions caps the useful number of consumers</strong>. Consumer 4 is a hot standby.</li>
+  <li>As they process records, consumers <strong>commit offsets</strong>: the next offset to read, per partition. The highlighted records sit at each partition's committed offset (5, 2 and 3): billing has finished everything before them. A different group, such as <code>analytics</code>, could start at offset 0 and read the same records without affecting billing at all.</li>
+  <li>Consumer 3 crashes. Once it misses its heartbeats (or exceeds <code>max.poll.interval.ms</code> between polls), the coordinator rebalances, and consumer 4 gets P1. It resumes from P1's committed offset 2, so any record consumer 3 processed but had not yet committed is processed again. That is why consumers must be idempotent.</li>
+</ol>
+</figure>
+
+<p>Kafka 4.0 also made a new rebalance protocol (KIP-848) generally available, in which the broker computes assignments and members change incrementally without a group-wide barrier; it makes rebalances in large groups much less disruptive. Whatever the protocol, keep consumers healthy: a consumer that takes longer than <code>max.poll.interval.ms</code> (5 minutes by default) between polls is assumed dead and its partitions are reassigned, while it may still be processing. Long work per record needs smaller batches (<code>max.poll.records</code>) or processing handed off to a thread pool with careful offset management.</p>
+
+<h3 id="ordering-keys">Ordering and choosing the key</h3>
+
+<p>Kafka guarantees order <strong>only within a partition</strong>. Records with the same key always go to the same partition and are read in the order they were written, but there is no order across partitions: carol's <code>OrderPlaced</code> in P2 may be processed before alice's earlier one in P0. So the key is a design decision: it decides what is ordered relative to what, and how evenly the load spreads.</p>
+
+<table>
+  <thead><tr><th>Key</th><th>Ordered</th><th>Load spread</th><th>Good for</th></tr></thead>
+  <tbody>
+    <tr><td>Order ID (<code>ord_42</code>)</td><td>Every event of one order: placed, paid, shipped</td><td>Excellent: orders are numerous and evenly hashed</td><td>Order lifecycle processing, the shop's default</td></tr>
+    <tr><td>Customer ID (<code>alice</code>)</td><td>Everything one customer does, across all their orders</td><td>Uneven: a huge account such as the partner <code>acme-logistics</code> becomes a hot partition</td><td>Per-customer balances, fraud scoring that needs the customer's history in order</td></tr>
+    <tr><td>Product ID (<code>p_1</code>)</td><td>All stock changes of one product</td><td>Terrible during a flash sale: one product, one partition, one consumer</td><td>Stock projections, if you can split hot products</td></tr>
+    <tr><td>No key</td><td>Nothing</td><td>Even (the producer fills batches per partition)</td><td>Logs, metrics, clickstream where order does not matter</td></tr>
+  </tbody>
+</table>
+
+<p>Three traps to know. First, <strong>adding partitions changes the hash mapping</strong> (hash modulo N), so existing keys move to new partitions and per-key order breaks across the change; create topics with enough partitions up front (dozens is normal, and a few thousand per cluster is fine). Second, <strong>retries can reorder</strong> a producer's own records unless idempotence is on, which it is by default since Kafka 3.0 (<code>enable.idempotence=true</code>). Third, ordering also depends on the consumer: if one consumer hands records from the same partition to a thread pool, it has thrown the ordering away.</p>
+
+<h2 id="delivery-semantics">Delivery semantics: at-most-once, at-least-once, exactly-once</h2>
+
+<p>Every messaging system eventually has to answer one question: <em>what happens if something crashes in the middle?</em> A consumer does two things for each message: it <strong>processes</strong> it (writes an invoice, sends an email) and it <strong>acknowledges</strong> it (commits the offset, acks to RabbitMQ, deletes from SQS). Those are two separate actions on two separate systems, and a crash can land between them. The order you choose decides the guarantee:</p>
+
+<table>
+  <thead><tr><th>Guarantee</th><th>How</th><th>On a crash between the two steps</th><th>Fits</th></tr></thead>
+  <tbody>
+    <tr><td><strong>At-most-once</strong></td><td>Acknowledge first, then process</td><td>The message is lost: it was acked but never processed</td><td>Metrics, telemetry, anything where a gap is cheaper than a duplicate</td></tr>
+    <tr><td><strong>At-least-once</strong></td><td>Process first, then acknowledge</td><td>The message is redelivered and processed twice</td><td>The default for almost everything, combined with idempotent consumers</td></tr>
+    <tr><td><strong>Exactly-once</strong></td><td>Make processing and acknowledging one atomic step, or make duplicates harmless</td><td>Neither lost nor visibly duplicated</td><td>Payments, invoices, stock counts</td></tr>
+  </tbody>
+</table>
+
+<p>Here is the uncomfortable truth: between two independent systems (a broker and your database), true exactly-once <em>delivery</em> is impossible, because a crash can always fall between "did the work" and "told the broker". What you can build is <strong>exactly-once effect</strong>, often called <strong>effectively-once</strong>: the message may be delivered twice, but the second delivery changes nothing. The stepper shows the billing consumer surviving exactly that crash.</p>
+
+<figure class="anim" data-interval="4200">
+<figcaption class="anim-title">A crash after processing but before committing the offset, with and without a dedupe table</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="eo-title">
+  <title id="eo-title">The billing consumer reads event evt_107 at offset 7, writes an invoice and records the event id in one database transaction, then crashes before committing offset 8. After restart it reads offset 7 again. Without a dedupe check it writes a second invoice. With the processed_events table it sees evt_107 was already handled, skips it and commits offset 8.</title>
+
+  <text class="k-t k-t-b" x="20" y="24">orders, partition 1</text>
+  <rect class="k-pod" x="20" y="36" width="40" height="40" rx="4"/>
+  <rect class="k-pod" x="66" y="36" width="40" height="40" rx="4"/>
+  <rect class="k-pod" x="112" y="36" width="40" height="40" rx="4" data-hl="1,4"/>
+  <rect class="k-pod" x="158" y="36" width="40" height="40" rx="4"/>
+  <rect class="k-pod" x="204" y="36" width="40" height="40" rx="4"/>
+  <text class="k-t-sm k-t-c" x="40" y="61">5</text>
+  <text class="k-t-sm k-t-c" x="86" y="61">6</text>
+  <text class="k-t-sm k-t-c" x="132" y="61">7</text>
+  <text class="k-t-sm k-t-c" x="178" y="61">8</text>
+  <text class="k-t-sm k-t-c" x="224" y="61">9</text>
+  <text class="k-t-sm" x="20" y="186">record 7: evt_107, ord_42 paid</text>
+
+  <g data-pos="1:0,0;6:46,0">
+    <path class="k-line-ok" d="M132 132 V82" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-ok k-t-c" x="132" y="146">committed</text>
+  </g>
+
+  <path class="k-line" d="M252 56 H318" marker-end="url(#k-arrow)" data-show="1,4"/>
+  <g>
+    <rect class="k-box" x="324" y="26" width="170" height="64" rx="8" data-cls="1:k-box;3:k-pod-bad;4:k-box" data-hl="1,4"/>
+    <use href="#i-gear" x="336" y="42" width="30" height="30"/>
+    <text class="k-t k-t-b" x="374" y="52">billing</text>
+    <text class="k-t-sm" x="374" y="70" data-text="1:fetched offset 7;2:processing evt_107;3:crashed;4:restarted at 7;5:no dedupe check;6:dedupe check">fetched offset 7</text>
+  </g>
+
+  <path class="k-line" d="M500 58 H560" marker-end="url(#k-arrow)" data-show="2,5-6"/>
+  <g>
+    <rect class="k-store" x="566" y="20" width="134" height="160" rx="8"/>
+    <use href="#i-db" x="578" y="30" width="26" height="26"/>
+    <text class="k-t k-t-b" x="612" y="48">billing DB</text>
+    <text class="k-t-sm" x="578" y="78">invoices</text>
+    <rect class="k-box" x="578" y="84" width="110" height="24" rx="4" data-show="2-"/>
+    <text class="k-t-sm" x="586" y="100" data-show="2-">inv_9001 ord_42</text>
+    <rect class="k-pod-bad" x="578" y="112" width="110" height="24" rx="4" data-show="5"/>
+    <text class="k-t-sm" x="586" y="128" data-show="5">inv_9002 ord_42</text>
+    <text class="k-t-sm" x="578" y="152" data-show="2-4,6">processed_events</text>
+    <text class="k-t-sm k-t-mono" x="578" y="170" data-show="2-4,6">evt_107</text>
+  </g>
+
+  <path class="k-line-bad k-dash" d="M409 96 V150" data-show="3"/>
+  <use href="#i-cross" x="394" y="150" width="30" height="30" data-show="3"/>
+  <use href="#i-check" x="394" y="150" width="30" height="30" data-show="6"/>
+
+  <rect class="k-box" x="20" y="220" width="680" height="82" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="246" data-text="1:Billing fetches record 7, the event evt_107 (ord_42 paid);2:One database transaction: insert the invoice and the event id;3:Crash before the consumer commits offset 8;4:A new instance resumes from the last committed offset, 7;5:Without a dedupe check: a second invoice for the same payment;6:With the dedupe table: evt_107 is known, skip it and commit 8">Billing fetches record 7, the event evt_107 (ord_42 paid)</text>
+  <text class="k-t-sm k-t-c" x="360" y="270" data-text="1:the committed offset is 7: everything before it is done;2:invoice inv_9001 and processed_events row evt_107 commit together, or neither does;3:the work is durable in the database, but the broker still says the next record is 7;4:at-least-once delivery: record 7 arrives a second time;5:the customer is billed twice: at-least-once without idempotency is a bug;6:the duplicate changes nothing, and the committed offset moves on to 8">the committed offset is 7: everything before it is done</text>
+  <text class="k-t-sm k-t-c" x="360" y="290" data-text="1:at-least-once: process first, commit the offset after;2:the event id comes from the producer, so a redelivery carries the same id;3:the same gap exists with RabbitMQ acks and SQS deletes;4:nothing was lost, which is the point of committing after processing;5:this is what the dedupe table is for;6:effectively-once: delivered twice, applied once">at-least-once: process first, commit the offset after</text>
+</svg>
+<ol class="anim-steps">
+  <li>The billing consumer fetches record 7 from partition 1: the event <code>evt_107</code>, "ord_42 paid". The group's committed offset is 7, meaning everything before 7 is finished.</li>
+  <li>It processes the event inside <strong>one database transaction</strong>: insert invoice <code>inv_9001</code> and insert the row <code>evt_107</code> into a <code>processed_events</code> table whose primary key is the event id. Both rows commit together or not at all.</li>
+  <li>The process crashes (an out-of-memory kill, a node drain, a deploy) after the database commit but before it commits offset 8 to the broker. The work is done; the broker does not know.</li>
+  <li>A new instance (or another group member after a rebalance) resumes from the committed offset, 7, and receives the same record again. Nothing was lost: this is at-least-once doing its job.</li>
+  <li>Without a dedupe check, the consumer writes invoice <code>inv_9002</code> for the same payment. The customer is billed twice. At-least-once delivery without an idempotent consumer is a bug, not a guarantee.</li>
+  <li>With the check, the transaction tries to insert <code>evt_107</code>, hits the primary key, and the consumer knows the event was already applied. It skips the work and commits offset 8. Delivered twice, applied once: effectively-once.</li>
+</ol>
+</figure>
+
+<p>The idempotent-consumer pattern, together with the transactional outbox that makes the <em>producer</em> side reliable, is covered in depth in <a href="12-distributed-data-patterns.html">Distributed data patterns</a>. Some processing is naturally idempotent and needs no table: "set the order status to paid" can be applied twice safely, "add 1 to the paid count" cannot. If your writes are of the second kind, key them by event id.</p>
+
+<h3 id="kafka-exactly-once">What Kafka's exactly-once actually covers</h3>
+
+<p>Kafka offers two features under the "exactly-once semantics" (EOS) banner, and it helps to know their exact reach:</p>
+
+<ul>
+  <li><strong>Idempotent producer</strong> (<code>enable.idempotence=true</code>, the default since Kafka 3.0). The broker assigns each producer an ID and tracks a sequence number per partition, so if a network error makes the producer retry a batch that was in fact written, the broker discards the duplicate. This removes duplicates <em>caused by producer retries</em>, and only within one producer session.</li>
+  <li><strong>Transactions</strong> (<code>transactional.id</code>). A producer can write to several partitions <em>and</em> commit consumer offsets in one atomic transaction. Consumers with <code>isolation.level=read_committed</code> see either all of it or none of it. This gives true exactly-once for <strong>read-from-Kafka, write-to-Kafka</strong> pipelines, which is exactly what Kafka Streams uses (<code>processing.guarantee=exactly_once_v2</code>).</li>
+</ul>
+
+<p>Neither feature reaches outside Kafka. The moment your consumer writes to PostgreSQL, calls a payment API or sends an email, the effect is outside the transaction, and you are back to the stepper above: at-least-once delivery plus an idempotent consumer. Treat "exactly-once" on any product page as "exactly-once within this system".</p>
+
+<h2 id="back-pressure">Back-pressure, lag and scaling consumers</h2>
+
+<p>A queue absorbs a spike, but it cannot make a slow consumer fast. If messages arrive faster than they are processed for long enough, something has to give, and <strong>back-pressure</strong> is the name for how a system pushes that problem back towards its source instead of collapsing. Think of a motorway on-ramp with traffic lights: when the motorway is full, the lights hold cars on the ramp rather than letting them jam the main road.</p>
+
+<p>Each broker family pushes back differently:</p>
+
+<ul>
+  <li><strong>Logs (Kafka, Redpanda)</strong> do not push back at all on producers because of slow consumers. Records simply accumulate on disk and consumers fall behind. The danger is retention: if a consumer is more than 7 days behind (the default), records it never read are deleted under it.</li>
+  <li><strong>RabbitMQ</strong> stores waiting messages in the queue. When the broker hits its memory or disk alarm, it blocks every publishing connection until the alarm clears. Per-queue limits (<code>x-max-length</code>, with <code>x-overflow</code> set to <code>reject-publish</code> or <code>drop-head</code>) make the decision explicit instead.</li>
+  <li><strong>Consumers</strong> control their own intake: a pull consumer only fetches what it can handle, and a push consumer uses prefetch (RabbitMQ) or a bounded in-memory buffer. Never read faster than you can process into an unbounded list.</li>
+  <li><strong>Synchronous edges</strong> push back on callers: when the queue in front of checkout is too deep, the API returns 503 or 429 so clients back off. Rate limiting and load shedding are taught in <a href="13-resilience-patterns.html">Resilience patterns</a>.</li>
+</ul>
+
+<h3 id="consumer-lag">Consumer lag: the one metric to watch</h3>
+
+<p><strong>Consumer lag</strong> is how far behind a group is: for each partition, the log-end offset (the next offset to be written) minus the group's committed offset, summed over partitions. Queues have the same idea as "messages ready" (RabbitMQ) or <code>ApproximateNumberOfMessagesVisible</code> (SQS). A lag in messages is hard to judge on its own, so also track <strong>time lag</strong>: the age of the oldest unprocessed message. "Billing is 6,400 messages behind" means little; "invoices are 2 minutes late" is something a human can act on. Alert on time lag that keeps growing, not on a single spike; how to wire that into dashboards and alerts is covered in <a href="14-observability-operations.html">Observability and operations</a>.</p>
+
+<p>Run the shop's numbers. On a normal day, 500,000 orders is about 6 per second. The flash sale sells 10,000 units in its first minute, about 167 orders per second. If billing takes 50 ms per invoice, one consumer handles 20 per second and three consumers (one per partition) handle 60. During that minute lag grows by about 107 per second, peaking near 6,400 messages; afterwards the group drains it at about 54 per second (60 minus the normal 6), so invoices are late by up to about 2 minutes and then catch up. Nothing failed: the queue converted a spike into a delay. If 2 minutes is too long, you need more consumers, and for that you need more partitions.</p>
+
+<h3 id="scaling-consumers">Scaling consumers</h3>
+
+<ul>
+  <li><strong>Competing consumers on a queue</strong> scale almost freely: add workers until the database or downstream API becomes the bottleneck.</li>
+  <li><strong>A Kafka consumer group</strong> can use at most one consumer per partition. Plan partitions for peak consumer parallelism, not average load: the shop's 3 partitions cap billing at 3 consumers, so a topic that must scale to 30 needs at least 30 partitions from day one, because adding partitions later remaps keys.</li>
+  <li><strong>Autoscale on lag, not CPU.</strong> A consumer waiting on a slow database uses little CPU while lag explodes. KEDA (Kubernetes Event-driven Autoscaling) scales a Deployment on Kafka lag, queue depth or SQS backlog, and can scale to zero when idle; see <a href="../cncf/event-driven.html#keda">KEDA in the event-driven module</a> and <a href="../modules/16-autoscaling.html">Autoscaling</a>. KEDA's Kafka scaler will not scale beyond the partition count by default.</li>
+  <li><strong>Watch rebalances.</strong> Every scale event rebalances the group, and frequent scaling (a flapping autoscaler) can cost more throughput than it adds. Use a stabilisation window.</li>
+</ul>
+
+<h2 id="retries-dlq">Retries, poison messages and dead-letter queues</h2>
+
+<p>Messages fail for two very different reasons. A <strong>transient failure</strong> (the database is briefly overloaded, the payment provider timed out) will probably succeed if you try again later. A <strong>permanent failure</strong> (the JSON is malformed, the order refers to a product that does not exist, the code has a bug for this input) will fail every time. A message that fails every time is called a <strong>poison message</strong>, and handled naively it is lethal: the consumer fails, the broker redelivers, the consumer fails again, forever. On a queue, it burns capacity in a loop. On a Kafka partition it is worse: the consumer cannot commit past it, so <em>every</em> record behind it in that partition stops (head-of-line blocking).</p>
+
+<p>The standard answer is a ladder: retry a few times with growing delays, then park the message in a <strong>dead-letter queue</strong> (DLQ) where it stops blocking others and a human or a tool can look at it.</p>
+
+<figure>
+<svg viewBox="0 0 720 268" role="img" aria-labelledby="dlq-title">
+  <title id="dlq-title">The billing consumer reads from orders. Successful messages become invoices. Transient failures go to an orders.retry topic and come back after a delay. Messages that fail four times or fail permanently go to orders.dlq, where an operator inspects them, fixes the cause and redrives them to orders.</title>
+
+  <rect class="k-box" x="16" y="96" width="140" height="54" rx="8"/>
+  <use href="#i-queue" x="26" y="109" width="28" height="28"/>
+  <text class="k-t k-t-b" x="62" y="119">orders</text>
+  <text class="k-t-sm" x="62" y="137">topic or queue</text>
+
+  <path class="k-line" d="M160 123 H190" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="196" y="96" width="140" height="54" rx="8"/>
+  <use href="#i-gear" x="206" y="109" width="28" height="28"/>
+  <text class="k-t k-t-b" x="242" y="119">billing</text>
+  <text class="k-t-sm" x="242" y="137">consumer</text>
+
+  <path class="k-line-ok" d="M300 92 L370 52" marker-end="url(#k-arrow-ok)"/>
+  <rect class="k-store" x="376" y="16" width="150" height="54" rx="8"/>
+  <use href="#i-db" x="386" y="29" width="28" height="28"/>
+  <text class="k-t k-t-b" x="422" y="39">invoices</text>
+  <text class="k-t-sm k-t-ok" x="422" y="57">success</text>
+
+  <path class="k-line-helm" d="M300 154 L370 190" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-box" x="376" y="176" width="150" height="54" rx="8"/>
+  <use href="#i-clock" x="386" y="189" width="28" height="28"/>
+  <text class="k-t k-t-b" x="422" y="199">orders.retry</text>
+  <text class="k-t-sm" x="422" y="217">backoff delays</text>
+  <path class="k-line-helm k-dash" d="M376 218 H266 V158" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-e" x="256" y="190">transient error</text>
+  <text class="k-t-sm k-t-e" x="256" y="206">retry after delay</text>
+
+  <path class="k-line-bad" d="M340 123 H550" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="446" y="114">after 4 failed attempts</text>
+  <text class="k-t-sm k-t-c" x="446" y="140">or a permanent error</text>
+
+  <rect class="k-pod-bad" x="556" y="96" width="150" height="54" rx="8"/>
+  <use href="#i-bug" x="566" y="109" width="28" height="28"/>
+  <text class="k-t k-t-b" x="602" y="119">orders.dlq</text>
+  <text class="k-t-sm" x="602" y="137">poison messages</text>
+
+  <path class="k-line" d="M631 154 V170" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="556" y="176" width="150" height="54" rx="8"/>
+  <use href="#i-user" x="566" y="189" width="28" height="28"/>
+  <text class="k-t k-t-b" x="602" y="199">operator</text>
+  <text class="k-t-sm" x="602" y="217">inspect and fix</text>
+
+  <path class="k-line k-dash" d="M631 234 V256 H86 V156" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="446" y="250">redrive once the cause is fixed</text>
+</svg>
+<figcaption>Retry transient failures with growing delays, park poison messages in a dead-letter queue so they stop blocking the rest, and redrive them after the fix.</figcaption>
+</figure>
+
+<h3 id="retry-delays">Retrying with delays</h3>
+
+<p>Retry immediately and you hammer a dependency that is already struggling, and you burn every attempt within milliseconds. Use exponential backoff with jitter (the details are in <a href="13-resilience-patterns.html">Resilience patterns</a>). How you wait depends on the broker:</p>
+
+<ul>
+  <li><strong>SQS</strong>: do nothing, or call <code>ChangeMessageVisibility</code> to set a longer wait; the message reappears when its visibility timeout expires. After <code>maxReceiveCount</code> receives, the redrive policy moves it to the DLQ.</li>
+  <li><strong>RabbitMQ</strong>: reject the message without requeue and let a <strong>dead-letter exchange</strong> route it to a delay queue whose message TTL sends it back when it expires; quorum queues also stop redelivering after a <code>delivery-limit</code> (20 by default since RabbitMQ 4.0) and dead-letter the message.</li>
+  <li><strong>Kafka</strong> has no per-message delay or redelivery. The common pattern is retry topics: on failure, the consumer commits the original offset and publishes the record to <code>orders.retry</code> (or a ladder such as <code>orders.retry.1m</code> and <code>orders.retry.10m</code>), whose consumer waits until each record is due. Spring Kafka's non-blocking retries automate this. Note that retry topics give up per-key ordering, since a retried <code>ord_42</code> event can be overtaken by the next one.</li>
+</ul>
+
+<h3 id="dlq-practice">Running a dead-letter queue well</h3>
+
+<ul>
+  <li><strong>Keep the evidence.</strong> Store the original message untouched, plus headers with the error, the stack trace or error code, the source topic, partition and offset, the attempt count and timestamps.</li>
+  <li><strong>Alert on it.</strong> A DLQ nobody looks at is a slow-motion data loss. Alert when its depth is above zero (for payments) or growing.</li>
+  <li><strong>Make redrive a button.</strong> SQS has a built-in DLQ redrive to the source queue; for Kafka and RabbitMQ, keep a small tool that republishes selected messages. Consumers must be idempotent, because redriven messages may have been partly processed.</li>
+  <li><strong>Classify errors.</strong> Do not retry a validation error four times; send it straight to the DLQ. Do not dead-letter a database timeout on the first try; retry it.</li>
+  <li><strong>Decide ordering up front.</strong> If order per key matters (paid must follow placed), parking one event and processing the next can be wrong. Options: stop the partition and page someone, or park every later event for the same key too.</li>
+</ul>
+
+<h2 id="message-design">Designing messages</h2>
+
+<p>A message outlives the code that wrote it. It sits in a topic for days, gets replayed months later by a new consumer, and is read by teams you have never met. Designing it is closer to designing a public API than to choosing a function's arguments.</p>
+
+<h3 id="events-vs-commands">Events versus commands</h3>
+
+<table>
+  <thead><tr><th></th><th>Event</th><th>Command</th></tr></thead>
+  <tbody>
+    <tr><td>Meaning</td><td>A fact: something happened</td><td>A request: please do something</td></tr>
+    <tr><td>Name</td><td>Past tense: <code>OrderPlaced</code>, <code>PaymentCaptured</code></td><td>Imperative: <code>SendReceiptEmail</code>, <code>ReserveStock</code></td></tr>
+    <tr><td>Receivers</td><td>Zero, one or many; the sender does not know or care</td><td>Exactly one logical handler</td></tr>
+    <tr><td>Can it be refused?</td><td>No: it already happened</td><td>Yes: the handler may reject it</td></tr>
+    <tr><td>Typical channel</td><td>Pub/sub topic or log</td><td>Point-to-point queue</td></tr>
+  </tbody>
+</table>
+
+<p>Most of the shop's traffic should be events: checkout publishes <code>OrderPlaced</code> and does not know that billing, email, analytics and the recommendation service all listen. That decoupling is the point. Commands are right when exactly one service must act and the sender cares that it does, such as asking the email service to send one specific receipt.</p>
+
+<p>Two more choices shape every event. A <strong>thin event</strong> (also called event notification) carries only IDs, "order ord_42 was placed", and consumers call back for details, which keeps events small but couples consumers to the producer's API and its availability. A <strong>fat event</strong> (event-carried state transfer) carries everything a consumer needs (items, prices, address), which is larger but lets consumers work alone and lets a replay rebuild state. For a log that people replay, prefer fat events. And give every message an <strong>envelope</strong>: a unique event ID (for dedupe), the type, a schema version, the time it happened, the producer, and a correlation ID that ties it to the original request for tracing.</p>
+
+<h3 id="schemas">Schemas, formats and evolution</h3>
+
+<p>Producers and consumers deploy independently, so the message format must change without breaking anyone. That needs a schema and rules for changing it.</p>
+
+<ul>
+  <li><strong>JSON with JSON Schema</strong>: human-readable and universal, but larger and slower, and nothing enforces the schema unless you validate.</li>
+  <li><strong>Apache Avro</strong>: compact binary, schema required to read, strong evolution rules; the traditional choice in the Kafka world.</li>
+  <li><strong>Protocol Buffers</strong> (Protobuf): compact binary with numbered fields, great tooling across languages; the same format used by gRPC.</li>
+</ul>
+
+<p>A <strong>schema registry</strong> (Confluent Schema Registry, Apicurio, or the one built into Redpanda) stores every version of each topic's schema. The producer registers its schema and prefixes each message with a small schema ID; the consumer looks up the ID to decode. The registry also enforces a <strong>compatibility mode</strong> when a new version is registered: <em>backward</em> (new consumers can read old messages, the default, so you upgrade consumers first), <em>forward</em> (old consumers can read new messages, so you upgrade producers first), or <em>full</em> (both). In practice: add fields only as optional with defaults, never reuse or retype a field, and treat removing a field as a breaking change that needs a new topic or a migration period.</p>
+
+<p>For interoperability across brokers and clouds, the CNCF's <strong>CloudEvents</strong> specification standardises the envelope (<code>id</code>, <code>source</code>, <code>type</code>, <code>specversion</code>, <code>time</code>) and how it maps onto Kafka headers, HTTP and AMQP; see <a href="../cncf/event-driven.html#cloudevents">CloudEvents</a>. To document a whole event-driven API (channels, messages, schemas), use AsyncAPI, the OpenAPI equivalent for messaging, covered in <a href="../apis/02-api-styles.html#asyncapi">API styles</a>.</p>
+
+<h2 id="stream-processing">Stream processing basics</h2>
+
+<p>So far, each consumer handled one message at a time and wrote somewhere else. <strong>Stream processing</strong> is computing continuously over an unbounded stream of events: filtering, enriching, joining and, above all, aggregating over time. Think of a batch job as counting the day's receipts at closing time, and a stream processor as a cashier keeping a running tally that is always up to date.</p>
+
+<ul>
+  <li><strong>Stateless operations</strong> look at one event at a time: filter out test orders, convert currencies, route EU orders to their own topic. They scale like any consumer.</li>
+  <li><strong>Stateful operations</strong> remember things across events: orders per minute, running revenue per product, joining <code>OrderPlaced</code> with <code>PaymentCaptured</code> by order ID, detecting three failed logins in five minutes. The state lives in the processor (often in RocksDB on local disk) and is checkpointed or backed up to a changelog topic so it survives crashes and rebalances.</li>
+</ul>
+
+<h3 id="windows">Windows</h3>
+
+<p>An aggregate over an endless stream needs boundaries: "orders per minute" means you must decide which minute each event belongs to. Those boundaries are <strong>windows</strong>:</p>
+
+<dl class="terms">
+  <dt>Tumbling window</dt>
+  <dd>Fixed size, no overlap, every event in exactly one window: orders per minute, 12:00 to 12:01, 12:01 to 12:02.</dd>
+  <dt>Hopping window</dt>
+  <dd>Fixed size, advancing by a smaller step, so windows overlap and an event can be in several: "orders in the last 2 minutes, updated every minute". Some tools call this a sliding window; Kafka Streams reserves "sliding" for a window that moves with each event.</dd>
+  <dt>Session window</dt>
+  <dd>Sized by activity: a window stays open while events keep arriving and closes after a gap of inactivity, such as one shopper's browsing session ending after 30 minutes of silence.</dd>
+</dl>
+
+<figure>
+<svg viewBox="0 0 720 266" role="img" aria-labelledby="win-title">
+  <title id="win-title">Order events between 12:00 and 12:06 grouped three ways. Tumbling one-minute windows count 2, 2 plus 1 late, 0, 3, 0 and 1. Hopping two-minute windows every minute overlap. Session windows with a one-minute gap form three sessions. A watermark at 12:03 marks a late event from 12:01:42.</title>
+
+  <path class="k-line" d="M130 48 H670"/>
+  <text class="k-t-sm k-t-c" x="130" y="40">12:00</text>
+  <text class="k-t-sm k-t-c" x="220" y="40">12:01</text>
+  <text class="k-t-sm k-t-c" x="310" y="40">12:02</text>
+  <text class="k-t-sm k-t-c" x="400" y="40">12:03</text>
+  <text class="k-t-sm k-t-c" x="490" y="40">12:04</text>
+  <text class="k-t-sm k-t-c" x="580" y="40">12:05</text>
+  <text class="k-t-sm k-t-c" x="670" y="40">12:06</text>
+
+  <text class="k-t-sm" x="16" y="70">events</text>
+  <circle class="k-dot" cx="157" cy="66" r="6"/>
+  <circle class="k-dot" cx="198" cy="66" r="6"/>
+  <circle class="k-dot" cx="234" cy="66" r="6"/>
+  <circle class="k-dot" cx="265" cy="66" r="6"/>
+  <circle class="k-dot-bad" cx="283" cy="66" r="6"/>
+  <circle class="k-dot" cx="418" cy="66" r="6"/>
+  <circle class="k-dot" cx="436" cy="66" r="6"/>
+  <circle class="k-dot" cx="481" cy="66" r="6"/>
+  <circle class="k-dot" cx="634" cy="66" r="6"/>
+
+  <text class="k-t-sm" x="16" y="102">tumbling, 1 min</text>
+  <rect class="k-box" x="132" y="84" width="86" height="28" rx="4"/>
+  <rect class="k-box" x="222" y="84" width="86" height="28" rx="4"/>
+  <rect class="k-ghost" x="312" y="84" width="86" height="28" rx="4"/>
+  <rect class="k-box" x="402" y="84" width="86" height="28" rx="4"/>
+  <rect class="k-ghost" x="492" y="84" width="86" height="28" rx="4"/>
+  <rect class="k-box" x="582" y="84" width="86" height="28" rx="4"/>
+  <text class="k-t-sm k-t-c" x="175" y="102">2</text>
+  <text class="k-t-sm k-t-c" x="265" y="102">2 + 1 late</text>
+  <text class="k-t-sm k-t-c" x="355" y="102">0</text>
+  <text class="k-t-sm k-t-c" x="445" y="102">3</text>
+  <text class="k-t-sm k-t-c" x="535" y="102">0</text>
+  <text class="k-t-sm k-t-c" x="625" y="102">1</text>
+
+  <text class="k-t-sm" x="16" y="145">hopping, 2 min</text>
+  <text class="k-t-sm" x="16" y="161">every 1 min</text>
+  <rect class="k-box" x="132" y="124" width="176" height="24" rx="4"/>
+  <rect class="k-box" x="312" y="124" width="176" height="24" rx="4"/>
+  <rect class="k-box" x="492" y="124" width="176" height="24" rx="4"/>
+  <rect class="k-box" x="222" y="154" width="176" height="24" rx="4"/>
+  <rect class="k-box" x="402" y="154" width="176" height="24" rx="4"/>
+  <text class="k-t-sm" x="142" y="140">4 + 1 late</text>
+  <text class="k-t-sm" x="322" y="140">3</text>
+  <text class="k-t-sm" x="502" y="140">1</text>
+  <text class="k-t-sm" x="232" y="170">2 + 1 late</text>
+  <text class="k-t-sm" x="412" y="170">3</text>
+
+  <text class="k-t-sm" x="16" y="210">session, 1 min gap</text>
+  <rect class="k-box" x="143" y="192" width="136" height="28" rx="14"/>
+  <rect class="k-box" x="404" y="192" width="90" height="28" rx="14"/>
+  <rect class="k-box" x="620" y="192" width="28" height="28" rx="14"/>
+  <text class="k-t-sm k-t-c" x="211" y="210">4 events</text>
+  <text class="k-t-sm k-t-c" x="449" y="210">3 events</text>
+  <text class="k-t-sm k-t-c" x="634" y="210">1</text>
+
+  <path class="k-line-helm k-dash" d="M400 52 V228"/>
+  <text class="k-t-sm k-t-helm" x="406" y="240">watermark</text>
+  <text class="k-t-sm k-t-bad" x="16" y="258">red: an order from 12:01:42 that arrived after the watermark had passed 12:03, so it is late</text>
+</svg>
+<figcaption>Nine order events grouped three ways. Tumbling windows never overlap, hopping windows do, and session windows follow bursts of activity. The red event belongs to the 12:01 window by its event time but arrived after the watermark, when that window was already closed.</figcaption>
+</figure>
+
+<h3 id="event-time">Event time, processing time and watermarks</h3>
+
+<p>Every event has two times. <strong>Event time</strong> is when it happened (the timestamp the producer put on it). <strong>Processing time</strong> is when your processor sees it. They differ by network delay, by a phone that was offline in a tunnel, by a consumer catching up on two hours of lag. If you window by processing time, a replay after an outage counts two hours of orders as "this minute", and your dashboards lie. Window by event time for anything that means something to the business.</p>
+
+<p>But with event time, when is the 12:01 window <em>finished</em>? Events for it might still be on their way. A <strong>watermark</strong> is the processor's running estimate that says "I do not expect any more events older than time T". A common rule is "the latest event time seen, minus 30 seconds of allowed out-of-orderness". When the watermark passes a window's end, the processor emits the result and can discard the window's state. An event that arrives with an event time below the watermark is <strong>late</strong>, like the red dot above. You choose what happens to it: drop it (and count it in a metric), send it to a side output to handle separately, or keep windows open for an <em>allowed lateness</em> period and emit a corrected result, which downstream consumers must then handle as an update. Watermarks trade completeness for latency: wait longer and you are more complete but slower.</p>
+
+<h3 id="stream-tools">Tools</h3>
+
+<ul>
+  <li><strong>Kafka Streams</strong>: a Java library, not a cluster. Your application is the processor; it scales like a consumer group, keeps state in RocksDB backed by changelog topics, and offers exactly-once within Kafka. Great when everything lives in Kafka and your team writes JVM services.</li>
+  <li><strong>Apache Flink</strong>: a distributed processing engine with its own cluster (run on Kubernetes with the Flink operator). Best-in-class event-time handling, very large state, savepoints for upgrades, many sources and sinks, and Flink SQL for queries over streams.</li>
+  <li><strong>Others</strong>: Spark Structured Streaming (micro-batches, popular where Spark is already used), Apache Beam (one API, runners such as Flink and Google Dataflow), and streaming databases such as RisingWave or Materialize that keep SQL views continuously up to date.</li>
+</ul>
+
+<p>Before reaching for any of these, check whether a simple consumer writing to a database table is enough. Stream processors pay off for continuous aggregation, joins and event-time correctness at volume; they are heavy machinery for "send an email when an order is placed".</p>
+
+<h2 id="choosing">Choosing a broker</h2>
+
+<p>You now have the concepts to compare products on what matters: queue or log, ordering, replay, throughput and who runs it.</p>
+
+<table>
+  <thead><tr><th>Broker</th><th>Model</th><th>Ordering</th><th>Replay and retention</th><th>Operations</th><th>Choose it when</th></tr></thead>
+  <tbody>
+    <tr><td><strong>RabbitMQ</strong></td><td>Smart broker: exchanges route into queues; also offers append-only streams</td><td>Per queue, with one consumer</td><td>Queues delete on ack; streams keep history</td><td>Self-hosted (operator on Kubernetes) or managed (Amazon MQ, CloudAMQP)</td><td>Task queues, flexible routing, per-message acks and priorities, moderate volume</td></tr>
+    <tr><td><strong>Apache Kafka</strong> (and Redpanda)</td><td>Partitioned, replicated log with consumer groups</td><td>Per partition, by key</td><td>By time or size, plus compaction; replay any time</td><td>Heavier to run (Strimzi on Kubernetes) or managed (Amazon MSK, Confluent Cloud); Redpanda is a single C++ binary with no JVM</td><td>Event streams many teams read, high throughput, replay, stream processing, change data capture</td></tr>
+    <tr><td><strong>Amazon SQS and SNS</strong></td><td>Managed queue (SQS) and managed fan-out topic (SNS)</td><td>None on standard queues; per message group on FIFO</td><td>Up to 14 days, no replay once deleted</td><td>Nothing to run; AWS only; pay per request</td><td>On AWS, decoupling services and smoothing load with no operations</td></tr>
+    <tr><td><strong>NATS with JetStream</strong></td><td>Lightweight subject-based pub/sub; JetStream adds persisted streams and acked consumers</td><td>Per stream</td><td>JetStream streams keep history by limits; core NATS keeps nothing</td><td>One small binary, easy clustering, edge-friendly; CNCF project</td><td>Low-latency service messaging, request-reply, edge and IoT, a simpler Kafka-like stream</td></tr>
+    <tr><td><strong>Redis Streams</strong></td><td>Append-only stream type inside Redis with consumer groups</td><td>Per stream</td><td>Until trimmed (<code>MAXLEN</code>); limited by memory</td><td>Comes free if you already run Redis; replication is asynchronous</td><td>Small, simple queues and streams where losing the last moments on failover is acceptable</td></tr>
+    <tr><td><strong>Google Cloud Pub/Sub</strong></td><td>Managed global pub/sub with push or pull subscriptions</td><td>Per ordering key, when enabled</td><td>Unacked messages up to 7 days; seek to a time or snapshot to replay</td><td>Nothing to run; Google Cloud only; scales automatically</td><td>On Google Cloud, event fan-out and ingestion without managing partitions</td></tr>
+  </tbody>
+</table>
+
+<p>On Azure, the equivalents are Service Bus (queues and topics with sessions and dead-lettering, close to RabbitMQ in spirit) and Event Hubs (a partitioned log with a Kafka-compatible endpoint). For a Kubernetes-centric view of NATS, Strimzi and event-driven autoscaling, see <a href="../cncf/event-driven.html#nats">NATS</a> and <a href="../cncf/event-driven.html#strimzi">Strimzi</a> in the CNCF track.</p>
+
+<p>A reasonable default for the shop: SQS or RabbitMQ for background jobs such as sending emails and resizing images, and Kafka (or a managed equivalent) for business events such as <code>OrderPlaced</code> that billing, analytics, search and recommendations all consume and may need to replay. Many companies run both, and that is fine: they solve different problems.</p>
+
+<h3 id="common-mistakes">Common mistakes</h3>
+
+<ul>
+  <li><strong>Assuming exactly-once.</strong> Every consumer that touches a database or an external API must be idempotent. Design for duplicates from day one.</li>
+  <li><strong>Using a queue as a database.</strong> Messages are for moving facts and work; the source of truth belongs in a database. Kafka with compaction can be a source of truth, but only by deliberate design.</li>
+  <li><strong>Too few partitions.</strong> Partition count caps consumer parallelism and cannot be raised without remapping keys. Size for peak, with headroom.</li>
+  <li><strong>A hot key.</strong> One huge customer or one flash-sale product as the key funnels all its traffic through one partition and one consumer.</li>
+  <li><strong>No dead-letter queue, or a DLQ nobody watches.</strong> The first leads to a stuck partition or an endless retry loop; the second to silent data loss.</li>
+  <li><strong>Dual writes.</strong> Writing to the database and then publishing to the broker in two steps loses events when the process dies in between. Use the transactional outbox from <a href="12-distributed-data-patterns.html">Distributed data patterns</a>.</li>
+  <li><strong>Async where the user needs an answer now.</strong> "Is my payment accepted?" should not wait on a queue behind 6,400 other messages; keep the user-facing decision synchronous and make the follow-up work async.</li>
+</ul>
+
+<h2 id="tradeoffs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Decision</th><th>Option A gives you</th><th>Option B gives you</th><th>Default for the shop</th></tr></thead>
+  <tbody>
+    <tr><td>Synchronous call or message</td><td>Call: an immediate answer, simple errors, simple tracing</td><td>Message: decoupling, load levelling, survival of consumer outages</td><td>Synchronous for the user's decision, messages for follow-up work</td></tr>
+    <tr><td>Queue or log</td><td>Queue: per-message acks, retries, flexible routing</td><td>Log: replay, many independent readers, ordering per key, high throughput</td><td>Queue for jobs, log for business events</td></tr>
+    <tr><td><code>acks=1</code> or <code>acks=all</code></td><td><code>acks=1</code>: lower latency</td><td><code>acks=all</code> with <code>min.insync.replicas=2</code>: no loss when one broker dies</td><td><code>acks=all</code></td></tr>
+    <tr><td>Fewer or more partitions</td><td>Fewer: less overhead, cheaper rebalances</td><td>More: more consumer parallelism, room for peak</td><td>Size for peak consumers, with headroom</td></tr>
+    <tr><td>Key by order or by customer</td><td>Order ID: even spread, order per order</td><td>Customer ID: order across one customer's activity, risk of hot keys</td><td>Order ID unless a consumer needs per-customer order</td></tr>
+    <tr><td>At-most-once or at-least-once</td><td>At-most-once: no duplicates, possible loss</td><td>At-least-once: no loss, duplicates to handle</td><td>At-least-once with idempotent consumers</td></tr>
+    <tr><td>Thin or fat events</td><td>Thin: small, always-fresh details via callbacks</td><td>Fat: independent consumers, meaningful replay</td><td>Fat events with a schema registry</td></tr>
+    <tr><td>Short or long watermark delay</td><td>Short: fresh results, more late events</td><td>Long: complete results, more latency and state</td><td>Seconds for dashboards, minutes for billing reports</td></tr>
+    <tr><td>Managed or self-hosted broker</td><td>Managed: no operations, pay per use</td><td>Self-hosted: control, portability, lower cost at scale</td><td>Managed until the bill or a feature forces otherwise</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: the shop's orders topic on Redpanda</h2>
+<p class="lab-goal">Goal: run a single-node Redpanda broker (Kafka-compatible) in Docker, create a three-partition <code>orders</code> topic, predict and confirm where keyed records land, consume with a consumer group, watch lag build and a rebalance split partitions between two consumers, replay history with a second group and by rewinding offsets, and make a duplicate delivery harmless with an idempotent consumer. You need Docker, Python 3.10 or newer, and three terminal windows; it takes about 30 minutes. Redpanda runs on the <code>sdlab</code> network and publishes only its external Kafka port, 19092, to your laptop. All <code>rpk</code> commands run inside the Redpanda container, so you install nothing.</p>
+<ol class="steps">
+<li>
+<p>Make a working folder, create the lab network and start Redpanda. Kafka clients first connect to any broker address (the <em>bootstrap</em> address), then reconnect to whatever address the broker <strong>advertises</strong> in its metadata. That is why the broker has two listeners: <code>internal</code> advertises <code>redpanda:9092</code> for containers on <code>sdlab</code>, and <code>external</code> advertises <code>localhost:19092</code> for clients on your laptop. Advertising the wrong address is the most common reason a Kafka client "connects and then hangs". The <code>dev-container</code> mode relaxes production settings (fsync, resource checks) so it runs well on a laptop. If the network already exists from another lab, Docker says so and you can carry on.</p>
+<pre class="shell"><code>mkdir -p ~/sd-messaging-lab &amp;&amp; cd ~/sd-messaging-lab
+docker network create sdlab
+docker run -d --name redpanda --network sdlab -p 19092:19092 \
+  docker.redpanda.com/redpandadata/redpanda:v24.2.7 \
+  redpanda start --mode dev-container --smp 1 --memory 1G \
+  --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+  --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+# wait until the broker reports itself healthy
+until docker exec redpanda rpk cluster health 2&gt;/dev/null | grep -q 'Healthy:.*true'; do sleep 1; done
+docker exec redpanda rpk cluster info</code></pre>
+<pre class="output"><code>CLUSTER
+=======
+redpanda.5b7c0e2a-41d9-4f63-9a8e-2c6f1d0b7e94
+
+BROKERS
+=======
+ID    HOST      PORT
+0*    redpanda  9092</code></pre>
+<p>The asterisk marks the controller. A production cluster would have three or more brokers and topics with replication factor 3; one broker is enough to see partitions, offsets and groups.</p>
+</li>
+<li>
+<p>Before creating the topic, predict where each key will go. Kafka's default partitioner (and Redpanda's <code>rpk</code>, which uses the same rule) hashes the key bytes with murmur2 and takes the result modulo the partition count. This short script reproduces that, checked against the test values in Kafka's own source. Run it for three partitions, then for four, to see why adding partitions later breaks per-key ordering.</p>
+<pre class="shell"><code>cat &gt; partition.py &lt;&lt;'EOF'
+import sys
+
+
+def murmur2(data):
+    m = 0x5BD1E995
+    h = (0x9747B28C ^ len(data)) &amp; 0xFFFFFFFF
+    whole = len(data) // 4
+    for i in range(whole):
+        k = int.from_bytes(data[4 * i:4 * i + 4], "little")
+        k = (k * m) &amp; 0xFFFFFFFF
+        k ^= k &gt;&gt; 24
+        k = (k * m) &amp; 0xFFFFFFFF
+        h = ((h * m) &amp; 0xFFFFFFFF) ^ k
+    tail = data[4 * whole:]
+    if len(tail) == 3:
+        h ^= tail[2] &lt;&lt; 16
+    if len(tail) &gt;= 2:
+        h ^= tail[1] &lt;&lt; 8
+    if len(tail) &gt;= 1:
+        h ^= tail[0]
+        h = (h * m) &amp; 0xFFFFFFFF
+    h ^= h &gt;&gt; 13
+    h = (h * m) &amp; 0xFFFFFFFF
+    h ^= h &gt;&gt; 15
+    return h
+
+
+partitions = int(sys.argv[1])
+for key in sys.argv[2:]:
+    p = (murmur2(key.encode()) &amp; 0x7FFFFFFF) % partitions
+    print(f"{key:7} -&gt; partition {p}")
+EOF
+python3 partition.py 3 alice bob carol dave erin frank
+python3 partition.py 4 alice bob carol dave</code></pre>
+<pre class="output"><code>alice   -&gt; partition 0
+bob     -&gt; partition 0
+carol   -&gt; partition 2
+dave    -&gt; partition 1
+erin    -&gt; partition 2
+frank   -&gt; partition 1
+alice   -&gt; partition 1
+bob     -&gt; partition 2
+carol   -&gt; partition 2
+dave    -&gt; partition 2</code></pre>
+<p>With three partitions alice and bob share partition 0. With four, every one of these customers moves, so any of their events still waiting in the old partitions could be processed after newer events in the new ones.</p>
+</li>
+<li>
+<p>Create the <code>orders</code> topic with three partitions (replication factor 1, since there is one broker) and look at its partitions. Then produce seven order events keyed by customer. The format string <code>'%k %v\n'</code> tells <code>rpk</code> that each input line is a key, a space, and then the value up to the end of the line.</p>
+<pre class="shell"><code>docker exec redpanda rpk topic create orders --partitions 3 --replicas 1
+docker exec redpanda rpk topic describe orders -p
+docker exec -i redpanda rpk topic produce orders -f '%k %v\n' &lt;&lt;'EOF'
+alice evt_101 ord_42 placed
+bob evt_102 ord_43 placed
+carol evt_103 ord_44 placed
+alice evt_104 ord_42 paid
+dave evt_105 ord_45 placed
+carol evt_106 ord_44 paid
+alice evt_107 ord_42 shipped
+EOF</code></pre>
+<pre class="output"><code>TOPIC   STATUS
+orders  OK
+PARTITION  LEADER  EPOCH  REPLICAS  LOG-START-OFFSET  HIGH-WATERMARK
+0          0       1      [0]       0                 0
+1          0       1      [0]       0                 0
+2          0       1      [0]       0                 0
+Produced to partition 0 at offset 0 with timestamp 1765897200101.
+Produced to partition 0 at offset 1 with timestamp 1765897200103.
+Produced to partition 2 at offset 0 with timestamp 1765897200103.
+Produced to partition 0 at offset 2 with timestamp 1765897200104.
+Produced to partition 1 at offset 0 with timestamp 1765897200104.
+Produced to partition 2 at offset 1 with timestamp 1765897200105.
+Produced to partition 0 at offset 3 with timestamp 1765897200105.</code></pre>
+<p>Every record went where the script predicted, and offsets count up separately in each partition. The <strong>high watermark</strong> is the offset the next record will get (the log-end offset), once it is safely replicated.</p>
+</li>
+<li>
+<p>Consume as the group <code>shop-billing</code>. The format prints partition, offset, key and value. Records from different partitions may arrive interleaved in a different order for you, but within a partition they always come in offset order: alice's placed, paid, shipped. Then ask the broker what the group has committed.</p>
+<pre class="shell"><code>docker exec redpanda rpk topic consume orders -g shop-billing -n 7 -f '%p %o %k %v\n'
+docker exec redpanda rpk group describe shop-billing</code></pre>
+<pre class="output"><code>0 0 alice evt_101 ord_42 placed
+0 1 bob evt_102 ord_43 placed
+0 2 alice evt_104 ord_42 paid
+0 3 alice evt_107 ord_42 shipped
+2 0 carol evt_103 ord_44 placed
+2 1 carol evt_106 ord_44 paid
+1 0 dave evt_105 ord_45 placed
+GROUP        shop-billing
+COORDINATOR  0
+STATE        Empty
+BALANCER
+MEMBERS      0
+TOTAL-LAG    0
+
+TOPIC   PARTITION  CURRENT-OFFSET  LOG-START-OFFSET  LOG-END-OFFSET  LAG  MEMBER-ID  CLIENT-ID  HOST
+orders  0          4               0                 4               0
+orders  1          1               0                 1               0
+orders  2          2               0                 2               0</code></pre>
+<p><code>CURRENT-OFFSET</code> is the committed offset: the next record the group will read. The group is <code>Empty</code> because the consumer exited after seven records, but its offsets stay on the broker, so the next member picks up from here.</p>
+</li>
+<li>
+<p>Produce three more events while no billing consumer is running, and watch lag appear. This is exactly what a monitoring system scrapes to drive alerts and autoscaling.</p>
+<pre class="shell"><code>printf 'erin evt_108 ord_46 placed\nfrank evt_109 ord_47 placed\nbob evt_110 ord_43 paid\n' | docker exec -i redpanda rpk topic produce orders -f '%k %v\n'
+docker exec redpanda rpk group describe shop-billing</code></pre>
+<pre class="output"><code>Produced to partition 2 at offset 2 with timestamp 1765897260412.
+Produced to partition 1 at offset 1 with timestamp 1765897260413.
+Produced to partition 0 at offset 4 with timestamp 1765897260413.
+GROUP        shop-billing
+COORDINATOR  0
+STATE        Empty
+BALANCER
+MEMBERS      0
+TOTAL-LAG    3
+
+TOPIC   PARTITION  CURRENT-OFFSET  LOG-START-OFFSET  LOG-END-OFFSET  LAG  MEMBER-ID  CLIENT-ID  HOST
+orders  0          4               0                 5               1
+orders  1          1               0                 2               1
+orders  2          2               0                 3               1</code></pre>
+</li>
+<li>
+<p>Now run long-lived consumers and watch a rebalance. In a <strong>second terminal</strong>, start a billing consumer. It immediately prints the three waiting records (it resumes from the committed offsets) and then waits for more.</p>
+<pre class="shell"><code>docker exec -it redpanda rpk topic consume orders -g shop-billing -f '%p %o %k %v\n'</code></pre>
+<p>Back in the first terminal, describe the group: one member owns all three partitions. Then start the same command in a <strong>third terminal</strong>, wait a few seconds, and describe the group again.</p>
+<pre class="shell"><code>docker exec redpanda rpk group describe shop-billing</code></pre>
+<pre class="output"><code>GROUP        shop-billing
+COORDINATOR  0
+STATE        Stable
+BALANCER     cooperative-sticky
+MEMBERS      2
+TOTAL-LAG    0
+
+TOPIC   PARTITION  CURRENT-OFFSET  LOG-START-OFFSET  LOG-END-OFFSET  LAG  MEMBER-ID                                 CLIENT-ID  HOST
+orders  0          5               0                 5               0    rpk-0e6c3f9a-2b71-4d58-a3c4-91f7d2e8b605  rpk        /172.18.0.2
+orders  1          2               0                 2               0    rpk-0e6c3f9a-2b71-4d58-a3c4-91f7d2e8b605  rpk        /172.18.0.2
+orders  2          3               0                 3               0    rpk-7d41b8e2-95a0-4c6f-8e13-5b2a0f9c7d34  rpk        /172.18.0.2</code></pre>
+<p>The cooperative-sticky balancer moved only one partition to the new member; your member IDs and the split will differ. Produce one event per customer and watch which terminal prints each: records for a partition always go to its current owner.</p>
+<pre class="shell"><code>printf 'alice evt_111 ord_48 placed\ndave evt_112 ord_45 paid\ncarol evt_113 ord_44 shipped\n' | docker exec -i redpanda rpk topic produce orders -f '%k %v\n'</code></pre>
+<p>Press Ctrl-C in the third terminal and describe the group once more: after a short rebalance the remaining member owns all three partitions again. Then press Ctrl-C in the second terminal too. Try starting a fourth consumer while two are running if you like: with three partitions, the fourth member gets nothing.</p>
+</li>
+<li>
+<p>Replay history. A brand-new group has no committed offsets, so it starts from the beginning of the log (the <code>rpk</code> default) and reads all 13 events without affecting <code>shop-billing</code>. Then rewind <code>shop-billing</code> itself to the start; the broker only allows that while the group has no active members.</p>
+<pre class="shell"><code>docker exec redpanda rpk topic consume orders -g shop-analytics -n 13 -f '%p %o %k %v\n'
+docker exec redpanda rpk group list
+docker exec redpanda rpk group seek shop-billing --to start
+docker exec redpanda rpk group describe shop-billing</code></pre>
+<pre class="output"><code>0 0 alice evt_101 ord_42 placed
+...
+2 3 carol evt_113 ord_44 shipped
+BROKER  GROUP           STATE
+0       shop-analytics  Empty
+0       shop-billing    Empty
+TOPIC   PARTITION  PRIOR-OFFSET  CURRENT-OFFSET
+orders  0          6             0
+orders  1          3             0
+orders  2          4             0</code></pre>
+<p>The final describe shows a total lag of 13: the next billing consumer would process everything again. That is how you recover after fixing a bug in a consumer, and it is also exactly why consumers must tolerate duplicates.</p>
+</li>
+<li>
+<p>Make duplicates harmless. This consumer turns every <code>paid</code> event into an invoice, and records the event ID in a <code>processed_events</code> table in the <em>same</em> SQLite transaction. Feed it the whole topic twice, as a redelivery would. The consumer reads without a group (no <code>-g</code>), so it starts at the beginning each time and commits nothing.</p>
+<pre class="shell"><code>cat &gt; billing.py &lt;&lt;'EOF'
+import sqlite3
+import sys
+
+db = sqlite3.connect("billing.db")
+db.execute("CREATE TABLE IF NOT EXISTS processed_events (event_id TEXT PRIMARY KEY)")
+db.execute("CREATE TABLE IF NOT EXISTS invoices (id INTEGER PRIMARY KEY, order_id TEXT, event_id TEXT)")
+
+for line in sys.stdin:
+    partition, offset, customer, event_id, order_id, status = line.split()
+    if status != "paid":
+        continue
+    try:
+        with db:
+            db.execute("INSERT INTO processed_events VALUES (?)", (event_id,))
+            db.execute("INSERT INTO invoices (order_id, event_id) VALUES (?, ?)", (order_id, event_id))
+        print(f"p{partition} o{offset} {event_id}: invoice written for {order_id}")
+    except sqlite3.IntegrityError:
+        print(f"p{partition} o{offset} {event_id}: already processed, skipped")
+
+total = db.execute("SELECT COUNT(*) FROM invoices").fetchone()[0]
+print(f"invoices in the database: {total}")
+EOF
+docker exec redpanda rpk topic consume orders -n 13 -f '%p %o %k %v\n' | python3 billing.py
+# the same records again, as after a crash before the offset commit
+docker exec redpanda rpk topic consume orders -n 13 -f '%p %o %k %v\n' | python3 billing.py</code></pre>
+<pre class="output"><code>p0 o2 evt_104: invoice written for ord_42
+p0 o4 evt_110: invoice written for ord_43
+p1 o2 evt_112: invoice written for ord_45
+p2 o1 evt_106: invoice written for ord_44
+invoices in the database: 4
+p0 o2 evt_104: already processed, skipped
+p0 o4 evt_110: already processed, skipped
+p1 o2 evt_112: already processed, skipped
+p2 o1 evt_106: already processed, skipped
+invoices in the database: 4</code></pre>
+<p>Delivered twice, applied once. The <code>with db:</code> block commits both inserts together or rolls both back, which is what makes the check safe: there is no moment where the invoice exists but the event is not recorded. Delete <code>billing.db</code> and edit the script to drop the <code>processed_events</code> insert if you want to see eight invoices instead.</p>
+</li>
+<li>
+<p>Clean up: stop any consumers still running in the other terminals with Ctrl-C, then remove the container, the network and the working folder. If another lab still uses <code>sdlab</code>, Docker refuses to remove the network; that is fine.</p>
+<pre class="shell"><code>docker rm -f redpanda
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-messaging-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker exec redpanda rpk cluster health</code></td><td>Show whether the cluster is healthy, which nodes are down and any leaderless or under-replicated partitions.</td></tr>
+    <tr><td><code>docker exec redpanda rpk cluster info</code></td><td>List the cluster ID and brokers with their advertised addresses; the asterisk marks the controller.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic create orders --partitions 3 --replicas 1</code></td><td>Create a topic with a fixed partition count and replication factor.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic list</code></td><td>List topics with their partition and replica counts.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic describe orders -p</code></td><td>Show each partition's leader, replicas, log-start offset and high watermark.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic alter-config orders --set retention.ms=86400000</code></td><td>Change a topic setting, here retention to one day.</td></tr>
+    <tr><td><code>docker exec -i redpanda rpk topic produce orders -f '%k %v\n'</code></td><td>Produce one record per input line, with the first word as the key.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic consume orders -n 5 -f '%p %o %k %v\n'</code></td><td>Read five records from the start without a group, printing partition, offset, key and value.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic consume orders -g shop-billing</code></td><td>Consume as a member of a group, resuming from and committing the group's offsets.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic consume orders -o -2</code></td><td>Read the last two records of every partition.</td></tr>
+    <tr><td><code>docker exec redpanda rpk group list</code></td><td>List consumer groups and their states.</td></tr>
+    <tr><td><code>docker exec redpanda rpk group describe shop-billing</code></td><td>Show the group's state, members, partition assignment, committed offsets and lag.</td></tr>
+    <tr><td><code>docker exec redpanda rpk group seek shop-billing --to start</code></td><td>Rewind an inactive group's offsets to replay the topic (also <code>--to end</code> or a timestamp).</td></tr>
+    <tr><td><code>docker exec redpanda rpk group delete shop-analytics</code></td><td>Delete an inactive group and its committed offsets.</td></tr>
+    <tr><td><code>docker exec redpanda rpk topic delete orders</code></td><td>Delete a topic and all its records.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Checkout currently calls the email service synchronously after each order, and during the flash sale the email provider slows down to 3 seconds per call. What happens to checkout, and how does a queue change it?</summary>
+  <div><p>Each checkout request now waits 3 seconds for the email call, so request threads and connections pile up, latency soars and checkout can fail even though nothing is wrong with orders or payments: the slowest dependency sets the pace. With a queue, checkout publishes an <code>OrderPlaced</code> event (milliseconds) and returns. The email consumer works through the backlog at whatever pace the provider allows; emails arrive late, but no order is lost or slowed. The cost is a broker to run, eventual rather than immediate emails, and the need to handle duplicates and monitor lag.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The <code>orders</code> topic has 3 partitions. Billing is falling behind, so the team scales its consumer group from 3 to 10 pods. Why does throughput not improve, and what would?</summary>
+  <div><p>Within one group each partition is read by exactly one member, so only 3 of the 10 pods receive partitions and the other 7 sit idle. To go faster you need more partitions (ideally created up front, since adding them remaps keys and breaks per-key ordering during the change), or faster processing per record: batching database writes, fixing a slow query, or processing different keys in parallel inside one consumer while keeping per-key order.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Shipping events must be applied in order per order: <code>placed</code>, then <code>paid</code>, then <code>shipped</code>. Which record key do you choose, and what could still put them out of order?</summary>
+  <div><p>Key by order ID, so all events of one order land in the same partition in the order they were produced. Things that can still reorder them: the producer emitting them from different services or instances without coordination (ordering is only per producer per partition), producer retries without idempotence (on by default since Kafka 3.0), increasing the partition count, retry topics that let a failed event be overtaken, and a consumer that hands records to a thread pool without keeping per-key order.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A teammate says, "We turned on Kafka exactly-once, so the billing consumer can't create duplicate invoices." Billing reads from Kafka and writes to PostgreSQL. Are they right?</summary>
+  <div><p>No. Kafka's idempotent producer and transactions give exactly-once only for records and offsets inside Kafka. Billing's write goes to PostgreSQL, outside the Kafka transaction, so a crash after the database commit but before the offset commit still redelivers the record. Billing must be an idempotent consumer: record the event ID in the same database transaction as the invoice (a <code>processed_events</code> table with a primary key, or a unique constraint on the invoice's event ID) and skip events it has already applied.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>One <code>OrderPlaced</code> event has a malformed currency field and the billing consumer throws an exception on it every time. What happens on a Kafka partition with naive retries, and what should the consumer do?</summary>
+  <div><p>The consumer can never commit past the bad record, so it retries forever and every later record in that partition, for every key, stops: head-of-line blocking, with lag growing until someone notices. Classify the error as permanent and send the record straight to a dead-letter topic (with the error, source partition and offset in headers), commit past it and continue; alert on the DLQ, fix the cause and redrive. For transient errors, retry with backoff first, either in place for a short while or via a retry topic.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The live dashboard counts orders per minute. After a 20-minute consumer outage, it shows one minute with 20 times the normal orders and 20 empty minutes before it. What went wrong, and how do watermarks relate to the fix?</summary>
+  <div><p>The aggregation windows by processing time (when the processor saw the event), so the backlog that arrived all at once after the outage was counted in the minute it was processed. Window by event time instead, using the timestamp the producer put on each order, so each order lands in the minute it actually happened. A watermark then decides when each event-time window is complete enough to emit: events arriving after the watermark passed their window are late and must be dropped, side-output or used to update an already-emitted result, depending on the allowed lateness you choose.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your laptop app is configured with bootstrap address <code>localhost:19092</code>. It connects, then every request times out. The broker was started with <code>--advertise-kafka-addr internal://redpanda:9092,external://redpanda:19092</code>. Why?</summary>
+  <div><p>The client only uses the bootstrap address to fetch metadata; then it connects to the address the broker advertises for that listener, here <code>redpanda:19092</code>. Your laptop cannot resolve the container name <code>redpanda</code>, so every connection after the first fails. The external listener must advertise an address the external client can reach, such as <code>localhost:19092</code>, while the internal one advertises <code>redpanda:9092</code> for containers on the network.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Messaging decouples producers from consumers in time, availability and pace: a queue turns a spike into a delay instead of an outage, at the cost of eventual results, another system to run, and duplicates to handle.</li>
+  <li>Queues hand each message to one competing consumer and delete it on acknowledgement; pub/sub copies it to every subscriber; a log keeps records for a retention period so many groups can read and replay independently.</li>
+  <li>RabbitMQ routes through exchanges and bindings into queues, with acks and prefetch per consumer; SQS hides received messages for a visibility timeout and redrives repeat failures to a DLQ.</li>
+  <li>Kafka splits a topic into partitions, each an ordered, replicated log with offsets; the key picks the partition, so order is guaranteed per key and never across partitions. Use <code>acks=all</code> with <code>min.insync.replicas=2</code> for data you cannot lose.</li>
+  <li>A consumer group gives each partition to one member and stores committed offsets; members joining or leaving trigger a rebalance, and partitions cap the useful number of consumers.</li>
+  <li>Process then acknowledge gives at-least-once delivery; make it effectively-once with idempotent consumers that record event IDs in the same transaction as their effect. Kafka's exactly-once covers only Kafka-to-Kafka pipelines.</li>
+  <li>Watch consumer lag, in messages and in time; scale consumers on lag, not CPU, within the partition limit.</li>
+  <li>Retry transient failures with backoff, send poison messages to a dead-letter queue, alert on it and redrive after the fix.</li>
+  <li>Design messages like public APIs: past-tense events, a stable envelope with an event ID, a schema in a registry with compatibility rules, and fat events when consumers need to replay.</li>
+  <li>Stream processors compute continuously over windows; use event time with watermarks for correct results, and decide explicitly what happens to late events.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

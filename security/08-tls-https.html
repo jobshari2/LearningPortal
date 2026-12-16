@@ -1,0 +1,1157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TLS and HTTPS | Security | Field Guide</title>
+<meta name="description" content="TLS and HTTPS explained: the TLS 1.3 handshake message by message, certificate checks, cipher suites, forward secrecy, 0-RTT, SNI and Encrypted Client Hello, HSTS, server configuration and how to debug every common certificate error with openssl and curl.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="security" data-module="tls-https">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">08</p>
+  <h1>TLS and HTTPS</h1>
+  <p class="plate-lede">Follow a TLS 1.3 handshake message by message, read a cipher suite at a glance, harden a site with HSTS, and debug every common certificate error with openssl and curl.</p>
+</header>
+
+<p class="lede">Almost every byte your applications send over a network should travel inside TLS: web pages, API calls, database connections, mail between servers. When it works nobody notices. When it breaks you get a cryptic message like <code>unable to get local issuer certificate</code> and a service that will not start. This module explains what TLS actually does, step by step, so that those messages start to make sense and you can fix them in minutes.</p>
+
+<p>You should already know what a certificate is and how a chain of trust works. If not, read <a href="07-pki-certificates.html">module 07, Certificates and PKI</a> first; this module builds on it and links back to it instead of repeating it. The key exchange and signatures come from <a href="02-cryptography.html">module 02</a>.</p>
+
+<h2 id="what-tls-gives">What TLS gives you, and what it does not</h2>
+
+<p>Think of TLS as an <strong>armoured van with a checked driver</strong> running between your browser and a server. Nobody on the road can see the cargo, nobody can swap a parcel without it showing, and before anything is loaded the driver shows a passport issued by an authority you trust. That is all it does. It does not stop a thief who is already inside the warehouse at either end, and anyone watching the road can still see the van, where it goes and how often.</p>
+
+<p><strong>TLS</strong> (Transport Layer Security) is the protocol that builds that van. It gives three guarantees:</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Confidentiality</h4>
+    <p>Data is encrypted with keys that only the two endpoints know. An eavesdropper on the café Wi-Fi, the ISP or a compromised router sees only ciphertext.</p>
+  </div>
+  <div class="panel">
+    <h4>Integrity</h4>
+    <p>Every record carries an authentication tag. Change, remove, reorder or replay a single byte and the receiver detects it and closes the connection.</p>
+  </div>
+  <div class="panel">
+    <h4>Server authentication</h4>
+    <p>The server proves, with a certificate and a signature, that it really is <code>shop.example</code>. The client can optionally prove its identity too; that is mutual TLS, in <a href="09-mtls-cert-automation.html">module 09</a>.</p>
+  </div>
+  <div class="panel">
+    <h4>What it does not do</h4>
+    <p>It does not secure the endpoints (malware in the browser, a hacked server), it does not hide who talks to whom, and it says nothing about whether the site is honest. Phishing sites have valid certificates too.</p>
+  </div>
+</div>
+
+<dl class="terms">
+  <dt>TLS</dt>
+  <dd>Transport Layer Security, the protocol that encrypts and authenticates a connection. Current version: TLS 1.3 (RFC 8446, 2018).</dd>
+  <dt>SSL</dt>
+  <dd>Secure Sockets Layer, TLS's predecessor from Netscape. Every SSL version is broken and forbidden, but the name lives on in "SSL certificate" and "OpenSSL".</dd>
+  <dt>HTTPS</dt>
+  <dd>HTTP sent inside TLS, by default on TCP port 443 (or UDP port 443 for HTTP/3).</dd>
+  <dt>Handshake</dt>
+  <dd>The first few messages of a connection, in which the two sides agree on a version and algorithms, create shared keys and authenticate the server.</dd>
+  <dt>Record</dt>
+  <dd>The unit TLS sends after the handshake: a chunk of application data, encrypted and tagged.</dd>
+  <dt>AEAD</dt>
+  <dd>Authenticated Encryption with Associated Data: an encryption mode that also detects tampering, such as AES-GCM or ChaCha20-Poly1305. TLS 1.3 uses nothing else.</dd>
+  <dt>RTT</dt>
+  <dd>Round-trip time: one message there and the answer back. Handshake speed is counted in round trips.</dd>
+</dl>
+
+<h3 id="tls-versions">TLS versions and their status</h3>
+
+<table>
+  <thead><tr><th>Version</th><th>Published</th><th>Status today</th></tr></thead>
+  <tbody>
+    <tr><td>SSL 2.0, SSL 3.0</td><td>1995, 1996</td><td>Forbidden (RFC 6176 and RFC 7568). SSL 3.0 fell to the POODLE attack in 2014.</td></tr>
+    <tr><td>TLS 1.0</td><td>1999 (RFC 2246)</td><td>Deprecated by RFC 8996 (March 2021). Browsers switched it off in 2020.</td></tr>
+    <tr><td>TLS 1.1</td><td>2006 (RFC 4346)</td><td>Deprecated by RFC 8996 together with 1.0.</td></tr>
+    <tr><td>TLS 1.2</td><td>2008 (RFC 5246)</td><td>Still acceptable when limited to ECDHE key exchange and AEAD ciphers (RFC 9325). Needed for some older clients.</td></tr>
+    <tr><td>TLS 1.3</td><td>2018 (RFC 8446)</td><td>Current. Faster, simpler and safer by design. Enable it everywhere.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <strong>The short version</strong>
+  <p>Allow TLS 1.2 and TLS 1.3, nothing older. Turn off TLS 1.2 too once all your clients speak 1.3, which is already true for current browsers, mobile operating systems and OpenSSL 1.1.1 or later.</p>
+</div>
+
+<h2 id="where-tls-sits">Where TLS sits</h2>
+
+<p>TLS sits between the application protocol and the transport. HTTP does not know how to encrypt anything; it hands its bytes to TLS, which encrypts them into records and hands those to TCP. The same layer protects many other protocols: SMTP and IMAP for mail, LDAPS, PostgreSQL and MySQL connections, gRPC, MQTT and AMQP message brokers.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="tls-layers-title tls-layers-desc">
+  <title id="tls-layers-title">Where TLS sits in the network stack</title>
+  <desc id="tls-layers-desc">Two protocol stacks side by side. On the left, HTTP/1.1 and HTTP/2 run over TLS, which runs over TCP and IP. On the right, HTTP/3 runs over QUIC, which carries the TLS 1.3 handshake inside it, over UDP and IP. Everything above the TLS layer is hidden; addresses, ports, sizes, timing and the server name stay visible.</desc>
+  <text class="k-t k-t-b k-t-c" x="190" y="26">HTTP/1.1 and HTTP/2</text>
+  <text class="k-t k-t-b k-t-c" x="530" y="26">HTTP/3</text>
+  <rect class="k-box" x="60" y="40" width="260" height="46" rx="8"/>
+  <text class="k-t k-t-c" x="190" y="68">HTTP: GET /cart, cookies, body</text>
+  <rect class="k-box" x="400" y="40" width="260" height="46" rx="8"/>
+  <text class="k-t k-t-c" x="530" y="68">HTTP/3: the same requests</text>
+  <rect class="s-trust" x="60" y="96" width="260" height="46" rx="8"/>
+  <use href="#i-lock" x="72" y="105" width="28" height="28" class="i-ok"/>
+  <text class="k-t k-t-b k-t-c" x="204" y="124">TLS 1.3 records</text>
+  <rect class="s-trust" x="400" y="96" width="260" height="46" rx="8"/>
+  <use href="#i-lock" x="412" y="105" width="28" height="28" class="i-ok"/>
+  <text class="k-t k-t-b k-t-c" x="544" y="124">QUIC, TLS 1.3 inside</text>
+  <rect class="k-box" x="60" y="152" width="260" height="46" rx="8"/>
+  <text class="k-t k-t-c" x="190" y="180">TCP, port 443</text>
+  <rect class="k-box" x="400" y="152" width="260" height="46" rx="8"/>
+  <text class="k-t k-t-c" x="530" y="180">UDP, port 443</text>
+  <rect class="k-box" x="60" y="208" width="260" height="46" rx="8"/>
+  <text class="k-t k-t-c" x="190" y="236">IP: who talks to whom</text>
+  <rect class="k-box" x="400" y="208" width="260" height="46" rx="8"/>
+  <text class="k-t k-t-c" x="530" y="236">IP: who talks to whom</text>
+  <text class="k-t-sm k-t-b k-t-ok k-t-c" x="360" y="67">hidden</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="360" y="179">visible</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="360" y="235">visible</text>
+  <use href="#i-eye" x="60" y="266" width="30" height="30" class="i-bad"/>
+  <text class="k-t-sm" x="100" y="279">An on-path observer still sees IP addresses, ports, packet sizes and timing,</text>
+  <text class="k-t-sm" x="100" y="295">plus the server name (SNI) unless Encrypted Client Hello is used.</text>
+</svg>
+<figcaption>TLS hides everything above it: the URL path, headers, cookies and bodies. It cannot hide the layers below it, which the network needs in order to deliver packets.</figcaption>
+</figure>
+
+<p><strong>HTTP/3</strong> runs over <strong>QUIC</strong> (RFC 9000), a transport built on UDP. QUIC does not run TLS records on top of itself; instead it carries the TLS 1.3 handshake messages inside its own frames (RFC 9001) and uses the keys TLS produces to encrypt its packets. The handshake you are about to see is the same in both worlds, and QUIC can never be unencrypted. Browsers learn that a site speaks HTTP/3 from an <code>Alt-Svc: h3=":443"</code> response header or a DNS <code>HTTPS</code> record, then try QUIC on the next connection.</p>
+
+<h2 id="handshake">The TLS 1.3 handshake, message by message</h2>
+
+<p>Before any application data flows, the client and server run a handshake. In everyday terms: the client says hello and, to save time, already tosses over its half of a secret recipe. The server answers with its own half, and from that moment both can mix a shared key that nobody listening can reproduce. Everything after that is sealed. Inside the sealed channel the server shows its passport (certificate), signs a statement about the whole conversation so far, and both sides confirm that nobody tampered with any message.</p>
+
+<p>Step through it below. Each arrow is one TLS message; the shaded area is encrypted.</p>
+
+<figure class="anim" data-autoplay data-interval="3600">
+<figcaption class="anim-title">The TLS 1.3 handshake, one message at a time</figcaption>
+<svg viewBox="0 0 720 410" role="img" aria-labelledby="hs-title">
+  <title id="hs-title">A TLS 1.3 full handshake between a browser and shop.example, ending in application data after one round trip</title>
+  <use href="#i-browser" x="40" y="12" width="44" height="44" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="62" y="74">Client</text>
+  <use href="#i-server" x="636" y="12" width="44" height="44" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="658" y="74">shop.example</text>
+  <path class="k-line k-dash" d="M62 82 V402"/>
+  <path class="k-line k-dash" d="M658 82 V402"/>
+  <use href="#i-eye" x="300" y="14" width="34" height="34" class="i-bad"/>
+  <text class="k-t-sm k-t-b k-t-bad" x="342" y="28">on-path observer sees</text>
+  <text class="k-t-sm k-t-mono" x="342" y="44" data-text="1:SNI shop.example, ALPN list;2:two public key shares;3:only ciphertext;8:ciphertext, sizes, timing">SNI shop.example, ALPN list</text>
+  <g data-show="3-">
+    <rect class="s-secret" x="76" y="186" width="568" height="178" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-secret" x="88" y="202">encrypted</text>
+  </g>
+  <g data-show="1-" data-hl="1">
+    <path class="k-line-helm" d="M66 112 H650" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="104">ClientHello: key_share, SNI, ALPN</text>
+  </g>
+  <g data-show="2-" data-hl="2">
+    <path class="k-line-helm" d="M654 150 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="142">ServerHello: chosen suite + key_share</text>
+  </g>
+  <g data-show="2-">
+    <use href="#i-key" x="50" y="160" width="24" height="24" class="i-secret"/>
+    <use href="#i-key" x="646" y="160" width="24" height="24" class="i-secret"/>
+    <text class="k-t-sm k-t-secret k-t-c" x="360" y="176">both sides derive the same keys from the two shares</text>
+  </g>
+  <g data-show="3-" data-hl="3">
+    <path class="k-line-helm" d="M654 214 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="206">EncryptedExtensions: ALPN = h2</text>
+  </g>
+  <g data-show="4-" data-hl="4">
+    <path class="k-line-helm" d="M654 248 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="240">Certificate: shop.example + intermediate</text>
+  </g>
+  <use href="#i-cert" x="586" y="236" width="24" height="24" class="i-helm" data-show="4-" data-pos="4:-490,0"/>
+  <g data-show="5-" data-hl="5">
+    <path class="k-line-helm" d="M654 282 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="274">CertificateVerify: signature over the transcript</text>
+    <use href="#i-signature" x="590" y="270" width="24" height="24" class="i-secret"/>
+  </g>
+  <g data-show="6-" data-hl="6">
+    <path class="k-line-helm" d="M654 316 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="308">Finished: MAC over the whole handshake</text>
+  </g>
+  <use href="#i-check" x="51" y="321" width="22" height="22" class="i-ok" data-show="7-"/>
+  <g data-show="7-" data-hl="7">
+    <path class="k-line-helm" d="M66 350 H650" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="342">Finished: the client confirms it too</text>
+  </g>
+  <g data-show="8" data-hl="8">
+    <path class="k-line-ok k-flow" d="M70 388 H650" marker-end="url(#k-arrow-ok)" marker-start="url(#k-arrow-ok)"/>
+    <text class="k-t k-t-b k-t-ok k-t-c" x="360" y="380">Application data: GET / and the response</text>
+  </g>
+  <g data-show="8">
+    <path class="k-line" d="M32 112 H24 V350 H32"/>
+    <text class="k-t-sm k-t-b k-t-c" x="16" y="231" transform="rotate(-90 16 231)">1 round trip</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>ClientHello.</strong> The client sends a random number, the versions it supports (the <code>supported_versions</code> extension lists TLS 1.3 and 1.2), its cipher suites, and, new in 1.3, a <strong>key share</strong>: a fresh public key for a group it expects the server to accept, such as <code>X25519MLKEM768</code> or <code>X25519</code>. It also names the site (<strong>SNI</strong>, <code>shop.example</code>) and the protocols it speaks (<strong>ALPN</strong>, <code>h2, http/1.1</code>). All of this is plaintext.</li>
+  <li><strong>ServerHello.</strong> The server picks one cipher suite, for example <code>TLS_AES_128_GCM_SHA256</code>, and answers with its own key share. Each side combines its private key with the other's public share and reaches the same shared secret (Diffie-Hellman), then runs HKDF over it and the transcript to derive handshake keys. The observer saw both public shares and still cannot compute the secret. If the client guessed a group the server does not support, the server sends a HelloRetryRequest instead, costing one extra round trip.</li>
+  <li><strong>EncryptedExtensions.</strong> From here on everything is encrypted. The server confirms the extensions that are not needed to set up keys, such as the chosen ALPN protocol <code>h2</code>. A server that wants a client certificate would send a CertificateRequest at this point (<a href="09-mtls-cert-automation.html">module 09</a>).</li>
+  <li><strong>Certificate.</strong> The server sends its certificate chain: the leaf certificate for <code>shop.example</code> and the intermediate CA that signed it, never the root. In TLS 1.2 this travelled in plaintext; in 1.3 an observer cannot even see which certificate was used.</li>
+  <li><strong>CertificateVerify.</strong> The server signs a hash of every handshake message so far with the private key that matches the certificate. This proves it holds the key, and because the transcript includes both random values and key shares, the signature cannot be replayed into another handshake.</li>
+  <li><strong>Finished (server).</strong> A MAC (message authentication code) over the whole transcript, keyed from the handshake secret. If anyone had changed an earlier message, for example by deleting strong cipher suites from the ClientHello to force a weak one (a downgrade attack), the values would not match. The server may already send data now.</li>
+  <li><strong>The client checks and finishes.</strong> The client verifies the certificate chain up to a root it trusts, the name, the dates, the CertificateVerify signature and the server's Finished. If anything fails it aborts with an alert such as <code>bad_certificate</code> or <code>unknown_ca</code>. Otherwise it sends its own Finished.</li>
+  <li><strong>Application data.</strong> Both sides switch to application traffic keys and the HTTP request goes out after exactly one round trip. Shortly afterwards the server sends a NewSessionTicket so the next connection can resume faster (see <a href="#resumption">resumption</a>).</li>
+</ol>
+</figure>
+
+<p>Notice what is <em>not</em> in the handshake: no RSA encryption of a secret, no ChangeCipherSpec doing real work, no renegotiation, no compression. TLS 1.3 removed every feature that had led to an attack in the previous twenty years. (You will still see a dummy ChangeCipherSpec message in debug output; it is there only to keep old middleboxes happy.)</p>
+
+<h3 id="key-exchange">How two strangers agree on a key in public</h3>
+
+<p>The classic analogy is mixing paint. Both sides start from the same public colour (yellow). Each adds a secret colour of its own and sends the mixture across. Each then adds its own secret colour again to the mixture it received. Both end up with the same muddy brown, while an observer who saw yellow and both mixtures cannot unmix them to get the secret colours. That is <strong>Diffie-Hellman</strong> key exchange.</p>
+
+<p>Real TLS uses elliptic-curve Diffie-Hellman (<strong>ECDHE</strong>, the final E for <em>ephemeral</em>): a brand-new key pair for every connection, thrown away afterwards. Try the arithmetic version with small numbers. Pick secrets for both sides and check that they arrive at the same shared value, even though only the public values cross the wire:</p>
+
+<div class="play" data-play="dh" data-p="23" data-g="5"></div>
+
+<h3 id="post-quantum">Post-quantum key exchange is already on</h3>
+
+<p>A large enough quantum computer could solve the elliptic-curve problem behind X25519. Nobody has one yet, but an attacker can record traffic today and decrypt it later ("harvest now, decrypt later"). The fix is already deployed: <strong>X25519MLKEM768</strong> combines classic X25519 with <strong>ML-KEM-768</strong>, the post-quantum key-encapsulation mechanism standardised by NIST as FIPS 203. The two secrets are mixed, so an attacker has to break both.</p>
+
+<ul>
+  <li>It is on by default in Chrome and Edge 131 and later (November 2024), Firefox 132 and later on desktop, and in Apple's operating systems from iOS 26 and macOS 26 (2025).</li>
+  <li>OpenSSL 3.5 (April 2025) and Go 1.24 offer it by default, so any server built against them negotiates it automatically. Large CDNs such as Cloudflare report that most human traffic they see now uses it.</li>
+  <li>The client's key share grows to about 1.2 KB, so the ClientHello no longer fits in one packet. A few old middleboxes choked on that, which is the main compatibility issue.</li>
+  <li>Certificates and signatures are still classical. That is less urgent: a signature only has to resist forgery during the handshake, not for decades.</li>
+</ul>
+
+<pre class="shell"><code># Which group did your connection use? (needs OpenSSL 3.5 or later on your side)
+openssl s_client -connect www.cloudflare.com:443 -brief &lt;/dev/null</code></pre>
+
+<pre class="output"><code>CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+Ciphersuite: TLS_AES_256_GCM_SHA384
+Peer certificate: CN=www.cloudflare.com
+Hash used: SHA256
+Signature type: ecdsa_secp256r1_sha256
+Verification: OK
+Negotiated TLS1.3 group: X25519MLKEM768
+DONE</code></pre>
+
+<h2 id="certificate-checks">What the client checks about the certificate</h2>
+
+<p>Receiving a certificate proves nothing on its own; anybody can make one. Think of a border officer looking at a passport. Was it issued by a government I recognise? Does the photo match the person in front of me? Has it expired? Is it actually a passport and not a library card? Has it been reported stolen? A TLS client asks the same questions:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="checks-title checks-desc">
+  <title id="checks-title">Six checks a client makes before trusting a server certificate</title>
+  <desc id="checks-desc">A certificate for shop.example sits in the middle. Connectors link its fields to six checks: chain of trust, validity dates and name on the left, key usage, revocation and certificate transparency on the right. If all pass, the connection proceeds.</desc>
+  <text class="k-t k-t-b k-t-c" x="360" y="24">What the client checks before it trusts the server</text>
+  <rect class="s-trust" x="230" y="40" width="260" height="252" rx="10"/>
+  <use href="#i-cert" x="244" y="50" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="282" y="71">shop.example</text>
+  <text class="k-t-sm k-t-mono" x="244" y="102">Issuer: Example TLS CA 1</text>
+  <text class="k-t-sm k-t-mono" x="244" y="126">Valid: 2026-12-01 to 2027-03-01</text>
+  <text class="k-t-sm k-t-mono" x="244" y="150">SAN: shop.example</text>
+  <text class="k-t-sm k-t-mono" x="244" y="174">Key usage: digitalSignature</text>
+  <text class="k-t-sm k-t-mono" x="244" y="198">EKU: serverAuth</text>
+  <text class="k-t-sm k-t-mono" x="244" y="222">CRL: http://crl.example/1.crl</text>
+  <text class="k-t-sm k-t-mono" x="244" y="246">SCTs: 2 log signatures</text>
+  <text class="k-t-sm k-t-mono" x="244" y="270">Signature: ecdsa-with-SHA256</text>
+  <use href="#i-shield" x="14" y="82" width="24" height="24" class="i-ok"/>
+  <text class="k-t k-t-b" x="46" y="94">1. Chain of trust</text>
+  <text class="k-t-sm" x="46" y="110">signed by a CA you trust</text>
+  <path class="k-line k-dash" d="M196 98 H228"/>
+  <use href="#i-clock" x="14" y="142" width="24" height="24" class="i-ok"/>
+  <text class="k-t k-t-b" x="46" y="154">2. Dates</text>
+  <text class="k-t-sm" x="46" y="170">today is within the dates</text>
+  <path class="k-line k-dash" d="M200 158 L228 122"/>
+  <use href="#i-globe" x="14" y="202" width="24" height="24" class="i-ok"/>
+  <text class="k-t k-t-b" x="46" y="214">3. Name</text>
+  <text class="k-t-sm" x="46" y="230">shop.example is in the SAN</text>
+  <path class="k-line k-dash" d="M206 218 L228 146"/>
+  <use href="#i-gear" x="506" y="168" width="24" height="24" class="i-ok"/>
+  <text class="k-t k-t-b" x="538" y="180">4. Usage</text>
+  <text class="k-t-sm" x="538" y="196">allowed for TLS servers</text>
+  <path class="k-line k-dash" d="M492 186 H502"/>
+  <use href="#i-doc" x="506" y="210" width="24" height="24" class="i-ok"/>
+  <text class="k-t k-t-b" x="538" y="222">5. Not revoked</text>
+  <text class="k-t-sm" x="538" y="238">not on the CA's CRL</text>
+  <path class="k-line k-dash" d="M492 218 L502 222"/>
+  <use href="#i-eye" x="506" y="252" width="24" height="24" class="i-ok"/>
+  <text class="k-t k-t-b" x="538" y="264">6. Logged in CT</text>
+  <text class="k-t-sm" x="538" y="280">has enough valid SCTs</text>
+  <path class="k-line k-dash" d="M492 242 L502 262"/>
+  <use href="#i-browser" x="590" y="54" width="48" height="48" class="i-helm"/>
+  <use href="#i-lock" x="626" y="84" width="22" height="22" class="i-ok"/>
+  <text class="k-t-sm k-t-b k-t-ok k-t-c" x="614" y="124">all six pass:</text>
+  <text class="k-t-sm k-t-c" x="614" y="140">connection proceeds</text>
+</svg>
+<figcaption>The six checks a browser runs on the certificate chain. A seventh, the CertificateVerify signature in the handshake, proves the server holds the matching private key.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Check</th><th>What the client does</th><th>Typical failure</th></tr></thead>
+  <tbody>
+    <tr><td>1. Chain of trust</td><td>Builds a path from the leaf through intermediates to a root in its trust store and verifies every signature on the way (<a href="07-pki-certificates.html#chain-of-trust">module 07</a>).</td><td><code>unable to get local issuer certificate</code>, <code>self-signed certificate</code></td></tr>
+    <tr><td>2. Dates</td><td>Compares its own clock with <code>notBefore</code> and <code>notAfter</code> of every certificate in the chain.</td><td><code>certificate has expired</code>, <code>certificate is not yet valid</code></td></tr>
+    <tr><td>3. Name</td><td>Looks for the host name it connected to in the Subject Alternative Name (SAN) extension. The Common Name (CN) is ignored by browsers.</td><td><code>hostname mismatch</code>, <code>ERR_CERT_COMMON_NAME_INVALID</code></td></tr>
+    <tr><td>4. Usage</td><td>Checks key usage and extended key usage (EKU <code>serverAuth</code>), and that intermediates have <code>CA:TRUE</code>.</td><td><code>unsupported certificate purpose</code></td></tr>
+    <tr><td>5. Revocation</td><td>Checks whether the CA has revoked the certificate, using a CRL (certificate revocation list), a browser-pushed summary of CRLs, or OCSP (<a href="07-pki-certificates.html#revocation">module 07</a>).</td><td><code>certificate revoked</code>, <code>ERR_CERT_REVOKED</code></td></tr>
+    <tr><td>6. Transparency</td><td>Browsers require proof (SCTs, signed certificate timestamps) that the certificate was published in public Certificate Transparency logs (<a href="07-pki-certificates.html#certificate-transparency">module 07</a>).</td><td><code>ERR_CERTIFICATE_TRANSPARENCY_REQUIRED</code></td></tr>
+  </tbody>
+</table>
+
+<p>Click any field of this sample certificate to see what it means and which check uses it:</p>
+
+<div class="play" data-play="cert"></div>
+
+<h3 id="names-and-wildcards">Names and wildcards</h3>
+
+<ul>
+  <li><strong>SAN, not CN.</strong> Browsers stopped looking at the Common Name for host names years ago (Chrome 58 in 2017). A certificate whose name is only in the CN fails. Always put every name in <code>subjectAltName</code>.</li>
+  <li><strong>Wildcards cover exactly one label.</strong> <code>*.shop.example</code> matches <code>api.shop.example</code> but not <code>shop.example</code> itself and not <code>v2.api.shop.example</code>. Add the bare domain as a second SAN.</li>
+  <li><strong>IP addresses</strong> need an <code>IP:</code> SAN entry, not a DNS one. Public CAs rarely issue them (Let's Encrypt offers them only as short-lived certificates); private CAs can.</li>
+  <li><strong>Internal names</strong> such as <code>db.corp</code> or <code>api.internal</code> cannot get a public certificate at all. Use a private CA (<a href="09-mtls-cert-automation.html#private-ca">module 09</a>).</li>
+</ul>
+
+<h3 id="revocation-today">Revocation in practice</h3>
+
+<p>Revocation is the weakest of the checks, and the industry is moving away from relying on it:</p>
+
+<ul>
+  <li><strong>OCSP is being wound down.</strong> The Online Certificate Status Protocol made the browser ask the CA about each certificate, which was slow and told the CA which sites you visit. The CA/Browser Forum made OCSP optional for public CAs, and Let's Encrypt, the largest CA, switched its OCSP service off on 6 August 2025. It now publishes revocation only through CRLs.</li>
+  <li><strong>Browsers do not fetch CRLs live.</strong> Chrome pushes a curated list (CRLSets). Firefox, since version 137 (2025), downloads CRLite, a compact filter of every revoked certificate, and checks it locally.</li>
+  <li><strong>Short lifetimes do the real work.</strong> Public certificate lifetimes are shrinking from 398 days to 47 days by 2029 (<a href="09-mtls-cert-automation.html#shrinking-lifetimes">module 09</a>), so a stolen key is only useful for weeks even if revocation never reaches a client.</li>
+</ul>
+
+<h2 id="tls12">TLS 1.2, and why static RSA lost</h2>
+
+<p>You will meet TLS 1.2 for years to come, so it helps to recognise it. Its handshake takes two round trips, because the client learns which key exchange the server wants only after the first reply, and the certificate travels in the clear:</p>
+
+<pre class="diagram">Client                                               Server
+ClientHello                   ---------&gt;
+                                                ServerHello
+                                                Certificate
+                                          ServerKeyExchange   (ECDHE share, signed)
+                              &lt;---------    ServerHelloDone
+ClientKeyExchange                                             (client's ECDHE share)
+[ChangeCipherSpec]
+Finished                      ---------&gt;
+                                         [ChangeCipherSpec]
+                              &lt;---------           Finished
+Application data              &lt;--------&gt;   Application data</pre>
+
+<p>TLS 1.2 also allowed <strong>static RSA key exchange</strong>: the client invented the secret, encrypted it with the RSA public key from the server's certificate and sent it over. Simple, but it has two fatal flaws:</p>
+
+<ol>
+  <li><strong>No forward secrecy.</strong> Every session secret is protected by the same long-term private key. Steal that key once, and every recorded session ever made with it can be decrypted (see the animation <a href="#forward-secrecy">below</a>).</li>
+  <li><strong>Padding oracle attacks.</strong> RSA encryption with PKCS #1 v1.5 padding leaks information through error behaviour. Bleichenbacher's attack from 1998 came back again and again, most recently as ROBOT in 2017.</li>
+</ol>
+
+<p>TLS 1.3 removed static RSA altogether. RSA keys are still fine in 1.3 certificates, but only for <em>signing</em>.</p>
+
+<table>
+  <thead><tr><th>Feature</th><th>TLS 1.2</th><th>TLS 1.3</th></tr></thead>
+  <tbody>
+    <tr><td>Round trips before data</td><td>2 (1 when resuming)</td><td>1 (0 with early data)</td></tr>
+    <tr><td>Key exchange</td><td>Static RSA, DHE or ECDHE</td><td>Only ephemeral (EC)DHE, optionally with a PSK</td></tr>
+    <tr><td>Forward secrecy</td><td>Only with (EC)DHE suites</td><td>Always</td></tr>
+    <tr><td>Record encryption</td><td>CBC, RC4, AEAD and more</td><td>AEAD only (AES-GCM, ChaCha20-Poly1305, AES-CCM)</td></tr>
+    <tr><td>Certificate on the wire</td><td>Plaintext</td><td>Encrypted</td></tr>
+    <tr><td>Renegotiation, compression</td><td>Supported (and attacked: CRIME, renegotiation injection)</td><td>Removed</td></tr>
+    <tr><td>Downgrade protection</td><td>Weak</td><td>Signed transcript plus a downgrade sentinel in ServerHello.random</td></tr>
+  </tbody>
+</table>
+
+<h2 id="cipher-suites">Cipher suites decoded</h2>
+
+<p>A cipher suite is a recipe card: it names the ingredients both sides will use. The names look intimidating until you split them at the underscores. TLS 1.3 names are short because they only describe the record encryption and the hash; key exchange and signatures are negotiated separately. TLS 1.2 names pack everything in.</p>
+
+<pre class="diagram">    TLS_AES_128_GCM_SHA256                              (TLS 1.3)
+        └────┬────┘ └─┬──┘
+             │        │
+             │        └── hash used by HKDF to derive keys and hash the transcript
+             └── AEAD record cipher: AES with a 128-bit key in Galois/Counter Mode
+
+    Not in the name, negotiated by extensions instead:
+      key exchange   supported_groups, key_share   X25519MLKEM768, X25519, secp256r1
+      signature      signature_algorithms          ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256
+
+
+    ECDHE-RSA-AES128-GCM-SHA256                         (TLS 1.2, OpenSSL name)
+    └─┬─┘ └┬┘ └───┬────┘ └─┬──┘                         IANA name: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+      │    │      │        │
+      │    │      │        └── hash for the PRF that derives keys
+      │    │      └── bulk cipher: AES-128 in GCM mode (an AEAD)
+      │    └── authentication: the certificate holds an RSA key
+      └── key exchange: ephemeral elliptic-curve Diffie-Hellman</pre>
+
+<table>
+  <thead><tr><th>TLS 1.3 suite</th><th>When it is chosen</th></tr></thead>
+  <tbody>
+    <tr><td><code>TLS_AES_128_GCM_SHA256</code></td><td>Mandatory to implement. Fast on any CPU with AES instructions (AES-NI on x86, the ARMv8 crypto extensions).</td></tr>
+    <tr><td><code>TLS_AES_256_GCM_SHA384</code></td><td>Larger key. OpenSSL lists it first, so it is often what you see.</td></tr>
+    <tr><td><code>TLS_CHACHA20_POLY1305_SHA256</code></td><td>Fast in pure software; preferred by phones and small devices without AES hardware.</td></tr>
+    <tr><td><code>TLS_AES_128_CCM_SHA256</code></td><td>For constrained IoT devices. Not enabled by default in browsers or OpenSSL.</td></tr>
+  </tbody>
+</table>
+
+<p>For TLS 1.2, allow only suites that start with <code>ECDHE</code> and end in <code>GCM</code> or <code>CHACHA20-POLY1305</code>. Everything else is legacy with a known attack: RC4 (biased keystream), 3DES (Sweet32), CBC with SHA-1 (Lucky13 and padding oracles), <code>EXPORT</code> suites (FREAK, Logjam), <code>NULL</code> and anonymous suites, and static RSA (<code>kRSA</code>, see above).</p>
+
+<pre class="shell"><code># TLS 1.3 suites your OpenSSL offers
+openssl ciphers -s -v -tls1_3
+
+# Expand a TLS 1.2 cipher string into the suites it allows
+openssl ciphers -v 'ECDHE+AESGCM:ECDHE+CHACHA20'
+
+# Translate an OpenSSL name into the IANA (RFC) name
+openssl ciphers -stdname -v 'ECDHE-RSA-AES128-GCM-SHA256'
+
+# Key-exchange groups OpenSSL can use in TLS 1.3
+openssl list -tls-groups -tls1_3</code></pre>
+
+<pre class="output"><code>TLS_AES_256_GCM_SHA384         TLSv1.3 Kx=any      Au=any   Enc=AESGCM(256)            Mac=AEAD
+TLS_CHACHA20_POLY1305_SHA256   TLSv1.3 Kx=any      Au=any   Enc=CHACHA20/POLY1305(256) Mac=AEAD
+TLS_AES_128_GCM_SHA256         TLSv1.3 Kx=any      Au=any   Enc=AESGCM(128)            Mac=AEAD
+
+TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256         - ECDHE-RSA-AES128-GCM-SHA256    TLSv1.2 Kx=ECDH     Au=RSA   Enc=AESGCM(128)            Mac=AEAD</code></pre>
+
+<p><code>Kx=any Au=any</code> on the TLS 1.3 lines is OpenSSL's way of saying "not part of this suite": key exchange and authentication are negotiated separately.</p>
+
+<h2 id="forward-secrecy">Forward secrecy: record now, steal the key later</h2>
+
+<p>Imagine two ways of locking letters. In the first, every letter goes into a box that opens with one master key, which the recipient keeps forever. In the second, each letter gets its own padlock and both keys are burned as soon as the letter is read. A burglar who steals the master key years later can open every box in the first system, and nothing at all in the second. The second system has <strong>forward secrecy</strong> (also called perfect forward secrecy, PFS): compromising a long-term key does not expose past sessions.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Forward secrecy: record now, steal the key later</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="fs-title">
+  <title id="fs-title">An attacker records two TLS sessions, later steals the server's private key, and can decrypt only the session without forward secrecy</title>
+  <text class="k-t k-t-b" x="20" y="24">Static RSA key exchange (TLS 1.2 only): no forward secrecy</text>
+  <use href="#i-browser" x="20" y="52" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="40" y="108">client</text>
+  <use href="#i-server" x="640" y="52" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="660" y="108">server</text>
+  <path class="k-line-ok" d="M64 72 H636" data-cls="1:k-flow;2:k-dash"/>
+  <use href="#i-key" x="604" y="84" width="24" height="24" class="i-secret"/>
+  <text class="k-t-sm k-t-secret k-t-c" x="616" y="126">private key</text>
+  <text class="k-t-sm k-t-c" x="350" y="62" data-show="2">session secret sent encrypted to the server's RSA key</text>
+  <use href="#i-mail" x="96" y="60" width="24" height="24" class="i-secret" data-show="2" data-pos="2:470,0"/>
+  <use href="#i-attacker" x="230" y="86" width="36" height="36" class="i-bad"/>
+  <path class="k-line-bad k-dash" d="M248 86 V76"/>
+  <use href="#i-db" x="278" y="90" width="28" height="28"/>
+  <use href="#i-lock" x="300" y="104" width="18" height="18" class="i-ok" data-show="-3"/>
+  <use href="#i-unlock" x="300" y="104" width="18" height="18" class="i-bad" data-show="4-" data-hl="4"/>
+  <text class="k-t-sm" x="328" y="110" data-text="1:recording the ciphertext;3:recording + the stolen key;4:decrypts every recorded session" data-cls="4:k-t-bad">recording the ciphertext</text>
+  <use href="#i-key" x="604" y="84" width="24" height="24" class="i-bad" data-show="3-" data-pos="3:-408,14"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="360" y="152" data-show="5">Either way, the stolen key lets the attacker impersonate the server from now on</text>
+  <text class="k-t k-t-b" x="20" y="182">Ephemeral (EC)DHE, always used in TLS 1.3: forward secrecy</text>
+  <use href="#i-browser" x="20" y="210" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="40" y="266">client</text>
+  <use href="#i-server" x="640" y="210" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="660" y="266">server</text>
+  <path class="k-line-ok" d="M64 230 H636" data-cls="1:k-flow;2:k-dash"/>
+  <use href="#i-key" x="604" y="242" width="24" height="24" class="i-secret"/>
+  <text class="k-t-sm k-t-secret k-t-c" x="616" y="286">private key (signs only)</text>
+  <use href="#i-key" x="84" y="220" width="20" height="20" class="i-secret" data-show="2-" data-cls="2:i-secret;3:i-mute"/>
+  <use href="#i-key" x="580" y="220" width="20" height="20" class="i-secret" data-show="2-" data-cls="2:i-secret;3:i-mute"/>
+  <text class="k-t-sm k-t-secret k-t-c" x="350" y="216" data-show="2-" data-text="2:fresh key pair per connection, deleted after the handshake;3:ephemeral keys: already deleted">fresh key pair per connection, deleted after the handshake</text>
+  <use href="#i-attacker" x="230" y="244" width="36" height="36" class="i-bad"/>
+  <path class="k-line-bad k-dash" d="M248 244 V234"/>
+  <use href="#i-db" x="278" y="248" width="28" height="28"/>
+  <use href="#i-lock" x="300" y="262" width="18" height="18" class="i-ok" data-hl="4"/>
+  <text class="k-t-sm" x="328" y="268" data-text="1:recording the ciphertext;3:recording + the stolen key;4:still cannot decrypt anything" data-cls="4:k-t-ok">recording the ciphertext</text>
+  <use href="#i-key" x="604" y="242" width="24" height="24" class="i-bad" data-show="3-" data-pos="3:-408,14"/>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Day one.</strong> Two clients talk to the same server, one with an old TLS 1.2 static RSA suite, one with TLS 1.3. An attacker with access to the network (a compromised router, a malicious ISP, an intelligence agency) cannot read either session, but records every encrypted byte and stores it.</li>
+  <li><strong>Where the session key came from.</strong> Top: the client invented the session secret and sent it encrypted with the server's long-term RSA public key, so that one private key protects every session. Bottom: both sides created fresh ephemeral key pairs for this connection only, derived the secret with Diffie-Hellman and deleted the ephemeral private keys. The long-term key only signed the handshake.</li>
+  <li><strong>A year later</strong> the server is breached, a backup leaks, or a bug like Heartbleed (2014) exposes memory, and the attacker obtains the server's long-term private key.</li>
+  <li><strong>Top:</strong> the attacker decrypts the recorded session secret, derives the session keys and reads every recorded session, years of them. <strong>Bottom:</strong> the stolen key can only sign. The ephemeral keys that produced the session secrets no longer exist anywhere, so the recordings stay unreadable. That is forward secrecy.</li>
+  <li><strong>What forward secrecy does not do.</strong> With the stolen key the attacker can still impersonate the server in future connections, until the certificate is revoked or expires, which is one more reason for short certificate lifetimes. And a future quantum computer could break classic (EC)DHE from recordings, which is why browsers now add ML-KEM to the key exchange.</li>
+</ol>
+</figure>
+
+<p>Every TLS 1.3 connection has forward secrecy. For TLS 1.2, you get it only with suites whose names start with <code>ECDHE</code> or <code>DHE</code>, which is one more reason to remove everything else.</p>
+
+<h2 id="resumption">Session resumption, PSK and 0-RTT</h2>
+
+<p>A full handshake costs a round trip and a signature. A returning visitor can skip most of it, like a hotel guest who keeps their key card for the next stay. At the end of a TLS 1.3 handshake the server sends one or more <strong>NewSessionTicket</strong> messages. On the next connection the client presents the ticket as a <strong>PSK</strong> (pre-shared key) and the server skips the certificate and CertificateVerify.</p>
+
+<table>
+  <thead><tr><th>Mode</th><th>Round trips</th><th>Forward secrecy</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Full handshake</td><td>1</td><td>Yes</td><td>Certificate sent and verified.</td></tr>
+    <tr><td>Resumption, <code>psk_dhe_ke</code></td><td>1</td><td>Yes</td><td>PSK plus a fresh ECDHE exchange. What browsers use.</td></tr>
+    <tr><td>Resumption, <code>psk_ke</code></td><td>1</td><td>No</td><td>PSK only. Cheaper, but the session depends on the ticket key.</td></tr>
+    <tr><td>0-RTT early data</td><td>0</td><td>Not for the early data</td><td>The first request rides inside the ClientHello. Replayable.</td></tr>
+  </tbody>
+</table>
+
+<p>TLS 1.2 had the equivalents: session IDs (the server keeps a cache) and session tickets (RFC 5077, the server encrypts the session state with a ticket key and hands it to the client). The weak spot in both versions is the <strong>ticket key</strong>: anyone who obtains it can decrypt TLS 1.2 sessions that were resumed with it. Servers must rotate ticket keys often and never write them to disk. Older nginx versions never rotated them, which is why many hardening guides say <code>ssl_session_tickets off;</code>.</p>
+
+<h3 id="zero-rtt">0-RTT and the replay risk</h3>
+
+<p>With 0-RTT the client sends its first request together with the ClientHello, encrypted under a key derived from the PSK. Think of shouting your coffee order as you walk through the door. It is fast, but anyone who recorded that opening packet can send it again, and the server may process the order twice. TLS cannot fully prevent this <strong>replay</strong>, so:</p>
+
+<ul>
+  <li>Only accept early data for safe, idempotent requests such as <code>GET /</code>. Never for <code>POST /payments</code>.</li>
+  <li>HTTP has a standard way to handle it (RFC 8470): a proxy that forwards early data adds <code>Early-Data: 1</code>, and the backend can answer <code>425 Too Early</code> to make the client retry after the full handshake.</li>
+  <li>nginx leaves 0-RTT off unless you set <code>ssl_early_data on;</code>. If you turn it on, pass <code>$ssl_early_data</code> to the application so it can refuse unsafe requests.</li>
+</ul>
+
+<h2 id="sni-alpn-ech">SNI, ALPN and Encrypted Client Hello</h2>
+
+<h3 id="sni">SNI: which site do you want?</h3>
+
+<p>One IP address often hosts thousands of sites, like an apartment building with one street address. <strong>SNI</strong> (Server Name Indication) is the flat number written on the outside of the envelope: the client puts the host name in the ClientHello so the server can pick the right certificate before encryption starts. Without SNI the server sends its default certificate, usually for the wrong name. Because SNI is plaintext, it is also what firewalls, corporate filters and censors read to decide what to block.</p>
+
+<h3 id="alpn">ALPN: which language shall we speak?</h3>
+
+<p><strong>ALPN</strong> (Application-Layer Protocol Negotiation, RFC 7301) lets the client list the protocols it can speak inside the tunnel, for example <code>h2</code> and <code>http/1.1</code>, and the server picks one in EncryptedExtensions. This is how HTTP/2 is switched on without an extra round trip, and why gRPC, which needs HTTP/2, fails against a proxy that does not offer <code>h2</code>. HTTP/3 uses <code>h3</code>; ACME uses its own value, <code>acme-tls/1</code>, for TLS-ALPN-01 validation (<a href="09-mtls-cert-automation.html#acme">module 09</a>).</p>
+
+<h3 id="ech">Encrypted Client Hello</h3>
+
+<p><strong>ECH</strong> (Encrypted Client Hello, RFC 9849, published March 2026) seals the envelope's flat number too. The client sends an <em>outer</em> ClientHello with a harmless shared public name, such as <code>cloudflare-ech.com</code>, and an <em>inner</em> ClientHello, containing the real SNI and ALPN list, encrypted to a public key the site published in its DNS <code>HTTPS</code> record (RFC 9848). Only the server, or the CDN in front of it, can decrypt the inner hello.</p>
+
+<ul>
+  <li>Chrome (since 117) and Firefox (since 119) use ECH by default when a site publishes an ECH key, and Firefox only when DNS-over-HTTPS is in use. Plaintext DNS would reveal the name anyway.</li>
+  <li>Most deployed ECH today is on Cloudflare. Self-hosted support is arriving in TLS libraries and servers.</li>
+  <li>ECH hides the name from network observers, which also means network filters that rely on SNI stop working. Expect some corporate networks to block or strip it.</li>
+</ul>
+
+<pre class="shell"><code># The HTTPS DNS record carries ALPN hints and the ECH public key (dig 9.18 or later)
+dig +short HTTPS crypto.cloudflare.com
+
+# Older dig versions do not know the record type by name
+dig +short TYPE65 crypto.cloudflare.com
+
+# Cloudflare's trace page reports what your client did; open it in a browser too and compare
+curl -s https://crypto.cloudflare.com/cdn-cgi/trace | grep -E '^(sni|tls|kex|http)='</code></pre>
+
+<pre class="output"><code>1 . alpn="h2" ipv4hint=104.18.6.137,104.18.7.137 ech=AEX+DQBBzwAgACAcpTT9v7GOn5wwfufoGxdpnzOn...
+http=http/2
+tls=TLSv1.3
+sni=plaintext
+kex=X25519</code></pre>
+
+<p>curl reports <code>sni=plaintext</code> because most builds do not do ECH. Open the same URL in a current Firefox or Chrome and you should see <code>sni=encrypted</code> and <code>kex=X25519MLKEM768</code>.</p>
+
+<h2 id="https-hardening">Hardening HTTPS</h2>
+
+<p>A valid certificate is the start, not the end. Four more things turn "has HTTPS" into "always uses HTTPS".</p>
+
+<h3 id="redirect-hsts">Redirect HTTP, then add HSTS</h3>
+
+<p>People still type <code>shop.example</code> without a scheme, and old links point to <code>http://</code>. Answer every plain HTTP request with a permanent redirect (<code>301</code>) to HTTPS. On its own that is not enough: the very first request still goes out in plaintext, and an attacker on the network can intercept it, talk HTTPS to the real site and plain HTTP to you. This <strong>SSL stripping</strong> attack (Moxie Marlinspike, 2009) is invisible unless you look at the address bar.</p>
+
+<p><strong>HSTS</strong> (HTTP Strict Transport Security, RFC 6797) closes the gap. The response header tells the browser: "for the next N seconds, never contact this host over plain HTTP, and do not let the user click through certificate errors." After the first visit, the browser upgrades every <code>http://</code> link itself before anything is sent.</p>
+
+<pre class="code" data-lang="nginx"><code>server {
+    listen 80;
+    server_name shop.example www.shop.example;
+    return 301 https://$host$request_uri;          # every plain HTTP request goes to HTTPS
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name shop.example www.shop.example;
+    # Two years; include subdomains; ask to be preloaded
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+    # ... certificates and the rest of the TLS settings
+}</code></pre>
+
+<pre class="shell"><code># See a real site's redirect and HSTS header
+curl -sI http://github.com | head -n 3
+curl -sI https://github.com | grep -i strict-transport-security</code></pre>
+
+<pre class="output"><code>HTTP/1.1 301 Moved Permanently
+Content-Length: 0
+Location: https://github.com/
+strict-transport-security: max-age=31536000; includeSubdomains; preload</code></pre>
+
+<div class="callout warn">
+  <strong>Roll HSTS out gradually</strong>
+  <p>Browsers obey HSTS for the whole <code>max-age</code>, and you cannot take it back from browsers that already saw it. Start with <code>max-age=300</code>, check nothing breaks, go to a week, then to a year or two. Add <code>includeSubDomains</code> only when every subdomain, including forgotten internal ones, serves valid HTTPS.</p>
+</div>
+
+<h3 id="hsts-preload">The HSTS preload list</h3>
+
+<p>HSTS still trusts the first visit. The <strong>preload list</strong>, built into Chrome, Firefox, Safari and Edge, removes even that: listed domains are HTTPS-only from the first byte. To qualify (hstspreload.org) a site must serve a valid certificate, redirect HTTP to HTTPS on the same host, serve every subdomain over HTTPS, and send the header with <code>max-age</code> of at least 31536000 seconds (one year), <code>includeSubDomains</code> and <code>preload</code>. Whole top-level domains such as <code>.dev</code> and <code>.app</code> are preloaded. Getting removed takes months, so treat preloading as permanent.</p>
+
+<h3 id="mixed-content">Mixed content</h3>
+
+<p>An HTTPS page that loads a script from <code>http://</code> is only as secure as that script, because an attacker can replace it. Browsers block such <em>active</em> mixed content (scripts, stylesheets, iframes, fetch requests) outright and try to upgrade <em>passive</em> content (images, audio, video) to HTTPS, failing it if that does not work. Fix the URLs at the source, and add <code>Content-Security-Policy: upgrade-insecure-requests</code> as a safety net for links you missed.</p>
+
+<h3 id="secure-cookies">Secure cookies</h3>
+
+<p>A session cookie without the <code>Secure</code> flag is sent on any plain HTTP request to the same host, where it can be stolen. Mark every cookie that matters:</p>
+
+<pre class="code" data-lang="HTTP"><code>Set-Cookie: __Host-session=8f2c1d; Path=/; Secure; HttpOnly; SameSite=Lax</code></pre>
+
+<ul>
+  <li><code>Secure</code>: only sent over HTTPS.</li>
+  <li><code>HttpOnly</code>: invisible to JavaScript, which limits the damage of cross-site scripting (<a href="10-web-security.html">module 10</a>).</li>
+  <li><code>SameSite=Lax</code>: not sent on cross-site POSTs, a strong defence against CSRF.</li>
+  <li>The <code>__Host-</code> prefix makes the browser enforce <code>Secure</code>, <code>Path=/</code> and no <code>Domain</code> attribute, so a subdomain cannot overwrite the cookie.</li>
+</ul>
+
+<h2 id="pinning">Why certificate pinning fell out of favour</h2>
+
+<p>Pinning means hard-coding which certificate or public key a client will accept for a host, instead of accepting anything a trusted CA signed. It sounds like a strong defence against a rogue or compromised CA, and browsers once offered it to every site through the <code>Public-Key-Pins</code> header (HPKP). It went badly:</p>
+
+<ul>
+  <li><strong>Self-inflicted outages.</strong> Lose the pinned key, or have your CA change its intermediate, and every returning visitor is locked out until the pin expires, which could be months.</li>
+  <li><strong>Hostile pinning.</strong> An attacker who briefly controls a server can pin a key only they hold and hold the domain to ransom.</li>
+  <li><strong>Almost nobody used it correctly.</strong> Chrome removed HPKP in version 72 (2019) and Firefox followed; Safari never shipped it.</li>
+</ul>
+
+<p>Certificate Transparency and CAA records solve the same problem without the risk. CT makes every publicly trusted certificate visible, so you can monitor for certificates you did not request (<a href="09-mtls-cert-automation.html#monitoring">module 09</a>). A <strong>CAA</strong> DNS record (RFC 8659) tells CAs which of them may issue for your domain:</p>
+
+<pre class="shell"><code># Which CAs may issue certificates for github.com?
+dig +short CAA github.com</code></pre>
+
+<pre class="output"><code>0 issuewild "letsencrypt.org"
+0 issuewild "sectigo.com"
+0 issue "digicert.com"
+0 issue "globalsign.com"
+0 issue "letsencrypt.org"</code></pre>
+
+<p>Pinning survives in mobile apps and API clients that talk only to their own backend. If you do it there, pin public keys (not certificates), include at least one backup key held offline, pin to your own private CA rather than a public intermediate, and keep a way to update pins without shipping a new app. With public certificates now renewing every few weeks, pinning a leaf certificate is an outage waiting to happen.</p>
+
+<h2 id="server-config">Recommended server configuration</h2>
+
+<p>Do not hand-pick cipher lists. Mozilla publishes maintained profiles and a generator at <code>ssl-config.mozilla.org</code> for nginx, Apache, HAProxy, Caddy, cloud load balancers and more. Version 6.0 of the guidelines defines:</p>
+
+<table>
+  <thead><tr><th>Profile</th><th>Protocols</th><th>Oldest clients supported</th><th>Use it for</th></tr></thead>
+  <tbody>
+    <tr><td>Modern</td><td>TLS 1.3 only</td><td>Firefox 63, Chrome 70, Safari 12.1, Android 10, Java 11, OpenSSL 1.1.1</td><td>APIs and services whose clients you control</td></tr>
+    <tr><td>Intermediate</td><td>TLS 1.2 and 1.3, ECDHE with AES-GCM or ChaCha20 only</td><td>Practically every client still in use</td><td>The default for public websites</td></tr>
+    <tr><td>Old</td><td>TLS 1.0 and up, legacy ciphers</td><td>Windows XP era</td><td>Only when you must, isolated from everything else</td></tr>
+  </tbody>
+</table>
+
+<pre class="code" data-lang="nginx"><code># Mozilla "intermediate" profile for nginx, guidelines 6.0 (trimmed)
+ssl_protocols TLSv1.2 TLSv1.3;
+
+# Key-exchange groups. X25519MLKEM768 needs nginx built against OpenSSL 3.5 or later:
+# remove it from the list on older builds or nginx will refuse to start.
+ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;
+
+# TLS 1.2 suites only; all TLS 1.3 suites are safe and enabled by default
+ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+ssl_prefer_server_ciphers off;      # every allowed suite is strong; let the client pick the fastest
+
+ssl_session_timeout 1d;
+ssl_session_cache shared:TLS:10m;   # about 40 000 sessions
+ssl_session_tickets off;            # avoid long-lived, unrotated ticket keys
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name shop.example;
+    ssl_certificate     /etc/ssl/shop/fullchain.pem;   # leaf + intermediates, never the root
+    ssl_certificate_key /etc/ssl/shop/privkey.pem;     # readable by root only
+    add_header Strict-Transport-Security "max-age=63072000" always;
+}</code></pre>
+
+<ul>
+  <li><strong>Certificate key:</strong> ECDSA P-256 is smaller and faster than RSA. RSA 2048 is fine where very old clients need it; nginx can serve both by listing two <code>ssl_certificate</code> pairs.</li>
+  <li><strong>Chain:</strong> always serve the full chain (<code>fullchain.pem</code>). Missing intermediates are the most common TLS bug on the internet.</li>
+  <li><strong>OCSP stapling</strong> (<code>ssl_stapling on</code>) is still in Mozilla's template, but certificates without an OCSP URL, such as all current Let's Encrypt certificates, have nothing to staple; nginx just logs a warning.</li>
+  <li><strong>Or let the server do it:</strong> Caddy enables HTTPS, HTTP-to-HTTPS redirects and certificate renewal automatically with no TLS configuration at all.</li>
+</ul>
+
+<p>On Kubernetes, TLS usually terminates at the Ingress or Gateway, which takes the certificate from a Secret: see <a href="../modules/10-ingress-gateway.html#ingress-tls">TLS on Ingress</a> and <a href="../modules/10-ingress-gateway.html#cert-manager">automatic TLS with cert-manager</a>.</p>
+
+<h2 id="debugging">Debugging TLS</h2>
+
+<p>Two tools answer almost every question: <code>openssl s_client</code> shows what the server actually sends, and <code>curl -v</code> shows what a real client concludes. Always test the live endpoint, not the certificate file on disk; the most common bug is a server still serving the old certificate or a chain without its intermediate.</p>
+
+<h3 id="s-client">openssl s_client</h3>
+
+<table>
+  <thead><tr><th>Option</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>-connect host:port</code></td><td>Where to connect. Opens a raw TLS connection; type an HTTP request by hand, or feed <code>&lt;/dev/null</code> to disconnect right after the handshake.</td></tr>
+    <tr><td><code>-servername name</code></td><td>The SNI to send. OpenSSL sends the <code>-connect</code> host automatically, but not when you connect to an IP address, so set it explicitly then.</td></tr>
+    <tr><td><code>-brief</code></td><td>A short summary: version, suite, peer certificate, verification result, group.</td></tr>
+    <tr><td><code>-showcerts</code></td><td>Print every certificate the server sends, to check the chain.</td></tr>
+    <tr><td><code>-tls1_2</code>, <code>-tls1_3</code></td><td>Allow only that version, to test what the server supports.</td></tr>
+    <tr><td><code>-alpn h2,http/1.1</code></td><td>Offer ALPN protocols and see which one the server picks.</td></tr>
+    <tr><td><code>-CAfile ca.crt</code></td><td>Trust this CA (for private CAs) instead of only the system store.</td></tr>
+    <tr><td><code>-verify_hostname name</code></td><td>Also check the name. Without it, s_client does not check host names at all.</td></tr>
+    <tr><td><code>-verify_return_error</code></td><td>Abort on a verification error. By default s_client prints the error and carries on.</td></tr>
+    <tr><td><code>-groups X25519</code></td><td>Offer only these key-exchange groups.</td></tr>
+    <tr><td><code>-starttls smtp</code></td><td>Speak the plaintext protocol first, then upgrade (also <code>imap</code>, <code>pop3</code>, <code>ftp</code>, <code>postgres</code>, <code>mysql</code> and others).</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Quick summary of a connection
+openssl s_client -connect github.com:443 -servername github.com -brief &lt;/dev/null
+
+# The chain the server sends: s: is the subject, i: the issuer of each certificate
+openssl s_client -connect github.com:443 -servername github.com -showcerts &lt;/dev/null
+
+# Names and dates of the live certificate, the most useful one-liner in this module
+openssl s_client -connect github.com:443 -servername github.com &lt;/dev/null 2&gt;/dev/null \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+
+# Does the server still accept TLS 1.2? Does it speak HTTP/2?
+openssl s_client -connect github.com:443 -tls1_2 -brief &lt;/dev/null
+openssl s_client -connect github.com:443 -alpn h2,http/1.1 &lt;/dev/null 2&gt;/dev/null | grep ALPN
+
+# A mail server that upgrades with STARTTLS
+openssl s_client -connect smtp.gmail.com:587 -starttls smtp -brief &lt;/dev/null</code></pre>
+
+<pre class="output"><code>subject=CN=github.com
+issuer=C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication CA DV E36
+notBefore=Oct 30 00:00:00 2026 GMT
+notAfter=Jan 27 23:59:59 2027 GMT
+X509v3 Subject Alternative Name:
+    DNS:github.com, DNS:www.github.com</code></pre>
+
+<p>Read the <code>notBefore</code> and <code>notAfter</code> lines: this public certificate lives about 90 days, and they are getting shorter.</p>
+
+<h3 id="curl-debug">curl</h3>
+
+<table>
+  <thead><tr><th>Option</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>-v</code></td><td>Show the handshake, the negotiated version and suite, the certificate summary and the verification result.</td></tr>
+    <tr><td><code>--cacert ca.crt</code></td><td>Trust this CA bundle instead of the default store.</td></tr>
+    <tr><td><code>--resolve host:port:addr</code></td><td>Connect to <code>addr</code> but keep using <code>host</code> for SNI, the Host header and certificate checks. Perfect for testing a new server before changing DNS.</td></tr>
+    <tr><td><code>--connect-to host:port:otherhost:otherport</code></td><td>Like <code>--resolve</code>, but redirects to another name or port.</td></tr>
+    <tr><td><code>--tlsv1.3</code>, <code>--tls-max 1.2</code></td><td>Minimum and maximum TLS version.</td></tr>
+    <tr><td><code>--http2</code>, <code>--http3</code></td><td>Ask for a protocol (HTTP/3 needs a curl built with QUIC support).</td></tr>
+    <tr><td><code>-k</code> / <code>--insecure</code></td><td>Skip all certificate checks. Fine for a one-off look at a broken server, never in scripts or code.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Watch a full HTTPS request (verbose output goes to stderr)
+curl -v -o /dev/null https://github.com/
+
+# Test a server at 203.0.113.10 as if DNS already pointed shop.example at it
+curl -v --resolve shop.example:443:203.0.113.10 https://shop.example/
+
+# Show only the verification result (0 means OK)
+curl -s -o /dev/null -w '%{ssl_verify_result}\n' https://github.com/</code></pre>
+
+<h3 id="common-errors">Common errors and their fixes</h3>
+
+<p>The same problem is reported differently by every tool. Find your message in the first column. On the first line of each cell is the curl or OpenSSL wording, followed by the browser codes (Chrome, then Firefox) and other runtimes.</p>
+
+<table>
+  <thead><tr><th>You see</th><th>What it means</th><th>How to fix it</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>certificate has expired</code> (OpenSSL error 10)<br><code>NET::ERR_CERT_DATE_INVALID</code>, <code>SEC_ERROR_EXPIRED_CERTIFICATE</code><br>Go: <code>x509: certificate has expired or is not yet valid</code></td>
+      <td>The leaf or an intermediate is past its <code>notAfter</code>.</td>
+      <td>Renew and deploy, then confirm the live endpoint serves the new certificate (servers must be reloaded). Automate renewal: <a href="09-mtls-cert-automation.html#acme">module 09</a>.</td>
+    </tr>
+    <tr>
+      <td><code>certificate is not yet valid</code> (error 9)<br>Chrome: "Your clock is behind"<br><code>MOZILLA_PKIX_ERROR_NOT_YET_VALID_CERTIFICATE</code></td>
+      <td>Usually the <em>client's</em> clock is wrong: a VM or laptop after sleep, an IoT device without a real-time clock, a container host with broken NTP.</td>
+      <td>Fix time sync (<code>timedatectl</code>, chrony, <code>date -u</code> to check). If the clock is right, the certificate was used before its <code>notBefore</code>.</td>
+    </tr>
+    <tr>
+      <td><code>SSL: no alternative certificate subject name matches target hostname 'api.shop.example'</code> (older curl: "host name")<br><code>hostname mismatch</code> (error 62)<br><code>NET::ERR_CERT_COMMON_NAME_INVALID</code>, <code>SSL_ERROR_BAD_CERT_DOMAIN</code><br>Go: <code>x509: certificate is valid for shop.example, not api.shop.example</code>; Node: <code>ERR_TLS_CERT_ALTNAME_INVALID</code></td>
+      <td>The name you connected to is not in the SAN. Causes: a missing SAN, a wildcard one level too shallow, connecting by IP, a CN-only certificate, or no SNI so the server sent its default certificate.</td>
+      <td>Reissue with every name in the SAN; connect by the name on the certificate; make sure the client sends SNI.</td>
+    </tr>
+    <tr>
+      <td><code>unable to get local issuer certificate</code> (error 20) and <code>unable to verify the first certificate</code> (error 21)<br>Node: <code>UNABLE_TO_VERIFY_LEAF_SIGNATURE</code><br>Java: <code>PKIX path building failed ... unable to find valid certification path to requested target</code></td>
+      <td>The chain cannot be built. Most often the server sends only its leaf certificate without the intermediate. Browsers often still work because they cache intermediates or download them, so the classic symptom is "works in Chrome, fails in curl, Java and Python".</td>
+      <td>Serve the full chain (<code>fullchain.pem</code>, not <code>cert.pem</code>). Check with <code>openssl s_client -showcerts</code> that certificate 1 (the intermediate) is present.</td>
+    </tr>
+    <tr>
+      <td><code>self-signed certificate</code> (error 18)<br><code>NET::ERR_CERT_AUTHORITY_INVALID</code>, <code>MOZILLA_PKIX_ERROR_SELF_SIGNED_CERT</code><br>Node: <code>DEPTH_ZERO_SELF_SIGNED_CERT</code></td>
+      <td>The server's certificate signed itself; no CA vouches for it.</td>
+      <td>Get a certificate from a public CA (free via ACME) or your private CA. For a test, trust it explicitly with <code>--cacert</code>; do not use <code>-k</code> in anything that lasts.</td>
+    </tr>
+    <tr>
+      <td><code>self-signed certificate in certificate chain</code> (error 19)<br><code>NET::ERR_CERT_AUTHORITY_INVALID</code>, <code>SEC_ERROR_UNKNOWN_ISSUER</code><br>Go: <code>x509: certificate signed by unknown authority</code>; Node: <code>SELF_SIGNED_CERT_IN_CHAIN</code></td>
+      <td>The chain ends in a root this client does not trust: a private or corporate CA, a TLS-inspecting proxy that re-signs traffic, or a container image without the <code>ca-certificates</code> package.</td>
+      <td>Add the root to the trust store <em>this</em> client uses: the OS store, Java <code>cacerts</code>, Python (<code>REQUESTS_CA_BUNDLE</code>, <code>SSL_CERT_FILE</code>), Node (<code>NODE_EXTRA_CA_CERTS</code>). Install <code>ca-certificates</code> in slim images.</td>
+    </tr>
+    <tr>
+      <td><code>certificate revoked</code> (error 23)<br><code>NET::ERR_CERT_REVOKED</code>, <code>SEC_ERROR_REVOKED_CERTIFICATE</code></td>
+      <td>The CA revoked the certificate, perhaps because its key leaked or it was misissued.</td>
+      <td>Replace it with a new certificate and a new private key.</td>
+    </tr>
+    <tr>
+      <td><code>tlsv1 alert protocol version</code> (alert 70)<br>Client side: <code>no protocols available</code><br><code>ERR_SSL_VERSION_OR_CIPHER_MISMATCH</code>, <code>SSL_ERROR_UNSUPPORTED_VERSION</code></td>
+      <td>No TLS version in common: an old client that only speaks TLS 1.0 or 1.1, or a server limited to TLS 1.3 meeting a TLS 1.2 client. <code>no protocols available</code> means your own library refused, because OpenSSL 3 disables TLS 1.0 and 1.1 by default.</td>
+      <td>Upgrade the old side. Servers should allow TLS 1.2 and 1.3.</td>
+    </tr>
+    <tr>
+      <td><code>sslv3 alert handshake failure</code> or <code>alert handshake failure</code> (alert 40)<br>Server log: <code>no shared cipher</code><br><code>ERR_SSL_VERSION_OR_CIPHER_MISMATCH</code>, <code>SSL_ERROR_NO_CYPHER_OVERLAP</code></td>
+      <td>The two sides share no cipher suite, group or signature algorithm. Servers too old to know TLS 1.3 also answer this way when a client offers only 1.3.</td>
+      <td>Compare both sides' lists (<code>openssl s_client -tls1_2 -cipher ...</code>, testssl.sh). Move the server to Mozilla's intermediate profile.</td>
+    </tr>
+    <tr>
+      <td>Wrong certificate (then a hostname mismatch), <code>tlsv1 unrecognized name</code> (alert 112) or a handshake failure</td>
+      <td>The client did not send SNI: a very old client, a script that connects to an IP address, or a load balancer health check.</td>
+      <td>Send SNI (<code>-servername</code> for s_client). Use <code>curl --resolve</code> instead of rewriting URLs to IP addresses.</td>
+    </tr>
+    <tr>
+      <td><code>wrong version number</code><br>nginx: <code>400 The plain HTTP request was sent to HTTPS port</code><br><code>ERR_SSL_PROTOCOL_ERROR</code></td>
+      <td>One side speaks TLS and the other plain HTTP: <code>https://</code> to an HTTP port, or a proxy in between that does not do TLS.</td>
+      <td>Check the scheme and port, the load balancer listener, and any <code>HTTPS_PROXY</code> setting.</td>
+    </tr>
+    <tr>
+      <td>nginx fails to start: <code>SSL_CTX_use_PrivateKey(...) failed ... key values mismatch</code></td>
+      <td>The private key does not belong to the certificate, often after a renewal that created a new key.</td>
+      <td>Compare the public keys: the two hashes from the commands below must be identical.</td>
+    </tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Does this key belong to this certificate? Both hashes must match.
+openssl x509 -in server.crt -noout -pubkey | openssl sha256
+openssl pkey -in server.key -pubout | openssl sha256
+
+# Does this chain verify against this root? (-untrusted supplies the intermediates)
+openssl verify -CAfile root.crt -untrusted intermediate.crt server.crt
+
+# Where does Python look for trusted CAs on this machine?
+python3 -c "import ssl; print(ssl.get_default_verify_paths())"</code></pre>
+
+<h3 id="testing-tools">Testing tools</h3>
+
+<ul>
+  <li><strong>testssl.sh</strong> checks any host and port from your terminal: protocols, suites, key exchange, certificate, known vulnerabilities and headers. It also works on internal servers the internet cannot reach.</li>
+  <li><strong>Qualys SSL Labs Server Test</strong> (<code>ssllabs.com/ssltest</code>) grades public sites from A+ to F and simulates handshakes from dozens of real clients.</li>
+  <li><strong>Mozilla HTTP Observatory</strong> grades headers: HSTS, CSP, cookies and redirects.</li>
+  <li><strong>badssl.com</strong> hosts deliberately broken subdomains for testing clients, used in the lab below.</li>
+  <li><strong>crt.sh</strong> searches Certificate Transparency logs for every certificate issued for a domain (<a href="07-pki-certificates.html#certificate-transparency">module 07</a>).</li>
+</ul>
+
+<pre class="shell"><code># testssl.sh in Docker; only scan hosts you own or have permission to test
+docker run --rm -it ghcr.io/testssl/testssl.sh:3.2 --protocols --server-defaults badssl.com
+
+# nmap can list the suites a server accepts
+nmap --script ssl-enum-ciphers -p 443 badssl.com</code></pre>
+
+<section class="lab">
+  <h2 id="lab">Lab: serve HTTPS from your own CA, then break it on purpose</h2>
+  <p class="lab-goal">Goal: create a small CA and a server certificate with openssl, serve HTTPS from nginx in Docker, inspect the handshake with curl and openssl, then reproduce the most common certificate errors on your own server and on badssl.com. Needs OpenSSL 3, curl and Docker; about 30 minutes.</p>
+  <ol class="steps">
+    <li>
+      <p>Check your tools and make a working directory. macOS ships LibreSSL as <code>openssl</code>; some options below need real OpenSSL 3.</p>
+<pre class="shell"><code># Should print OpenSSL 3.x
+openssl version
+docker --version
+mkdir -p ~/tls-lab/conf &amp;&amp; cd ~/tls-lab</code></pre>
+      <p>On macOS only, install OpenSSL 3 and put it first in your PATH for this terminal:</p>
+<pre class="shell"><code>brew install openssl@3
+export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+openssl version</code></pre>
+    </li>
+    <li>
+      <p>Create a lab CA: a private key and a self-signed CA certificate. <a href="07-pki-certificates.html#lab">Module 07's lab</a> explains every flag; here it is the quick version.</p>
+<pre class="shell"><code># An ECDSA P-256 CA key and certificate, valid for 30 days, allowed to sign leaf certificates only
+openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout ca.key -out ca.crt -days 30 -subj "/CN=Field Guide Lab CA" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"</code></pre>
+    </li>
+    <li>
+      <p>Create the server's key and certificate request, then sign it with the CA. The extensions file is where the SAN names live; <code>shop.test</code> is a name reserved for testing that will never exist on the internet.</p>
+<pre class="shell"><code># Server key and CSR (certificate signing request)
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout server.key -out server.csr -subj "/CN=shop.test"
+
+# Extensions for a TLS server certificate
+cat &gt; server.ext &lt;&lt;'EOF'
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:shop.test, DNS:localhost, IP:127.0.0.1
+EOF
+
+# The CA signs the request: a 7-day certificate
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 7 -extfile server.ext -out server.crt
+
+# Check it chains to the CA and carries the right names
+openssl verify -CAfile ca.crt server.crt
+openssl x509 -in server.crt -noout -subject -issuer -dates -ext subjectAltName</code></pre>
+<pre class="output"><code>Certificate request self-signature ok
+subject=CN=shop.test
+server.crt: OK
+subject=CN=shop.test
+issuer=CN=Field Guide Lab CA
+notBefore=Dec 14 15:40:23 2026 GMT
+notAfter=Dec 21 15:40:23 2026 GMT
+X509v3 Subject Alternative Name:
+    DNS:shop.test, DNS:localhost, IP Address:127.0.0.1</code></pre>
+    </li>
+    <li>
+      <p>Write the nginx configuration: a plain HTTP server that only redirects, and an HTTPS server that answers with the TLS version and cipher it negotiated.</p>
+<pre class="shell"><code>cat &gt; conf/default.conf &lt;&lt;'EOF'
+server {
+    listen 80;
+    server_name shop.test;
+    # Production would be: return 301 https://$host$request_uri;
+    return 301 https://$host:8443$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name shop.test;
+
+    ssl_certificate     /etc/nginx/tls/server.crt;
+    ssl_certificate_key /etc/nginx/tls/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    # Five minutes for a lab; production uses 63072000 (two years)
+    add_header Strict-Transport-Security "max-age=300" always;
+
+    location / {
+        default_type text/plain;
+        return 200 "hello from shop.test over $ssl_protocol with $ssl_cipher\n";
+    }
+}
+EOF</code></pre>
+    </li>
+    <li>
+      <p>Start nginx. Mount only the server certificate and key; the CA key never belongs on a web server.</p>
+<pre class="shell"><code>docker run -d --name tls-lab -p 8443:443 -p 8080:80 \
+  -v "$PWD/conf:/etc/nginx/conf.d:ro" \
+  -v "$PWD/server.crt:/etc/nginx/tls/server.crt:ro" \
+  -v "$PWD/server.key:/etc/nginx/tls/server.key:ro" \
+  nginx:1.30
+
+# Any configuration or certificate error shows up here
+docker logs tls-lab 2&gt;&amp;1 | tail -n 5</code></pre>
+    </li>
+    <li>
+      <p>Connect with curl. <code>--resolve</code> sends the request to 127.0.0.1 while keeping <code>shop.test</code> as the name for SNI and certificate checks. Without your CA, curl refuses; with it, everything verifies.</p>
+<pre class="shell"><code># Fails: your system does not trust the lab CA
+curl --resolve shop.test:8443:127.0.0.1 https://shop.test:8443/
+
+# Works: trust the lab CA for this request only
+curl --cacert ca.crt --resolve shop.test:8443:127.0.0.1 https://shop.test:8443/</code></pre>
+<pre class="output"><code>curl: (60) SSL certificate problem: unable to get local issuer certificate
+More details here: https://curl.se/docs/sslcerts.html
+
+hello from shop.test over TLSv1.3 with TLS_AES_256_GCM_SHA384</code></pre>
+    </li>
+    <li>
+      <p>Watch the handshake. Compare the lines with the animation at the top of this module.</p>
+<pre class="shell"><code>curl -v --cacert ca.crt --resolve shop.test:8443:127.0.0.1 https://shop.test:8443/ -o /dev/null</code></pre>
+<pre class="output"><code>* Added shop.test:8443:127.0.0.1 to DNS cache
+*   Trying 127.0.0.1:8443...
+* ALPN: curl offers h2,http/1.1
+* TLSv1.3 (OUT), TLS handshake, Client hello (1):
+*  CAfile: ca.crt
+* TLSv1.3 (IN), TLS handshake, Server hello (2):
+* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+* TLSv1.3 (IN), TLS handshake, Certificate (11):
+* TLSv1.3 (IN), TLS handshake, CERT verify (15):
+* TLSv1.3 (IN), TLS handshake, Finished (20):
+* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):
+* TLSv1.3 (OUT), TLS handshake, Finished (20):
+* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519MLKEM768 / id-ecPublicKey
+* ALPN: server accepted h2
+* Server certificate:
+*  subject: CN=shop.test
+*  start date: Dec 14 15:40:23 2026 GMT
+*  expire date: Dec 21 15:40:23 2026 GMT
+*  subjectAltName: host "shop.test" matched cert's "shop.test"
+*  issuer: CN=Field Guide Lab CA
+*  SSL certificate verify ok.</code></pre>
+      <p>Output is abridged and varies a little between curl versions; macOS's built-in curl prints less. The key-exchange group depends on your curl. The <code>nginx:1.30</code> image ships OpenSSL 3.5, so a curl built on OpenSSL 3.5 or later (Homebrew's, or a current Linux distribution's) negotiates the post-quantum hybrid <code>X25519MLKEM768</code>. An older curl settles on plain <code>X25519</code>; both are secure today.</p>
+    </li>
+    <li>
+      <p>Check the redirect and the HSTS header:</p>
+<pre class="shell"><code>curl -sI --resolve shop.test:8080:127.0.0.1 http://shop.test:8080/cart
+curl -sI --cacert ca.crt --resolve shop.test:8443:127.0.0.1 https://shop.test:8443/</code></pre>
+<pre class="output"><code>HTTP/1.1 301 Moved Permanently
+Server: nginx/1.30.9
+Location: https://shop.test:8443/cart
+
+HTTP/2 200
+server: nginx/1.30.9
+content-type: text/plain
+strict-transport-security: max-age=300</code></pre>
+    </li>
+    <li>
+      <p>Inspect the server with openssl. Note that the chain holds only one certificate: the lab CA signs leaves directly, and a server never sends the root.</p>
+<pre class="shell"><code># Summary, with the CA trusted and the name checked
+openssl s_client -connect 127.0.0.1:8443 -servername shop.test \
+  -CAfile ca.crt -verify_hostname shop.test -brief &lt;/dev/null
+
+# The chain as sent
+openssl s_client -connect 127.0.0.1:8443 -servername shop.test -showcerts &lt;/dev/null 2&gt;/dev/null | grep -E '^ *[0-9] (s|i):|^ +i:'
+
+# TLS 1.2 still allowed? Which ALPN protocol is chosen?
+openssl s_client -connect 127.0.0.1:8443 -servername shop.test -CAfile ca.crt -tls1_2 -brief &lt;/dev/null
+openssl s_client -connect 127.0.0.1:8443 -servername shop.test -CAfile ca.crt -alpn h2,http/1.1 &lt;/dev/null 2&gt;/dev/null | grep ALPN</code></pre>
+<pre class="output"><code>CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+Ciphersuite: TLS_AES_256_GCM_SHA384
+Peer certificate: CN=shop.test
+Hash used: SHA256
+Signature type: ecdsa_secp256r1_sha256
+Verification: OK
+Verified peername: shop.test
+Negotiated TLS1.3 group: X25519
+DONE
+ 0 s:CN=shop.test
+   i:CN=Field Guide Lab CA</code></pre>
+      <p>OpenSSL before 3.2 prints <code>Server Temp Key: X25519, 253 bits</code> instead of the "Negotiated group" line.</p>
+    </li>
+    <li>
+      <p>Break your own server, two ways. First, ask for a name that is not on the certificate. Then limit nginx to TLS 1.3 and try to connect with TLS 1.2.</p>
+<pre class="shell"><code># 1. Hostname mismatch
+curl --cacert ca.crt --resolve api.test:8443:127.0.0.1 https://api.test:8443/
+
+# 2. TLS 1.3 only: edit the config, reload nginx, then try TLS 1.2
+sed -i.bak 's/ssl_protocols TLSv1.2 TLSv1.3;/ssl_protocols TLSv1.3;/' conf/default.conf
+docker exec tls-lab nginx -s reload
+openssl s_client -connect 127.0.0.1:8443 -servername shop.test -tls1_2 -brief &lt;/dev/null</code></pre>
+<pre class="output"><code>curl: (60) SSL: no alternative certificate subject name matches target hostname 'api.test'
+
+Connecting to 127.0.0.1
+error:0A00042E:SSL routines:ssl3_read_bytes:tlsv1 alert protocol version:ssl/record/rec_layer_s3.c:918:SSL alert number 70</code></pre>
+    </li>
+    <li>
+      <p>Reproduce the classic errors on <strong>badssl.com</strong>, a public test site whose subdomains are broken on purpose so that you can see how clients react. Send it ordinary requests only. Its servers are old and speak TLS 1.2 only, which is itself a useful observation.</p>
+<pre class="shell"><code># One request to each broken subdomain; curl prints only the error
+for host in expired wrong.host self-signed untrusted-root incomplete-chain; do
+  echo "== $host"
+  curl -sS -o /dev/null "https://$host.badssl.com/" 2&gt;&amp;1
+done</code></pre>
+<pre class="output"><code>== expired
+curl: (60) SSL certificate problem: certificate has expired
+== wrong.host
+curl: (60) SSL: no alternative certificate subject name matches target hostname 'wrong.host.badssl.com'
+== self-signed
+curl: (60) SSL certificate problem: self-signed certificate
+== untrusted-root
+curl: (60) SSL certificate problem: self-signed certificate in certificate chain
+== incomplete-chain
+curl: (60) SSL certificate problem: unable to get local issuer certificate</code></pre>
+      <p>The same five with openssl, which shows the numeric error codes from the table above and whether the server sent a chain:</p>
+<pre class="shell"><code>for host in expired wrong.host self-signed untrusted-root incomplete-chain; do
+  echo "== $host"
+  openssl s_client -connect "$host.badssl.com:443" -servername "$host.badssl.com" \
+    -verify_hostname "$host.badssl.com" -brief &lt;/dev/null 2&gt;&amp;1 | grep -E 'verify error|Protocol version'
+done
+
+# Incomplete chain: only certificate 0 is sent, the intermediate is missing
+openssl s_client -connect incomplete-chain.badssl.com:443 -showcerts &lt;/dev/null 2&gt;/dev/null | grep -E '^ *[0-9] s:'</code></pre>
+<pre class="output"><code>== expired
+verify error:num=10:certificate has expired
+Protocol version: TLSv1.2
+== wrong.host
+verify error:num=62:hostname mismatch
+Protocol version: TLSv1.2
+== self-signed
+verify error:num=18:self-signed certificate
+Protocol version: TLSv1.2
+== untrusted-root
+verify error:num=19:self-signed certificate in certificate chain
+Protocol version: TLSv1.2
+== incomplete-chain
+verify error:num=20:unable to get local issuer certificate
+verify error:num=21:unable to verify the first certificate
+Protocol version: TLSv1.2
+ 0 s:CN=*.badssl.com</code></pre>
+      <p>Open <code>https://incomplete-chain.badssl.com/</code> in your browser: it may load fine, because the browser fills in the missing intermediate. That is exactly why incomplete chains slip into production.</p>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>docker rm -f tls-lab
+cd ~ &amp;&amp; rm -rf ~/tls-lab</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>openssl s_client -connect host:443 -servername host -brief &lt;/dev/null</code></td><td>Version, suite, peer certificate, verification result and key-exchange group.</td></tr>
+    <tr><td><code>openssl s_client -connect host:443 -servername host -showcerts &lt;/dev/null</code></td><td>Every certificate the server sends; checks the chain.</td></tr>
+    <tr><td><code>openssl s_client -connect host:443 &lt;/dev/null 2&gt;/dev/null | openssl x509 -noout -subject -dates -ext subjectAltName</code></td><td>Names and dates of the live certificate.</td></tr>
+    <tr><td><code>openssl s_client -connect host:443 -tls1_2 -brief &lt;/dev/null</code></td><td>Test whether a server accepts one TLS version (also <code>-tls1_3</code>).</td></tr>
+    <tr><td><code>openssl s_client -connect host:443 -alpn h2,http/1.1 &lt;/dev/null</code></td><td>See which application protocol the server picks.</td></tr>
+    <tr><td><code>openssl s_client -connect host:443 -CAfile ca.crt -verify_hostname host -verify_return_error</code></td><td>Strict verification against a private CA, including the name.</td></tr>
+    <tr><td><code>openssl s_client -connect mail.example.com:587 -starttls smtp</code></td><td>Inspect TLS on a protocol that upgrades with STARTTLS.</td></tr>
+    <tr><td><code>openssl ciphers -s -v -tls1_3</code></td><td>List the TLS 1.3 suites your OpenSSL supports.</td></tr>
+    <tr><td><code>openssl ciphers -stdname -v 'ECDHE+AESGCM'</code></td><td>Expand a cipher string, with IANA and OpenSSL names.</td></tr>
+    <tr><td><code>openssl verify -CAfile root.crt -untrusted intermediate.crt server.crt</code></td><td>Verify a chain offline.</td></tr>
+    <tr><td><code>openssl x509 -in server.crt -noout -pubkey | openssl sha256</code></td><td>Hash the certificate's public key, to compare with the private key's.</td></tr>
+    <tr><td><code>curl -v https://shop.example/</code></td><td>Watch the handshake and the certificate verification.</td></tr>
+    <tr><td><code>curl --resolve shop.test:8443:127.0.0.1 https://shop.test:8443/</code></td><td>Connect to a chosen IP while keeping the real name for SNI and checks.</td></tr>
+    <tr><td><code>curl --cacert ca.crt https://shop.test/</code></td><td>Trust a specific CA for one request.</td></tr>
+    <tr><td><code>curl -sI https://github.com</code></td><td>Show response headers, including HSTS.</td></tr>
+    <tr><td><code>curl --tlsv1.3 https://shop.example/</code></td><td>Require a minimum TLS version (<code>--tls-max 1.2</code> sets a maximum).</td></tr>
+    <tr><td><code>dig +short HTTPS crypto.cloudflare.com</code></td><td>Read a DNS HTTPS record with ALPN hints and the ECH key.</td></tr>
+    <tr><td><code>dig +short CAA github.com</code></td><td>See which CAs may issue for a domain.</td></tr>
+    <tr><td><code>docker run --rm -it ghcr.io/testssl/testssl.sh:3.2 host</code></td><td>Full TLS audit of a server you are allowed to test.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Why does a TLS 1.3 handshake need only one round trip, when TLS 1.2 needed two?</summary>
+  <p>The TLS 1.3 client guesses the key-exchange group and sends its key share in the very first message. The server can answer with its own share and everything else (certificate, signature, Finished) in one flight. In TLS 1.2 the client learned the server's key-exchange parameters only from the first reply, so it needed a second round trip to send its share.</p>
+</details>
+
+<details class="quiz">
+  <summary>A site works in Chrome, but curl, Java and Python all report "unable to get local issuer certificate". What is the most likely cause?</summary>
+  <p>An incomplete chain: the server sends only its leaf certificate without the intermediate. Browsers often hide this because they cache intermediates or download them from the URL in the certificate; most other clients do not. Serve <code>fullchain.pem</code> and confirm with <code>openssl s_client -showcerts</code>.</p>
+</details>
+
+<details class="quiz">
+  <summary>An attacker recorded your traffic for two years and has just stolen the server's private key. Which recorded sessions can they decrypt?</summary>
+  <p>Only sessions that used TLS 1.2 static RSA key exchange, where the session secret was encrypted to that key. Sessions using ECDHE, which includes every TLS 1.3 session, have forward secrecy: their ephemeral keys were deleted, so the stolen key does not help. The attacker can, however, impersonate the server from now on until the certificate is revoked or expires.</p>
+</details>
+
+<details class="quiz">
+  <summary>What does someone on the café Wi-Fi learn when you open https://shop.example/orders/42?</summary>
+  <p>Your IP address and the server's, the ports, the timing and sizes of packets, and the name <code>shop.example</code>, from SNI (unless ECH is used) and usually from your DNS lookup (unless DNS is encrypted). They do not see the path <code>/orders/42</code>, headers, cookies or the page content.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why should a server refuse 0-RTT early data for <code>POST /payments</code>?</summary>
+  <p>Early data can be replayed: an attacker who captured the first flight can send it again and the server may process it twice. TLS cannot fully prevent this, so only idempotent requests such as <code>GET</code> should be accepted early. Servers can answer <code>425 Too Early</code> to make the client retry after the full handshake.</p>
+</details>
+
+<details class="quiz">
+  <summary>You add <code>Strict-Transport-Security: max-age=63072000; includeSubDomains</code> to example.com, but intranet.example.com only serves plain HTTP. What happens?</summary>
+  <p>Every browser that has visited example.com will refuse to load intranet.example.com over HTTP for two years, and users cannot click past it. Roll HSTS out with a short <code>max-age</code> first and add <code>includeSubDomains</code> only after every subdomain serves valid HTTPS.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your certificate has <code>CN=api.shop.example</code> and no SAN extension. Why does Chrome reject it?</summary>
+  <p>Browsers match host names only against the Subject Alternative Name extension and ignore the Common Name. Reissue the certificate with <code>subjectAltName = DNS:api.shop.example</code>.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>TLS gives confidentiality, integrity and server authentication. It does not hide IP addresses, timing or (without ECH) the server name, and it does not secure the endpoints.</li>
+  <li>The TLS 1.3 handshake takes one round trip: key shares in the hellos, then an encrypted Certificate, CertificateVerify and Finished. Use TLS 1.3 everywhere and TLS 1.2 only with ECDHE and AEAD suites.</li>
+  <li>A client checks the chain, the dates, the name in the SAN, the key usage, revocation and CT before it trusts a certificate. Each failure has a recognisable error message.</li>
+  <li>Ephemeral key exchange gives forward secrecy; static RSA key exchange is gone for good reason. Hybrid X25519MLKEM768 now protects recorded traffic against future quantum computers.</li>
+  <li>Redirect HTTP to HTTPS, add HSTS gradually, mark cookies <code>Secure</code>, and prefer CT monitoring and CAA records over pinning.</li>
+  <li>Debug the live endpoint with <code>openssl s_client</code> and <code>curl -v --resolve</code>. Most real-world failures are expired certificates, missing intermediates and wrong names.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

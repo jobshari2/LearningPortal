@@ -1,0 +1,1157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Load balancing | System Design | Field Guide</title>
+<meta name="description" content="Load balancing explained from zero: where balancers sit, layer 4 versus layer 7, TLS termination, round robin, least connections, power of two choices and consistent hashing, active and passive health checks, slow start, connection draining, sticky sessions, keepalived and anycast high availability, global server load balancing and client-side balancing, with a hands-on HAProxy lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="load-balancing">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">05</p>
+  <h1>Load balancing</h1>
+  <p class="plate-lede">Learn how a load balancer spreads the shop's traffic over many servers: layer 4 versus layer 7, the balancing algorithms and when each wins, health checks, draining, sticky sessions, keeping the balancer itself alive, and steering users between regions.</p>
+</header>
+
+<p class="lede">The moment the shop runs on more than one server, something has to decide which server answers each request. Get that decision right and a hundred machines behave like one fast, reliable computer; get it wrong and one slow or dead server quietly ruins the experience for a third of your users. This module teaches the load balancer from the ground up, then has you run HAProxy in front of three servers and watch it make those decisions.</p>
+
+<p>It builds on <a href="03-scalability-availability.html">Scalability, availability and reliability</a>, which explained why you scale out with many stateless servers, and on <a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>, which explained reverse proxies and how names become addresses. Throughout, the examples use the shop: <code>www.shop.example</code> and <code>api.shop.example</code>, customers alice and bob, and the shared numbers from this track, such as a peak of about 35,000 requests per second.</p>
+
+<h2 id="why-load-balance">Why load balancing</h2>
+
+<p>Picture a supermarket on a Saturday morning with twelve checkout lanes. Without anyone directing traffic, shoppers pile into the two lanes nearest the door while the other ten sit idle, and when one cashier's till jams, the queue behind it simply waits. Now add a <strong>lane marshal</strong>: a person at the end of the aisles who looks at the lanes and points each shopper to one that will serve them soonest. They skip the lane with the jammed till, open a new lane when queues grow, and close a lane gently by letting its queue empty before the cashier goes on break.</p>
+
+<p>A <strong>load balancer</strong> is that marshal for network traffic. It is a component that receives requests (or connections) addressed to one service and forwards each one to one of several <strong>backends</strong>, the servers that actually do the work. A group of interchangeable backends is called a <strong>pool</strong> (HAProxy calls it a backend, AWS a target group, nginx an upstream). Clients see one stable address; behind it you can add, remove, upgrade and lose servers without anyone noticing.</p>
+
+<p>Load balancers exist because of what <a href="03-scalability-availability.html">horizontal scaling</a> promises and what it needs to keep that promise:</p>
+
+<ul>
+  <li><strong>Capacity.</strong> One server might handle 1,500 of the shop's API requests per second. At the 35,000 per second peak you need 25 or more of them, and something must spread the load so none is overwhelmed while others idle.</li>
+  <li><strong>Availability.</strong> Servers crash, hang and get redeployed. The balancer notices (health checks) and stops sending traffic to a broken server, so a failure costs some capacity instead of an outage.</li>
+  <li><strong>Change without downtime.</strong> Draining a server before maintenance, rolling deploys, canary releases and blue-green switches all work by changing what the balancer sends where.</li>
+  <li><strong>One front door.</strong> The balancer is a natural place to terminate TLS, add request IDs, log, and apply limits, so every backend does not have to.</li>
+</ul>
+
+<h3 id="where-they-sit">Where load balancers sit in the shop</h3>
+
+<p>There is rarely just one balancer. Wherever one tier of the system calls a pool of instances of another tier, a balancer (or balancing logic in the caller) sits in between. In the shop there are three typical places:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="where-title where-desc">
+  <title id="where-title">Three places a load balancer sits in the shop</title>
+  <desc id="where-desc">alice in a browser and bob on a phone connect to an edge load balancer with a public IP address that terminates TLS. It spreads requests over three API servers. The API servers call the catalog service through an internal load balancer that spreads calls over two catalog instances. Below, the API servers send read queries through a replica load balancer to a pool of PostgreSQL read replicas.</desc>
+
+  <use href="#i-browser" class="i-helm" x="24" y="62" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="116">alice</text>
+  <use href="#i-phone" class="i-helm" x="24" y="150" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="204">bob</text>
+  <path class="k-line-helm" d="M66 84 L143 128" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M66 170 L143 152" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-svc" x="145" y="95" width="110" height="90" rx="8"/>
+  <use href="#i-lb" x="182" y="102" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="200" y="156">edge LB</text>
+  <text class="k-t-sm k-t-c" x="200" y="174">public IP, TLS</text>
+  <circle class="k-box" cx="145" cy="95" r="11"/>
+  <text class="k-t k-t-b k-t-c" x="145" y="100">1</text>
+
+  <path class="k-line" d="M255 130 L293 72" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M255 140 L293 130" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M255 150 L293 188" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-pod" x="295" y="50" width="100" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="345" y="75">api 1</text>
+  <rect class="k-pod" x="295" y="110" width="100" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="345" y="135">api 2</text>
+  <rect class="k-pod" x="295" y="170" width="100" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="345" y="195">api 3</text>
+
+  <path class="k-line" d="M395 70 L433 128" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M395 130 L433 140" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M395 190 L433 152" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="435" y="95" width="110" height="90" rx="8"/>
+  <use href="#i-lb" x="472" y="102" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="490" y="156">internal LB</text>
+  <text class="k-t-sm k-t-c" x="490" y="174">east-west</text>
+  <circle class="k-box" cx="435" cy="95" r="11"/>
+  <text class="k-t k-t-b k-t-c" x="435" y="100">2</text>
+
+  <path class="k-line" d="M545 132 L583 112" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M545 148 L583 168" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="585" y="90" width="115" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="642" y="115">catalog 1</text>
+  <rect class="k-pod" x="585" y="150" width="115" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="642" y="175">catalog 2</text>
+
+  <path class="k-line" d="M345 210 V244" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="285" y="248" width="120" height="64" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="345" y="274">replica LB</text>
+  <text class="k-t-sm k-t-c" x="345" y="294">reads only</text>
+  <circle class="k-box" cx="285" cy="248" r="11"/>
+  <text class="k-t k-t-b k-t-c" x="285" y="253">3</text>
+
+  <path class="k-line" d="M405 280 H446" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="450" y="248" width="250" height="64" rx="8"/>
+  <use href="#i-db" x="462" y="263" width="34" height="34"/>
+  <use href="#i-db" x="502" y="263" width="34" height="34"/>
+  <use href="#i-db" x="542" y="263" width="34" height="34"/>
+  <text class="k-t k-t-b" x="590" y="276">read replicas</text>
+  <text class="k-t-sm" x="590" y="296">PostgreSQL 17</text>
+</svg>
+<figcaption>(1) The edge balancer faces the internet: it owns the public address, terminates TLS and spreads requests over the API tier. (2) Internal balancers sit between tiers for east-west (service-to-service) traffic. (3) Balancers also sit in front of data stores, for example spreading read queries over replicas. Each one hides a pool behind a single stable address.</figcaption>
+</figure>
+
+<p>In front of the edge balancer there is usually DNS, and often a CDN (<a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>); between services the "balancer" may be a sidecar proxy next to each instance or a library inside the caller (see <a href="#client-side">client-side load balancing</a>). Kubernetes gives every Service a built-in layer 4 balancer and uses Ingress or Gateway controllers for layer 7 (<a href="../modules/09-services.html">Services</a>, <a href="../modules/10-ingress-gateway.html">Ingress and Gateway API</a>).</p>
+
+<h3 id="lb-jobs">What a load balancer does for you</h3>
+
+<dl class="terms">
+  <dt>Distribution</dt><dd>Picks a backend for each new connection or request, using an <a href="#algorithms">algorithm</a>.</dd>
+  <dt>Health checking</dt><dd>Probes backends and watches real traffic, and stops using ones that fail (<a href="#health-checks">health checks</a>).</dd>
+  <dt>Virtual IP (VIP)</dt><dd>One stable address that clients use, which stays the same while backends come and go.</dd>
+  <dt>Termination</dt><dd>Optionally ends the client's TCP and TLS connection and opens its own to the backend, which lets it read and route HTTP.</dd>
+  <dt>Persistence</dt><dd>Optionally sends the same client to the same backend (<a href="#affinity">session affinity</a>).</dd>
+  <dt>Draining</dt><dd>Stops new work to a backend while letting its current work finish (<a href="#draining">draining</a>).</dd>
+</dl>
+
+<h2 id="l4-l7">Layer 4 and layer 7</h2>
+
+<p>Think of two kinds of mail room. In the first, a clerk sorts sealed envelopes by the address on the outside: fast, cheap, and the letters stay private, but the clerk cannot route by what is inside. In the second, the clerk opens each envelope, reads the letter, sends invoices to accounts and complaints to customer service, then reseals it. Slower and the clerk needs the key to your envelopes, but far smarter routing.</p>
+
+<p>Load balancers come in the same two kinds, named after the layers of the OSI (Open Systems Interconnection) network model. A <strong>layer 4</strong> (transport layer) balancer works with IP addresses and TCP or UDP ports. A <strong>layer 7</strong> (application layer) balancer understands the application protocol, usually HTTP, and makes decisions about each request.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="l47-title l47-desc">
+  <title id="l47-title">What a layer 4 and a layer 7 balancer can see</title>
+  <desc id="l47-desc">Left: a layer 4 balancer reads the IP addresses and TCP ports of each packet, but the TLS payload is encrypted and unreadable, so it makes one decision per connection and cannot see host, path or cookies. Right: a layer 7 balancer terminates TLS with the site's key, reads the HTTP request line, host and cookie headers, routes by host, path, header or cookie and chooses a backend for every request.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="342" height="300" rx="10"/>
+  <use href="#i-lb" x="24" y="20" width="30" height="30"/>
+  <text class="k-t k-t-b" x="62" y="40">Layer 4: connections</text>
+  <text class="k-t-sm" x="24" y="66">What it can read in each packet:</text>
+  <rect class="k-box" x="24" y="76" width="314" height="28" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="34" y="94">IP   203.0.113.7 → 198.51.100.10</text>
+  <rect class="k-box" x="24" y="110" width="314" height="28" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="34" y="128">TCP  port 51514 → 443</text>
+  <rect class="k-ghost" x="24" y="144" width="314" height="28" rx="4"/>
+  <text class="s-cipher" x="34" y="162">17 03 03 9f e4 0c 7b 51 d2 88</text>
+  <text class="k-t-sm k-t-e" x="330" y="162">encrypted</text>
+  <use href="#i-check" class="i-ok" x="24" y="184" width="16" height="16"/>
+  <text class="k-t" x="46" y="197">sees addresses and ports</text>
+  <use href="#i-check" class="i-ok" x="24" y="206" width="16" height="16"/>
+  <text class="k-t" x="46" y="219">fast and cheap, little parsing</text>
+  <use href="#i-cross" class="i-bad" x="24" y="228" width="16" height="16"/>
+  <text class="k-t" x="46" y="241">cannot see host, path, cookies</text>
+  <use href="#i-cross" class="i-bad" x="24" y="250" width="16" height="16"/>
+  <text class="k-t" x="46" y="263">one choice per connection</text>
+  <text class="k-t-sm" x="24" y="294">AWS NLB, Azure Load Balancer, IPVS, Maglev</text>
+
+  <rect class="k-panel" x="368" y="10" width="342" height="300" rx="10"/>
+  <use href="#i-lb" x="382" y="20" width="30" height="30"/>
+  <text class="k-t k-t-b" x="420" y="40">Layer 7: requests</text>
+  <text class="k-t-sm" x="382" y="66">After ending TLS it can read the request:</text>
+  <rect class="k-box" x="382" y="76" width="314" height="28" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="392" y="94">IP and TCP, as at layer 4</text>
+  <rect class="s-trust" x="382" y="110" width="314" height="28" rx="4"/>
+  <use href="#i-unlock" class="i-helm" x="390" y="114" width="20" height="20"/>
+  <text class="k-t-sm" x="418" y="128">TLS ends here: the LB holds the key</text>
+  <rect class="k-box" x="382" y="144" width="314" height="64" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="392" y="162">GET /v1/orders/ord_42 HTTP/2</text>
+  <text class="k-t-sm k-t-mono" x="392" y="180">host: api.shop.example</text>
+  <text class="k-t-sm k-t-mono" x="392" y="198">cookie: SERVERID=app2</text>
+  <use href="#i-check" class="i-ok" x="382" y="218" width="16" height="16"/>
+  <text class="k-t" x="404" y="231">routes by host, path, header, cookie</text>
+  <use href="#i-check" class="i-ok" x="382" y="240" width="16" height="16"/>
+  <text class="k-t" x="404" y="253">a new choice for every request</text>
+  <use href="#i-cross" class="i-bad" x="382" y="262" width="16" height="16"/>
+  <text class="k-t" x="404" y="275">more CPU, and it holds TLS keys</text>
+  <text class="k-t-sm" x="382" y="298">AWS ALB, nginx, HAProxy, Envoy, Traefik</text>
+</svg>
+<figcaption>A layer 4 balancer sorts sealed envelopes: it sees addresses and ports, so all requests on one connection go to the same backend. A layer 7 balancer opens them: after terminating TLS it reads each HTTP request and can route <code>/v1/orders</code> and <code>/v1/products</code> to different pools.</figcaption>
+</figure>
+
+<h3 id="layer-4">Layer 4: balancing connections</h3>
+
+<p>A layer 4 balancer picks a backend when a connection starts (for TCP, on the first SYN packet; for UDP, per flow of packets with the same addresses and ports) and then keeps every packet of that connection going to the same place. It does this in one of three ways:</p>
+
+<ul>
+  <li><strong>NAT (network address translation).</strong> It rewrites the destination address to the chosen backend and rewrites replies on the way back. Simple, but every reply passes through the balancer.</li>
+  <li><strong>DSR (direct server return).</strong> It forwards the packet unchanged at the IP level (for example by rewriting only the MAC address, or wrapping it in a tunnel) and the backend replies straight to the client. Replies are often far bigger than requests (a video segment versus its <code>GET</code>), so the balancer handles only the small inbound half. Linux IPVS, GitHub's GLB Director and Google's Maglev use variants of this.</li>
+  <li><strong>TCP proxy.</strong> It accepts the client's connection and opens a second one to the backend, copying bytes between them. HAProxy in <code>mode tcp</code> and nginx's <code>stream</code> module work this way; it is still layer 4 because it never interprets the bytes.</li>
+</ul>
+
+<p>Because a layer 4 balancer does almost no parsing, it is extremely fast: kernel-level balancers such as IPVS, or ones built on eBPF and XDP (eXpress Data Path) like Meta's Katran, forward millions of packets per second per machine. It works for any TCP or UDP protocol (databases, MQTT, game traffic, DNS) and it can pass TLS through untouched, so the private key never leaves your servers.</p>
+
+<p>Its blind spot is everything above the transport layer. It cannot route by URL, cannot retry a failed HTTP request, and it balances <em>connections</em>, not requests. That matters with HTTP/2 and gRPC, where a client opens one long-lived connection and sends thousands of requests over it: a layer 4 balancer pins all of them to one backend, so new instances sit idle while old ones are swamped.</p>
+
+<h3 id="layer-7">Layer 7: balancing requests</h3>
+
+<p>A layer 7 balancer terminates the client's connection (and usually TLS), parses each HTTP request, then forwards it over its own connection to a backend, typically reusing a pool of warm connections. Because it sees every request, it can do much more than spread load:</p>
+
+<ul>
+  <li><strong>Content-based routing:</strong> by host (<code>www.shop.example</code> to the web tier, <code>api.shop.example</code> to the API), path (<code>/v1/orders/*</code> to the orders service), header (a canary header to a new version), method or cookie.</li>
+  <li><strong>Per-request balancing:</strong> every HTTP/2 stream or gRPC call can go to a different backend.</li>
+  <li><strong>Request features:</strong> retries on another backend, timeouts, compression, caching, rate limiting, authentication, header rewriting, request IDs and detailed access logs. An API gateway is a layer 7 balancer with a lot of these features (<a href="../apis/08-api-gateways.html">API gateways</a>).</li>
+</ul>
+
+<p>The price is work and trust. Parsing HTTP and doing TLS handshakes costs CPU, each request picks up a small extra delay (well under a millisecond on a healthy proxy, more under load), the balancer holds two connections per client, and it must hold your TLS certificates and private keys, which makes it a high-value target.</p>
+
+<h3 id="tls-at-the-lb">TLS: terminate, pass through or re-encrypt</h3>
+
+<p>Where TLS (Transport Layer Security) ends is a design decision with three common answers. The Security track explains the protocol itself (<a href="../security/08-tls-https.html">TLS and HTTPS</a>).</p>
+
+<table>
+  <thead><tr><th>Mode</th><th>How it works</th><th>Choose it when</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Termination</strong> (offload)</td><td>The balancer decrypts; traffic to backends is plain HTTP on the private network.</td><td>You want layer 7 routing and one place to manage certificates, and the internal network is trusted.</td></tr>
+    <tr><td><strong>Re-encryption</strong> (bridging)</td><td>The balancer decrypts, routes, and opens a new TLS connection to the backend.</td><td>You need layer 7 features and encryption on every hop (zero trust, compliance such as PCI DSS).</td></tr>
+    <tr><td><strong>Passthrough</strong></td><td>A layer 4 balancer forwards the encrypted bytes; backends terminate TLS. It can still route by the SNI (Server Name Indication) host name in the unencrypted ClientHello.</td><td>Keys must stay on the backends, or the protocol is not HTTP.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="client-ip">Keeping the client's address</h3>
+
+<p>A proxying balancer opens its own connection to the backend, so the backend sees the balancer's IP address, not alice's. Logs, rate limits and fraud checks need the real one, and there are two standard ways to pass it on:</p>
+
+<ul>
+  <li><strong>HTTP headers</strong> at layer 7: the de facto <code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code>, or the standard <code>Forwarded</code> header (RFC 7239). Backends must trust these only when they come from their own balancer, or anyone can forge an address.</li>
+  <li><strong>The PROXY protocol</strong> at layer 4: a short header, defined by HAProxy and supported by nginx, Envoy, AWS NLB and many others, that the balancer sends before the client's bytes with the original addresses and ports. The backend must be configured to expect it.</li>
+</ul>
+
+<p>DSR and transparent modes keep the original source address in the packets, so neither is needed.</p>
+
+<h3 id="choosing-l4-l7">Choosing between them</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Choose layer 4 when</h4>
+    <p>The protocol is not HTTP (PostgreSQL, Redis, MQTT, raw TCP or UDP); you need the highest throughput and lowest latency per dollar; TLS must stay end to end; or you want a stable, simple front tier with static IP addresses in front of layer 7 proxies.</p>
+  </div>
+  <div class="panel">
+    <h4>Choose layer 7 when</h4>
+    <p>You route by host, path or header; you run HTTP/2 or gRPC and need per-request balancing; you want retries, canary releases, rate limits, authentication or rich logs at the edge; or you serve several sites or APIs from one entry point.</p>
+  </div>
+</div>
+
+<p>Large systems usually use <strong>both</strong>, stacked: a layer 4 tier (often anycast and ECMP, covered <a href="#active-active">below</a>) spreads connections over a fleet of layer 7 proxies, which do the request-level routing. That is how Google's front end, Cloudflare's edge and most cloud "application load balancers" are built internally.</p>
+
+<h2 id="algorithms">Balancing algorithms</h2>
+
+<p>Back at the supermarket, the marshal can follow different rules. "Next lane, then the next, then the next" is easy and fair when every shopper has the same small basket. "The lane with the shortest queue" copes with one slow cashier. "Your loyalty card number decides your lane" means the same cashier always serves you. Each rule is an <strong>algorithm</strong>, and each wins in different conditions. Algorithms fall into three families: <em>static</em> ones that ignore current load, <em>dynamic</em> ones that look at it, and <em>hashing</em> ones that map a key to a backend.</p>
+
+<h3 id="round-robin">Round robin and weighted round robin</h3>
+
+<p><strong>Round robin</strong> sends each new request (or connection) to the next backend in the list, wrapping around at the end: app1, app2, app3, app1, app2, app3. It needs no information about the backends and spreads <em>requests</em> perfectly evenly. It is the default in HAProxy, nginx, Envoy and AWS ALB.</p>
+
+<p><strong>Weighted round robin</strong> gives each backend a weight proportional to its capacity. If the shop runs some API servers on 8-core machines and some on 4-core ones, weights 2 and 1 send twice as many requests to the bigger ones. Good implementations interleave rather than burst: nginx's "smooth weighted round robin" turns weights 5, 1, 1 into <code>a a b a c a a</code>, not <code>a a a a a b c</code>. Weights are also how you run a canary: give the new version weight 1 against 99 for the old.</p>
+
+<p>Round robin's weakness is that it is blind. It assumes every request costs the same and every server is equally fast. When one server is slow (a noisy neighbour on its host, a garbage-collection storm, a cold cache after a restart) it still gets exactly its share, its queue grows, and every request that lands there waits. With three servers, that is one request in three.</p>
+
+<h3 id="least-connections">Least connections and least outstanding requests</h3>
+
+<p><strong>Least connections</strong> sends each new connection to the backend with the fewest active connections, breaking ties by round robin. A slow server holds on to its connections longer, so its count stays high and it automatically receives less new work. <strong>Weighted least connections</strong> divides the count by the weight. HAProxy's <code>leastconn</code> also counts connections queued for a server; its documentation recommends it mainly for long sessions such as database or LDAP connections, because for short, uniform HTTP requests plain round robin does just as well and is cheaper. Where it shines for HTTP is exactly the slow-server case.</p>
+
+<p>For layer 7 balancers that multiplex many requests over few connections, the same idea is applied to requests instead: <strong>least outstanding requests</strong> (AWS ALB's <code>least_outstanding_requests</code>, Envoy's <code>LEAST_REQUEST</code>) counts requests sent but not yet answered. <strong>Least response time</strong> variants (NGINX Plus <code>least_time</code>) also weigh recent latency, and Linkerd uses a moving average of latency ("peak EWMA", exponentially weighted moving average) for the same purpose.</p>
+
+<figure class="anim" data-autoplay data-interval="3600">
+<figcaption class="anim-title">Round robin versus least connections when one server is slow</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="algo-title">
+  <title id="algo-title">The same traffic through round robin and then least connections while app3 takes 250 milliseconds per request; round robin builds a queue in front of app3, least connections drains it</title>
+
+  <use href="#i-user" class="i-helm" x="22" y="128" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="42" y="184">shoppers</text>
+  <path class="k-line-helm" d="M66 150 H141" marker-end="url(#k-arrow-helm)"/>
+  <circle class="k-dot" r="5">
+    <animateMotion dur="1.2s" repeatCount="indefinite" path="M66 150 H138"/>
+  </circle>
+
+  <rect class="k-svc" x="145" y="105" width="130" height="90" rx="10" data-hl="5"/>
+  <use href="#i-lb" x="192" y="112" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="210" y="166">load balancer</text>
+  <text class="k-t-sm k-t-c" x="210" y="184" data-text="1:round robin;5:least connections">round robin</text>
+
+  <path class="k-line" d="M275 140 L330 70 H466" marker-end="url(#k-arrow)" data-hl="2,5"/>
+  <path class="k-line" d="M275 150 H466" marker-end="url(#k-arrow)" data-hl="2,6"/>
+  <path class="k-line" d="M275 160 L330 230 H466" marker-end="url(#k-arrow)" data-hl="2-3"/>
+
+  <rect class="k-pod-new" x="446" y="58" width="14" height="24" rx="2" data-show="2-4,6-7"/>
+  <rect class="k-pod-new" x="446" y="138" width="14" height="24" rx="2" data-show="2-3,6-7"/>
+  <rect class="k-pod-new" x="446" y="218" width="14" height="24" rx="2" data-show="2-"/>
+  <rect class="k-pod-new" x="426" y="218" width="14" height="24" rx="2" data-show="3-6"/>
+  <rect class="k-pod-new" x="406" y="218" width="14" height="24" rx="2" data-show="4-6"/>
+  <rect class="k-pod-new" x="386" y="218" width="14" height="24" rx="2" data-show="4-5"/>
+  <rect class="k-pod-new" x="366" y="218" width="14" height="24" rx="2" data-show="4-5"/>
+  <rect class="k-pod-new" x="346" y="218" width="14" height="24" rx="2" data-show="4-5"/>
+
+  <rect class="k-pod" x="470" y="40" width="140" height="60" rx="8" data-hl="5"/>
+  <text class="k-t k-t-b" x="484" y="64">app1</text>
+  <text class="k-t-sm" x="484" y="86" data-text="1:in flight: 0;2:in flight: 1;5:in flight: 0;6:in flight: 1">in flight: 0</text>
+  <use href="#i-server" x="568" y="54" width="30" height="30"/>
+
+  <rect class="k-pod" x="470" y="120" width="140" height="60" rx="8"/>
+  <text class="k-t k-t-b" x="484" y="144">app2</text>
+  <text class="k-t-sm" x="484" y="166" data-text="1:in flight: 0;2:in flight: 1;4:in flight: 0;6:in flight: 1">in flight: 0</text>
+  <use href="#i-server" x="568" y="134" width="30" height="30"/>
+
+  <rect class="k-pod" x="470" y="200" width="140" height="60" rx="8" data-cls="1:k-pod;3:s-warn;4:k-pod-bad;6:s-warn;7:k-pod"/>
+  <text class="k-t k-t-b" x="484" y="224">app3, slow</text>
+  <text class="k-t-sm" x="484" y="246" data-text="1:in flight: 0;2:in flight: 1;3:in flight: 2;4:in flight: 6;6:in flight: 3;7:in flight: 1">in flight: 0</text>
+  <use href="#i-server" class="i-bad" x="568" y="214" width="30" height="30"/>
+
+  <text class="k-t-sm" x="620" y="75">5 ms each</text>
+  <text class="k-t-sm" x="620" y="155">5 ms each</text>
+  <text class="k-t-sm k-t-bad" x="620" y="235">250 ms each</text>
+
+  <rect class="k-box" x="20" y="272" width="680" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="292" data-text="1:Same traffic, two algorithms. Watch the queue in front of app3.;2:Round robin: request 1 to app1, 2 to app2, 3 to app3.;3:app1 and app2 finish in 5 ms, but app3 is still busy: it gets request 6.;4:app3's queue grows: 1 request in 3 now waits. p95 about 260 ms.;5:Least connections: fewest in flight wins. app3 has 6, so app1.;6:New work goes to app1 and app2 while app3's queue drains.;7:Steady state: app3 gets about 1 request in 100. p95 about 10 ms.">Same traffic, two algorithms. Watch the queue in front of app3.</text>
+</svg>
+<ol class="anim-steps">
+  <li>Three servers look identical to the balancer, but app3 is having a bad day: each request takes 250 ms instead of 5 ms. Shoppers send a steady stream of requests. The balancer starts with <strong>round robin</strong>.</li>
+  <li>Round robin hands out requests in turn: the first to app1, the second to app2, the third to app3. Each server now has one request in flight.</li>
+  <li>Five milliseconds later app1 and app2 have answered. Round robin does not care: request 6 goes to app3, which is still working on request 3. app3 now has two in flight.</li>
+  <li>Every third request keeps landing on app3, which finishes one only every 250 ms. Its queue grows while app1 and app2 sit mostly idle. One request in three waits a quarter of a second or more, so the 95th percentile latency (p95) is about 260 ms.</li>
+  <li>Switch to <strong>least connections</strong>. For each new request the balancer compares counts: app1 has 0, app2 has 0, app3 has 6. It picks app1 (ties between app1 and app2 are broken by round robin).</li>
+  <li>New work goes to app1 and app2, which clear it in milliseconds. app3 gets nothing new until its count is the lowest, so its queue drains as its slow requests complete.</li>
+  <li>In steady state app3 receives a request only when it is momentarily the least busy: roughly 1 in 100 here. It still does useful work, but it no longer drags the tail: p95 falls to about 10 ms. The lab reproduces this with HAProxy.</li>
+</ol>
+</figure>
+
+<h3 id="power-of-two">Random and the power of two choices</h3>
+
+<p><strong>Random</strong> picks a backend uniformly at random. It needs no shared state at all, which matters when you have dozens of balancer instances (or every client is its own balancer): they cannot all agree on whose "turn" it is, but they can all roll dice. Over many requests the spread evens out, but at any moment some servers are noticeably busier than others by pure chance.</p>
+
+<p>Least connections has the opposite problem at scale. When many independent balancers each see a slightly stale view of the counts, they all spot the same "least loaded" server at the same instant and stampede it, a <strong>herd effect</strong>. The fix is a beautifully simple result from Michael Mitzenmacher's 1996 PhD thesis: <strong>pick two backends at random and send the request to the less loaded of the two</strong>. Comparing just two choices instead of one shrinks the busiest server's excess load exponentially (from roughly <code>log n / log log n</code> to <code>log log n</code> for <code>n</code> servers), and because each balancer picks a different random pair, they do not all pile onto the same one. Power of two random choices (often written P2C) is the default behind Envoy's <code>LEAST_REQUEST</code>, HAProxy's <code>balance random</code> (two draws by default), nginx's <code>random two least_conn</code> and Linkerd's balancer.</p>
+
+<h3 id="hashing">Hashing: IP hash and consistent hashing</h3>
+
+<p>Sometimes you want the <em>same</em> backend for the same thing, not the least busy one. A hash function turns a key into a number, and the number picks a backend, so the same key always lands in the same place:</p>
+
+<ul>
+  <li><strong>Source IP hash</strong> (<code>balance source</code> in HAProxy, <code>ip_hash</code> in nginx, which hashes only the first three octets of an IPv4 address) gives crude affinity without cookies. It breaks down when thousands of users share one address behind a corporate or mobile carrier NAT, and when a phone changes networks.</li>
+  <li><strong>Key or URL hash</strong> (<code>balance uri</code>, <code>balance hdr(name)</code>, nginx <code>hash $request_uri</code>) sends every request for the same object to the same backend. That is what you want in front of caches: each product's images are cached on one server instead of all of them, so the total cache holds more distinct items.</li>
+</ul>
+
+<p>The naive mapping, <code>hash(key) mod N</code>, has a nasty property: when N changes, almost every key moves. Going from 4 to 5 cache servers remaps about 80% of keys, which empties every cache at once. <strong>Consistent hashing</strong> places servers and keys on a ring and gives each key to the next server clockwise, so adding or removing one server moves only about <code>1/N</code> of the keys; <strong>virtual nodes</strong> (many points per server on the ring) even out the share each server gets. Related schemes include rendezvous (highest random weight) hashing and Google's Maglev hashing. HAProxy turns it on with <code>hash-type consistent</code> and nginx with the <code>consistent</code> flag. Consistent hashing is taught in full, with rebalancing, in <a href="08-replication-sharding.html">Replication and sharding</a>.</p>
+
+<p>Try it: the ring below starts with four nodes, one point each, and 1,000 keys. Add a fifth node and compare how many keys move with consistent hashing against <code>hash mod N</code>. Then raise the virtual nodes per server to 50 or 100 and watch the share of keys per node even out.</p>
+
+<div class="play" data-play="hashring" data-nodes="4" data-vnodes="1" data-keys="1000"></div>
+
+<h3 id="algorithm-table">Comparing the algorithms</h3>
+
+<table>
+  <thead><tr><th>Algorithm</th><th>Needs to know</th><th>Good for</th><th>Weak spot</th></tr></thead>
+  <tbody>
+    <tr><td>Round robin</td><td>Nothing</td><td>Similar servers, similar short requests</td><td>Keeps feeding a slow server its full share</td></tr>
+    <tr><td>Weighted round robin</td><td>Static weights</td><td>Mixed machine sizes, canary splits</td><td>Weights do not react to live load</td></tr>
+    <tr><td>Least connections</td><td>Active connections per backend</td><td>Long-lived connections, uneven request cost</td><td>Herds with many balancers; fast-failing servers look idle</td></tr>
+    <tr><td>Least outstanding requests</td><td>In-flight requests per backend</td><td>HTTP/2 and gRPC behind a layer 7 proxy</td><td>Same herd and fast-failure risks</td></tr>
+    <tr><td>Random</td><td>Nothing</td><td>Many independent balancers, huge pools</td><td>Short-term imbalance by chance</td></tr>
+    <tr><td>Power of two choices</td><td>Load of two random backends</td><td>The best default at scale</td><td>Slightly more work per decision</td></tr>
+    <tr><td>Source IP hash</td><td>Client address</td><td>Crude affinity at layer 4</td><td>NAT and mobile users make it lumpy</td></tr>
+    <tr><td>Consistent hash on a key</td><td>The key, the ring</td><td>Cache locality, sharded state</td><td>Hot keys overload one backend</td></tr>
+  </tbody>
+</table>
+
+<p>In configuration the choice is usually one line. In HAProxy it is <code>balance</code> in a backend; in nginx it is a directive in the <code>upstream</code> block:</p>
+
+<pre class="code" data-lang="nginx"><code>upstream shop_api {
+    least_conn;                                  # default is round robin
+    server 10.0.1.11:8080 weight=2;              # bigger machine, twice the share
+    server 10.0.1.12:8080;
+    server 10.0.1.13:8080 max_fails=3 fail_timeout=10s;
+}</code></pre>
+
+<p><strong>When to use which:</strong> start with round robin for a small, uniform pool behind one balancer; prefer least outstanding requests or power of two choices for HTTP APIs whose latency varies, and always at scale; use weights for mixed hardware and canaries; use consistent hashing only when the same key must reach the same backend.</p>
+
+<div class="callout warn">
+  <strong>A failing server can look like the fastest one</strong>
+  <p>A server that answers every request instantly with <code>500</code> has no connections open, so least connections and least response time send it <em>more</em> traffic, and a few broken instances can swallow a large share of requests. Pair dynamic algorithms with passive health checks (outlier detection) that eject servers returning errors, described next.</p>
+</div>
+
+<h2 id="health-checks">Health checks</h2>
+
+<p>The lane marshal glances at each till every few seconds. A cashier who waves "closed" gets no more shoppers; one who looks back in action gets a few at first, then a full share. The marshal also notices when shoppers walk away from a lane unhappy. Those are the two kinds of health checking: asking (active) and watching (passive).</p>
+
+<h3 id="active-checks">Active checks</h3>
+
+<p>In an <strong>active health check</strong> the balancer sends its own probe to every backend on a timer, independent of user traffic. A probe can be a TCP connect (is the port open?), an HTTP request to an endpoint such as <code>GET /healthz</code> (does it answer <code>2xx</code>?), or a protocol-specific check (HAProxy can log in to MySQL or PostgreSQL). Four numbers control it:</p>
+
+<dl class="terms">
+  <dt>Interval</dt><dd>How often to probe. HAProxy's <code>inter</code> defaults to 2 seconds; AWS ALB target groups default to 30 seconds.</dd>
+  <dt>Timeout</dt><dd>How long to wait for an answer before counting a failure (ALB: 5 seconds; HAProxy uses <code>inter</code> unless <code>timeout check</code> is set).</dd>
+  <dt>Fall (unhealthy threshold)</dt><dd>Consecutive failures before a backend is marked down. HAProxy defaults to 3; ALB to 2.</dd>
+  <dt>Rise (healthy threshold)</dt><dd>Consecutive successes before a down backend is marked up again. HAProxy defaults to 2; ALB to 5.</dd>
+</dl>
+
+<p>The thresholds stop one lost packet from ejecting a healthy server, and stop a flapping server from bouncing in and out. Together they set the <strong>detection time</strong>: roughly <code>fall &times; interval</code>. HAProxy's defaults notice a dead server in about 3 &times; 2 s = 6 s; ALB's in about 2 &times; 30 s = 1 minute. At the shop's peak of 35,000 requests per second over 25 servers, a dead server that keeps its share for 6 seconds fails about 8,400 requests; for a minute, about 84,000. That is why you tune these numbers, and why passive checks matter.</p>
+
+<p>Do not swing to the other extreme. Probing every 100 ms with <code>fall 1</code> from fifty balancer instances is 500 health checks per second per backend, and one slow garbage-collection pause ejects a healthy server. Seconds, not milliseconds, is the usual range, with passive checks to catch failures faster.</p>
+
+<h3 id="passive-checks">Passive checks and outlier detection</h3>
+
+<p>A <strong>passive health check</strong> watches real traffic instead of sending probes: connection failures, timeouts and <code>5xx</code> responses from a backend count against it. It reacts within a few failed requests rather than a few intervals, catches problems a shallow probe misses (the health endpoint is fine but checkout returns errors), and costs nothing extra. Its weakness is that it only learns about a backend by sending it real users, and it cannot tell when an ejected backend has recovered without trying again.</p>
+
+<ul>
+  <li><strong>nginx</strong> (open source) has only passive checks: <code>max_fails=1 fail_timeout=10s</code> by default, meaning one failure takes a server out for 10 seconds. Active checks are an NGINX Plus feature.</li>
+  <li><strong>Envoy</strong> calls it <strong>outlier detection</strong>: by default 5 consecutive <code>5xx</code> responses eject a host for 30 seconds (longer each time it happens again), and at most 10% of a cluster can be ejected at once.</li>
+  <li><strong>HAProxy</strong> adds <code>observe layer7</code> with <code>error-limit</code> and <code>on-error</code> to its active checks.</li>
+</ul>
+
+<p>Use both: active checks to know when to bring a server back, passive checks to stop sending users to one that is failing right now. Envoy's outlier detection, written as YAML:</p>
+
+<pre class="yaml" data-file="envoy-cluster.yaml"><code>clusters:
+- name: orders
+  lb_policy: LEAST_REQUEST          # power of two choices on in-flight requests
+  outlier_detection:
+    consecutive_5xx: 5              # eject after 5 errors in a row
+    interval: 10s                   # how often ejections are evaluated
+    base_ejection_time: 30s         # first ejection; grows with repeats
+    max_ejection_percent: 50        # never eject more than half the hosts</code></pre>
+
+<h3 id="deep-checks">Shallow and deep checks</h3>
+
+<p>What should <code>/healthz</code> actually check? A <strong>shallow</strong> check answers "is this process alive and able to serve?" and returns quickly without touching anything else. A <strong>deep</strong> check also tests dependencies: can I reach the database, the cache, the payment provider?</p>
+
+<p>Deep checks are tempting and dangerous. If every API server's health check queries the shared database and the database has a ten-second hiccup, <em>every</em> server fails its check at the same moment and the balancer is left with an empty pool: a partial problem becomes a total outage, and it lasts until <code>rise</code> checks pass on each server. Balancers have defences, because this happens so often. AWS ALB <strong>fails open</strong>: if every target is unhealthy, it sends traffic to all of them anyway. Envoy has a <strong>panic threshold</strong> (50% by default): when fewer than half the hosts are healthy, it ignores health and balances over all of them.</p>
+
+<p>The usual rule is: the health check the balancer uses tests only what is local to the instance and what it alone could fix by being removed. A broken shared dependency should make the service degrade gracefully or return errors that passive checks and circuit breakers handle (<a href="13-resilience-patterns.html">Resilience and fault tolerance</a>), not fail every health check in the fleet. This mirrors Kubernetes' advice for liveness and readiness probes (<a href="../modules/17-health-lifecycle.html">Health checks and the Pod lifecycle</a>).</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">A server fails its health checks, is ejected, recovers and comes back with slow start</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="hc-title">
+  <title id="hc-title">The balancer probes three servers every two seconds; app2 fails three checks in a row and is ejected, then passes two and returns with a slowly growing share of traffic</title>
+
+  <rect class="k-svc" x="24" y="20" width="150" height="250" rx="10"/>
+  <use href="#i-lb" x="81" y="34" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="99" y="92">load balancer</text>
+  <text class="k-t-sm k-t-mono" x="40" y="130">GET /healthz</text>
+  <text class="k-t-sm k-t-mono" x="40" y="154">inter 2s</text>
+  <text class="k-t-sm k-t-mono" x="40" y="176">fall 3</text>
+  <text class="k-t-sm k-t-mono" x="40" y="198">rise 2</text>
+  <text class="k-t-sm k-t-mono" x="40" y="220">slowstart 30s</text>
+
+  <path class="k-line-ok" d="M174 55 H420"/>
+  <path class="k-line-ok" d="M174 150 H420" data-cls="1:k-line-ok;2:k-line-bad;4:k-line-ok"/>
+  <path class="k-line-ok" d="M174 245 H420"/>
+
+  <text class="k-t-sm k-t-mono k-t-c" x="240" y="47">GET /healthz</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="240" y="142">GET /healthz</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="240" y="237">GET /healthz</text>
+  <text class="k-t-sm k-t-mono k-t-b k-t-ok k-t-c" x="370" y="47">200 OK</text>
+  <text class="k-t-sm k-t-mono k-t-b k-t-c" x="370" y="142" data-text="1:200 OK;2:503;4:200 OK" data-cls="1:k-t-ok;2:k-t-bad;4:k-t-ok">200 OK</text>
+  <text class="k-t-sm k-t-mono k-t-b k-t-ok k-t-c" x="370" y="237">200 OK</text>
+  <text class="k-t-sm k-t-c" x="300" y="170" data-show="3-4">no traffic, checks continue</text>
+  <text class="k-t-sm k-t-c" x="300" y="170" data-show="5">slow start: weight ramps up over 30 s</text>
+
+  <rect class="k-pod" x="420" y="22" width="200" height="66" rx="8"/>
+  <text class="k-t k-t-b" x="434" y="48">app1</text>
+  <text class="k-t k-t-b k-t-ok k-t-e" x="606" y="48">UP</text>
+  <text class="k-t-sm" x="434" y="72">checks pass: 200 OK</text>
+
+  <rect class="k-pod" x="420" y="117" width="200" height="66" rx="8" data-hl="2-5" data-cls="1:k-pod;2:s-warn;3:k-pod-bad;4:s-warn;5:k-pod-new;6:k-pod"/>
+  <text class="k-t k-t-b" x="434" y="143">app2</text>
+  <text class="k-t k-t-b k-t-e" x="606" y="143" data-text="1:UP;3:DOWN;5:UP" data-cls="1:k-t-ok;3:k-t-bad;5:k-t-ok">UP</text>
+  <text class="k-t-sm" x="434" y="167" data-text="1:checks pass: 200 OK;2:fail 1 of 3, still in;3:3 fails in a row: ejected;4:pass 1 of 2, still out;5:pass 2 of 2: back, slowly;6:full weight again">checks pass: 200 OK</text>
+
+  <rect class="k-pod" x="420" y="212" width="200" height="66" rx="8"/>
+  <text class="k-t k-t-b" x="434" y="238">app3</text>
+  <text class="k-t k-t-b k-t-ok k-t-e" x="606" y="238">UP</text>
+  <text class="k-t-sm" x="434" y="262">checks pass: 200 OK</text>
+
+  <text class="k-t-sm k-t-c" x="670" y="16">traffic</text>
+  <text class="k-t k-t-b k-t-c" x="670" y="60" data-text="1:33%;3:50%;5:45%;6:33%">33%</text>
+  <text class="k-t k-t-b k-t-c" x="670" y="155" data-text="1:33%;3:0%;5:10%;6:33%">33%</text>
+  <text class="k-t k-t-b k-t-c" x="670" y="250" data-text="1:33%;3:50%;5:45%;6:33%">33%</text>
+</svg>
+<ol class="anim-steps">
+  <li>Every 2 seconds (HAProxy's default <code>inter</code>) the balancer sends <code>GET /healthz</code> to each server. All three answer <code>200 OK</code>, so each gets a third of the traffic.</li>
+  <li>app2 has lost its connection pool and its health endpoint now answers <code>503</code>. One failure is not enough: with <code>fall 3</code> it stays in rotation, because one failed probe could be a dropped packet. Real requests to app2 are failing too, which is why passive checks are worth adding.</li>
+  <li>The third failure in a row, about 6 seconds after the first, marks app2 DOWN. The balancer stops sending it new requests and app1 and app3 share the load. Requests already on app2 finish or fail.</li>
+  <li>Probes continue while app2 is out of rotation. It answers <code>200 OK</code> once, but <code>rise 2</code> needs a second success, so it stays out. This hysteresis stops a flapping server from bouncing in and out.</li>
+  <li>The second success marks app2 UP. With <strong>slow start</strong> its weight starts near zero and grows over 30 seconds, so its cold caches, empty connection pools and not-yet-compiled code paths are not hit with a full share at once.</li>
+  <li>After the slow-start window app2 carries a full third again. Total time out of rotation: detection (<code>fall &times; inter</code>), however long it was really broken, then recovery (<code>rise &times; inter</code>).</li>
+</ol>
+</figure>
+
+<h3 id="slow-start">Slow start</h3>
+
+<p>A server that has just started (or just recovered) is often slower than its peers: caches are empty, the JIT (just-in-time) compiler has not warmed up, connection pools are cold. Least connections makes this worse, because a new server with zero connections looks like the best choice and receives a flood. <strong>Slow start</strong> ramps a returning server's weight up linearly over a window: HAProxy's <code>slowstart</code> (applies only after a server was seen as failed, never at HAProxy startup), AWS ALB's <code>slow_start.duration_seconds</code> (30 to 900 seconds), Envoy's slow start config and NGINX Plus's <code>slow_start</code>.</p>
+
+<h2 id="draining">Connection draining and graceful shutdown</h2>
+
+<p>When a cashier's shift ends, the marshal stops sending new shoppers to that lane but lets the people already queuing finish. Closing the till with a full basket on the belt would be rude. <strong>Connection draining</strong> (AWS calls it the <em>deregistration delay</em>) is the same: a backend being removed stops receiving <em>new</em> requests while in-flight requests and open connections get time to complete. AWS ALB waits up to 300 seconds by default; HAProxy has a <code>drain</code> state (weight 0, existing and sticky sessions continue) besides <code>maint</code> (no traffic at all).</p>
+
+<p>Draining only works if the server cooperates on shutdown. The sequence for every deploy, scale-in and restart is:</p>
+
+<ol>
+  <li><strong>Fail the health check first.</strong> On <code>SIGTERM</code>, start answering <code>503</code> on <code>/healthz</code> (or deregister from service discovery) while still serving real requests.</li>
+  <li><strong>Wait for the balancer to notice:</strong> at least <code>fall &times; interval</code>, plus any time the balancer or DNS takes to propagate the change.</li>
+  <li><strong>Finish in-flight work</strong> and close idle keep-alive connections, sending <code>Connection: close</code> (HTTP/1.1) or <code>GOAWAY</code> (HTTP/2) so clients reconnect elsewhere.</li>
+  <li><strong>Exit</strong>, before the platform's hard kill deadline.</li>
+</ol>
+
+<p>Skip step 2 and some requests arrive at a process that has already stopped listening, which users see as connection resets or <code>502</code> errors during every deploy. Kubernetes has its own version of the same race between endpoint removal and <code>SIGTERM</code>, solved with readiness probes and a <code>preStop</code> delay (<a href="../modules/17-health-lifecycle.html">Health checks and the Pod lifecycle</a>). The backend in this module's lab implements the four steps in a dozen lines.</p>
+
+<h2 id="affinity">Session affinity (sticky sessions)</h2>
+
+<p>Some shops let regulars stick with their favourite cashier, who remembers their order. Pleasant, until that cashier goes home sick and the regular has to start from scratch, or until all the regulars favour the same cashier while the others are idle. <strong>Session affinity</strong>, or <strong>sticky sessions</strong>, makes a balancer send all of one client's requests to the same backend. Two mechanisms are common:</p>
+
+<ul>
+  <li><strong>Cookie-based.</strong> The balancer inserts a cookie naming the backend on the first response (HAProxy <code>cookie SERVERID insert indirect nocache</code>; AWS ALB's duration-based <code>AWSALB</code> cookie or an application cookie; NGINX Plus <code>sticky cookie</code>), and routes later requests that carry it. Precise, but layer 7 only.</li>
+  <li><strong>Source-IP-based.</strong> A hash of the client address, or a table of recent addresses (Kubernetes Services' <code>sessionAffinity: ClientIP</code>, with a default timeout of 10,800 seconds). Works at layer 4, but users behind one NAT all land on the same backend, and a phone that changes networks loses its server (<a href="../modules/09-services.html">Services</a>).</li>
+</ul>
+
+<p>Stickiness is needed when a server holds state that the next request depends on: an in-memory session from a legacy application, a multi-step upload assembled in local memory, a per-user cache worth keeping warm. WebSockets and other long-lived connections are sticky by nature, since everything travels on one connection.</p>
+
+<p>But stickiness is a workaround, and it costs you most of what load balancing is for:</p>
+
+<ul>
+  <li><strong>Uneven load.</strong> The balancer can no longer move work to the idle server; a few heavy users or one big office NAT can overload one backend.</li>
+  <li><strong>Failure loses state.</strong> When the server dies, its users' sessions die with it (the lab shows this). Every deploy that replaces servers logs people out or empties carts.</li>
+  <li><strong>Scaling out is slow to help.</strong> New servers only receive <em>new</em> sessions; existing users stay on the overloaded ones until their sessions end.</li>
+</ul>
+
+<p>The better design is <strong>stateless servers</strong>: keep session state in a shared store such as Redis, or in a signed token the client carries, so any server can handle any request (<a href="03-scalability-availability.html">Scalability, availability and reliability</a>). Then stickiness becomes optional, used only as a performance hint for cache warmth, never for correctness. If you must use it, prefer cookies over source IP, set a maximum lifetime, and let the balancer re-route when the sticky server is down (HAProxy does this by default unless you set <code>option persist</code>).</p>
+
+<h2 id="lb-ha">Making the load balancer highly available</h2>
+
+<p>A single load balancer in front of 25 redundant servers is a single point of failure (SPOF): when it dies, the whole shop is down, however healthy the servers behind it. The balancer tier needs its own redundancy, and there are two classic shapes.</p>
+
+<h3 id="active-passive">Active-passive with a floating IP</h3>
+
+<p>Two balancers share one <strong>virtual IP address</strong>. The active one owns it and handles all traffic; the passive one watches and takes the address over if the active one disappears. The usual protocol is <strong>VRRP</strong> (Virtual Router Redundancy Protocol, version 3 now specified in RFC 9568), implemented on Linux by <strong>keepalived</strong>. The current owner, the MASTER, sends an advertisement every second by default. If the BACKUP misses about three in a row (the "master down interval" is three advertisement intervals plus a small skew based on priority), it promotes itself, adds the VIP to its network interface and sends <strong>gratuitous ARP</strong> (an unsolicited "this IP is now at my MAC address" announcement; unsolicited neighbour advertisements for IPv6) so switches and routers update at once. Failover takes a few seconds; established connections through the dead balancer are lost, and clients reconnect to the same IP.</p>
+
+<pre class="code" data-lang="keepalived"><code>vrrp_script chk_haproxy {
+    script "/usr/bin/pgrep -x haproxy"   # give up the VIP if HAProxy dies
+    interval 2
+}
+vrrp_instance shop_vip {
+    state MASTER              # BACKUP on lb-b
+    interface eth0
+    virtual_router_id 51
+    priority 150              # 100 on lb-b; highest priority wins
+    advert_int 1
+    virtual_ipaddress {
+        203.0.113.10/24
+    }
+    track_script {
+        chk_haproxy
+    }
+}</code></pre>
+
+<p>Active-passive is simple and well understood, but half your balancer capacity sits idle, and it has a classic failure: <strong>split brain</strong>. If the two machines cannot hear each other's advertisements (a network partition, a firewall rule) while both are alive, both claim the VIP. Mitigations include unicast advertisements over a dedicated link, tracking upstream reachability, and fencing. Many cloud networks do not allow VRRP or gratuitous ARP at all; there the equivalent is an API call that moves an elastic or reserved IP address, or, much more commonly, using the provider's managed balancer.</p>
+
+<h3 id="active-active">Active-active with anycast and ECMP</h3>
+
+<p>At large scale every balancer works all the time. Several balancer machines each announce the <em>same</em> VIP to the network's routers using <strong>BGP</strong> (Border Gateway Protocol). The routers see several equal-cost paths and spread traffic over them with <strong>ECMP</strong> (equal-cost multi-path routing), hashing each packet's 5-tuple (source and destination address and port, and protocol) so all packets of one connection follow the same path. When a balancer fails, its BGP session drops (BFD, Bidirectional Forwarding Detection, notices in well under a second), its route is withdrawn and the routers rehash onto the survivors. The same announcement from many sites at once, across the internet, is <strong>anycast</strong>, which comes back in <a href="#gslb">global load balancing</a>.</p>
+
+<p>The subtle part is what happens to connections when the set of paths changes: the router's hash now sends some existing flows to a different balancer, which has never seen them. The fix is to make every balancer choose the same backend for the same flow without shared state, using consistent hashing (Google's Maglev balancer, described in a 2016 NSDI paper, built its own Maglev hashing for this), plus connection tracking for flows already in progress. Meta's Katran and GitHub's GLB Director follow the same design.</p>
+
+<figure class="anim" data-interval="4000">
+<figcaption class="anim-title">Keeping the balancer itself alive: VRRP failover, then active-active with ECMP</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="ha-title">
+  <title id="ha-title">Active-passive: lb-a holds a floating VIP, dies, and lb-b takes over the VIP. Active-active: a router spreads flows over three balancers announcing the same address, and rehashes when one fails.</title>
+
+  <use href="#i-globe" class="i-helm" x="24" y="123" width="44" height="44"/>
+  <text class="k-t-sm k-t-c" x="46" y="186">clients</text>
+
+  <rect class="k-box" x="560" y="100" width="140" height="90" rx="10"/>
+  <use href="#i-server" x="572" y="112" width="32" height="32"/>
+  <use href="#i-server" x="614" y="112" width="32" height="32"/>
+  <use href="#i-server" x="656" y="112" width="32" height="32"/>
+  <text class="k-t k-t-b k-t-c" x="630" y="172">web tier</text>
+
+  <g data-show="1-3">
+    <path class="k-line-helm" d="M70 145 H146" marker-end="url(#k-arrow-helm)" data-cls="1:k-line-helm;2:k-line-bad k-dash;3:k-line-helm"/>
+    <rect class="s-trust" x="150" y="130" width="96" height="30" rx="6"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="198" y="149">203.0.113.10</text>
+    <text class="k-t-sm k-t-c" x="198" y="122">floating VIP</text>
+    <text class="k-t-sm k-t-c" x="198" y="178" data-text="1:held by lb-a;2:held by nobody;3:held by lb-b">held by lb-a</text>
+    <path class="k-line-helm" d="M246 140 C 275 140, 275 80, 306 80" marker-end="url(#k-arrow-helm)" data-show="1"/>
+    <path class="k-line-helm" d="M246 150 C 275 150, 275 210, 306 210" marker-end="url(#k-arrow-helm)" data-show="3"/>
+
+    <rect class="k-svc" x="310" y="40" width="150" height="80" rx="8" data-cls="1:k-svc;2:k-pod-bad"/>
+    <use href="#i-lb" x="322" y="52" width="30" height="30"/>
+    <text class="k-t k-t-b" x="362" y="70">lb-a</text>
+    <text class="k-t-sm" x="362" y="88" data-text="1:MASTER;2:crashed">MASTER</text>
+    <text class="k-t-sm" x="362" y="106">priority 150</text>
+
+    <rect class="k-svc" x="310" y="170" width="150" height="80" rx="8" data-hl="3"/>
+    <use href="#i-lb" x="322" y="182" width="30" height="30"/>
+    <text class="k-t k-t-b" x="362" y="200">lb-b</text>
+    <text class="k-t-sm" x="362" y="218" data-text="1:BACKUP;3:MASTER">BACKUP</text>
+    <text class="k-t-sm" x="362" y="236">priority 100</text>
+
+    <path class="k-line-helm k-dash" d="M385 122 V168" data-cls="1:k-line-helm;2:k-line-bad;3:k-line"/>
+    <text class="k-t-sm" x="402" y="150" data-text="1:VRRP adverts, 1 s;2:adverts stopped;3:lb-b took over">VRRP adverts, 1 s</text>
+    <use href="#i-cross" class="i-bad" x="373" y="133" width="24" height="24" data-show="2"/>
+    <text class="k-t-sm" x="310" y="274" data-show="3">sends gratuitous ARP for the VIP</text>
+
+    <path class="k-line" d="M460 80 L556 130" marker-end="url(#k-arrow)" data-show="1"/>
+    <path class="k-line" d="M460 210 L556 160" marker-end="url(#k-arrow)" data-show="3"/>
+  </g>
+
+  <g data-show="4-6">
+    <path class="k-line-helm" d="M70 145 H146" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-box" x="150" y="115" width="100" height="60" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="200" y="140">router</text>
+    <text class="k-t-sm k-t-c" x="200" y="160">ECMP hash</text>
+    <text class="k-t-sm k-t-c" x="200" y="210">same /32 from all three</text>
+
+    <path class="k-line-helm" d="M250 135 L306 62" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M250 145 H306" marker-end="url(#k-arrow-helm)" data-cls="1:k-line-helm;5:k-line-bad k-dash"/>
+    <path class="k-line-helm" d="M250 155 L306 238" marker-end="url(#k-arrow-helm)"/>
+
+    <rect class="k-svc" x="310" y="30" width="150" height="60" rx="8"/>
+    <text class="k-t k-t-b" x="324" y="54">lb-1</text>
+    <text class="k-t-sm" x="324" y="74">announces the VIP</text>
+    <rect class="k-svc" x="310" y="120" width="150" height="60" rx="8" data-cls="1:k-svc;5:k-pod-bad"/>
+    <text class="k-t k-t-b" x="324" y="144">lb-2</text>
+    <text class="k-t-sm" x="324" y="164" data-text="4:announces the VIP;5:route withdrawn">announces the VIP</text>
+    <rect class="k-svc" x="310" y="210" width="150" height="60" rx="8"/>
+    <text class="k-t k-t-b" x="324" y="234">lb-3</text>
+    <text class="k-t-sm" x="324" y="254">announces the VIP</text>
+
+    <path class="k-line" d="M460 60 L556 122" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M460 150 H556" marker-end="url(#k-arrow)" data-cls="1:k-line;5:k-line-bad k-dash"/>
+    <path class="k-line" d="M460 240 L556 168" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm" x="310" y="290" data-show="6">same flow, same backend: consistent hashing</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Active-passive.</strong> Two balancers share the floating VIP <code>203.0.113.10</code>. lb-a has the higher VRRP priority, so it is MASTER, owns the address and carries all traffic. lb-b is BACKUP and listens for lb-a's advertisements, one per second.</li>
+  <li>lb-a's machine dies. The advertisements stop, and for a few seconds nobody answers on the VIP: clients see timeouts.</li>
+  <li>After about three missed advertisements lb-b promotes itself to MASTER, adds the VIP to its interface and sends gratuitous ARP so the network delivers packets to it. Clients reconnect to the same address. Connections that were open through lb-a are lost.</li>
+  <li><strong>Active-active.</strong> Three balancers all announce the same <code>/32</code> address to the router with BGP. The router hashes each flow's 5-tuple and spreads flows over all three with ECMP. No machine sits idle.</li>
+  <li>lb-2 fails. Its BGP session drops (BFD can detect this in under a second), the router withdraws its route and rehashes onto lb-1 and lb-3. Capacity drops by a third, so the tier must be sized with spare room.</li>
+  <li>Rehashing moves some existing flows to a balancer that has never seen them. Because every balancer maps a flow to a backend with the same consistent hash (as Maglev does) and tracks connections in progress, those flows still reach the same web server and survive.</li>
+</ol>
+</figure>
+
+<h3 id="lb-products">Managed and software load balancers</h3>
+
+<p>In the cloud you rarely build either shape yourself: managed balancers are already redundant across availability zones and scale automatically, and you pay per hour and per unit of traffic. On your own machines, or inside a cluster, you run software balancers, usually several instances behind one of the shapes above.</p>
+
+<table>
+  <thead><tr><th>Product</th><th>Layer</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>AWS Application Load Balancer (ALB)</td><td>7</td><td>Host and path rules, round robin, least outstanding requests or weighted random; HTTP/2, gRPC, WebSockets.</td></tr>
+    <tr><td>AWS Network Load Balancer (NLB)</td><td>4</td><td>TCP, UDP and TLS listeners; a static IP per zone; preserves client IPs.</td></tr>
+    <tr><td>Google Cloud Load Balancing</td><td>4 and 7</td><td>Global external Application Load Balancer behind one anycast IP; passthrough Network Load Balancers built on Maglev.</td></tr>
+    <tr><td>Azure Load Balancer and Application Gateway</td><td>4 and 7</td><td>Load Balancer is layer 4; Application Gateway is a regional layer 7 balancer with an optional WAF; Front Door is global layer 7.</td></tr>
+    <tr><td>nginx</td><td>4 and 7</td><td>Web server and reverse proxy; passive checks in the open source version.</td></tr>
+    <tr><td>HAProxy</td><td>4 and 7</td><td>Dedicated balancer; rich health checks, stick tables, runtime API, stats page. Used in the lab.</td></tr>
+    <tr><td>Envoy</td><td>4 and 7</td><td>Dynamic configuration over the xDS APIs; outlier detection; the data plane of Istio and many gateways (<a href="../cncf/networking.html">CNCF networking</a>).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="gslb">Global server load balancing</h2>
+
+<p>A supermarket chain with branches in two cities does not send every shopper to the flagship store. Its website tells you the nearest branch that is open today, and if one branch floods, it sends you to the other. <strong>Global server load balancing</strong> (GSLB) does the same across regions or data centres: it sends each user to a healthy region, usually the closest one. For the shop that means European customers such as alice are served from a European region and American customers such as bob from a US one, cutting round-trip times from well over 100 ms across the Atlantic to tens of milliseconds, and the shop survives the loss of a whole region.</p>
+
+<h3 id="dns-gslb">DNS-based global balancing</h3>
+
+<p>The most common GSLB is a smart authoritative DNS service. When a resolver asks for <code>www.shop.example</code>, the DNS service answers with the address of the region it judges best for that resolver, using one of several <strong>routing policies</strong>:</p>
+
+<ul>
+  <li><strong>Geolocation:</strong> by the client's country or continent (also useful for data-residency rules).</li>
+  <li><strong>Latency-based:</strong> the region with the lowest measured latency from the client's network (Amazon Route 53 latency records, Azure Traffic Manager's performance routing).</li>
+  <li><strong>Weighted:</strong> a fixed split, for example 90% to the old region and 10% to a new one while you migrate.</li>
+  <li><strong>Failover:</strong> a primary region while its health checks pass, a secondary when they fail.</li>
+</ul>
+
+<p>DNS balancing needs no special network and works with any protocol, but it inherits DNS's limits (taught in <a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>). Answers are <strong>cached</strong> for the record's TTL (time to live), commonly 60 seconds for GSLB records, and some resolvers and clients hold them longer, so failover is never instant. The DNS service sees the <strong>resolver's</strong> address, not the user's, which can be on another continent; the EDNS Client Subnet extension (RFC 7871) passes part of the user's address to improve this, at some cost to privacy. And balancing is coarse: one answer covers everyone behind that resolver until the TTL expires.</p>
+
+<h3 id="anycast-gslb">Anycast</h3>
+
+<p>With <strong>anycast</strong> every region announces the same IP address with BGP, and the internet's routing delivers each user's packets to the "nearest" announcement in routing terms. Users all connect to one address; if a region fails, it withdraws its announcement and traffic flows to the next nearest within seconds, with no DNS caching in the way. Because internet routes are stable most of the time, TCP connections to an anycast address work well in practice. Anycast is how CDNs and public DNS resolvers are built, and it sits behind Google Cloud's global external Application Load Balancer, AWS Global Accelerator and Cloudflare's network. The trade-offs: you need your own address space and BGP presence (or a provider that offers it), "nearest by routing" is not always "lowest latency", and you have less control over exactly who lands where. Many systems combine the two: anycast to the nearest edge, then the edge picks a backend region.</p>
+
+<h3 id="regional-failover">Regional failover</h3>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="gslb-title gslb-desc">
+  <title id="gslb-title">The shop in two regions behind global load balancing</title>
+  <desc id="gslb-desc">alice in Paris and bob in Ohio both look up www.shop.example in a GSLB DNS service that uses geography, latency and health checks. alice is answered with the Europe region's address and connects there; bob is answered with the US region's address. The DNS service health-checks both regions. Each region has a load balancer, app servers and an orders database, and the databases replicate asynchronously between regions.</desc>
+
+  <use href="#i-user" class="i-helm" x="24" y="40" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="96">alice, Paris</text>
+  <use href="#i-user" class="i-helm" x="24" y="220" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="276">bob, Ohio</text>
+
+  <path class="k-line k-dash" d="M64 72 L168 128" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M64 228 L168 192" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="170" y="120" width="150" height="80" rx="8"/>
+  <use href="#i-globe" x="180" y="128" width="30" height="30"/>
+  <text class="k-t k-t-b" x="216" y="148">GSLB DNS</text>
+  <text class="k-t-sm" x="180" y="176">geo, latency, health</text>
+  <text class="k-t-sm" x="180" y="192">TTL 60 s</text>
+
+  <path class="k-line-helm k-dash" d="M320 140 L398 100" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm k-dash" d="M320 180 L398 220" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="362" y="164">health checks</text>
+
+  <path class="k-line-helm" d="M66 56 C 180 20, 330 30, 410 64" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M66 240 C 180 290, 330 280, 410 234" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-panel" x="400" y="14" width="300" height="128" rx="10"/>
+  <text class="k-t k-t-b" x="414" y="36">Europe region</text>
+  <use href="#i-check" class="i-ok" x="664" y="20" width="24" height="24"/>
+  <use href="#i-lb" x="414" y="48" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="432" y="100">LB</text>
+  <path class="k-line" d="M450 66 H492"/>
+  <use href="#i-server" x="494" y="48" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="512" y="100">app servers</text>
+  <path class="k-line" d="M530 66 H572"/>
+  <use href="#i-db" x="574" y="48" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="592" y="100">orders DB</text>
+  <text class="k-t-sm k-t-mono" x="414" y="128">VIP 203.0.113.10</text>
+
+  <rect class="k-panel" x="400" y="178" width="300" height="128" rx="10"/>
+  <text class="k-t k-t-b" x="414" y="200">US region</text>
+  <use href="#i-check" class="i-ok" x="664" y="184" width="24" height="24"/>
+  <use href="#i-lb" x="414" y="212" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="432" y="264">LB</text>
+  <path class="k-line" d="M450 230 H492"/>
+  <use href="#i-server" x="494" y="212" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="512" y="264">app servers</text>
+  <path class="k-line" d="M530 230 H572"/>
+  <use href="#i-db" x="574" y="212" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="592" y="264">orders DB</text>
+  <text class="k-t-sm k-t-mono" x="414" y="292">VIP 198.51.100.20</text>
+
+  <path class="k-line k-dash" d="M612 66 H632 V230 H614" marker-start="url(#k-arrow)" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-e" x="624" y="164">async replication</text>
+</svg>
+<figcaption>Dashed grey: DNS lookups. Dashed blue: the GSLB service's health checks. Solid blue: each user's traffic to the region DNS chose. If the Europe region fails its checks, DNS starts answering alice with the US address; she moves over as soon as her cached answer expires, and every request then crosses the Atlantic. The data layer decides how much work the US region can actually do.</figcaption>
+</figure>
+
+<p>Steering users is the easy half of multi-region. The hard half is data: if the orders database's primary is in Europe and the US holds an asynchronous replica, a failover to the US may lose the last seconds of writes and must promote that replica. Whether each region can take writes, and what consistency users then see, is the subject of <a href="08-replication-sharding.html">Replication and sharding</a> and <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>; recovery objectives (RPO and RTO) and disaster recovery strategies are in <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>. Two rules of thumb for the traffic half: keep enough spare capacity in each region to absorb the other's users (or shed load gracefully), and practise failover regularly, because an untested failover path is usually a broken one.</p>
+
+<h2 id="client-side">Client-side load balancing and service discovery</h2>
+
+<p>Every balancer so far is a separate box the traffic passes through. Inside a system there is another option: let the <strong>caller</strong> balance. The calling service gets the list of healthy instances from <strong>service discovery</strong> (a registry such as Consul or etcd, DNS SRV records, Kubernetes EndpointSlices, or Envoy's xDS APIs) and picks one itself for each request. The pattern is covered with service discovery in <a href="11-architecture-styles.html">Monoliths, microservices and serverless</a>; in brief:</p>
+
+<ul>
+  <li><strong>Why:</strong> no extra network hop, no central bottleneck or SPOF, and per-request balancing for long-lived HTTP/2 connections. gRPC needs this: a Kubernetes ClusterIP Service balances connections, so one gRPC client pins all its calls to one pod. gRPC's default policy is <code>pick_first</code>; switching to <code>round_robin</code> against a headless Service, or using xDS, spreads the calls.</li>
+  <li><strong>Sidecars:</strong> a service mesh runs a proxy such as Envoy next to every instance, so client-side balancing, retries, outlier detection and mutual TLS happen without code changes in each language (<a href="../cncf/service-mesh.html">service mesh projects</a>).</li>
+  <li><strong>Costs:</strong> every client needs the logic (a library per language, or a sidecar), each client opens connections to many servers, and changing the policy means rolling it out to every caller.</li>
+</ul>
+
+<h2 id="lb-retries">Timeouts and retries at the balancer</h2>
+
+<p>A layer 7 balancer can retry a failed request on another backend, which hides many individual failures from users. HAProxy retries failed <em>connection attempts</em> (<code>retries 3</code> by default) and, with <code>option redispatch</code>, moves the last retry to a different server; <code>retry-on</code> extends this to some response failures. nginx's <code>proxy_next_upstream</code> defaults to <code>error timeout</code> and, since version 1.9.13, does not pass non-idempotent requests (<code>POST</code>, <code>LOCK</code>, <code>PATCH</code>) to another server unless told to. Envoy retries only when a route has a retry policy.</p>
+
+<p>Retries at the balancer are powerful and risky, for the reasons taught in <a href="../apis/05-reliability-performance.html">Reliable and fast APIs</a> and <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>:</p>
+
+<ul>
+  <li><strong>Only retry what is safe.</strong> A timed-out <code>POST /v1/orders</code> may already have created <code>ord_42</code>; retrying it elsewhere creates a duplicate unless the request carries an idempotency key.</li>
+  <li><strong>Retry at one layer.</strong> If the app, the edge balancer and the internal balancer each retry three times, one request can become 27 at the bottom of the stack, exactly when it is struggling. Retry budgets (Envoy) cap retries as a share of traffic.</li>
+  <li><strong>Make timeouts shrink inward.</strong> The balancer's timeout to the backend must be shorter than the client's timeout to the balancer, or the balancer keeps working on requests nobody is waiting for.</li>
+  <li><strong>Watch idle timeouts.</strong> If the backend closes idle keep-alive connections sooner than the balancer does, the balancer occasionally sends a request down a connection the backend has just closed, producing sporadic <code>502</code> errors. Keep the backend's idle timeout longer than the balancer's.</li>
+</ul>
+
+<h2 id="common-mistakes">Common mistakes</h2>
+
+<ul>
+  <li><strong>One balancer, no redundancy.</strong> Twenty-five redundant servers behind one balancer are only as available as that balancer.</li>
+  <li><strong>Deep health checks on shared dependencies,</strong> which eject every server at once when the database blips.</li>
+  <li><strong>No draining on deploy.</strong> Processes that exit on <code>SIGTERM</code> without failing health checks first cause a burst of errors on every release.</li>
+  <li><strong>Least connections without outlier detection,</strong> so a server that fails fast attracts most of the traffic.</li>
+  <li><strong>Layer 4 in front of gRPC or HTTP/2,</strong> pinning each client to one backend and leaving new instances idle after a scale-out.</li>
+  <li><strong>Sticky sessions as an architecture,</strong> so every failure or deploy loses carts and logs people out.</li>
+  <li><strong>Trusting <code>X-Forwarded-For</code> from anyone,</strong> letting clients forge their address past rate limits and audit logs.</li>
+  <li><strong>Retries at every layer,</strong> multiplying load during an incident.</li>
+  <li><strong>Forgetting the balancer's own limits:</strong> connection and bandwidth quotas, warm-up time on managed balancers before a known spike such as a flash sale, and file descriptor limits on software balancers.</li>
+</ul>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th><th>Use when</th></tr></thead>
+  <tbody>
+    <tr><td>Layer 4</td><td>Speed, any protocol, TLS stays end to end</td><td>No routing by content, per-connection balancing</td><td>Non-HTTP traffic, the outer tier of a large system</td></tr>
+    <tr><td>Layer 7</td><td>Routing by host and path, per-request balancing, retries, observability</td><td>CPU, a little latency, it holds TLS keys</td><td>HTTP APIs and websites, gRPC</td></tr>
+    <tr><td>Round robin</td><td>Simplicity, even request counts</td><td>Blind to slow servers</td><td>Small uniform pools</td></tr>
+    <tr><td>Least connections or requests, P2C</td><td>Routes around slow servers</td><td>Needs load data; fast failures attract traffic</td><td>Variable latency, large fleets</td></tr>
+    <tr><td>Consistent hashing</td><td>Cache locality, minimal reshuffling</td><td>Hot keys, uneven load</td><td>Caches and sharded state</td></tr>
+    <tr><td>Active health checks</td><td>Knows when servers recover</td><td>Probe traffic, detection delay</td><td>Always</td></tr>
+    <tr><td>Passive checks (outlier detection)</td><td>Fast reaction to real errors</td><td>Learns from real users' failures</td><td>Alongside active checks</td></tr>
+    <tr><td>Sticky sessions</td><td>Works with stateful servers</td><td>Uneven load, state lost on failure</td><td>Legacy apps, as a cache-warmth hint</td></tr>
+    <tr><td>Active-passive balancers</td><td>Simple failover</td><td>Idle capacity, split-brain risk</td><td>Small on-premises setups</td></tr>
+    <tr><td>Active-active with ECMP</td><td>All capacity used, fast failover</td><td>BGP, consistent hashing, more moving parts</td><td>Large-scale edges</td></tr>
+    <tr><td>DNS-based GSLB</td><td>Works anywhere, fine-grained policies</td><td>TTL caching delays failover, resolver location</td><td>Multi-region services</td></tr>
+    <tr><td>Anycast</td><td>One address, fast routing-level failover</td><td>Needs BGP and address space, coarse control</td><td>Edges, CDNs, DNS, global front doors</td></tr>
+    <tr><td>Client-side balancing</td><td>No extra hop or SPOF, per-request balancing</td><td>Logic in every client or a sidecar</td><td>Service-to-service calls, gRPC</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: HAProxy in front of three servers</h2>
+<p class="lab-goal">Run HAProxy 3.0 on port 8080 in front of three small Python servers on the <code>sdlab</code> Docker network, one of them deliberately slow. Compare round robin with least connections using a load script that reports per-server counts and p95 latency, watch health checks eject and restore a server, drain a server gracefully, and see what sticky sessions do when a server fails. You need Docker, Python 3.10 or later, <code>curl</code> and <code>jq</code>; it takes about 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create a working folder and the shared Docker network (the second command does nothing if <code>sdlab</code> already exists from another lab).</p>
+<pre class="shell"><code>mkdir -p ~/sd-lb-lab/haproxy &amp;&amp; cd ~/sd-lb-lab
+docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab</code></pre>
+</li>
+<li>
+<p>Save the backend. It uses only the Python standard library: it answers every request with its own name (in the body and an <code>X-Server</code> header), sleeps <code>DELAY_MS</code> per request, answers <code>/healthz</code> with <code>503</code> while a file <code>/tmp/unhealthy</code> exists, and on <code>SIGTERM</code> drains gracefully: it fails its health check, keeps serving for <code>DRAIN_S</code> seconds, waits for in-flight requests, then exits.</p>
+<pre class="shell"><code>cat &gt; backend.py &lt;&lt;'EOF'
+import json, os, signal, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+NAME = os.environ.get("NAME", "app")
+PORT = int(os.environ.get("PORT", "8081"))
+DELAY = float(os.environ.get("DELAY_MS", "0")) / 1000   # extra time per request
+DRAIN = float(os.environ.get("DRAIN_S", "3"))            # keep serving this long after SIGTERM
+state = {"draining": False, "inflight": 0}
+lock = threading.Lock()
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):                # keep the container logs quiet
+        pass
+
+    def reply(self, status, payload):
+        body = (json.dumps(payload) + "\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Server", NAME)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            healthy = not state["draining"] and not os.path.exists("/tmp/unhealthy")
+            return self.reply(200 if healthy else 503, {"server": NAME, "healthy": healthy})
+        with lock:
+            state["inflight"] += 1
+        try:
+            time.sleep(DELAY)
+            self.reply(200, {"server": NAME, "path": self.path})
+        finally:
+            with lock:
+                state["inflight"] -= 1
+
+def drain_and_exit():
+    time.sleep(DRAIN)                            # 2. give the balancer time to notice
+    deadline = time.monotonic() + 10
+    while state["inflight"] and time.monotonic() &lt; deadline:
+        time.sleep(0.05)                         # 3. let in-flight requests finish
+    print(f"{NAME}: drained, exiting", flush=True)
+    os._exit(0)                                  # 4. exit
+
+def on_sigterm(signum, frame):
+    state["draining"] = True                     # 1. fail the health check
+    print(f"{NAME}: SIGTERM, failing health checks for {DRAIN:.0f} s", flush=True)
+    threading.Thread(target=drain_and_exit, daemon=True).start()
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128                     # room for bursts of new connections
+
+signal.signal(signal.SIGTERM, on_sigterm)
+print(f"{NAME} listening on :{PORT}, {DELAY * 1000:.0f} ms per request", flush=True)
+Server(("0.0.0.0", PORT), Handler).serve_forever()
+EOF</code></pre>
+</li>
+<li>
+<p>Start three backends on <code>sdlab</code>. app3 takes 250 ms per request; the other two answer at once. Ports 8081 to 8083 are also published so you can reach each one directly.</p>
+<pre class="shell"><code>docker run -d --name app1 --network sdlab -p 8081:8081 -e NAME=app1 -e PORT=8081 -v "$PWD/backend.py:/app/backend.py:ro" python:3.13-slim python /app/backend.py
+docker run -d --name app2 --network sdlab -p 8082:8082 -e NAME=app2 -e PORT=8082 -v "$PWD/backend.py:/app/backend.py:ro" python:3.13-slim python /app/backend.py
+docker run -d --name app3 --network sdlab -p 8083:8083 -e NAME=app3 -e PORT=8083 -e DELAY_MS=250 -v "$PWD/backend.py:/app/backend.py:ro" python:3.13-slim python /app/backend.py
+curl -s http://127.0.0.1:8083/ | jq -c .</code></pre>
+<pre class="output"><code>{"server":"app3","path":"/"}</code></pre>
+</li>
+<li>
+<p>Write the HAProxy configuration. Read it top to bottom: the <code>resolvers</code> section lets HAProxy re-resolve container names through Docker's built-in DNS server at <code>127.0.0.11</code>, so a restarted container with a new IP address is found again; <code>frontend stats</code> serves the stats page on port 8404; <code>frontend web</code> listens on 8080; <code>backend shop</code> holds the algorithm, the health check, the sticky cookie and the three servers.</p>
+<pre class="shell"><code>cat &gt; haproxy/haproxy.cfg &lt;&lt;'EOF'
+resolvers docker
+    nameserver dns 127.0.0.11:53
+
+defaults
+    mode http
+    timeout connect 2s
+    timeout client  30s
+    timeout server  30s
+    retries 2
+    option redispatch
+
+frontend stats
+    bind :8404
+    stats enable
+    stats uri /stats
+    stats refresh 2s
+    stats admin if TRUE
+
+frontend web
+    bind :8080
+    default_backend shop
+
+backend shop
+    balance roundrobin
+    option httpchk GET /healthz
+    cookie SERVERID insert indirect nocache
+    default-server check inter 1s fall 2 rise 2 slowstart 10s resolvers docker init-addr libc,none
+    server app1 app1:8081 cookie app1
+    server app2 app2:8082 cookie app2
+    server app3 app3:8083 cookie app3
+EOF</code></pre>
+<p>The health check is tuned faster than HAProxy's defaults (<code>inter 2s fall 3</code>) so you do not wait long in the lab. <code>stats admin if TRUE</code> lets anyone who can reach port 8404 change server states: fine on a laptop, never in production.</p>
+</li>
+<li>
+<p>Start HAProxy, mounting the folder (not the single file, so later edits are visible inside the container), and send six requests. Round robin visits each server in turn; you will feel app3's quarter-second pause.</p>
+<pre class="shell"><code>docker run -d --name lb --network sdlab -p 8080:8080 -p 8404:8404 -v "$PWD/haproxy:/usr/local/etc/haproxy:ro" haproxy:3.0
+sleep 2
+for i in 1 2 3 4 5 6; do curl -s http://127.0.0.1:8080/ | jq -r .server; done</code></pre>
+<pre class="output"><code>app1
+app2
+app3
+app1
+app2
+app3</code></pre>
+<p>Open <a href="http://localhost:8404/stats">http://localhost:8404/stats</a> in a browser and keep it open: the <code>shop</code> table shows each server's status, sessions, weight and health check result, refreshing every 2 seconds.</p>
+</li>
+<li>
+<p>Save the load script. It sends 600 requests, 30 at a time, and reports how many each server answered with their median (p50) and 95th percentile (p95) latency.</p>
+<pre class="shell"><code>cat &gt; load.py &lt;&lt;'EOF'
+import math, sys, time, urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+URL = "http://127.0.0.1:8080/"
+TOTAL = int(sys.argv[1]) if len(sys.argv) &gt; 1 else 600
+WORKERS = 30                                     # requests in flight at once
+
+def call(_):
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(URL, timeout=5) as reply:
+            server = reply.headers.get("X-Server", "?")
+            reply.read()
+    except OSError:                              # refused, reset, timed out or a 5xx
+        server = "error"
+    return server, (time.perf_counter() - start) * 1000
+
+def pct(values, p):                              # nearest-rank percentile
+    values = sorted(values)
+    return values[max(0, math.ceil(p / 100 * len(values)) - 1)]
+
+started = time.perf_counter()
+with ThreadPoolExecutor(WORKERS) as pool:
+    results = list(pool.map(call, range(TOTAL)))
+elapsed = time.perf_counter() - started
+
+by_server = defaultdict(list)
+for server, ms in results:
+    by_server[server].append(ms)
+print(f"{TOTAL} requests in {elapsed:.1f} s")
+print(f"{'server':&lt;8}{'requests':&gt;10}{'p50 ms':&gt;10}{'p95 ms':&gt;10}")
+for server in sorted(by_server):
+    ms = by_server[server]
+    print(f"{server:&lt;8}{len(ms):&gt;10}{pct(ms, 50):&gt;10.1f}{pct(ms, 95):&gt;10.1f}")
+everything = [ms for _, ms in results]
+print(f"{'all':&lt;8}{len(everything):&gt;10}{pct(everything, 50):&gt;10.1f}{pct(everything, 95):&gt;10.1f}")
+EOF
+python3 load.py</code></pre>
+<pre class="output"><code>600 requests in 2.1 s
+server    requests    p50 ms    p95 ms
+app1           200       4.6      11.2
+app2           200       4.4      10.9
+app3           200     255.1     263.8
+all            600       6.0     259.7</code></pre>
+<p>Your numbers will differ, but not the shape: round robin gives each server exactly a third, so a third of all requests pay app3's 250 ms and the overall p95 is app3's latency.</p>
+</li>
+<li>
+<p>Switch the algorithm to least connections. Edit the file (<code>sed -i.bak</code> works with both the macOS and GNU versions of <code>sed</code>), check the configuration inside the running container, then ask HAProxy for a graceful reload: in master-worker mode the master process re-reads the file on <code>SIGUSR2</code>, starts new workers and lets the old ones finish their connections. Run the same load again.</p>
+<pre class="shell"><code>sed -i.bak 's/balance roundrobin/balance leastconn/' haproxy/haproxy.cfg
+docker exec lb haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
+docker kill -s USR2 lb
+sleep 2
+python3 load.py</code></pre>
+<pre class="output"><code>Configuration file is valid
+lb
+600 requests in 0.8 s
+server    requests    p50 ms    p95 ms
+app1           296       5.1      11.8
+app2           297       5.0      11.5
+app3             7     253.9     256.2
+all            600       5.1      12.0</code></pre>
+<p>app3 still answers a few requests, whenever it momentarily has the fewest connections, but the tail is gone and the run finishes much sooner. Try <code>balance random(2)</code> (power of two choices) the same way: it lands close to least connections.</p>
+</li>
+<li>
+<p>Make app2 fail its health check by creating the marker file, wait for two failed checks (<code>fall 2</code>, one per second), then read the server states from the stats page's CSV export (field 2 is the server name, field 18 its status) and run the load again.</p>
+<pre class="shell"><code>docker exec app2 touch /tmp/unhealthy
+sleep 3
+curl -s "http://127.0.0.1:8404/stats;csv" | grep '^shop,' | cut -d, -f2,18
+python3 load.py 300</code></pre>
+<pre class="output"><code>app1,UP
+app2,DOWN
+app3,UP
+BACKEND,UP
+300 requests in 0.5 s
+server    requests    p50 ms    p95 ms
+app1           296       5.3      12.1
+app3             4     252.8     253.6
+all            300       5.3      12.4</code></pre>
+<p>No errors: HAProxy simply stopped choosing app2. Its log records why:</p>
+<pre class="shell"><code>docker logs lb 2&gt;&amp;1 | grep 'is DOWN'</code></pre>
+<pre class="output"><code>[WARNING]  (8) : Server shop/app2 is DOWN, reason: Layer7 wrong status, code: 503, info: "Service Unavailable", check duration: 1ms. 2 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.</code></pre>
+</li>
+<li>
+<p>Bring app2 back. Two passing checks (<code>rise 2</code>) mark it UP, and then <code>slowstart 10s</code> ramps its weight: watch the <em>Thrtle</em> (throttle) column on the stats page climb to 100% over ten seconds.</p>
+<pre class="shell"><code>docker exec app2 rm /tmp/unhealthy
+sleep 3
+curl -s "http://127.0.0.1:8404/stats;csv" | grep '^shop,app2' | cut -d, -f2,18</code></pre>
+<pre class="output"><code>app2,UP</code></pre>
+</li>
+<li>
+<p>Drain a server gracefully. Start a longer load run in the background, then stop app3 with <code>docker stop</code>, which sends <code>SIGTERM</code>. app3 fails its health check at once but keeps serving for 3 seconds; HAProxy ejects it after two failed checks; app3 finishes its last requests and exits. The load run should report no errors.</p>
+<pre class="shell"><code>python3 load.py 3000 &amp;
+sleep 1
+docker stop app3
+wait
+docker logs app3</code></pre>
+<pre class="output"><code>3000 requests in 3.6 s
+server    requests    p50 ms    p95 ms
+app1          1494       5.4      13.0
+app2          1497       5.3      12.7
+app3             9     252.6     254.0
+all           3000       5.4      13.1
+app3 listening on :8083, 250 ms per request
+app3: SIGTERM, failing health checks for 3 s
+app3: drained, exiting</code></pre>
+<p>Start it again. HAProxy's <code>resolvers</code> section finds the container even if Docker gave it a new IP address, and the health checks bring it back into rotation within a few seconds.</p>
+<pre class="shell"><code>docker start app3
+sleep 4
+curl -s "http://127.0.0.1:8404/stats;csv" | grep '^shop,' | cut -d, -f2,18</code></pre>
+<pre class="output"><code>app1,UP
+app2,UP
+app3,UP
+BACKEND,UP</code></pre>
+<p>Optional: on the stats page, tick app1, choose <em>Set state to DRAIN</em> and press <em>Apply</em>, then run <code>python3 load.py 300</code>. app1 receives no new requests. Set it back to <em>READY</em> afterwards.</p>
+</li>
+<li>
+<p>See sticky sessions. Without cookies each request is balanced on its own. With a cookie jar, the first response sets <code>SERVERID</code> and every later request goes to the same server.</p>
+<pre class="shell"><code>for i in 1 2 3 4; do curl -s http://127.0.0.1:8080/ | jq -r .server; done
+rm -f jar.txt
+for i in 1 2 3 4; do curl -s -b jar.txt -c jar.txt http://127.0.0.1:8080/ | jq -r .server; done
+grep SERVERID jar.txt</code></pre>
+<pre class="output"><code>app1
+app2
+app1
+app2
+app2
+app2
+app2
+app2
+127.0.0.1	FALSE	/	FALSE	0	SERVERID	app2</code></pre>
+<p>(Under least connections the fast servers win most ties, so app3 rarely appears without a cookie.)</p>
+</li>
+<li>
+<p>Now make the sticky server fail and watch the user move. HAProxy ignores a cookie that points at a DOWN server, picks another and sets a new cookie. In a real stateful app, this is the moment the user's in-memory session and cart vanish.</p>
+<pre class="shell"><code>STICKY=$(curl -s -b jar.txt http://127.0.0.1:8080/ | jq -r .server)
+echo "stuck to $STICKY"
+docker exec "$STICKY" touch /tmp/unhealthy
+sleep 3
+for i in 1 2 3; do curl -s -b jar.txt -c jar.txt http://127.0.0.1:8080/ | jq -r .server; done
+docker exec "$STICKY" rm /tmp/unhealthy</code></pre>
+<pre class="output"><code>stuck to app2
+app1
+app1
+app1</code></pre>
+</li>
+<li>
+<p>Clean up: remove the four containers and the network, then the folder.</p>
+<pre class="shell"><code>docker rm -f lb app1 app2 app3
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-lb-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network the lab's containers use.</td></tr>
+    <tr><td><code>docker run -d --name lb --network sdlab -p 8080:8080 -p 8404:8404 -v "$PWD/haproxy:/usr/local/etc/haproxy:ro" haproxy:3.0</code></td><td>Run HAProxy 3.0 with your configuration folder.</td></tr>
+    <tr><td><code>docker exec lb haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg</code></td><td>Check a configuration before loading it.</td></tr>
+    <tr><td><code>docker kill -s USR2 lb</code></td><td>Gracefully reload HAProxy (master-worker mode).</td></tr>
+    <tr><td><code>curl -s "http://127.0.0.1:8404/stats;csv" | grep '^shop,' | cut -d, -f2,18</code></td><td>Show each server's status from the stats CSV export.</td></tr>
+    <tr><td><code>docker logs lb 2&gt;&amp;1 | grep 'is DOWN'</code></td><td>Find health check state changes in HAProxy's log.</td></tr>
+    <tr><td><code>docker exec app2 touch /tmp/unhealthy</code></td><td>Make the lab backend fail its health check.</td></tr>
+    <tr><td><code>docker stop app3</code></td><td>Send <code>SIGTERM</code>, then <code>SIGKILL</code> after 10 seconds if the process is still running.</td></tr>
+    <tr><td><code>curl -s -b jar.txt -c jar.txt http://127.0.0.1:8080/</code></td><td>Send and store cookies, as a browser would, to test stickiness.</td></tr>
+    <tr><td><code>python3 load.py 600</code></td><td>Send 600 concurrent requests and print per-server counts and percentiles.</td></tr>
+    <tr><td><code>docker rm -f lb app1 app2 app3</code></td><td>Stop and remove the lab containers.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>One of four API servers has become five times slower than the others. Under round robin, what happens to p95 latency, and which algorithm fixes it?</summary>
+  <div><p>Round robin still sends it a quarter of the requests, so a quarter of all requests are slow and p95 becomes that server's latency. Least connections, least outstanding requests or power of two choices notice that the slow server has more work in flight and send it less, so the tail recovers. Add passive health checks too, in case "slow" turns into "failing fast".</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop moves its internal calls to gRPC behind a layer 4 balancer. After scaling the catalog service from 4 to 8 instances, the new ones get almost no traffic. Why, and what are two fixes?</summary>
+  <div><p>gRPC sends many calls over one long-lived HTTP/2 connection, and a layer 4 balancer chooses a backend only once per connection, so existing clients stay pinned to the original four. Fix it with a layer 7 proxy that balances each request (Envoy, a service mesh sidecar), or with client-side balancing such as gRPC's <code>round_robin</code> policy over a list of instances from service discovery. Limiting connection age so clients reconnect periodically also helps.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>With HAProxy's defaults (inter 2s, fall 3, rise 2), roughly how long does a crashed server keep receiving traffic, and why not use inter 100ms and fall 1?</summary>
+  <div><p>About <code>3 &times; 2 s = 6 s</code>, unless passive checks or connection failures react sooner. Probing ten times a second from many balancers adds load, and <code>fall 1</code> ejects a healthy server after one lost packet or one garbage-collection pause, so servers would flap in and out. Use intervals of seconds and add passive checks for fast reaction to real errors.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Every API server's /healthz checks the shared PostgreSQL primary. The primary fails over and is unreachable for 15 seconds. What does the balancer do, and how should the check be designed instead?</summary>
+  <div><p>Every server fails its health check at once and the pool is empty: a 15-second database blip becomes a full outage, extended by <code>rise</code> checks afterwards. Some balancers soften this (ALB fails open, Envoy's panic threshold balances over all hosts below 50% healthy), but the design is wrong. The balancer's check should test only what is local to the instance; dependency failures should be handled with timeouts, circuit breakers and graceful degradation.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Give two reasons sticky sessions are a poor substitute for stateless servers.</summary>
+  <div><p>When a server fails or is replaced in a deploy, every session stored on it is lost (the user's cart vanishes or they are logged out). And load cannot be rebalanced: heavy users or one big NAT overload a server, and newly added servers only receive new sessions. Store session state in a shared store or a signed token so any server can serve any request.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A cache tier of 4 servers uses hash(key) mod N. You add a fifth. Roughly what share of keys move, and what share would move with consistent hashing?</summary>
+  <div><p>With <code>mod N</code> a key stays only if <code>h mod 4 = h mod 5</code>, which is true for 4 of every 20 values, so about 80% of keys move and most of the cache is suddenly cold. With consistent hashing only the keys the new server takes over move, about 1/5 or 20%.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Two keepalived balancers lose sight of each other because a firewall rule blocks VRRP, but both machines are healthy. What happens, and how do you guard against it?</summary>
+  <div><p>Split brain: the BACKUP stops hearing advertisements, promotes itself and claims the VIP while the MASTER still holds it, so two machines answer for one address and traffic is disrupted. Guard against it with unicast advertisements over a reliable or dedicated link, scripts that check upstream reachability before claiming the VIP, monitoring that alerts when both are MASTER, and fencing.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>A load balancer hides a pool of servers behind one stable address, spreads work over them, and stops sending work to servers that fail. Systems have them at the edge, between tiers and in front of data stores.</li>
+  <li>Layer 4 balances connections by address and port: fast, protocol-agnostic, TLS untouched. Layer 7 balances requests: routing by host, path and header, retries and per-request balancing, at the cost of CPU and holding TLS keys. Large systems stack both.</li>
+  <li>Round robin is fine for uniform pools; least outstanding requests or power of two choices route around slow servers; consistent hashing keeps keys on the same backend when the pool changes.</li>
+  <li>Combine active health checks (tune interval, fall and rise; detection takes about fall times interval) with passive outlier detection, keep balancer checks shallow, and use slow start for returning servers.</li>
+  <li>Graceful shutdown is fail the health check, wait for the balancer to notice, finish in-flight work, then exit. Without it every deploy drops requests.</li>
+  <li>Prefer stateless servers to sticky sessions; stickiness loses state on failure and prevents rebalancing.</li>
+  <li>The balancer tier needs its own redundancy: active-passive with VRRP and a floating IP, active-active with BGP, ECMP and consistent hashing, or a managed cloud balancer.</li>
+  <li>Global load balancing steers users to a healthy nearby region with DNS policies or anycast; the data layer decides how well a region can take over.</li>
+  <li>Retry at the balancer only when it is safe and at one layer, and make timeouts shrink as requests go deeper.</li>
+</ul>
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

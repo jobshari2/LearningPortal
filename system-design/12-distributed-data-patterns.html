@@ -1,0 +1,1263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data patterns for distributed systems | System Design | Field Guide</title>
+<meta name="description" content="Data patterns for distributed systems explained: database per service, the dual-write problem, the transactional outbox, change data capture with Debezium, idempotent consumers and the inbox table, sagas with choreography and orchestration, compensating transactions and saga isolation, CQRS, event sourcing with snapshots and upcasting, and cross-service queries, with a Python and SQLite lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="distributed-data-patterns">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">12</p>
+  <h1>Data patterns for distributed systems</h1>
+  <p class="plate-lede">Learn how to keep many services and many databases correct without one big transaction: give each service its own data, publish events reliably with an outbox or change data capture, make consumers idempotent, coordinate multi-step work with sagas, and separate reads from writes with CQRS and event sourcing.</p>
+</header>
+
+<p class="lede">Inside a monolith, placing an order, reserving stock and recording a payment can be one database transaction: it all happens, or none of it does. Split the shop into services that each own a database and that guarantee disappears. This module teaches the small set of patterns that give you back correctness, one local transaction and one reliable message at a time, and shows when each is worth its complexity.</p>
+
+<p>It follows <a href="11-architecture-styles.html">Monoliths, microservices and serverless</a>, which split the shop into services, and builds on <a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a> for brokers and delivery guarantees and <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a> for transactions, isolation and two-phase commit. The running example is the shop's checkout: alice buys 2 mugs at 12.00 each as order <code>ord_42</code>, and bob, whose card is declined, tries to buy 3 as <code>ord_43</code>. At 500,000 orders a day, a bug that loses even one event in 10,000 leaves 50 orders a day in a strange state.</p>
+
+<h2 id="wedding-planner">The wedding planner problem</h2>
+
+<p>A wedding planner books a venue, a caterer and a band for one date. No single phone call can book all three at once: each supplier has its own diary and its own staff. So the planner books them one at a time and keeps a list. If the venue cancels a week before the wedding, the planner does not "roll back time"; they phone the caterer and the band and cancel those bookings too, perhaps paying a cancellation fee. And if a supplier's confirmation email gets lost, the planner phones again, and a good supplier says "yes, we already have you booked" rather than booking a second band.</p>
+
+<p>That is this whole module in one story. Each supplier is a service with its own database. Booking each one is a <em>local transaction</em>. The planner's list is a <em>saga</em>. Cancelling is a <em>compensating action</em>, which is a new action rather than an undo. Phoning again safely depends on the supplier being <em>idempotent</em>. And the planner must never lose track of a booking they made, which is the problem the <em>transactional outbox</em> solves.</p>
+
+<h2 id="database-per-service">Database per service</h2>
+
+<p>The microservice rule from <a href="11-architecture-styles.html">the previous module</a> is that a service <strong>owns its data</strong>: only the inventory service reads and writes the inventory tables, and everyone else goes through its API or listens to its events. Each service may use a separate database server, a separate database on a shared server, or at minimum a separate schema with its own credentials, as long as no other service can touch its tables.</p>
+
+<h3 id="shared-database">Why not one shared database?</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Shared database</h4>
+    <ul>
+      <li>Joins and ACID transactions across all the shop's data, for free.</li>
+      <li>One system to run, back up and tune.</li>
+      <li>But every table is an API that every team depends on: renaming a column in <code>orders</code> breaks three services owned by other teams.</li>
+      <li>One team's slow report locks rows another team needs, and one database must scale for everyone.</li>
+      <li>Deploys become coupled again: the distributed monolith.</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h4>Database per service</h4>
+    <ul>
+      <li>Each team changes its schema freely behind its API.</li>
+      <li>Each service picks the right store: PostgreSQL for orders, Redis for carts, a search engine for the catalogue (<a href="07-databases.html">Choosing a database</a>).</li>
+      <li>Load and failures are isolated: a slow analytics query cannot stall checkout.</li>
+      <li>But there are no joins or transactions across services. Queries need API composition or read models, and updates across services need the patterns in this module.</li>
+    </ul>
+  </div>
+</div>
+
+<h3 id="data-ownership">Data ownership</h3>
+
+<p>Every piece of data has exactly <strong>one owner</strong>, the service that is the source of truth and the only one allowed to change it. Other services can still <em>hold copies</em>: the shipping service keeps the delivery address it received in an event, and search keeps its own index of the catalogue. Those copies are caches of someone else's truth, updated from events and never written back. When you are unsure who owns something, ask which team would be paged if it were wrong.</p>
+
+<h3 id="no-global-transaction">Why you cannot just use one big transaction</h3>
+
+<p>The textbook answer to "update two databases atomically" is <strong>two-phase commit (2PC)</strong>: a coordinator asks every participant to prepare, and commits only if all vote yes (<a href="09-consistency-consensus.html">Consistency, CAP and consensus</a> walks through it). Across services it is rarely used, for good reasons:</p>
+
+<ul>
+  <li><strong>It blocks.</strong> A participant that has voted yes must hold its locks until it hears the outcome. If the coordinator crashes at that moment, rows stay locked until it recovers.</li>
+  <li><strong>It multiplies unavailability.</strong> Every participant must be up for any transaction to commit, exactly the coupling services were meant to remove.</li>
+  <li><strong>It is often not available.</strong> Message brokers such as Kafka and RabbitMQ, most NoSQL stores and third-party APIs (the card provider) do not take part in XA, the standard 2PC protocol for databases.</li>
+  <li><strong>It holds locks across network round trips,</strong> which limits throughput at the shop's scale.</li>
+</ul>
+
+<p>So distributed data patterns accept a different deal: every step is a <strong>local ACID transaction</strong> in one service's database, steps are linked by <strong>reliable messages</strong>, and the system as a whole becomes <strong>eventually consistent</strong>, with explicit compensation when a later step fails. The first obstacle is publishing those messages reliably.</p>
+
+<h2 id="dual-write">The dual-write problem</h2>
+
+<p>When alice places <code>ord_42</code>, the order service must do two things: save the order in its database, and publish an <code>OrderPlaced</code> event so inventory, payments and email can react. The obvious code writes to the database and then to the broker. Doing two writes to two different systems without a shared transaction is called a <strong>dual write</strong>, and it is broken in a way that no amount of careful coding fixes.</p>
+
+<figure class="anim" data-autoplay data-interval="4000">
+<figcaption class="anim-title">The dual-write problem: two writes, two systems, and a crash in between</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="dual-title">
+  <title id="dual-title">An order service writes to its database and publishes to a broker; a crash or failure between the two writes leaves them inconsistent in either order</title>
+
+  <rect class="k-box" x="20" y="30" width="180" height="90" rx="10" data-cls="1:k-box;3:k-pod-bad;5:k-box" data-hl="1,5"/>
+  <use href="#i-server" x="32" y="42" width="32" height="32" class="i-helm" data-cls="1:i-helm;3:i-bad;5:i-helm"/>
+  <text class="k-t k-t-b" x="72" y="60">order service</text>
+  <text class="k-t-sm k-t-mono" x="72" y="78">POST /orders</text>
+  <text class="k-t-sm" x="32" y="108" data-text="1:must save AND publish;3:crashed;5:publish first, then save;6:its COMMIT failed" data-cls="1:;3:k-t-bad;5:;6:k-t-bad">must save AND publish</text>
+  <use href="#i-cross" x="166" y="84" width="24" height="24" class="i-bad" data-show="3-4"/>
+
+  <rect class="k-store" x="20" y="170" width="180" height="100" rx="10" data-hl="2,6"/>
+  <use href="#i-db" x="32" y="180" width="28" height="28"/>
+  <text class="k-t k-t-b" x="68" y="200">orders DB</text>
+  <text class="k-t-sm k-t-mono" x="32" y="236" data-text="1:(no row);2:ord_42 PENDING;5:(no row);6:(rolled back)" data-cls="1:;2:k-t-ok;5:;6:k-t-bad">(no row)</text>
+
+  <rect class="k-box" x="290" y="30" width="160" height="90" rx="10" data-hl="5"/>
+  <use href="#i-queue" x="302" y="42" width="30" height="30"/>
+  <text class="k-t k-t-b" x="342" y="62">broker</text>
+  <text class="k-t-sm" x="302" y="104" data-text="1:(empty);3:(empty: never sent);5:OrderPlaced ord_42" data-cls="1:;3:k-t-bad;5:k-t-helm">(empty)</text>
+
+  <rect class="k-box" x="540" y="30" width="160" height="90" rx="10" data-hl="5,7"/>
+  <use href="#i-server" x="552" y="42" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="590" y="62">inventory</text>
+  <text class="k-t-sm" x="552" y="104" data-text="1:10 mugs free;5:2 mugs reserved;7:2 held for nothing" data-cls="1:;5:;7:k-t-bad">10 mugs free</text>
+
+  <path class="k-line-helm" d="M110 120 V167" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-bad" d="M110 120 V167" marker-end="url(#k-arrow-bad)" data-show="6"/>
+  <text class="k-t-sm" x="118" y="150" data-show="2,6" data-text="2:1. INSERT, COMMIT;6:2. COMMIT fails" data-cls="2:;6:k-t-bad">1. INSERT, COMMIT</text>
+
+  <path class="k-line-bad k-dash" d="M200 75 H287" data-show="3-4"/>
+  <use href="#i-cross" x="232" y="63" width="24" height="24" class="i-bad" data-show="3-4"/>
+  <path class="k-line-helm" d="M200 75 H287" marker-end="url(#k-arrow-helm)" data-show="5-7"/>
+  <text class="k-t-sm" x="208" y="98" data-show="3-5" data-text="3:2. never sent;5:1. publish" data-cls="3:k-t-bad;5:">2. never sent</text>
+  <path class="k-line-helm" d="M450 75 H537" marker-end="url(#k-arrow-helm)" data-show="5-7"/>
+
+  <rect class="k-panel" x="250" y="150" width="450" height="124" rx="10"/>
+  <text class="k-t k-t-b" x="266" y="178" data-text="1:Two writes, two systems;2:Write 1 of 2 succeeds;3:A crash between the writes;4:Inconsistent forever;5:Swap the order?;6:Write 2 of 2 fails;7:Inconsistent again" data-cls="1:;4:k-t-bad;5:;7:k-t-bad">Two writes, two systems</text>
+  <text class="k-t-sm" x="266" y="204" data-text="1:a database and a broker share no transaction;2:the order row is safely committed in orders DB;3:the process dies before it publishes OrderPlaced;4:the order exists, but inventory never hears of it;5:publish OrderPlaced first, then commit the order;6:the order rolls back, but the event is already out;7:inventory holds stock for an order that does not exist">a database and a broker share no transaction</text>
+  <text class="k-t-sm" x="266" y="226" data-text="1:so the code writes to each one in turn;2:next it must publish OrderPlaced;3:a deploy, an out-of-memory kill, a lost node;4:nothing remembers the unsent event, so nothing retries;5:inventory reacts at once and reserves 2 mugs;6:a constraint, a failover or a lock timeout;7:and an email may already have thanked alice">so the code writes to each one in turn</text>
+  <text class="k-t-sm k-t-b k-t-ok" x="266" y="254" data-show="4,7">fix: make it ONE write, then relay it (the outbox)</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice places <code>ord_42</code>. The order service has two jobs: save the order in its own database and publish <code>OrderPlaced</code> so other services can react. The database and the broker are separate systems with no shared transaction, so the code writes to them one after the other.</li>
+  <li>Write 1: the order row is inserted and committed. It is durable now, whatever happens next.</li>
+  <li>Before write 2, the process dies: a deploy replaced the container, the kernel killed it for using too much memory, or the machine was lost. <code>OrderPlaced</code> is never published.</li>
+  <li>The order exists, but no other service knows. When the service restarts it has no memory of the unsent event, so nothing retries. <code>ord_42</code> sits in <code>PENDING</code> forever and alice's mugs are never reserved.</li>
+  <li>Try the other order: publish first, then commit. Inventory reacts at once and reserves 2 mugs.</li>
+  <li>Now the commit fails: a unique-constraint violation, a database failover or a lock timeout. The order row is rolled back.</li>
+  <li>The rest of the system acted on an event for an order that does not exist. Whichever order you choose, a failure between two writes to two systems leaves them inconsistent. The fix is to make it <strong>one</strong> write: the transactional outbox.</li>
+</ol>
+</figure>
+
+<p>Common non-fixes: catching the exception and publishing in a <code>finally</code> block (a killed process runs no <code>finally</code>), retrying the publish in memory (the memory dies with the process), and publishing from a database trigger that calls out to the network (now your transaction waits on the broker). Even when nothing crashes, two concurrent requests can commit in one order and publish in the other, so consumers see events out of order. Dual writes hide well in code reviews: look for any request handler that writes to a database <em>and</em> calls a broker, cache, search index or other service.</p>
+
+<h2 id="transactional-outbox">The transactional outbox</h2>
+
+<p>The outbox removes the second write from the request. Alongside its business tables, the order service has an <code>outbox</code> table. Placing an order inserts the order row <em>and</em> an outbox row describing <code>OrderPlaced</code>, in <strong>one local transaction</strong>. Either both commit or neither does, because they live in the same database. A separate process, the <strong>message relay</strong>, then reads new outbox rows and publishes them to the broker. If the service crashes after the commit, the event is safe in the table and the relay publishes it later.</p>
+
+<pre class="code" data-lang="SQL"><code>BEGIN;
+INSERT INTO orders (id, customer, sku, qty, status)
+  VALUES ('ord_42', 'alice', 'mug', 2, 'PENDING');
+INSERT INTO outbox (type, order_id, payload)
+  VALUES ('OrderPlaced', 'ord_42',
+          '{"order":"ord_42","customer":"alice","sku":"mug","qty":2}');
+COMMIT;</code></pre>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">The transactional outbox: one commit, then a relay that may publish twice</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="outbox-title">
+  <title id="outbox-title">The order service commits an order and an outbox row together; a relay publishes outbox rows to the broker; a relay crash causes a duplicate that the inventory consumer skips</title>
+
+  <rect class="k-box" x="20" y="20" width="180" height="76" rx="10" data-cls="1:k-box;2:k-pod-bad;3:k-box" data-hl="1"/>
+  <use href="#i-server" x="32" y="32" width="28" height="28" class="i-helm" data-cls="1:i-helm;2:i-bad;3:i-helm"/>
+  <text class="k-t k-t-b" x="68" y="50">order service</text>
+  <text class="k-t-sm" x="68" y="72" data-text="1:BEGIN ... COMMIT;2:crashed after COMMIT;3:restarted" data-cls="1:;2:k-t-bad;3:">BEGIN ... COMMIT</text>
+
+  <path class="k-line-helm" d="M110 96 V127" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <text class="k-t-sm" x="118" y="118" data-show="1">one transaction</text>
+
+  <rect class="k-store" x="20" y="130" width="330" height="150" rx="10" data-hl="1,2"/>
+  <use href="#i-db" x="32" y="140" width="26" height="26"/>
+  <text class="k-t k-t-b" x="66" y="159">orders DB</text>
+  <rect class="k-box" x="34" y="176" width="140" height="90" rx="6"/>
+  <text class="k-t-sm k-t-b" x="46" y="196">orders</text>
+  <text class="k-t-sm k-t-mono" x="46" y="220" data-show="1-6">ord_42 PENDING</text>
+  <text class="k-t-sm" x="46" y="240" data-show="1-6">alice, 2 mug</text>
+  <rect class="k-box" x="190" y="176" width="146" height="90" rx="6" data-hl="2,3,4,5"/>
+  <text class="k-t-sm k-t-b" x="202" y="196">outbox</text>
+  <text class="k-t-sm k-t-mono" x="202" y="220" data-show="1-6">1 OrderPlaced</text>
+  <text class="k-t-sm k-t-mono k-t-warn" x="202" y="240" data-show="1-6" data-text="1:published=0;5:published=1" data-cls="1:k-t-warn;5:k-t-ok">published=0</text>
+
+  <rect class="k-box" x="390" y="190" width="130" height="70" rx="10" data-hl="3,4,5"/>
+  <use href="#i-gear" x="400" y="200" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="434" y="218">relay</text>
+  <text class="k-t-sm" x="402" y="246" data-text="1:polls every 1 s;3:publish orders-1;4:restart: resend;5:mark row 1" data-cls="1:;4:k-t-warn;5:">polls every 1 s</text>
+
+  <path class="k-line-helm" d="M336 225 H387" marker-end="url(#k-arrow-helm)" data-show="3-4"/>
+  <path class="k-line-helm" d="M520 225 H557" marker-end="url(#k-arrow-helm)" data-show="3-4"/>
+  <path class="k-line-ok" d="M390 214 H340" marker-end="url(#k-arrow-ok)" data-show="5"/>
+
+  <rect class="k-box" x="560" y="190" width="140" height="82" rx="10" data-hl="3,4"/>
+  <use href="#i-queue" x="572" y="198" width="26" height="26"/>
+  <text class="k-t k-t-b" x="606" y="216">broker</text>
+  <text class="k-t-sm k-t-mono" x="572" y="242" data-show="3-6">1: orders-1</text>
+  <text class="k-t-sm k-t-mono k-t-warn" x="572" y="262" data-show="4-6">2: orders-1 (dup)</text>
+
+  <path class="k-line-helm" d="M630 190 V149" marker-end="url(#k-arrow-helm)" data-show="6"/>
+
+  <rect class="k-box" x="560" y="20" width="140" height="126" rx="10" data-hl="6"/>
+  <use href="#i-server" x="572" y="30" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="606" y="48">inventory</text>
+  <text class="k-t-sm" x="572" y="74" data-text="1:10 mugs free;6:8 free, 2 reserved" data-cls="1:;6:k-t-ok">10 mugs free</text>
+  <text class="k-t-sm" x="572" y="94" data-show="6">processed:</text>
+  <text class="k-t-sm k-t-mono k-t-ok" x="572" y="112" data-show="6">orders-1</text>
+  <text class="k-t-sm k-t-warn" x="572" y="132" data-show="6">copy 2: skipped</text>
+
+  <rect class="k-panel" x="230" y="20" width="300" height="96" rx="10"/>
+  <text class="k-t k-t-b" x="244" y="46" data-text="1:One local transaction;2:The service crashes;3:The relay publishes;4:Relay crash: a duplicate;5:Mark it published;6:The consumer dedupes" data-cls="1:;2:k-t-bad;3:;4:k-t-warn;5:;6:k-t-ok">One local transaction</text>
+  <text class="k-t-sm" x="244" y="70" data-text="1:INSERT order + INSERT outbox row, COMMIT;2:right after the COMMIT, before any publish;3:it polls for rows where published = 0;4:it died before marking the row published;5:UPDATE outbox SET published = 1;6:inventory records orders-1 in processed">INSERT order + INSERT outbox row, COMMIT</text>
+  <text class="k-t-sm" x="244" y="92" data-text="1:both rows commit, or neither does;2:nothing is lost: the event waits in the outbox;3:and sends OrderPlaced as message orders-1;4:so after restart it sends orders-1 again;5:at-least-once: never lost, maybe twice;6:so the second copy is skipped">both rows commit, or neither does</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice places <code>ord_42</code>. The order service inserts the order row and an <code>OrderPlaced</code> row in <code>outbox</code>, then commits once. Because both tables live in the same database, they commit together or not at all.</li>
+  <li>The service crashes straight after the commit, the exact moment that broke the dual write. This time nothing is lost: the event is a committed row waiting in the outbox.</li>
+  <li>The relay, running separately, polls for unpublished rows in order and publishes <code>OrderPlaced</code> to the broker with a stable message ID, <code>orders-1</code>, built from the outbox sequence number.</li>
+  <li>The relay crashes after publishing but before marking the row as sent. When it restarts it sees the row still unpublished and sends <code>orders-1</code> again. The broker now holds two copies.</li>
+  <li>The relay marks the row published. The outbox gives you <strong>at-least-once</strong> delivery: an event is never lost, but it can be delivered more than once.</li>
+  <li>The inventory service handles the first copy, reserving 2 mugs and recording <code>orders-1</code> in its <code>processed</code> table in the same local transaction. The second copy finds <code>orders-1</code> already there and is skipped. The outbox and an idempotent consumer always go together.</li>
+</ol>
+</figure>
+
+<h3 id="outbox-relay">Running the relay</h3>
+
+<p>There are two ways to get rows out of the outbox:</p>
+
+<ul>
+  <li><strong>Polling publisher.</strong> A loop runs <code>SELECT ... FROM outbox WHERE published = false ORDER BY seq LIMIT 100</code> every few hundred milliseconds, publishes each row, then marks it published or deletes it. It is simple and works with any database. To run several relays safely, take rows with <code>SELECT ... FOR UPDATE SKIP LOCKED</code> so two relays never grab the same row, or run one active relay with leader election. The costs are polling load on the database and a delay of up to one polling interval.</li>
+  <li><strong>Transaction log tailing.</strong> Instead of querying the table, read the database's own change log (the PostgreSQL write-ahead log or the MySQL binlog) and turn each inserted outbox row into a message. There is no polling and the order of events is exactly commit order. This is change data capture, covered next.</li>
+</ul>
+
+<p>Details that matter in production:</p>
+
+<ul>
+  <li><strong>Sequence order is not commit order.</strong> Two transactions can take sequence numbers 7 and 8 but commit 8 first. A poller that remembers "last seq I published was 8" will skip 7 forever. Track a <code>published</code> flag per row, as above, rather than a high-water mark, or use log tailing.</li>
+  <li><strong>Per-entity ordering.</strong> Publish with the order ID as the message key so every event for <code>ord_42</code> lands on the same partition and is consumed in order (<a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a> covers partitions).</li>
+  <li><strong>Clean up.</strong> At 500,000 orders a day with several events each, the outbox grows by millions of rows a day. Delete published rows after a short retention period, or partition the table by day and drop old partitions.</li>
+  <li><strong>Monitor the lag.</strong> Alert on the age of the oldest unpublished row. A stuck relay is silent: orders still succeed but nothing downstream happens.</li>
+</ul>
+
+<h2 id="cdc">Change data capture</h2>
+
+<p>Every relational database already keeps a reliable, ordered record of every committed change: PostgreSQL's <strong>write-ahead log (WAL)</strong> and MySQL's <strong>binary log (binlog)</strong>, which they use for crash recovery and replication. <strong>Change data capture (CDC)</strong> reads that log and turns each committed insert, update and delete into an event. Since the log only contains committed work, there is no dual write: the database commit is the single source of truth, and CDC publishes what it committed, in commit order.</p>
+
+<figure>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="cdc-title">
+  <title id="cdc-title">The order service writes to PostgreSQL; Debezium on Kafka Connect reads the write-ahead log through a replication slot and publishes change events to Kafka topics that inventory, search and cache consumers read</title>
+
+  <rect class="k-box" x="20" y="20" width="200" height="70" rx="10"/>
+  <use href="#i-server" x="32" y="32" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="70" y="50">order service</text>
+  <text class="k-t-sm" x="70" y="72">BEGIN, INSERT, COMMIT</text>
+  <path class="k-line" d="M120 90 V137" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm" x="128" y="118">one write</text>
+
+  <rect class="k-store" x="20" y="140" width="230" height="140" rx="10"/>
+  <use href="#i-db" x="32" y="150" width="26" height="26"/>
+  <text class="k-t k-t-b" x="66" y="169">PostgreSQL 17</text>
+  <rect class="k-box" x="34" y="184" width="96" height="34" rx="6"/>
+  <text class="k-t-sm k-t-mono" x="48" y="206">orders</text>
+  <rect class="k-box" x="140" y="184" width="96" height="34" rx="6"/>
+  <text class="k-t-sm k-t-mono" x="154" y="206">outbox</text>
+  <rect class="k-box" x="34" y="228" width="202" height="38" rx="6"/>
+  <use href="#i-log" x="42" y="236" width="20" height="20"/>
+  <text class="k-t-sm" x="68" y="252">WAL: committed changes</text>
+
+  <path class="k-line-helm k-flow" d="M236 247 H287" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-box" x="290" y="180" width="180" height="100" rx="10"/>
+  <use href="#i-plug" x="302" y="190" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="336" y="209">Debezium</text>
+  <text class="k-t-sm" x="336" y="227">on Kafka Connect</text>
+  <text class="k-t-sm" x="302" y="252">reads a replication slot</text>
+  <text class="k-t-sm k-t-mono" x="302" y="270">wal_level=logical</text>
+
+  <path class="k-line-helm k-flow" d="M470 230 H517" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-box" x="520" y="180" width="180" height="100" rx="10"/>
+  <use href="#i-queue" x="532" y="190" width="26" height="26"/>
+  <text class="k-t k-t-b" x="566" y="209">Kafka</text>
+  <text class="k-t-sm k-t-mono" x="532" y="242">shop.public.orders</text>
+  <text class="k-t-sm k-t-mono" x="532" y="264">outbox.event.order</text>
+
+  <path class="k-line" d="M610 180 V157" marker-end="url(#k-arrow)"/>
+  <rect class="k-ghost" x="510" y="14" width="200" height="140" rx="10"/>
+  <text class="k-t-sm" x="522" y="31">consumers</text>
+  <rect class="k-box" x="522" y="38" width="176" height="30" rx="6"/>
+  <use href="#i-server" x="530" y="44" width="18" height="18" class="i-helm"/>
+  <text class="k-t-sm" x="556" y="58">inventory</text>
+  <rect class="k-box" x="522" y="76" width="176" height="30" rx="6"/>
+  <use href="#i-search" x="530" y="82" width="18" height="18" class="i-helm"/>
+  <text class="k-t-sm" x="556" y="96">search indexer</text>
+  <rect class="k-box" x="522" y="114" width="176" height="30" rx="6"/>
+  <use href="#i-bolt" x="530" y="120" width="18" height="18" class="i-helm"/>
+  <text class="k-t-sm" x="556" y="134">cache invalidator</text>
+
+  <rect class="k-panel" x="250" y="20" width="236" height="130" rx="10"/>
+  <text class="k-t k-t-b" x="264" y="46">Change data capture</text>
+  <text class="k-t-sm k-t-ok" x="264" y="70">no polling, exact commit order</text>
+  <text class="k-t-sm k-t-ok" x="264" y="92">sees writes from any code path</text>
+  <text class="k-t-sm k-t-bad" x="264" y="114">unread WAL piles up on disk</text>
+  <text class="k-t-sm k-t-bad" x="264" y="136">if the connector stops</text>
+</svg>
+<figcaption>Change data capture with Debezium. The order service only writes to PostgreSQL. Debezium holds a replication slot, decodes the WAL with the built-in <code>pgoutput</code> plugin, and publishes each committed change to Kafka: raw row changes to a per-table topic, and outbox rows, through the outbox event router, to an event topic per aggregate type.</figcaption>
+</figure>
+
+<p><strong>Debezium</strong> is the common open-source choice. It has connectors for PostgreSQL, MySQL, MariaDB, MongoDB, SQL Server, Oracle and others, and runs as a Kafka Connect connector, as the standalone Debezium Server (which can publish to Amazon Kinesis, Google Pub/Sub, Redis streams, NATS and more), or embedded in a Java application. Clouds offer managed equivalents, such as AWS Database Migration Service and Google Datastream. For PostgreSQL the set-up is:</p>
+
+<ol>
+  <li>Set <code>wal_level = logical</code> so the WAL contains enough detail to rebuild row changes (managed services expose this as a parameter, for example <code>rds.logical_replication</code> on Amazon RDS).</li>
+  <li>Create a <strong>publication</strong> listing the tables to capture, and give the connector a role with replication permission.</li>
+  <li>The connector creates a <strong>replication slot</strong>, takes an initial consistent snapshot of the existing rows, then streams changes from the slot.</li>
+</ol>
+
+<h3 id="cdc-outbox">CDC and the outbox together</h3>
+
+<p>You can use CDC in two ways, and the difference matters:</p>
+
+<ul>
+  <li><strong>Capture the business tables directly.</strong> Every change to <code>orders</code> becomes an event shaped like your table. It needs no code changes, which makes it ideal for feeding a search index, a cache or a data warehouse, and for migrations. But consumers now depend on your internal schema: renaming a column is a breaking change for teams you have never met.</li>
+  <li><strong>Capture only the outbox.</strong> The service writes explicit, versioned events such as <code>OrderPlaced</code> to the outbox, and Debezium's <strong>outbox event router</strong> routes each row to a topic named after its aggregate type, using the aggregate ID as the message key. You get the clean event contract of the outbox with the low latency and ordering of log tailing. A common trick is to delete the outbox row in the same transaction that inserts it: the insert is still in the WAL for Debezium to read, and the table never grows.</li>
+</ul>
+
+<p>Use direct table capture for data you replicate inside one team's boundary, and the outbox for events other teams build on.</p>
+
+<h3 id="cdc-pitfalls">CDC pitfalls</h3>
+
+<ul>
+  <li><strong>A stopped connector fills the disk.</strong> A replication slot keeps every WAL segment its reader has not confirmed. If the connector is down for a weekend, the primary's disk fills and the database stops accepting writes. Alert on slot lag, and set <code>max_slot_wal_keep_size</code> (PostgreSQL 13 and later) so the database invalidates the slot rather than dying; you then re-snapshot.</li>
+  <li><strong>Failover can lose the slot.</strong> Before PostgreSQL 17, logical slots did not move to a promoted replica. PostgreSQL 17 can synchronise them to standbys (<code>failover</code> slots with <code>sync_replication_slots</code>); check what your managed service supports.</li>
+  <li><strong>Duplicates still happen.</strong> After a connector restart it resumes from its last committed offset and may resend recent changes. Consumers must still be idempotent.</li>
+  <li><strong>Schema changes ripple.</strong> Pair CDC with a schema registry and compatible changes only (<a href="14-observability-operations.html">Observability and operations</a> covers expand-and-contract migrations).</li>
+</ul>
+
+<h2 id="idempotent-consumers">Idempotent consumers</h2>
+
+<p>Duplicates are normal, not an edge case. The outbox relay can publish twice, CDC can replay after a restart, and the broker redelivers whenever a consumer crashes after doing the work but before acknowledging it. That is <strong>at-least-once delivery</strong>, the default for almost every broker (<a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a> explains why "exactly once" only holds inside a closed system such as Kafka transactions). What you can build is <strong>effectively once</strong> processing: a message may arrive many times but its effect is applied once. An operation that has the same effect however many times you apply it is <strong>idempotent</strong>.</p>
+
+<h3 id="idempotency-techniques">Four ways to make a consumer idempotent</h3>
+
+<ol>
+  <li><strong>Naturally idempotent writes.</strong> <code>SET status = 'CONFIRMED'</code> or an upsert keyed by order ID gives the same result however often it runs. <code>available = available - 2</code> does not.</li>
+  <li><strong>A processed-messages table</strong> (often called an <strong>inbox</strong>). Record each message ID in a table with a unique key, in the <em>same local transaction</em> as the business change. A duplicate hits the unique key, the transaction rolls back or does nothing, and the effect is applied once.</li>
+  <li><strong>Version checks.</strong> If events carry the entity's version, apply an event only when its version is newer than the stored one. This also discards stale events that arrive out of order.</li>
+  <li><strong>Idempotency keys for outside calls.</strong> A card provider is not in your transaction, so pass a key derived from the message, such as <code>charge-ord_42</code>, and the provider returns the original result for a repeat (<a href="../apis/05-reliability-performance.html#idempotency-keys">idempotency keys</a> in the APIs track shows the server side).</li>
+</ol>
+
+<pre class="code" data-lang="SQL"><code>BEGIN;
+-- 1 row inserted the first time, 0 rows for a duplicate
+INSERT INTO processed (msg_id) VALUES ('orders-1')
+  ON CONFLICT (msg_id) DO NOTHING;
+-- the application continues only if 1 row was inserted
+UPDATE stock SET available = available - 2, reserved = reserved + 2
+  WHERE sku = 'mug';
+INSERT INTO outbox (type, order_id, payload)
+  VALUES ('InventoryReserved', 'ord_42', '{"order":"ord_42","qty":2}');
+COMMIT;</code></pre>
+
+<p>Notice the consumer also writes its own reply event to its own outbox in that same transaction. Each step of a multi-service flow is then: <em>receive a message, deduplicate, change local state, record the next event, commit</em>. That single shape, repeated, is how the sagas below stay correct through crashes.</p>
+
+<p>Common mistakes: deduplicating in Redis or in memory while the effect goes to the database (a dual write again: the process can die between the two); using a message ID that changes on redelivery, such as a broker delivery tag, instead of a stable ID set by the producer; pruning processed IDs sooner than the longest possible redelivery delay; and forgetting side effects outside the database, such as emails, which need their own idempotency key or a "sent" record.</p>
+
+<h2 id="sagas">Sagas</h2>
+
+<p>A <strong>saga</strong> is a sequence of local transactions, one per service, where each step has a <strong>compensating transaction</strong> that semantically undoes it if a later step fails. The idea comes from Hector Garcia-Molina and Kenneth Salem's 1987 paper "Sagas", written for long-running database transactions; microservices gave it a second life. Steps are connected by messages, using the outbox and idempotent consumers you have just seen, so each step happens reliably even when services crash.</p>
+
+<p>Here is the shop's checkout saga:</p>
+
+<table>
+  <thead><tr><th>Step</th><th>Service</th><th>Local transaction</th><th>Compensation if a later step fails</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>orders</td><td>Create <code>ord_42</code> with status <code>PENDING</code></td><td>Mark the order <code>CANCELLED</code></td></tr>
+    <tr><td>2</td><td>inventory</td><td>Reserve 2 mugs</td><td>Release the reservation</td></tr>
+    <tr><td>3</td><td>payments</td><td>Charge 24.00 to alice's card</td><td>Refund 24.00</td></tr>
+    <tr><td>4</td><td>shipping</td><td>Create a shipment</td><td>None: by now nothing later can fail (see <a href="#pivot-transactions">pivot transactions</a>)</td></tr>
+    <tr><td>5</td><td>orders</td><td>Mark the order <code>CONFIRMED</code></td><td>None: last step</td></tr>
+  </tbody>
+</table>
+
+<p>If payment fails at step 3, the saga runs the compensations of the completed steps in reverse: release the 2 mugs, then cancel the order. Three properties make compensations different from a database rollback:</p>
+
+<ul>
+  <li><strong>They are new actions, not erasures.</strong> Between the reservation and its release, other customers saw 2 fewer mugs available. A refund appears on alice's statement next to the charge. The world can tell the saga happened.</li>
+  <li><strong>They must eventually succeed.</strong> A compensation that fails leaves the system half-undone, so compensations are retried until they work and are designed so they cannot be refused (releasing a reservation should never fail a business rule).</li>
+  <li><strong>They must be idempotent,</strong> because the message that triggers them can arrive twice like any other.</li>
+</ul>
+
+<p>There are two ways to coordinate the steps. In <strong>choreography</strong> each service reacts to the others' events and nobody is in charge. In <strong>orchestration</strong> one component tells each service what to do next. Both are shown below with bob's order <code>ord_43</code> for 3 mugs, where the card is declined.</p>
+
+<h3 id="choreography">Choreography: services react to events</h3>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">A choreographed checkout saga: the card is declined and inventory compensates</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="choreo-title">
+  <title id="choreo-title">Orders, inventory, payments and shipping publish and consume events on a broker; payment fails, inventory releases its reservation and orders cancels, with no central coordinator</title>
+
+  <rect class="k-box" x="20" y="20" width="155" height="80" rx="10" data-hl="1,5"/>
+  <use href="#i-server" x="30" y="30" width="24" height="24" class="i-helm"/>
+  <text class="k-t k-t-b" x="62" y="48">orders</text>
+  <text class="k-t-sm" x="32" y="84" data-text="1:ord_43 PENDING;5:ord_43 CANCELLED" data-cls="1:;5:k-t-bad">ord_43 PENDING</text>
+
+  <rect class="k-box" x="195" y="20" width="155" height="80" rx="10" data-hl="2,4"/>
+  <use href="#i-server" x="205" y="30" width="24" height="24" class="i-helm"/>
+  <text class="k-t k-t-b" x="237" y="48">inventory</text>
+  <text class="k-t-sm" x="207" y="84" data-text="1:8 free, 0 reserved;2:5 free, 3 reserved;4:8 free (released 3)" data-cls="1:;4:k-t-warn">8 free, 0 reserved</text>
+
+  <rect class="k-box" x="370" y="20" width="155" height="80" rx="10" data-cls="1:k-box;3:k-pod-bad" data-hl="3"/>
+  <use href="#i-server" x="380" y="30" width="24" height="24" class="i-helm"/>
+  <text class="k-t k-t-b" x="412" y="48">payments</text>
+  <text class="k-t-sm" x="382" y="84" data-text="1:waiting;3:36.00 DECLINED" data-cls="1:;3:k-t-bad">waiting</text>
+
+  <rect class="k-box" x="545" y="20" width="155" height="80" rx="10" data-hl="6"/>
+  <use href="#i-server" x="555" y="30" width="24" height="24" class="i-helm"/>
+  <text class="k-t k-t-b" x="587" y="48">shipping</text>
+  <text class="k-t-sm" x="557" y="84" data-text="1:waiting;6:never involved" data-cls="1:;6:k-t-warn">waiting</text>
+
+  <path class="k-line-helm" d="M117 100 V137" marker-end="url(#k-arrow-helm)" data-show="1,5"/>
+  <path class="k-line" d="M77 140 V103" marker-end="url(#k-arrow)" data-show="5"/>
+  <path class="k-line" d="M252 140 V103" marker-end="url(#k-arrow)" data-show="2,4"/>
+  <path class="k-line-helm" d="M292 100 V137" marker-end="url(#k-arrow-helm)" data-show="2,4"/>
+  <path class="k-line" d="M427 140 V103" marker-end="url(#k-arrow)" data-show="3"/>
+  <path class="k-line-bad" d="M467 100 V137" marker-end="url(#k-arrow-bad)" data-show="3"/>
+
+  <rect class="k-box" x="20" y="140" width="680" height="36" rx="8"/>
+  <use href="#i-queue" x="28" y="146" width="24" height="24"/>
+  <text class="k-t-sm" x="58" y="163">broker</text>
+  <text class="k-t-sm k-t-b" x="160" y="163" data-text="1:OrderPlaced: orders publishes;2:InventoryReserved: inventory reacts;3:PaymentFailed: card declined;4:PaymentFailed: inventory compensates;5:PaymentFailed: orders cancels;6:events only, no coordinator" data-cls="1:;3:k-t-bad;4:k-t-warn;5:;6:">OrderPlaced: orders publishes</text>
+
+  <rect class="k-panel" x="20" y="192" width="680" height="98" rx="10"/>
+  <use href="#i-log" x="30" y="198" width="20" height="20"/>
+  <text class="k-t-sm k-t-b" x="58" y="213">event log</text>
+  <text class="k-t-sm k-t-mono" x="36" y="238" data-show="1-">1 OrderPlaced ord_43 (orders)</text>
+  <text class="k-t-sm k-t-mono" x="36" y="258" data-show="2-">2 InventoryReserved ord_43 (inventory)</text>
+  <text class="k-t-sm k-t-mono k-t-bad" x="36" y="278" data-show="3-">3 PaymentFailed ord_43 (payments)</text>
+  <text class="k-t-sm k-t-mono k-t-warn" x="380" y="238" data-show="4-">4 InventoryReleased ord_43 (inventory)</text>
+  <text class="k-t-sm k-t-mono" x="380" y="258" data-show="5-">5 OrderCancelled ord_43 (orders)</text>
+  <text class="k-t-sm k-t-warn" x="380" y="278" data-show="6">the saga exists only in subscriptions</text>
+</svg>
+<ol class="anim-steps">
+  <li>bob places <code>ord_43</code> for 3 mugs. The order service saves it as <code>PENDING</code> and, through its outbox, publishes <code>OrderPlaced</code>. It does not call anyone or wait for anyone.</li>
+  <li>The inventory service is subscribed to <code>OrderPlaced</code>. It reserves 3 mugs (8 free becomes 5) and publishes <code>InventoryReserved</code>.</li>
+  <li>The payment service is subscribed to <code>InventoryReserved</code>. It tries to charge 36.00, the card is declined, and it publishes <code>PaymentFailed</code>. This is the failure the saga must undo.</li>
+  <li>Compensation: inventory is also subscribed to <code>PaymentFailed</code>. It releases the 3 reserved mugs, so 8 are free again, and publishes <code>InventoryReleased</code>.</li>
+  <li>The order service is subscribed to <code>PaymentFailed</code> too. It marks <code>ord_43</code> as <code>CANCELLED</code> and publishes <code>OrderCancelled</code>, which the email service can use to tell bob.</li>
+  <li>Shipping, which only listens for <code>PaymentSucceeded</code>, never took part. Notice that no component knows the whole flow: it exists only as the set of subscriptions. To answer "where is <code>ord_43</code> stuck?" you need a correlation ID on every event and distributed tracing.</li>
+</ol>
+</figure>
+
+<p>Choreography suits short sagas with two to four steps owned by teams that already publish events. It is loosely coupled and has no extra component to run. It degrades as the flow grows: the logic is spread across services, adding a step means changing several of them, it is easy to create cycles of events, and testing the whole flow needs every service. A useful rule from practitioners is that once you are drawing the event flow on a whiteboard to understand it, you probably want an orchestrator.</p>
+
+<h3 id="orchestration">Orchestration: one component directs the flow</h3>
+
+<p>In an orchestrated saga, a <strong>saga orchestrator</strong> holds the steps in one place. It sends a <em>command</em> to a participant ("reserve stock for <code>ord_43</code>"), waits for the <em>reply</em>, saves its progress, and decides what to do next, including which compensations to run. Participants stay simple: they handle commands and reply, and they do not need to know the saga exists. The orchestrator often runs inside the service that starts the saga, here the order service, and talks to participants through the broker using the same outbox and idempotent-consumer rules.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">An orchestrated checkout saga: the orchestrator sees the failure and runs the compensation</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="orch-title">
+  <title id="orch-title">A saga orchestrator sends ReserveStock to inventory, then ChargePayment to payments, which fails; it then sends ReleaseStock to inventory and marks the saga cancelled without calling shipping</title>
+
+  <rect class="k-cp" x="20" y="20" width="250" height="260" rx="12" data-hl="3,4,6"/>
+  <use href="#i-gear" x="32" y="30" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="66" y="46">orchestrator</text>
+  <text class="k-t-sm k-t-mono" x="66" y="64">saga ord_43</text>
+  <text class="k-t-sm k-t-mono" x="36" y="96">1 ReserveStock</text>
+  <use href="#i-check" x="236" y="84" width="16" height="16" class="i-ok" data-show="2-"/>
+  <text class="k-t-sm k-t-mono" x="36" y="120">2 ChargePayment</text>
+  <use href="#i-cross" x="236" y="108" width="16" height="16" class="i-bad" data-show="3-"/>
+  <text class="k-t-sm k-t-mono" x="36" y="144">3 CreateShipment</text>
+  <text class="k-t-sm k-t-warn" x="180" y="144" data-show="6">skipped</text>
+  <text class="k-t-sm k-t-mono" x="36" y="168">4 ConfirmOrder</text>
+  <text class="k-t-sm k-t-warn" x="180" y="168" data-show="6">skipped</text>
+  <text class="k-t-sm k-t-mono k-t-warn" x="36" y="200" data-show="4-">undo 1 ReleaseStock</text>
+  <use href="#i-check" x="236" y="188" width="16" height="16" class="i-ok" data-show="5-"/>
+  <text class="k-t-sm" x="36" y="236">state:</text>
+  <text class="k-t-sm k-t-b" x="80" y="236" data-text="1:STARTED;2:STOCK RESERVED;3:PAYMENT FAILED;4:COMPENSATING;6:CANCELLED" data-cls="1:;3:k-t-bad;4:k-t-warn;6:k-t-bad">STARTED</text>
+  <use href="#i-db" x="34" y="250" width="18" height="18"/>
+  <text class="k-t-sm" x="58" y="264">saved after every step</text>
+
+  <path class="k-line-helm" d="M270 45 H467" marker-end="url(#k-arrow-helm)" data-show="1,4"/>
+  <text class="k-t-sm k-t-mono" x="290" y="38" data-show="1,4" data-text="1:ReserveStock;4:ReleaseStock" data-cls="1:;4:k-t-warn">ReserveStock</text>
+  <path class="k-line-ok" d="M470 67 H273" marker-end="url(#k-arrow-ok)" data-show="2,5"/>
+  <text class="k-t-sm k-t-mono k-t-ok" x="290" y="84" data-show="2,5" data-text="2:StockReserved;5:StockReleased">StockReserved</text>
+
+  <path class="k-line-helm" d="M270 140 H467" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <text class="k-t-sm k-t-mono" x="290" y="133" data-show="3">ChargePayment</text>
+  <path class="k-line-bad" d="M470 162 H273" marker-end="url(#k-arrow-bad)" data-show="3"/>
+  <text class="k-t-sm k-t-mono k-t-bad" x="290" y="179" data-show="3">PaymentFailed</text>
+
+  <rect class="k-box" x="470" y="20" width="230" height="70" rx="10" data-hl="1,2,4,5"/>
+  <use href="#i-server" x="480" y="30" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="514" y="50">inventory</text>
+  <text class="k-t-sm" x="514" y="72" data-text="1:8 free;2:5 free, 3 reserved;5:8 free (released 3)" data-cls="1:;5:k-t-warn">8 free</text>
+
+  <rect class="k-box" x="470" y="115" width="230" height="70" rx="10" data-cls="1:k-box;3:k-pod-bad;4:k-box" data-hl="3"/>
+  <use href="#i-server" x="480" y="125" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="514" y="145">payments</text>
+  <text class="k-t-sm" x="514" y="167" data-text="1:idle;3:36.00 DECLINED" data-cls="1:;3:k-t-bad">idle</text>
+
+  <rect class="k-box" x="470" y="210" width="230" height="70" rx="10" data-hl="6"/>
+  <use href="#i-server" x="480" y="220" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="514" y="240">shipping</text>
+  <text class="k-t-sm" x="514" y="262" data-text="1:idle;6:never called" data-cls="1:;6:k-t-warn">idle</text>
+</svg>
+<ol class="anim-steps">
+  <li>bob's order starts saga <code>ord_43</code>. The orchestrator saves the state <code>STARTED</code> and sends the command <code>ReserveStock</code> for 3 mugs to inventory.</li>
+  <li>Inventory reserves 3 mugs and replies <code>StockReserved</code>. The orchestrator ticks step 1 and saves its state before doing anything else.</li>
+  <li>The orchestrator sends <code>ChargePayment</code> for 36.00 with the idempotency key <code>charge-ord_43</code>. The card is declined and payments replies <code>PaymentFailed</code>.</li>
+  <li>The orchestrator, not the participants, decides what happens next: undo the completed steps in reverse. Only step 1 completed, so it sends <code>ReleaseStock</code> and saves the state <code>COMPENSATING</code>.</li>
+  <li>Inventory releases the reservation and replies <code>StockReleased</code>. If the orchestrator had crashed in between, it would reload its saved state on restart and resend the command, which is safe because inventory deduplicates.</li>
+  <li>The saga ends <code>CANCELLED</code> and the order is marked cancelled. Shipping was never called. The whole story of <code>ord_43</code> lives in one place, the orchestrator's saved state, which is what you query when support asks what happened.</li>
+</ol>
+</figure>
+
+<p>Orchestration costs an extra component, and there is a risk of putting business logic in the orchestrator that belongs in the services (a "smart orchestrator, anaemic services" design). Keep the orchestrator to sequencing, timeouts and compensation decisions, and leave the rules of stock and payment inside their services.</p>
+
+<h3 id="choreography-vs-orchestration">Choreography or orchestration?</h3>
+
+<table>
+  <thead><tr><th>Question</th><th>Choreography</th><th>Orchestration</th></tr></thead>
+  <tbody>
+    <tr><td>Where is the flow defined?</td><td>Spread across event subscriptions</td><td>In one orchestrator</td></tr>
+    <tr><td>Coupling</td><td>Services know event types only</td><td>Orchestrator knows every participant's commands</td></tr>
+    <tr><td>Extra infrastructure</td><td>None beyond the broker</td><td>An orchestrator or a workflow engine</td></tr>
+    <tr><td>Adding a step</td><td>Change several services</td><td>Change the orchestrator and one participant</td></tr>
+    <tr><td>"Where is order 43?"</td><td>Needs tracing and correlation IDs</td><td>Read the saga's saved state</td></tr>
+    <tr><td>Timeouts and deadlines</td><td>Each service must handle its own</td><td>Natural: the orchestrator waits with a timer</td></tr>
+    <tr><td>Risk</td><td>Hidden cycles, flows nobody understands</td><td>A bloated orchestrator holding domain logic</td></tr>
+    <tr><td>Best for</td><td>2 to 4 steps, few teams</td><td>Longer flows, branches, human approval, long waits</td></tr>
+  </tbody>
+</table>
+
+<p>Many systems mix the two: services announce facts with events (choreography), and a business process with real steps and deadlines, such as checkout or a refund, is orchestrated.</p>
+
+<h3 id="saga-engines">Workflow engines</h3>
+
+<p>Writing a reliable orchestrator by hand means persisting state, retrying commands, handling timers that survive restarts and versioning running sagas. Workflow engines do this for you:</p>
+
+<ul>
+  <li><strong>Temporal</strong> (open source, MIT licence, with a hosted Temporal Cloud) gives <em>durable execution</em>: you write the saga as ordinary code in Go, Java, TypeScript, Python or .NET, and the engine records every step's result in an event history, so after a crash the function resumes where it stopped. Compensation is a list of undo functions you run in a <code>catch</code> block. It grew out of Uber's Cadence.</li>
+  <li><strong>AWS Step Functions</strong> defines state machines in JSON (Amazon States Language) with built-in <code>Retry</code> and <code>Catch</code> for compensation. Standard workflows run for up to one year with exactly-once step transitions; Express workflows run for up to five minutes, are much cheaper per execution and suit high-volume, short flows.</li>
+  <li><strong>Camunda 8</strong> runs BPMN process models on its Zeebe engine; BPMN has compensation events built in, and business analysts can read the diagrams.</li>
+  <li>Others include Azure Durable Functions, Netflix Conductor (now maintained by Orkes) and newer durable-execution libraries such as Restate and DBOS.</li>
+</ul>
+
+<p>Rough guide: reach for an engine once you have more than a couple of orchestrated flows, or any flow that waits for hours or days (a 15-minute payment window, a manual fraud review, a 30-day return).</p>
+
+<h3 id="saga-isolation">Sagas are not isolated</h3>
+
+<p>A database transaction is ACID: atomic, consistent, isolated and durable. A saga gives you atomicity (eventually everything happens or is compensated), consistency within each service and durability, but <strong>no isolation</strong>. Other requests see the saga's intermediate state between its local transactions. During bob's saga the stock page showed 5 mugs, then 8 again; a sales dashboard may briefly count <code>ord_43</code>; and a customer support agent could try to cancel an order the saga is already cancelling. The classic anomalies are lost updates (one saga overwrites another's change), dirty reads (reading data a saga will later compensate) and fuzzy reads (reading the same data twice mid-saga and getting different answers).</p>
+
+<p>Countermeasures, from Lars Frank and Torben Zahle's 1998 work, popularised by Chris Richardson's <em>Microservices Patterns</em>:</p>
+
+<ul>
+  <li><strong>Semantic lock.</strong> Mark records a saga is working on with a status such as <code>PENDING</code> or <code>RESERVED</code>. Other code checks it: the receipt email waits for <code>CONFIRMED</code>, a cancel request for a <code>PENDING</code> order is rejected or queued, and the dashboard counts only confirmed orders. This is the most used countermeasure, and you have already seen it in every figure above.</li>
+  <li><strong>Commutative updates.</strong> Design updates so their order does not matter: "reserve 3" and "release 3" are additions and subtractions, so interleaved sagas still end with the right number. "Set stock to 5" is not commutative.</li>
+  <li><strong>Pessimistic view.</strong> Reorder steps to reduce the damage of a dirty read, for example by sending the confirmation email only in the final step.</li>
+  <li><strong>Reread value.</strong> Before overwriting a record, check it has not changed since the saga read it (optimistic locking with a version number), and abort or restart the saga if it has.</li>
+  <li><strong>Version file.</strong> Record operations as they arrive so that out-of-order ones, such as a cancel arriving before the create, can be applied in the right order.</li>
+  <li><strong>By value.</strong> Choose the mechanism by business risk: low-value orders use a plain saga, while a rare, high-value transfer might use stricter locking.</li>
+</ul>
+
+<h3 id="pivot-transactions">Pivot transactions and step order</h3>
+
+<p>Saga steps fall into three kinds, and putting them in the right order removes most compensation work:</p>
+
+<ol>
+  <li><strong>Compensatable</strong> steps can be undone: create the order, reserve stock.</li>
+  <li>The <strong>pivot</strong> is the go or no-go point. If it commits, the saga will run to completion; if it fails, the saga compensates. Charging the card is the natural pivot for checkout: it is the step most likely to fail and the most awkward to undo.</li>
+  <li><strong>Retriable</strong> steps come after the pivot and are designed never to fail for business reasons, only to be retried until they succeed: create the shipment, mark the order confirmed. They need no compensation.</li>
+</ol>
+
+<p>That is why the checkout reserves stock <em>before</em> charging: once the card is charged, the mugs are already held, so creating the shipment cannot fail for lack of stock and the refund compensation never has to run inside the saga. Put a risky step after the pivot and you are back to refunding customers. Reservations also need a <strong>timeout</strong>: in a flash sale with 10,000 units and 2 million shoppers, a reservation that is not paid within, say, 10 minutes must expire and release its stock, or abandoned checkouts sell out the sale.</p>
+
+<h2 id="cqrs">CQRS: separate models for reads and writes</h2>
+
+<p>The shop reads about 100 times for every write. The write side of orders needs a normalised schema, validation and transactions; the read side wants "alice's last 20 orders with product names and images" in one fast lookup, a full-text search over orders for support staff, and sales totals per hour for a dashboard. One model serves all of these badly. <strong>Command Query Responsibility Segregation (CQRS)</strong>, a name coined by Greg Young around 2010 and building on Bertrand Meyer's command-query separation, splits them: <strong>commands</strong> change state through a write model, <strong>queries</strong> read from one or more <strong>read models</strong> shaped for each screen, and <strong>projectors</strong> keep the read models up to date from the write side's events.</p>
+
+<figure>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="cqrs-title">
+  <title id="cqrs-title">alice sends commands to a command API that writes to a normalised write model; events flow to projectors that update read models in Redis, OpenSearch and ClickHouse, which a query API reads</title>
+
+  <use href="#i-user" x="24" y="118" width="40" height="40" class="i-helm"/>
+  <text class="k-t k-t-b" x="26" y="180">alice</text>
+  <path class="k-line" d="M58 120 L107 80" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M58 160 L107 205" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="110" y="30" width="170" height="72" rx="10"/>
+  <use href="#i-server" x="120" y="40" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="154" y="58">command API</text>
+  <text class="k-t-sm k-t-mono" x="122" y="88">POST /orders</text>
+
+  <path class="k-line-helm" d="M280 66 H317" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-store" x="320" y="30" width="170" height="72" rx="10"/>
+  <use href="#i-db" x="330" y="40" width="26" height="26"/>
+  <text class="k-t k-t-b" x="364" y="58">write model</text>
+  <text class="k-t-sm" x="332" y="88">PostgreSQL, normalised</text>
+
+  <path class="k-line-helm k-flow" d="M490 66 H537" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm" x="494" y="56">events</text>
+
+  <rect class="k-box" x="540" y="30" width="160" height="72" rx="10"/>
+  <use href="#i-gear" x="550" y="40" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="584" y="58">projectors</text>
+  <text class="k-t-sm" x="552" y="88">update read models</text>
+
+  <path class="k-line k-dash" d="M110 145 H700"/>
+  <text class="k-t-sm k-t-b" x="120" y="136">command side: writes</text>
+  <text class="k-t-sm k-t-b" x="120" y="166">query side: reads</text>
+  <path class="k-line-helm k-flow" d="M620 102 V187" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-warn k-t-e" x="610" y="166">lag: milliseconds to seconds</text>
+
+  <rect class="k-box" x="110" y="198" width="170" height="72" rx="10"/>
+  <use href="#i-server" x="120" y="208" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="154" y="226">query API</text>
+  <text class="k-t-sm k-t-mono" x="122" y="256">GET /orders?mine</text>
+
+  <path class="k-line" d="M280 234 H317" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-store" x="320" y="190" width="380" height="90" rx="10"/>
+  <use href="#i-db" x="330" y="194" width="22" height="22"/>
+  <text class="k-t-sm k-t-b" x="358" y="210">read models</text>
+  <rect class="k-box" x="332" y="220" width="112" height="50" rx="6"/>
+  <text class="k-t-sm k-t-b" x="340" y="240">my orders</text>
+  <text class="k-t-sm" x="340" y="260">Redis</text>
+  <rect class="k-box" x="454" y="220" width="112" height="50" rx="6"/>
+  <text class="k-t-sm k-t-b" x="462" y="240">search</text>
+  <text class="k-t-sm" x="462" y="260">OpenSearch</text>
+  <rect class="k-box" x="576" y="220" width="112" height="50" rx="6"/>
+  <text class="k-t-sm k-t-b" x="584" y="240">dashboard</text>
+  <text class="k-t-sm" x="584" y="260">ClickHouse</text>
+</svg>
+<figcaption>CQRS. Commands go to a write model designed for correctness. Projectors consume its events, through the outbox or CDC, and maintain several read models, each shaped and stored for one kind of query. Reads and writes scale independently, at the cost of a short lag between them.</figcaption>
+</figure>
+
+<p>CQRS does not require separate databases or event sourcing. The lightest form is a separate read table or a database materialised view in the same database; the heaviest uses different storage technologies fed by events, as in the figure. Choose the lightest form that solves your problem.</p>
+
+<h3 id="cqrs-when">When CQRS is worth it</h3>
+
+<ul>
+  <li><strong>Worth it</strong> when read and write shapes differ sharply (many screens, search, analytics over the same data), when reads vastly outnumber writes and must scale separately, when a query would need data from several services (a read model can combine their events), or alongside event sourcing, where you cannot query the event log directly.</li>
+  <li><strong>Not worth it</strong> for simple CRUD (create, read, update, delete) screens where the read is the same shape as the write, for small teams, or anywhere users cannot tolerate even a second of staleness. It doubles the models you maintain and adds projectors to run, monitor and rebuild.</li>
+</ul>
+
+<h3 id="eventual-consistency-ui">Eventual consistency in the user interface</h3>
+
+<p>The lag between command and read model shows up in the worst possible place: alice places an order, the page redirects to "My orders", and the new order is not there yet. Fixes, from cheapest:</p>
+
+<ul>
+  <li><strong>Return the new state from the command.</strong> The command API replies with the created order, and the page shows it without querying.</li>
+  <li><strong>Optimistic UI.</strong> The client adds the order to its list straight away, marked "processing", and reconciles when the read model catches up or the command fails.</li>
+  <li><strong>Read your own writes.</strong> The command returns a version or position token; the query API waits briefly until the read model has reached that position, or, for a few seconds after a write, serves that user's reads from the write model.</li>
+  <li><strong>Be honest.</strong> "Your order is being processed" with a status that updates is fine for many flows, and better than a spinner that hides the lag.</li>
+</ul>
+
+<h2 id="event-sourcing">Event sourcing</h2>
+
+<p>A normal database stores the <em>current</em> state of each order and overwrites it on every change. <strong>Event sourcing</strong> stores the <em>sequence of events</em> that happened to the order instead, in an append-only <strong>event store</strong>, and derives the current state by replaying them. The events are the source of truth; tables are just views of them. Your bank account works this way: the balance is computed from the list of transactions, not the other way round.</p>
+
+<figure class="anim" data-interval="3600">
+<figcaption class="anim-title">Event sourcing: rebuilding ord_42 by replaying its events, then using a snapshot</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="es-title">
+  <title id="es-title">The event store holds seven events for ord_42; replaying them one by one builds the current state, and a snapshot at version 6 lets the last replay apply only version 7</title>
+
+  <rect class="k-store" x="20" y="20" width="370" height="260" rx="12"/>
+  <use href="#i-log" x="30" y="28" width="22" height="22"/>
+  <text class="k-t k-t-b" x="60" y="44">event store: stream ord_42</text>
+
+  <rect class="k-box" x="28" y="56" width="354" height="22" rx="5" data-hl="1-" data-pos="1:0,0;2:0,26;3:0,52;4:0,78;5:0,104;6:0,130;7:0,156"/>
+  <text class="k-t-sm k-t-mono" x="36" y="72" data-show="1-">v1 OrderCreated customer=alice</text>
+  <text class="k-t-sm k-t-mono" x="36" y="98" data-show="2-">v2 ItemAdded mug x2 @12.00</text>
+  <text class="k-t-sm k-t-mono" x="36" y="124" data-show="3-">v3 ItemAdded towel x1 @6.50</text>
+  <text class="k-t-sm k-t-mono" x="36" y="150" data-show="4-">v4 ItemRemoved towel</text>
+  <text class="k-t-sm k-t-mono" x="36" y="176" data-show="5-">v5 OrderPlaced</text>
+  <text class="k-t-sm k-t-mono" x="36" y="202" data-show="6-">v6 PaymentCaptured 24.00</text>
+  <text class="k-t-sm k-t-mono" x="36" y="228" data-show="7-">v7 OrderShipped</text>
+
+  <rect class="k-ghost" x="28" y="242" width="354" height="28" rx="5" data-show="6-" data-hl="7"/>
+  <use href="#i-flag" x="36" y="248" width="16" height="16" class="i-helm" data-show="6-"/>
+  <text class="k-t-sm k-t-mono" x="58" y="261" data-show="6-">snapshot v6: PAID, 2 mug, 24.00</text>
+
+  <path class="k-line-helm" d="M390 120 H427" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm" x="394" y="110">apply</text>
+
+  <rect class="k-box" x="430" y="20" width="270" height="180" rx="12" data-hl="1-"/>
+  <text class="k-t k-t-b" x="446" y="46">state of ord_42</text>
+  <text class="k-t-sm" x="446" y="78">status</text>
+  <text class="k-t-sm k-t-b" x="530" y="78" data-text="1:DRAFT;5:PLACED;6:PAID;7:SHIPPED" data-cls="1:;6:k-t-ok">DRAFT</text>
+  <text class="k-t-sm" x="446" y="104">customer</text>
+  <text class="k-t-sm k-t-b" x="530" y="104">alice</text>
+  <text class="k-t-sm" x="446" y="130">items</text>
+  <text class="k-t-sm k-t-b" x="530" y="130" data-text="1:none;2:2 mug;3:2 mug, 1 towel;4:2 mug">none</text>
+  <text class="k-t-sm" x="446" y="156">total</text>
+  <text class="k-t-sm k-t-b" x="530" y="156" data-text="1:0.00;2:24.00;3:30.50;4:24.00">0.00</text>
+  <text class="k-t-sm" x="446" y="182">version</text>
+  <text class="k-t-sm k-t-b k-t-mono" x="530" y="182" data-text="1:1;2:2;3:3;4:4;5:5;6:6;7:7">1</text>
+
+  <rect class="k-panel" x="430" y="214" width="270" height="66" rx="10"/>
+  <text class="k-t-sm k-t-b" x="444" y="240" data-text="1:start empty, apply v1;2:apply v2: 0.00 + 24.00;3:apply v3: 24.00 + 6.50;4:apply v4: 30.50 - 6.50;5:apply v5: status PLACED;6:apply v6, then save a snapshot;7:load snapshot v6, apply v7">start empty, apply v1</text>
+  <text class="k-t-sm" x="444" y="262" data-text="1:an order now exists for alice;2:state is a fold over the events;3:nothing is updated in place;4:same state as v2, richer history;5:the order is committed;6:snapshot = state at version 6;7:skips v1 to v6: fast to load">an order now exists for alice</text>
+</svg>
+<ol class="anim-steps">
+  <li>To load <code>ord_42</code>, start from an empty order and apply its first event, <code>OrderCreated</code>: the order exists, belongs to alice, and is a draft.</li>
+  <li>Apply <code>ItemAdded</code> for 2 mugs at 12.00: the total becomes 24.00. Current state is a <em>fold</em>, or left reduce, over the events: <code>state = apply(state, event)</code> for each one in order.</li>
+  <li>alice adds a towel at 6.50: total 30.50. No row is updated; a new event is appended.</li>
+  <li>She removes the towel. The state is back to what it was at v2, but the history keeps the fact that she considered a towel, which a traditional table would have overwritten. Marketing would like to know that.</li>
+  <li><code>OrderPlaced</code> moves the order to <code>PLACED</code>. Appending checks the expected version (5), so two writers cannot both append version 5: optimistic concurrency per stream.</li>
+  <li><code>PaymentCaptured</code> makes it <code>PAID</code>. The system also saves a <strong>snapshot</strong>, the computed state at version 6, so later loads do not have to start from v1.</li>
+  <li>After <code>OrderShipped</code>, loading the order reads the snapshot at v6 and applies only v7. For an order that is a small saving; for a bank account with 50,000 events it is the difference between milliseconds and seconds.</li>
+</ol>
+</figure>
+
+<h3 id="event-sourcing-parts">The moving parts</h3>
+
+<ul>
+  <li><strong>Streams and expected versions.</strong> Each entity (an <em>aggregate</em> in domain-driven design terms) has its own stream. Appends specify the version they expect, which gives you optimistic concurrency without locks.</li>
+  <li><strong>Projections.</strong> To answer "all of alice's orders" you cannot scan every stream. Projectors subscribe to the events and build read models, which makes event sourcing and CQRS natural partners. You can delete a read model and rebuild it by replaying all events, which is also how you add a new view of old data.</li>
+  <li><strong>Snapshots</strong> are a cache of state at a version, saved every N events. They are disposable: you can always rebuild from the events.</li>
+  <li><strong>Upcasting.</strong> Events are immutable, but their schema evolves. When <code>ItemAdded</code> v1 lacked a currency field, an <em>upcaster</em> converts old events to the new shape as they are read (adding <code>"currency": "EUR"</code>), so code only handles the latest version.</li>
+  <li><strong>The event store</strong> can be a dedicated database such as KurrentDB (formerly EventStoreDB), a library on PostgreSQL such as Marten (.NET), a framework such as Axon (Java), or a plain append-only table with a unique key on (stream, version).</li>
+</ul>
+
+<h3 id="event-sourcing-tradeoffs">Pros, cons and when not to use it</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>You gain</h4>
+    <ul>
+      <li>A complete audit log for free: every change, who and when.</li>
+      <li>Time travel: the state of any order at any past moment, which helps debugging and disputes.</li>
+      <li>New read models from old history.</li>
+      <li>No dual write: the event you store is the event you publish.</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h4>You pay</h4>
+    <ul>
+      <li>A steep learning curve, and a style that pervades the whole service.</li>
+      <li>Every query needs a projection; there is no ad hoc <code>SELECT</code> on current state.</li>
+      <li>Schema evolution of immutable events forever.</li>
+      <li>Deleting personal data is hard. The usual answer is <strong>crypto-shredding</strong>: encrypt personal fields with a per-customer key and delete the key to satisfy a GDPR erasure request.</li>
+    </ul>
+  </div>
+</div>
+
+<p>Use event sourcing for domains where history is the business (ledgers, payments, bookings, inventory movements, compliance-heavy workflows) or where you genuinely need temporal queries. Do not use it for a whole system by default, for simple CRUD data such as user profiles or product descriptions, or as a way to get events for integration: the outbox does that far more cheaply.</p>
+
+<h2 id="cross-service-queries">Queries that span services</h2>
+
+<p>The "My orders" page wants each of alice's orders with product names and photos (catalogue service), payment status (payments) and delivery estimate (shipping). With a database per service there is no <code>JOIN</code>. There are two standard answers.</p>
+
+<h3 id="query-api-composition">API composition</h3>
+
+<p>A <strong>composer</strong>, often an API gateway, a backend for frontend (BFF) or the order service itself, calls each owning service and joins the results in memory: fetch alice's 20 most recent orders, then fetch the 20 products, payments and shipments in parallel by ID (see <a href="11-architecture-styles.html">Monoliths, microservices and serverless</a> for composition in the request path and <a href="../apis/08-api-gateways.html#bff">backends for frontends</a> in the APIs track). It is simple and always fresh. But latency is set by the slowest call, availability multiplies (four services at 99.9% each give about 99.6% for the page), and it cannot answer queries that filter across services, such as "orders over 100.00 whose payment failed last week": you would have to pull millions of rows into memory to join them.</p>
+
+<h3 id="materialised-views">Materialised views from events</h3>
+
+<p>A <strong>materialised view</strong> service (a CQRS read model) subscribes to <code>OrderPlaced</code>, <code>PaymentSucceeded</code>, <code>ShipmentCreated</code>, <code>ProductRenamed</code> and so on, and maintains one denormalised table with exactly the columns the page needs. Reads are a single indexed lookup, fast and available even when the owning services are down. The costs are lag, storage for a copy of the data, and one more service whose projector must be idempotent and rebuildable.</p>
+
+<table>
+  <thead><tr><th>Need</th><th>Prefer</th></tr></thead>
+  <tbody>
+    <tr><td>A few entities by ID, must be fresh (order detail page)</td><td>API composition</td></tr>
+    <tr><td>Search, filters or sorting across services' data</td><td>Materialised view</td></tr>
+    <tr><td>Very high read volume (the shop's peak of 35,000 requests per second)</td><td>Materialised view, cached</td></tr>
+    <tr><td>Reports and analytics over months of data</td><td>CDC into a data warehouse, never live queries against services</td></tr>
+  </tbody>
+</table>
+
+<h2 id="anti-patterns">Anti-patterns</h2>
+
+<ul>
+  <li><strong>The integration database.</strong> Services "own" data but read each other's tables directly for convenience. You get every cost of microservices and none of the independence; schema changes now need a meeting.</li>
+  <li><strong>Dual writes in request handlers.</strong> Writing to the database and then to a broker, cache, search index or another service's API. Look for them in code review; replace with an outbox or CDC.</li>
+  <li><strong>Hand-rolled distributed transactions.</strong> A handler calls inventory, then payments, and in a <code>catch</code> block calls inventory again to undo. Nothing persists the progress, so a crash mid-way leaves stock reserved forever. If it has compensations, it is a saga: persist it.</li>
+  <li><strong>Assuming exactly-once delivery.</strong> Consumers without deduplication work in testing and double-reserve stock in production the first time a consumer restarts during a deploy.</li>
+  <li><strong>Sagas without deadlines.</strong> A participant that never replies leaves the saga, and its reservations, waiting forever. Every step needs a timeout, and every reservation an expiry.</li>
+  <li><strong>Compensations that can fail on business rules.</strong> "Release stock" must not be rejected because the product was archived in the meantime. Design compensations to always succeed, and alert a human if one keeps failing.</li>
+  <li><strong>Events that are too thin.</strong> <code>OrderChanged {id: ord_42}</code> forces every consumer to call back for the details, adding load and a race (the order may have changed again). Carry the data consumers need in the event, known as event-carried state transfer, while keeping personal data to a minimum.</li>
+  <li><strong>Exposing internal tables through CDC.</strong> Fine inside a team; a trap as a public contract. Publish explicit events through the outbox for other teams.</li>
+  <li><strong>Event sourcing everything.</strong> Applying it to user profiles and product descriptions buys complexity and no benefit. Use it where history is the product.</li>
+  <li><strong>CQRS for a CRUD screen.</strong> Two models, a projector and a lag for a settings page that a single table serves perfectly well.</li>
+</ul>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Pattern</th><th>Solves</th><th>Costs</th><th>Use when</th></tr></thead>
+  <tbody>
+    <tr><td>Database per service</td><td>Independent schemas, scaling and failures</td><td>No cross-service joins or transactions</td><td>Services owned by separate teams</td></tr>
+    <tr><td>Two-phase commit</td><td>Atomic commit across databases</td><td>Blocking, every participant must be up, rarely supported by brokers</td><td>Rarely across services; inside one database cluster</td></tr>
+    <tr><td>Transactional outbox, polling</td><td>Dual writes: state and event commit together</td><td>Polling load, relay to run, duplicates</td><td>Any service that publishes events; the default</td></tr>
+    <tr><td>Change data capture</td><td>Dual writes, with commit order and no polling</td><td>Connector and slot to operate, WAL retention risk</td><td>Higher volume, or many tables to replicate</td></tr>
+    <tr><td>Idempotent consumer</td><td>Duplicates from at-least-once delivery</td><td>A processed-IDs table and its pruning</td><td>Always, for every consumer</td></tr>
+    <tr><td>Saga, choreography</td><td>Multi-service updates without a coordinator</td><td>Flow is implicit, hard to trace and change</td><td>2 to 4 steps, few teams</td></tr>
+    <tr><td>Saga, orchestration</td><td>Multi-service updates with one visible flow</td><td>An orchestrator or engine to run</td><td>Longer flows, deadlines, long waits</td></tr>
+    <tr><td>CQRS</td><td>Read and write needs that pull apart</td><td>Two models, projectors, read lag</td><td>Read-heavy, many views, cross-service queries</td></tr>
+    <tr><td>Event sourcing</td><td>Full history, audit, temporal queries</td><td>Steep learning curve, projections for every query, event schema forever</td><td>Ledgers, bookings, regulated workflows</td></tr>
+    <tr><td>API composition</td><td>Simple cross-service reads</td><td>Latency and availability of the slowest service</td><td>Small, fresh, by-ID lookups</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: an outbox, an idempotent consumer and a saga in SQLite</h2>
+<p class="lab-goal">Goal: run three tiny shop services, each with its own SQLite database, that talk only through a SQLite "broker". You will lose an event with a dual write, save it with a transactional outbox, make a relay crash and publish a duplicate, watch an idempotent consumer apply it once, then run a choreographed checkout saga twice: once where alice pays, and once where bob's card is declined and inventory compensates. You need Python 3.10 or later (standard library only), the <code>sqlite3</code> command-line shell (included with macOS; on Debian or Ubuntu run <code>sudo apt install sqlite3</code>) and <code>jq</code>. No Docker is needed. It takes about 20 minutes.</p>
+<ol class="steps">
+<li>
+<p>Check your tools and create the lab folder. Your version numbers will differ; <code>sqlite3</code> 3.33 or later is needed for its <code>-json</code> output.</p>
+<pre class="shell"><code>python3 --version
+sqlite3 --version | cut -d ' ' -f 1
+jq --version
+mkdir -p ~/sd-data-patterns-lab &amp;&amp; cd ~/sd-data-patterns-lab</code></pre>
+<pre class="output"><code>Python 3.13.1
+3.54.0
+jq-1.7.1</code></pre>
+</li>
+<li>
+<p>Write <code>shop.py</code>. It contains three services, <code>orders</code>, <code>inventory</code> and <code>payments</code>, each owning one SQLite file (database per service) with an <code>outbox</code> table and a <code>processed</code> table, plus <code>broker.db</code>, an append-only message log with one read offset per consumer, standing in for Kafka. The <code>HANDLERS</code> table near the middle is the whole choreography: which service reacts to which event. Each handler runs in one local transaction that records the message ID, changes local state and writes the reply event to the outbox. The <code>--crash</code> flags kill the process at the worst possible moment.</p>
+<pre class="shell"><code>cat &gt; shop.py &lt;&lt;'EOF'
+"""Three tiny shop services for the data patterns lab.
+
+orders, inventory and payments each own a SQLite database (database per
+service) and talk only through broker.db, which stands in for Kafka or RabbitMQ.
+"""
+import json, os, sqlite3, sys
+from contextlib import contextmanager
+
+SERVICES = ("orders", "inventory", "payments")
+PRICE = {"mug": 12.00}
+COMMON = """
+CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, order_id TEXT,
+                     payload TEXT, published INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE processed (msg_id TEXT PRIMARY KEY);   -- the inbox: messages already applied
+"""
+SCHEMA = {
+    "orders": "CREATE TABLE orders (id TEXT PRIMARY KEY, customer TEXT, sku TEXT, qty INTEGER, status TEXT);",
+    "inventory": """CREATE TABLE stock (sku TEXT PRIMARY KEY, available INTEGER, reserved INTEGER);
+                    CREATE TABLE reservations (order_id TEXT PRIMARY KEY, sku TEXT, qty INTEGER, status TEXT);
+                    INSERT INTO stock VALUES ('mug', 10, 0);""",
+    "payments": "CREATE TABLE payments (order_id TEXT PRIMARY KEY, customer TEXT, amount TEXT, status TEXT);",
+    "broker": """CREATE TABLE messages (pos INTEGER PRIMARY KEY AUTOINCREMENT, msg_id TEXT, type TEXT,
+                                        order_id TEXT, payload TEXT);
+                 CREATE TABLE offsets (consumer TEXT PRIMARY KEY, pos INTEGER);""",
+}
+
+def db(name):
+    conn = sqlite3.connect(name + ".db", isolation_level=None)   # we write BEGIN and COMMIT ourselves
+    conn.row_factory = sqlite3.Row
+    return conn
+
+@contextmanager
+def transaction(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+def emit(conn, event, order_id, **data):
+    """Save an event in this service's outbox, inside the caller's transaction."""
+    conn.execute("INSERT INTO outbox (type, order_id, payload) VALUES (?, ?, ?)",
+                 (event, order_id, json.dumps(dict(order=order_id, **data))))
+
+def init():
+    for name in SCHEMA:
+        if os.path.exists(name + ".db"):
+            os.remove(name + ".db")
+        db(name).executescript(SCHEMA[name] + (COMMON if name in SERVICES else ""))
+    print("created orders.db, inventory.db, payments.db and broker.db; 10 mugs in stock")
+
+# ---- the order service ------------------------------------------------------------
+def naive_place(customer, order_id, sku, qty, crash):
+    """The dual write: commit to the database, then publish to the broker."""
+    with transaction(db("orders")) as conn:
+        conn.execute("INSERT INTO orders VALUES (?, ?, ?, ?, 'PENDING')", (order_id, customer, sku, qty))
+    print("orders: %s committed to orders.db" % order_id)
+    if crash:
+        sys.exit("orders: CRASH after the commit, before publishing OrderPlaced")
+    with transaction(db("broker")) as broker:
+        broker.execute("INSERT INTO messages (msg_id, type, order_id, payload) VALUES (?, ?, ?, ?)",
+                       ("naive-" + order_id, "OrderPlaced", order_id,
+                        json.dumps(dict(order=order_id, customer=customer, sku=sku, qty=qty))))
+
+def place(customer, order_id, sku, qty, crash):
+    """The transactional outbox: the order row and its event commit together."""
+    with transaction(db("orders")) as conn:
+        conn.execute("INSERT INTO orders VALUES (?, ?, ?, ?, 'PENDING')", (order_id, customer, sku, qty))
+        emit(conn, "OrderPlaced", order_id, customer=customer, sku=sku, qty=qty)
+    print("orders: %s and its OrderPlaced event committed in one transaction" % order_id)
+    if crash:
+        sys.exit("orders: CRASH after the commit; the event waits in the outbox")
+
+def set_status(status):
+    def handler(conn, event):
+        conn.execute("UPDATE orders SET status = ? WHERE id = ?", (status, event["order"]))
+        return "order is now " + status
+    return handler
+
+# ---- the inventory service --------------------------------------------------------
+def reserve(conn, e):
+    row = conn.execute("SELECT available FROM stock WHERE sku = ?", (e["sku"],)).fetchone()
+    if row is None or row["available"] &lt; e["qty"]:
+        emit(conn, "InventoryRejected", e["order"], reason="out of stock")
+        return "not enough stock, rejected"
+    conn.execute("UPDATE stock SET available = available - ?, reserved = reserved + ? WHERE sku = ?",
+                 (e["qty"], e["qty"], e["sku"]))
+    conn.execute("INSERT INTO reservations VALUES (?, ?, ?, 'RESERVED')", (e["order"], e["sku"], e["qty"]))
+    emit(conn, "InventoryReserved", e["order"], customer=e["customer"], sku=e["sku"], qty=e["qty"])
+    return "reserved %d %s" % (e["qty"], e["sku"])
+
+def release(conn, e):
+    """Compensating transaction: undo the reservation after a failed payment."""
+    r = conn.execute("SELECT * FROM reservations WHERE order_id = ? AND status = 'RESERVED'",
+                     (e["order"],)).fetchone()
+    if r is None:
+        return "nothing to release"
+    conn.execute("UPDATE stock SET available = available + ?, reserved = reserved - ? WHERE sku = ?",
+                 (r["qty"], r["qty"], r["sku"]))
+    conn.execute("UPDATE reservations SET status = 'RELEASED' WHERE order_id = ?", (e["order"],))
+    emit(conn, "InventoryReleased", e["order"])
+    return "COMPENSATION: released %d %s" % (r["qty"], r["sku"])
+
+def sell(conn, e):
+    r = conn.execute("SELECT * FROM reservations WHERE order_id = ? AND status = 'RESERVED'",
+                     (e["order"],)).fetchone()
+    if r is None:
+        return "nothing reserved"
+    conn.execute("UPDATE stock SET reserved = reserved - ? WHERE sku = ?", (r["qty"], r["sku"]))
+    conn.execute("UPDATE reservations SET status = 'SOLD' WHERE order_id = ?", (e["order"],))
+    return "%d %s sold" % (r["qty"], r["sku"])
+
+# ---- the payment service ----------------------------------------------------------
+def charge(conn, e):
+    amount = "%.2f" % (PRICE[e["sku"]] * e["qty"])
+    if e["customer"] == "bob":                       # in this lab, bob's card is always declined
+        conn.execute("INSERT INTO payments VALUES (?, ?, ?, 'DECLINED')", (e["order"], e["customer"], amount))
+        emit(conn, "PaymentFailed", e["order"], reason="card declined")
+        return "card declined for %s" % amount
+    conn.execute("INSERT INTO payments VALUES (?, ?, ?, 'CAPTURED')", (e["order"], e["customer"], amount))
+    emit(conn, "PaymentSucceeded", e["order"], amount=amount)
+    return "charged %s" % amount
+
+# Who reacts to which event: this table IS the choreography.
+HANDLERS = {
+    "inventory": {"OrderPlaced": reserve, "PaymentFailed": release, "PaymentSucceeded": sell},
+    "payments": {"InventoryReserved": charge},
+    "orders": {"PaymentSucceeded": set_status("CONFIRMED"), "PaymentFailed": set_status("CANCELLED"),
+               "InventoryRejected": set_status("REJECTED")},
+}
+
+# ---- the relay and the consumers --------------------------------------------------
+def relay(crash=False):
+    """Polling publisher: copy unpublished outbox rows to the broker, then mark them."""
+    broker, sent = db("broker"), 0
+    for name in SERVICES:
+        conn = db(name)
+        for row in conn.execute("SELECT * FROM outbox WHERE published = 0 ORDER BY seq").fetchall():
+            msg_id = "%s-%d" % (name, row["seq"])
+            with transaction(broker) as b:
+                b.execute("INSERT INTO messages (msg_id, type, order_id, payload) VALUES (?, ?, ?, ?)",
+                          (msg_id, row["type"], row["order_id"], row["payload"]))
+            print("relay: published %s %s as %s" % (row["type"], row["order_id"], msg_id))
+            if crash:
+                sys.exit("relay: CRASH before marking %s as published" % msg_id)
+            with transaction(conn) as c:
+                c.execute("UPDATE outbox SET published = 1 WHERE seq = ?", (row["seq"],))
+            sent += 1
+    return sent
+
+def consume(name, replay=False, watch=False):
+    """Idempotent consumer: apply each message once, even if it is delivered twice."""
+    broker, conn, handled = db("broker"), db(name), 0
+    if replay:
+        broker.execute("DELETE FROM offsets WHERE consumer = ?", (name,))
+    row = broker.execute("SELECT pos FROM offsets WHERE consumer = ?", (name,)).fetchone()
+    start = row["pos"] if row else 0
+    for m in broker.execute("SELECT * FROM messages WHERE pos &gt; ? ORDER BY pos", (start,)).fetchall():
+        handler = HANDLERS[name].get(m["type"])
+        if handler:
+            # The duplicate check, the change and the inbox row commit together.
+            with transaction(conn) as c:
+                if c.execute("SELECT 1 FROM processed WHERE msg_id = ?", (m["msg_id"],)).fetchone():
+                    note = "duplicate of %s, skipped" % m["msg_id"]
+                else:
+                    c.execute("INSERT INTO processed VALUES (?)", (m["msg_id"],))
+                    note = handler(c, json.loads(m["payload"]))
+            print("%s: %s %s -&gt; %s" % (name, m["type"], m["order_id"], note))
+            if watch:
+                print("    " + snapshot(m["order_id"]))
+            handled += 1
+        # Move the offset only after the work is committed: at-least-once delivery.
+        with transaction(broker) as b:
+            b.execute("INSERT OR REPLACE INTO offsets VALUES (?, ?)", (name, m["pos"]))
+    return handled
+
+def snapshot(order_id):
+    order = db("orders").execute("SELECT status FROM orders WHERE id = ?", (order_id,)).fetchone()
+    stock = db("inventory").execute("SELECT available, reserved FROM stock WHERE sku = 'mug'").fetchone()
+    paid = db("payments").execute("SELECT status FROM payments WHERE order_id = ?", (order_id,)).fetchone()
+    return "now: order %s | mugs available %d, reserved %d | payment %s" % (
+        order[0] if order else "-", stock[0], stock[1], paid[0] if paid else "-")
+
+def run():
+    """Let the choreography play out: relay and consume until nothing moves."""
+    while relay() + sum(consume(name, watch=True) for name in ("inventory", "payments", "orders")):
+        pass
+
+def status():
+    o, i, p, b = db("orders"), db("inventory"), db("payments"), db("broker")
+    def show(label, conn, sql, fmt):
+        print("%-12s" % label, ", ".join(fmt % tuple(r) for r in conn.execute(sql)) or "-")
+    show("orders", o, "SELECT id, customer, status FROM orders ORDER BY id", "%s %s %s")
+    show("stock", i, "SELECT * FROM stock", "%s available %d reserved %d")
+    show("reservations", i, "SELECT order_id, qty, status FROM reservations ORDER BY order_id", "%s %d %s")
+    show("payments", p, "SELECT order_id, amount, status FROM payments ORDER BY order_id", "%s %s %s")
+    waiting = ["%s-%d %s" % (name, r[0], r[1]) for name, conn in zip(SERVICES, (o, i, p))
+               for r in conn.execute("SELECT seq, type FROM outbox WHERE published = 0")]
+    print("%-12s" % "unpublished", ", ".join(waiting) or "-")
+    show("broker", b, "SELECT pos, msg_id FROM messages ORDER BY pos", "%d:%s")
+
+if __name__ == "__main__":
+    flags = {a for a in sys.argv[2:] if a.startswith("--")}
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    command = args[0] if args else "help"
+    if command == "init":
+        init()
+    elif command in ("naive-place", "place") and len(args) == 5:
+        action = naive_place if command == "naive-place" else place
+        action(args[1], args[2], args[3], int(args[4]), "--crash" in flags)
+    elif command == "relay":
+        relay("--crash" in flags)
+    elif command == "consume" and len(args) == 2:
+        consume(args[1], "--replay" in flags)
+    elif command == "run":
+        run()
+    elif command == "status":
+        status()
+    else:
+        sys.exit(__doc__ + "\nusage: shop.py init | naive-place|place CUSTOMER ORDER SKU QTY [--crash]"
+                 " | relay [--crash] | consume SERVICE [--replay] | run | status")
+EOF</code></pre>
+</li>
+<li>
+<p>Create the four databases and look at the starting state. <code>status</code> reads every service's database directly, something only a lab tool is allowed to do.</p>
+<pre class="shell"><code>python3 shop.py init
+python3 shop.py status</code></pre>
+<pre class="output"><code>created orders.db, inventory.db, payments.db and broker.db; 10 mugs in stock
+orders       -
+stock        mug available 10 reserved 0
+reservations -
+payments     -
+unpublished  -
+broker       -</code></pre>
+</li>
+<li>
+<p>Lose an event with a dual write. <code>naive-place</code> commits the order and then publishes to the broker as a second step, and <code>--crash</code> kills it in between. The command exits with status 1 on purpose.</p>
+<pre class="shell"><code>python3 shop.py naive-place alice ord_41 mug 1 --crash
+python3 shop.py status</code></pre>
+<pre class="output"><code>orders: ord_41 committed to orders.db
+orders: CRASH after the commit, before publishing OrderPlaced
+orders       ord_41 alice PENDING
+stock        mug available 10 reserved 0
+reservations -
+payments     -
+unpublished  -
+broker       -</code></pre>
+<p><code>ord_41</code> exists, but the broker is empty and nothing records that an event is owed. No retry can ever fix it: the order stays <code>PENDING</code> for good. It stays in the database for the rest of the lab as a reminder.</p>
+</li>
+<li>
+<p>Now place <code>ord_42</code> with the transactional outbox and crash at the same moment. Then look inside the order service's outbox.</p>
+<pre class="shell"><code>python3 shop.py place alice ord_42 mug 2 --crash
+python3 shop.py status
+sqlite3 -header -column orders.db 'SELECT seq, type, order_id, published FROM outbox'
+sqlite3 orders.db 'SELECT payload FROM outbox WHERE seq = 1' | jq -c .</code></pre>
+<pre class="output"><code>orders: ord_42 and its OrderPlaced event committed in one transaction
+orders: CRASH after the commit; the event waits in the outbox
+orders       ord_41 alice PENDING, ord_42 alice PENDING
+stock        mug available 10 reserved 0
+reservations -
+payments     -
+unpublished  orders-1 OrderPlaced
+broker       -
+seq     type      order_id  published
+---  -----------  --------  ---------
+  1  OrderPlaced  ord_42            0
+{"order":"ord_42","customer":"alice","sku":"mug","qty":2}</code></pre>
+<p>The crash happened at the same point, but this time the event is a committed row with <code>published = 0</code>. The column layout of <code>sqlite3 -column</code> varies a little between versions.</p>
+</li>
+<li>
+<p>Run the relay, but make it crash after publishing and before marking the row as published. Then run it again, as a restarted relay would.</p>
+<pre class="shell"><code>python3 shop.py relay --crash
+python3 shop.py relay
+python3 shop.py status</code></pre>
+<pre class="output"><code>relay: published OrderPlaced ord_42 as orders-1
+relay: CRASH before marking orders-1 as published
+relay: published OrderPlaced ord_42 as orders-1
+orders       ord_41 alice PENDING, ord_42 alice PENDING
+stock        mug available 10 reserved 0
+reservations -
+payments     -
+unpublished  -
+broker       1:orders-1, 2:orders-1</code></pre>
+<p>The broker now holds message <code>orders-1</code> twice, at positions 1 and 2. That is at-least-once delivery: nothing was lost, and one thing was duplicated.</p>
+</li>
+<li>
+<p>Let the inventory service consume. Then rewind its offset and replay everything, as if a new instance started from the beginning, and look at its processed-messages table.</p>
+<pre class="shell"><code>python3 shop.py consume inventory
+python3 shop.py consume inventory --replay
+sqlite3 inventory.db 'SELECT msg_id FROM processed'
+python3 shop.py status</code></pre>
+<pre class="output"><code>inventory: OrderPlaced ord_42 -&gt; reserved 2 mug
+inventory: OrderPlaced ord_42 -&gt; duplicate of orders-1, skipped
+inventory: OrderPlaced ord_42 -&gt; duplicate of orders-1, skipped
+inventory: OrderPlaced ord_42 -&gt; duplicate of orders-1, skipped
+orders-1
+orders       ord_41 alice PENDING, ord_42 alice PENDING
+stock        mug available 8 reserved 2
+reservations ord_42 2 RESERVED
+payments     -
+unpublished  inventory-1 InventoryReserved
+broker       1:orders-1, 2:orders-1</code></pre>
+<p>Four deliveries, one reservation: 10 mugs became 8 available and 2 reserved, exactly once. The <code>processed</code> row, the stock change and the new <code>InventoryReserved</code> outbox row were committed together, so a crash at any point either applies all three or none.</p>
+</li>
+<li>
+<p>Let the choreographed saga play out for alice. <code>run</code> repeats "relay every outbox, let every service consume" until nothing moves, and prints the state after each event.</p>
+<pre class="shell"><code>python3 shop.py run
+python3 shop.py status</code></pre>
+<pre class="output"><code>relay: published InventoryReserved ord_42 as inventory-1
+payments: InventoryReserved ord_42 -&gt; charged 24.00
+    now: order PENDING | mugs available 8, reserved 2 | payment CAPTURED
+relay: published PaymentSucceeded ord_42 as payments-1
+inventory: PaymentSucceeded ord_42 -&gt; 2 mug sold
+    now: order PENDING | mugs available 8, reserved 0 | payment CAPTURED
+orders: PaymentSucceeded ord_42 -&gt; order is now CONFIRMED
+    now: order CONFIRMED | mugs available 8, reserved 0 | payment CAPTURED
+orders       ord_41 alice PENDING, ord_42 alice CONFIRMED
+stock        mug available 8 reserved 0
+reservations ord_42 2 SOLD
+payments     ord_42 24.00 CAPTURED
+unpublished  -
+broker       1:orders-1, 2:orders-1, 3:inventory-1, 4:payments-1</code></pre>
+<p>Notice the intermediate states: for a moment the order was still <code>PENDING</code> while the payment was already captured. That is the saga's lack of isolation, and why the order's status acts as a semantic lock.</p>
+</li>
+<li>
+<p>Now bob orders 3 mugs. The lab's payment provider always declines bob's card, so watch the compensation.</p>
+<pre class="shell"><code>python3 shop.py place bob ord_43 mug 3
+python3 shop.py run
+python3 shop.py status</code></pre>
+<pre class="output"><code>orders: ord_43 and its OrderPlaced event committed in one transaction
+relay: published OrderPlaced ord_43 as orders-2
+inventory: OrderPlaced ord_43 -&gt; reserved 3 mug
+    now: order PENDING | mugs available 5, reserved 3 | payment -
+relay: published InventoryReserved ord_43 as inventory-2
+payments: InventoryReserved ord_43 -&gt; card declined for 36.00
+    now: order PENDING | mugs available 5, reserved 3 | payment DECLINED
+relay: published PaymentFailed ord_43 as payments-2
+inventory: PaymentFailed ord_43 -&gt; COMPENSATION: released 3 mug
+    now: order PENDING | mugs available 8, reserved 0 | payment DECLINED
+orders: PaymentFailed ord_43 -&gt; order is now CANCELLED
+    now: order CANCELLED | mugs available 8, reserved 0 | payment DECLINED
+relay: published InventoryReleased ord_43 as inventory-3
+orders       ord_41 alice PENDING, ord_42 alice CONFIRMED, ord_43 bob CANCELLED
+stock        mug available 8 reserved 0
+reservations ord_42 2 SOLD, ord_43 3 RELEASED
+payments     ord_42 24.00 CAPTURED, ord_43 36.00 DECLINED
+unpublished  -
+broker       1:orders-1, 2:orders-1, 3:inventory-1, 4:payments-1, 5:orders-2, 6:inventory-2, 7:payments-2, 8:inventory-3</code></pre>
+<p>For a while 3 mugs were held for an order that would never be paid, and other shoppers saw only 5 available: the dirty read a saga allows. The compensation did not erase the reservation; it marked it <code>RELEASED</code>, so the history is still there.</p>
+</li>
+<li>
+<p>Read the broker as an event history, then replay the payment service's entire input to prove nobody is charged twice.</p>
+<pre class="shell"><code>sqlite3 -json broker.db 'SELECT pos, msg_id, type, order_id FROM messages' | jq -r '.[] | "\(.pos) \(.msg_id) \(.type) \(.order_id)"'
+python3 shop.py consume payments --replay</code></pre>
+<pre class="output"><code>1 orders-1 OrderPlaced ord_42
+2 orders-1 OrderPlaced ord_42
+3 inventory-1 InventoryReserved ord_42
+4 payments-1 PaymentSucceeded ord_42
+5 orders-2 OrderPlaced ord_43
+6 inventory-2 InventoryReserved ord_43
+7 payments-2 PaymentFailed ord_43
+8 inventory-3 InventoryReleased ord_43
+payments: InventoryReserved ord_42 -&gt; duplicate of inventory-1, skipped
+payments: InventoryReserved ord_43 -&gt; duplicate of inventory-2, skipped</code></pre>
+<p>Filtering this log by order ID reconstructs each saga, which is exactly the job a correlation ID and tracing do in a real system. Optional experiment: in <code>shop.py</code>, delete <code>"PaymentFailed": release, </code> from the inventory entry in <code>HANDLERS</code>, then run <code>init</code>, bob's <code>place</code> and <code>run</code> again. The order ends <code>CANCELLED</code> but the stock shows 7 available and 3 reserved for ever: a saga with a missing compensation leaks.</p>
+</li>
+<li>
+<p>Clean up: the lab created nothing outside its folder.</p>
+<pre class="shell"><code>cd ~ &amp;&amp; rm -rf ~/sd-data-patterns-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 shop.py init</code></td><td>Create the three service databases and the broker, with 10 mugs in stock.</td></tr>
+    <tr><td><code>python3 shop.py naive-place alice ord_41 mug 1 --crash</code></td><td>Place an order with a dual write and crash between the two writes.</td></tr>
+    <tr><td><code>python3 shop.py place alice ord_42 mug 2 --crash</code></td><td>Place an order with the transactional outbox and crash after the commit.</td></tr>
+    <tr><td><code>python3 shop.py relay --crash</code></td><td>Publish outbox rows, crashing before marking them published.</td></tr>
+    <tr><td><code>python3 shop.py consume inventory --replay</code></td><td>Rewind a consumer's offset and redeliver every message to it.</td></tr>
+    <tr><td><code>python3 shop.py run</code></td><td>Relay and consume until the choreographed saga settles, printing state after each event.</td></tr>
+    <tr><td><code>python3 shop.py status</code></td><td>Show orders, stock, reservations, payments, unpublished events and the broker log.</td></tr>
+    <tr><td><code>sqlite3 -header -column orders.db 'SELECT ... FROM outbox'</code></td><td>Query a SQLite database as a table with column headings.</td></tr>
+    <tr><td><code>sqlite3 -json broker.db '...' | jq -r '.[] | ...'</code></td><td>Output query rows as JSON and format them with jq.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A handler saves an order to PostgreSQL and then publishes OrderPlaced to Kafka. A colleague says it is safe because publishing is in a try block that retries three times. Why is it still broken?</summary>
+  <div><p>Retries only help while the process is alive. If it is killed between the commit and the publish (a deploy, an out-of-memory kill, a lost node), the retry state dies with it and nothing remembers the event is owed. Reversing the order fails the other way: the event goes out and the commit then fails. Two writes to two systems without a shared transaction can always diverge. Write the event to an outbox table in the same transaction, or capture it with CDC.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your outbox relay publishes, then marks rows as published. What delivery guarantee does that give, and what must every consumer therefore do?</summary>
+  <div><p>At-least-once: no event is lost, but a relay crash between publishing and marking causes the same event to be published again. Every consumer must be idempotent, typically by recording the stable message ID in a processed-messages table in the same local transaction as its state change, so a duplicate is detected and skipped.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The Debezium connector for the orders database was stopped over a weekend, and on Monday the primary database is out of disk. What happened, and how do you prevent it?</summary>
+  <div><p>The connector's replication slot kept every WAL segment the connector had not yet confirmed, so WAL accumulated for the whole weekend. Monitor slot lag and alert on it, keep the connector highly available, and set <code>max_slot_wal_keep_size</code> so PostgreSQL invalidates the slot instead of filling the disk; you then re-snapshot the connector.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>In the checkout saga, why does inventory reservation come before the card charge, and why does creating the shipment need no compensation?</summary>
+  <div><p>The charge is the pivot transaction: the step most likely to fail and the hardest to undo. Compensatable steps (create order, reserve stock) go before it, so a failed charge only needs cheap compensations. Steps after the pivot are retriable: with stock already reserved and payment taken, creating the shipment cannot fail for business reasons, so it is simply retried until it succeeds and never needs undoing.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>During a saga, a reporting job counts bob's order as a sale, and a minute later the saga cancels it. What is this anomaly called, and name two countermeasures.</summary>
+  <div><p>A dirty read, possible because sagas have no isolation between their local transactions. Countermeasures: a semantic lock (the order is <code>PENDING</code> until the saga finishes, and the report counts only <code>CONFIRMED</code> orders), and a pessimistic view (reordering steps so that effects other code can see, such as the confirmation or the sales event, happen only in the final step). Reread value and version files address related lost-update and ordering problems.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>You have a checkout flow with seven steps, a 10-minute payment window and a manual fraud review that can take a day. Choreography or orchestration, and what would you build it on?</summary>
+  <div><p>Orchestration. Long flows with deadlines and waits are hard to follow and to time out when the logic is spread across event subscriptions. An orchestrator keeps the flow, its timers and its compensation decisions in one place, and its saved state answers "where is this order?". A durable workflow engine such as Temporal, AWS Step Functions Standard workflows or Camunda handles persistence, retries and timers that survive restarts.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>alice places an order, is redirected to "My orders", and the new order is missing for a second. The page reads from a CQRS read model. Give two fixes.</summary>
+  <div><p>Return the created order from the command and show it directly; use an optimistic UI that adds the order as "processing" immediately; or implement read-your-own-writes, where the command returns a position token and the query waits until the read model has reached it, or that user's reads go to the write model for a few seconds after a write.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A team wants to event-source its user-profile service "so we get events for other teams". What do you suggest?</summary>
+  <div><p>Event sourcing is a heavy choice for simple CRUD data: every query needs a projection, events must be versioned forever, and erasing personal data needs crypto-shredding. If the goal is integration events, a transactional outbox (or CDC on the outbox table) publishes explicit events from an ordinary table far more cheaply. Keep event sourcing for domains where history is the business, such as ledgers and bookings.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Database per service gives teams independence and costs you cross-service joins and transactions; two-phase commit across services is usually the wrong answer because it blocks and couples availability.</li>
+  <li>Any request that writes to a database and to a broker, cache or another service is a dual write and will eventually diverge. Commit the state and the event together with a transactional outbox, or read committed changes from the log with CDC.</li>
+  <li>The outbox and CDC deliver at least once, so every consumer must be idempotent: record the message ID in the same local transaction as the change, or make the write naturally idempotent.</li>
+  <li>A saga is a series of local transactions with compensations that are new, idempotent, always-succeeding actions. Order steps as compensatable, then the pivot, then retriable, and give every step a deadline and every reservation an expiry.</li>
+  <li>Choreography suits short flows between few teams; orchestration, often on a workflow engine, suits long flows with deadlines and makes their state visible.</li>
+  <li>Sagas have no isolation. Use semantic locks such as a <code>PENDING</code> status, commutative updates and rereads to keep intermediate states harmless.</li>
+  <li>CQRS separates write and read models and fits read-heavy, many-view systems; design the user interface for the lag. Event sourcing stores history as the truth and fits ledgers and bookings, not CRUD.</li>
+  <li>For queries across services, compose APIs for small fresh lookups and build materialised views from events for search, filters and high read volume.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

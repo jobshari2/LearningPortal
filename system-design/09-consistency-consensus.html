@@ -1,0 +1,1133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consistency, CAP and consensus | System Design | Field Guide</title>
+<meta name="description" content="Consistency, CAP and consensus explained from zero: CAP stated precisely, PACELC, consistency models from linearizable to eventual, transaction isolation levels and anomalies in PostgreSQL, two-phase commit, Raft leader election and log replication, leases, fencing tokens, distributed locks and clocks, with a hands-on 3-node etcd lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="consistency-consensus">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">09</p>
+  <h1>Consistency, CAP and consensus</h1>
+  <p class="plate-lede">Learn what a distributed system can and cannot promise when the network fails: CAP and PACELC, the ladder of consistency models, transaction isolation, two-phase commit, Raft consensus, leases and fencing tokens, distributed locks and clocks you can trust.</p>
+</header>
+
+<p class="lede">As soon as the shop keeps its data on more than one machine, two customers can see two different answers to the same question: is the last mug still in stock? Every database, queue and coordination service you will ever pick has quietly chosen what it does about that. This module gives you the vocabulary to read those choices, the mechanisms behind them (isolation levels, quorums, Raft, fencing tokens) and the judgement to decide which promise each feature of your system actually needs.</p>
+
+<p>It builds on <a href="07-databases.html">Choosing a database</a>, which introduced ACID transactions, and <a href="08-replication-sharding.html">Replication and sharding</a>, which showed how data is copied and split across machines and how leaderless stores use read and write quorums. Here the question is what those copies promise to the people reading them. Throughout, the examples use the shop: <code>www.shop.example</code> and <code>api.shop.example</code>, customers alice and bob, orders such as <code>ord_42</code>, and the flash sale where 10,000 units of one product meet 2 million shoppers in the first minute.</p>
+
+<h2 id="why-hard">Two branches and a broken phone line</h2>
+
+<p>Picture a small bank with two branches in two towns. Each branch keeps a copy of every customer's balance, and whenever someone withdraws money, the clerk phones the other branch so both ledgers stay the same. One morning the phone line between the towns goes dead. Customers keep walking in. Each clerk now has exactly two options:</p>
+
+<ul>
+  <li><strong>Keep serving.</strong> Pay out withdrawals from the local ledger and sort it out when the line comes back. Customers are happy, but a customer who visits both branches could withdraw their balance twice: an overdraft nobody noticed in time.</li>
+  <li><strong>Stop serving.</strong> Refuse withdrawals until the line works, because the clerk cannot be sure the other branch has not already paid out. The ledgers never disagree, but every customer is turned away.</li>
+</ul>
+
+<p>There is no third option that is both safe and open, and no amount of clever engineering creates one: the information the clerk needs is in the other town. That is the whole of the CAP theorem in one story. Every distributed data system, from a pair of database replicas to a global key-value store, faces the same choice whenever its machines cannot talk to each other, and it has made that choice for you in its design or its configuration.</p>
+
+<dl class="terms">
+  <dt>Node or replica</dt>
+  <dd>One machine (or process) holding a copy of some data. The shop's stock table might live on three replicas.</dd>
+  <dt>Network partition</dt>
+  <dd>Nodes that are running but cannot exchange messages, or not quickly enough. A cut cable, a failed switch, a misconfigured firewall, a long garbage-collection pause or an overloaded network all look the same from inside: the other side has gone quiet.</dd>
+  <dt>Consistency</dt>
+  <dd>An overloaded word. In CAP it means <em>linearizability</em>: the system behaves as if there were one copy of the data. In ACID it means "transactions keep the database's rules (constraints) true". This module says which one it means each time.</dd>
+  <dt>Availability</dt>
+  <dd>In CAP: every request that reaches a working node gets a non-error answer. In everyday operations: the share of time the service works for users (<a href="03-scalability-availability.html">Scalability, availability and reliability</a>).</dd>
+</dl>
+
+<h2 id="cap">The CAP theorem, stated precisely</h2>
+
+<p>Eric Brewer proposed CAP as a conjecture in 2000, and Seth Gilbert and Nancy Lynch proved a formal version in 2002. The proof uses precise definitions, and most confusion about CAP comes from using the everyday meanings of its letters instead:</p>
+
+<ul>
+  <li><strong>C, consistency</strong>, means <strong>linearizability</strong>: once a write completes, every later read, on any node, returns that value or a newer one. The system looks like a single copy.</li>
+  <li><strong>A, availability</strong>, means every request received by a node that has not crashed eventually gets a response that is not an error. There is no time limit in the definition, and "sorry, try later" does not count.</li>
+  <li><strong>P, partition tolerance</strong>, means the system keeps running even if the network loses any number of messages between nodes.</li>
+</ul>
+
+<p>The theorem then says: <strong>if the network partitions, a system must give up either consistency or availability for as long as the partition lasts.</strong> A replica that cannot reach its peers either answers from what it knows (available, possibly stale or conflicting) or refuses to answer (consistent, not available). When the network is healthy, nothing stops a system from being consistent and available at once. That is why the common slogan "pick two of three" is misleading: partitions are not something you pick. They happen to every system that has a network, so the real choice is between <strong>CP</strong> (consistent under partition) and <strong>AP</strong> (available under partition), and it only applies while the partition lasts.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">A partition forces a choice: refuse writes (CP) or accept them and reconcile later (AP)</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="cap-title">
+  <title id="cap-title">Two replicas of the shop's stock lose their network link. In CP mode both refuse to sell the last mug; in AP mode both sell it, the replicas diverge, and they must reconcile when the link returns.</title>
+
+  <use href="#i-user" class="i-helm" x="22" y="46" width="40" height="40"/>
+  <text class="k-t k-t-b k-t-c" x="42" y="106">alice</text>
+  <path class="k-line-helm" d="M66 70 H106" marker-end="url(#k-arrow-helm)" data-show="3-5"/>
+
+  <rect class="k-box" x="110" y="30" width="180" height="110" rx="10" data-hl="3,4"/>
+  <use href="#i-db" x="122" y="40" width="32" height="32"/>
+  <text class="k-t k-t-b" x="162" y="56">Replica A</text>
+  <text class="k-t-sm" x="162" y="72">Europe</text>
+  <text class="k-t" x="122" y="104" data-text="1:mug in stock: 1;4:mug in stock: 0;6:mug in stock: -1">mug in stock: 1</text>
+  <text class="k-t-sm" x="122" y="126" data-text="1:in sync;2:cannot reach B;3:refuses the write;4:sells to alice;5:sold 1 (alice);6:sees bob's order" data-cls="1:;3:k-t-bad;4:k-t-ok;5:;6:k-t-warn">in sync</text>
+
+  <text class="k-t-sm k-t-c" x="360" y="66">replication</text>
+  <path class="k-line-ok k-flow" d="M290 85 H430" data-cls="1:k-line-ok k-flow;2:k-line-bad k-dash;6:k-line-ok"/>
+  <use href="#i-cross" class="i-bad" x="348" y="73" width="24" height="24" data-show="2-5"/>
+  <text class="k-t-sm k-t-c" x="360" y="114" data-text="1:copies every write;2:link down;6:link restored" data-cls="1:;2:k-t-bad;6:k-t-ok">copies every write</text>
+
+  <rect class="k-box" x="430" y="30" width="180" height="110" rx="10" data-hl="3,4"/>
+  <use href="#i-db" x="442" y="40" width="32" height="32"/>
+  <text class="k-t k-t-b" x="482" y="56">Replica B</text>
+  <text class="k-t-sm" x="482" y="72">Americas</text>
+  <text class="k-t" x="442" y="104" data-text="1:mug in stock: 1;4:mug in stock: 0;6:mug in stock: -1">mug in stock: 1</text>
+  <text class="k-t-sm" x="442" y="126" data-text="1:in sync;2:cannot reach A;3:refuses the write;4:sells to bob;5:sold 1 (bob);6:sees alice's order" data-cls="1:;3:k-t-bad;4:k-t-ok;5:;6:k-t-warn">in sync</text>
+
+  <path class="k-line-helm" d="M654 70 H614" marker-end="url(#k-arrow-helm)" data-show="3-5"/>
+  <use href="#i-user" class="i-helm" x="658" y="46" width="40" height="40"/>
+  <text class="k-t k-t-b k-t-c" x="678" y="106">bob</text>
+
+  <rect class="k-box" x="110" y="160" width="180" height="56" rx="8"/>
+  <text class="k-t-sm" x="122" y="180">alice's checkout</text>
+  <text class="k-t k-t-b" x="122" y="204" data-text="1:not yet;3:503, try later;4:201 Created" data-cls="1:;3:k-t-bad;4:k-t-ok">not yet</text>
+
+  <rect class="k-svc" x="300" y="160" width="120" height="56" rx="8" data-hl="3,4"/>
+  <text class="k-t-sm k-t-c" x="360" y="180">the choice</text>
+  <text class="k-t k-t-b k-t-c" x="360" y="204" data-text="1:none needed;2:CP or AP?;3:CP;4:AP;6:reconcile">none needed</text>
+
+  <rect class="k-box" x="430" y="160" width="180" height="56" rx="8"/>
+  <text class="k-t-sm" x="442" y="180">bob's checkout</text>
+  <text class="k-t k-t-b" x="442" y="204" data-text="1:not yet;3:503, try later;4:201 Created" data-cls="1:;3:k-t-bad;4:k-t-ok">not yet</text>
+
+  <rect class="k-box" x="20" y="232" width="680" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="255" data-text="1:Two replicas of the shop's stock, one per region;2:A partition: both replicas are up but cannot talk;3:CP: refuse writes that cannot reach the other side;4:AP: each replica accepts the write on its own;5:The replicas have diverged: two sold, one on the shelf;6:The partition heals and the replicas must reconcile">Two replicas of the shop's stock, one per region</text>
+  <text class="k-t-sm k-t-c" x="360" y="276" data-text="1:every write is copied to the other replica before the customer gets an answer;2:each side can still serve its own customers. Accept writes, or refuse them?;3:no mug is ever sold twice, but nobody can check out until the link heals;4:both customers get 201 Created and a mug in their order;5:each side believes it sold the last mug, and neither can know otherwise;6:merge both orders, then fix the oversell: backorder, refund or apology">every write is copied to the other replica before the customer gets an answer</text>
+</svg>
+<ol class="anim-steps">
+  <li>The shop keeps its stock on two replicas, one in Europe and one in the Americas. Every write is copied to the other replica before the customer gets an answer, so both always say the same thing: one mug left.</li>
+  <li>The link between the regions fails. Both replicas are healthy and both still receive customers, but neither can tell whether the other has changed anything. This is a <strong>network partition</strong>, and from here the replicas must choose.</li>
+  <li><strong>CP: choose consistency.</strong> A replica that cannot confirm a write with its peer refuses it. alice and bob both get <code>503</code>. Nothing is ever sold twice, but for the length of the partition nobody can buy. etcd, ZooKeeper and a single-leader database behave like this on the side that has lost the majority or the leader.</li>
+  <li><strong>AP: choose availability.</strong> Replay the same moment with the other choice. Each replica accepts the order locally and answers <code>201 Created</code>. Both customers are happy, and the shop keeps taking money during the outage. Cassandra and DynamoDB (with default settings) behave like this.</li>
+  <li>The price of availability: the replicas now disagree. Europe sold the mug to alice, the Americas sold it to bob, and each believes its stock is zero. Neither is wrong given what it can see.</li>
+  <li>When the link returns, the replicas exchange what they missed and must <strong>reconcile</strong>: merge both orders and notice the stock is now minus one. Something outside the database (a business rule) decides what happens: backorder, refund with an apology, or a policy that oversells a little on purpose.</li>
+</ol>
+</figure>
+
+<p>Neither choice is wrong. A bank ledger, a lock service or the stock count during a flash sale wants CP: a refused request is better than a wrong one. A shopping cart, a "recently viewed" list or a like counter wants AP: a little disagreement that heals itself is better than an error page. Amazon's Dynamo paper (2007) famously chose AP for the shopping cart, merging divergent carts so that "add to cart" never failed; the cost was that a deleted item could occasionally reappear.</p>
+
+<h3 id="cap-misreadings">Common misreadings of CAP</h3>
+
+<ul>
+  <li><strong>"Pick any two."</strong> You cannot pick "CA" for a system that runs on more than one machine, because you cannot choose to have no partitions. A single-node database is "CA" only in the trivial sense that there is no network between copies.</li>
+  <li><strong>"CP systems are down a lot."</strong> CAP's availability means <em>every</em> working node answers. A CP system such as etcd keeps serving on the side of a partition that holds a majority, and only the minority side refuses. In practice CP systems reach very high availability; they just cannot promise that every node answers during every partition.</li>
+  <li><strong>"AP means fast and CP means slow."</strong> CAP says nothing about latency when the network is healthy. That trade-off is real, but it is what PACELC adds below.</li>
+  <li><strong>"CAP's C is ACID's C."</strong> It is not. CAP's C is linearizability, a promise about reads and writes of single items across copies. ACID's C is about keeping application rules (stock never negative) true inside one database.</li>
+  <li><strong>"A system is CP or AP."</strong> Many systems let you choose per request. Cassandra lets each query pick a consistency level, DynamoDB lets each read ask for strong consistency, and etcd lets each read choose between a linearizable and a serializable (local, possibly stale) answer. Classify operations, not products.</li>
+  <li><strong>"Partitions are rare."</strong> Cables are rarely cut, but from inside a node a crashed peer, a 30-second garbage-collection pause and a congested switch all look like a partition. Designs must assume it happens weekly, not yearly.</li>
+</ul>
+
+<h3 id="pacelc">PACELC: the trade-off when nothing is broken</h3>
+
+<p>Daniel Abadi pointed out in 2010 (and published in 2012) that the more frequent trade-off is the one CAP ignores. He extended it to <strong>PACELC</strong>: <em>if</em> there is a <strong>P</strong>artition, choose between <strong>A</strong>vailability and <strong>C</strong>onsistency; <strong>E</strong>lse, when the system is running normally, choose between <strong>L</strong>atency and <strong>C</strong>onsistency.</p>
+
+<p>The "else" half matters every second of every day. To promise that a read sees the latest write, a replica must either be the one that took the write or check with the others before answering, and checking costs at least one network round trip. Inside one data centre that is well under a millisecond. Between Europe and the eastern United States it is roughly 70 to 100 ms, and between Europe and Asia often 150 ms or more (orders of magnitude; see <a href="02-estimation.html">Back-of-the-envelope estimation</a>). If the shop's 35,000 requests per second at peak each waited for a cross-region round trip, the site would feel sluggish everywhere. So most systems that are AP under partition (PA) also favour latency normally (EL), and most that are CP (PC) also pay for consistency normally (EC). Some mix: a system can refuse writes during a partition but serve slightly stale reads from a local replica the rest of the time.</p>
+
+<h3 id="classify-systems">Where real systems sit</h3>
+
+<p>Labels like these are shorthand, and configuration changes them. Read the caveats column before you trust a label.</p>
+
+<table>
+  <thead><tr><th>System</th><th>Partition (PA or PC)</th><th>Else (EL or EC)</th><th>Caveats</th></tr></thead>
+  <tbody>
+    <tr><td>PostgreSQL 17, one primary with streaming replicas</td><td>PC</td><td>EC on the primary, EL on replicas</td><td>Replication is asynchronous by default, so a failover can lose the last acknowledged commits and replica reads can be stale. <code>synchronous_standby_names</code> with <code>synchronous_commit = on</code> makes commits wait for a standby. Failover needs a tool such as Patroni.</td></tr>
+    <tr><td>etcd, Consul, ZooKeeper</td><td>PC</td><td>EC</td><td>The minority side refuses writes. etcd reads are linearizable by default but can be made serializable (local, maybe stale). ZooKeeper reads are served by the local server and may lag; call <code>sync</code> first for a fresh read.</td></tr>
+    <tr><td>CockroachDB, Google Spanner, TiDB</td><td>PC</td><td>EC</td><td>Consensus (Raft or Paxos) per range of keys; ranges that lose their majority become unavailable. Spanner and CockroachDB offer bounded-staleness reads that trade freshness for latency.</td></tr>
+    <tr><td>MongoDB replica set</td><td>PC</td><td>EC from the primary</td><td>Default write concern is <code>majority</code> since 5.0. Reading from secondaries, or with read concern <code>local</code>, gives up consistency for latency.</td></tr>
+    <tr><td>Cassandra, ScyllaDB</td><td>PA</td><td>EL</td><td>Tunable per query: <code>QUORUM</code> reads and writes overlap, but that alone is not linearizable. Lightweight transactions (<code>IF NOT EXISTS</code>) use Paxos and are CP for that operation.</td></tr>
+    <tr><td>Amazon DynamoDB</td><td>PA</td><td>EL</td><td>Reads are eventually consistent unless <code>ConsistentRead</code> is set. Global tables replicate between regions asynchronously with last-writer-wins by default, with an optional multi-Region strong consistency mode.</td></tr>
+    <tr><td>Redis with replicas (Sentinel or Cluster)</td><td>PA</td><td>EL</td><td>Replication is asynchronous, so a failover can lose acknowledged writes. <code>WAIT</code> narrows the window but does not make Redis CP.</td></tr>
+    <tr><td>Kafka (and Redpanda)</td><td>PC</td><td>EC</td><td>With <code>acks=all</code>, <code>min.insync.replicas=2</code> and unclean leader election off (the default), a partition with too few in-sync replicas refuses writes. Turning unclean election on makes it PA and can lose data (<a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a>).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="consistency-models">Consistency models: a ladder of promises</h2>
+
+<p>CAP talks about one model, linearizability, but there is a whole ladder of weaker promises between "one copy" and "it will settle eventually". Think of it as the difference between watching a football match live, watching it on a few seconds' delay, and reading about it in tomorrow's paper. All three tell you the true result; they differ in how fresh it is and whether events can appear out of order. A <strong>consistency model</strong> is a contract between a data store and its clients about which values a read may return, given the writes that have happened. Stronger models are easier to program against; weaker ones are faster, cheaper and stay available during partitions.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 400" role="img" aria-labelledby="ladder-title ladder-desc">
+  <title id="ladder-title">The ladder of consistency models</title>
+  <desc id="ladder-desc">Seven consistency models from strongest at the top to weakest at the bottom: linearizable, sequential, causal, read-your-writes, monotonic reads, consistent prefix and eventual. Each row states the promise and a shop example. The three session guarantees sit between causal and eventual.</desc>
+  <path class="k-line" d="M48 376 V36" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-b k-t-c" x="48" y="22">stronger</text>
+  <text class="k-t-sm k-t-b k-t-c" x="48" y="394">weaker</text>
+  <text class="k-t-sm k-t-b" x="250" y="22">the promise</text>
+  <text class="k-t-sm k-t-b" x="500" y="22">shop example</text>
+
+  <rect class="k-cp" x="80" y="30" width="620" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="96" y="49">Linearizable</text>
+  <text class="k-t-sm" x="96" y="65">CAP's C, strongest</text>
+  <text class="k-t-sm" x="250" y="48">acts like one copy: a read sees every</text>
+  <text class="k-t-sm" x="250" y="64">write that finished before it started</text>
+  <text class="k-t-sm" x="500" y="48">flash-sale stock, locks,</text>
+  <text class="k-t-sm" x="500" y="64">unique usernames</text>
+
+  <rect class="k-box" x="80" y="80" width="620" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="96" y="99">Sequential</text>
+  <text class="k-t-sm" x="250" y="98">all clients see writes in one order,</text>
+  <text class="k-t-sm" x="250" y="114">but it may lag real time</text>
+  <text class="k-t-sm" x="500" y="98">price changes applied in one</text>
+  <text class="k-t-sm" x="500" y="114">agreed order on every replica</text>
+
+  <rect class="k-box" x="80" y="130" width="620" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="96" y="149">Causal</text>
+  <text class="k-t-sm" x="250" y="148">writes that may cause others are seen</text>
+  <text class="k-t-sm" x="250" y="164">in cause-then-effect order by everyone</text>
+  <text class="k-t-sm" x="500" y="148">a reply never appears before</text>
+  <text class="k-t-sm" x="500" y="164">the review it answers</text>
+
+  <rect class="k-box" x="80" y="180" width="620" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="96" y="199">Read-your-writes</text>
+  <text class="k-t-sm" x="96" y="215">session guarantee</text>
+  <text class="k-t-sm" x="250" y="198">you always see your own writes;</text>
+  <text class="k-t-sm" x="250" y="214">others may see them later</text>
+  <text class="k-t-sm" x="500" y="198">alice edits her address and</text>
+  <text class="k-t-sm" x="500" y="214">sees the new one on reload</text>
+
+  <rect class="k-box" x="80" y="230" width="620" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="96" y="249">Monotonic reads</text>
+  <text class="k-t-sm" x="96" y="265">session guarantee</text>
+  <text class="k-t-sm" x="250" y="248">once you have seen a value, you never</text>
+  <text class="k-t-sm" x="250" y="264">see an older one later</text>
+  <text class="k-t-sm" x="500" y="248">refreshing alice's order never</text>
+  <text class="k-t-sm" x="500" y="264">turns shipped back into paid</text>
+
+  <rect class="k-box" x="80" y="280" width="620" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="96" y="299">Consistent prefix</text>
+  <text class="k-t-sm" x="96" y="315">session guarantee</text>
+  <text class="k-t-sm" x="250" y="298">you see some prefix of the history:</text>
+  <text class="k-t-sm" x="250" y="314">maybe old, but never out of order</text>
+  <text class="k-t-sm" x="500" y="298">placed, paid, shipped: never</text>
+  <text class="k-t-sm" x="500" y="314">paid before placed</text>
+
+  <rect class="k-box" x="80" y="330" width="620" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="96" y="349">Eventual</text>
+  <text class="k-t-sm" x="96" y="365">weakest</text>
+  <text class="k-t-sm" x="250" y="348">if writes stop, all replicas converge;</text>
+  <text class="k-t-sm" x="250" y="364">until then reads may return old data</text>
+  <text class="k-t-sm" x="500" y="348">like counts, view counts,</text>
+  <text class="k-t-sm" x="500" y="364">recently viewed products</text>
+</svg>
+<figcaption>Higher rungs promise more and cost more: more coordination, more latency, and less availability during a partition. The ladder is a simplification (the session guarantees are not strictly ordered against each other), but it is the right picture for choosing. Pick the lowest rung each feature can live with.</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>Linearizable (also called atomic or strong consistency)</dt>
+  <dd>Every operation appears to take effect at one instant between its start and its end, and everyone agrees on that order. If alice's purchase of the last mug finished at 12:00:01.200, any read that starts after that instant, from anyone, anywhere, sees stock 0. Implemented with a single leader that serves reads after confirming it is still the leader (Raft's ReadIndex, used by etcd), or with quorum reads and writes plus extra care. Needed wherever two clients race for the same thing: the last unit, a username, a lock.</dd>
+  <dt>Sequential</dt>
+  <dd>All clients observe all writes in the same single order, and each client's own operations appear in the order it made them, but that order does not have to match real time: a write that finished a second ago may not be visible yet. ZooKeeper gives every client a sequentially consistent view of its writes.</dd>
+  <dt>Causal</dt>
+  <dd>Writes that are causally related (bob read alice's review, then replied) are seen by everyone in that order. Unrelated writes may appear in different orders to different readers. Causal consistency is the strongest model that can stay available during a partition, which makes it attractive for geo-replicated systems; MongoDB offers causally consistent sessions.</dd>
+  <dt>Read-your-writes</dt>
+  <dd>A client always sees its own earlier writes. Without it, alice changes her delivery address, the page reloads from a lagging replica, and the old address is back. Implement it by reading from the leader for a short time after a user writes, or by returning a version token (a PostgreSQL log sequence number, a DynamoDB consistent read) and reading only from replicas that have caught up to it.</dd>
+  <dt>Monotonic reads</dt>
+  <dd>Once a client has seen a value, it never sees an older one. Without it, two refreshes hit two replicas with different lag and time appears to run backwards. Pin each user's reads to one replica (by hashing the user ID) or carry the version token as above.</dd>
+  <dt>Consistent prefix</dt>
+  <dd>Readers see writes in an order that actually happened, possibly missing the newest ones. It breaks most often in sharded stores, where two related writes land on different shards with different lag. Keeping related writes on one shard (one partition key per order) is the usual fix.</dd>
+  <dt>Eventual</dt>
+  <dd>If writes stop, all replicas end up with the same value. No promise about when, or what you read in the meantime. Replicas converge through anti-entropy (comparing and repairing data in the background, often with Merkle trees) and read repair (fixing stale replicas noticed during a read). <strong>Strong eventual consistency</strong> adds that replicas that have seen the same writes hold the same value, which CRDTs (conflict-free replicated data types, such as counters and sets that merge automatically) guarantee.</dd>
+</dl>
+
+<div class="callout">
+  <strong>Linearizable is not serializable</strong>
+  <p>The names sound alike but answer different questions. <strong>Linearizability</strong> is about single reads and writes of one item across copies: does everyone see the latest value? <strong>Serializability</strong>, coming up next, is about transactions that touch many items: does the outcome equal some one-at-a-time order? A system can have either without the other. Having both is called <strong>strict serializability</strong>, which Spanner and FoundationDB provide.</p>
+</div>
+
+<h3 id="choosing-model">Choosing a model per feature</h3>
+
+<p>You rarely need one model for the whole shop. Decide per feature, and remember that the user's perception matters most: many complaints about "eventual consistency" are really missing session guarantees.</p>
+
+<table>
+  <thead><tr><th>Shop feature</th><th>What goes wrong if it is weaker</th><th>Model to ask for</th></tr></thead>
+  <tbody>
+    <tr><td>Reserving flash-sale units and charging cards</td><td>The same unit sold twice, a payment taken twice</td><td>Linearizable, or a serializable transaction on the leader</td></tr>
+    <tr><td>Choosing a username or coupon code</td><td>Two accounts with one name</td><td>Linearizable (a unique constraint on one leader does it)</td></tr>
+    <tr><td>alice viewing her just-placed order <code>ord_42</code></td><td>"Order not found" right after checkout</td><td>Read-your-writes</td></tr>
+    <tr><td>Order status history</td><td>"Shipped" shown before "paid", or status jumping back</td><td>Consistent prefix and monotonic reads</td></tr>
+    <tr><td>Product reviews and replies</td><td>A reply visible without its review</td><td>Causal</td></tr>
+    <tr><td>Catalogue pages, view counters, recommendations</td><td>A price a few seconds old, a count off by a few</td><td>Eventual (with caching on top, see <a href="06-caching.html">Caching</a>)</td></tr>
+  </tbody>
+</table>
+
+<h2 id="isolation">Transaction isolation: when transactions overlap</h2>
+
+<p>Two flatmates share a shopping list on the fridge. Both read "milk: 1 carton left", both go out, both buy milk, and each crosses out the old number and writes their own. The list ends up wrong, yet each flatmate followed a perfectly sensible procedure. Databases face the same problem inside a single machine: many transactions run at once, and each one reads, decides and writes. <strong>Isolation</strong>, the I in ACID, is the promise about how much concurrent transactions can see of and interfere with each other. Perfect isolation (<strong>serializable</strong>) means the result is the same as if the transactions had run one at a time in some order. It is expensive, so databases offer weaker <strong>isolation levels</strong> and default to one of them.</p>
+
+<h3 id="anomalies">The anomalies weaker levels allow</h3>
+
+<dl class="terms">
+  <dt>Dirty read</dt>
+  <dd>You read data another transaction has written but not committed. If it rolls back, you acted on something that never existed: bob sees a price of 9.00 that the admin's transaction later cancels.</dd>
+  <dt>Non-repeatable read (fuzzy read)</dt>
+  <dd>You read the same row twice in one transaction and get different values, because another transaction committed in between. A report that totals the stock twice gets two different totals.</dd>
+  <dt>Phantom read</dt>
+  <dd>You run the same query twice and the <em>set</em> of matching rows has changed, because another transaction inserted or deleted rows. "Orders for alice today" returns three rows, then four.</dd>
+  <dt>Lost update</dt>
+  <dd>Two transactions read the same value, both modify it, and the second write silently overwrites the first. The stepper below shows it on the shop's stock.</dd>
+  <dt>Write skew</dt>
+  <dd>Two transactions read the same data, each makes a decision based on it, and each writes something <em>different</em>. Neither overwrote the other, yet together they break a rule that each one checked. The classic shop case: the last flash-sale unit sold twice.</dd>
+</dl>
+
+<figure class="anim">
+<figcaption class="anim-title">A lost update: two checkouts both read 3 and both write 2</figcaption>
+<svg viewBox="0 0 720 256" role="img" aria-labelledby="lost-title">
+  <title id="lost-title">alice's and bob's checkout transactions both read the stock of the mug as 3, both write 2, and one decrement is lost; a version check catches it</title>
+
+  <rect class="k-box" x="20" y="30" width="210" height="120" rx="10" data-hl="2,4"/>
+  <use href="#i-user" class="i-helm" x="32" y="40" width="32" height="32"/>
+  <text class="k-t k-t-b" x="72" y="56">alice's checkout</text>
+  <text class="k-t-sm" x="72" y="72">transaction T1</text>
+  <text class="k-t k-t-mono" x="32" y="110" data-text="1:stock = ?;2:stock = 3;4:wrote 3 - 1 = 2">stock = ?</text>
+  <text class="k-t-sm" x="32" y="134" data-text="1:clicks Buy;2:reads the stock;4:writes and commits;6:sold 1 mug;7:commits first">clicks Buy</text>
+
+  <path class="k-line-helm" d="M270 96 H234" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line" d="M230 120 H266" marker-end="url(#k-arrow)" data-show="4"/>
+
+  <rect class="k-store" x="270" y="30" width="180" height="120" rx="10" data-hl="6"/>
+  <use href="#i-db" x="282" y="40" width="32" height="32"/>
+  <text class="k-t k-t-b" x="322" y="56">products</text>
+  <text class="k-t-sm" x="322" y="72">row p_1, the mug</text>
+  <text class="k-t k-t-b k-t-c" x="360" y="110" data-text="1:stock: 3;4:stock: 2;7:stock: 1" data-cls="1:;6:k-t-bad;7:k-t-ok">stock: 3</text>
+  <text class="k-t-sm k-t-c" x="360" y="134" data-text="1:3 mugs left;2:read by T1;3:read by T1 and T2;4:T1 wrote 2;5:T2 wrote 2 over it;6:one decrement lost;7:version check caught it">3 mugs left</text>
+
+  <path class="k-line-helm" d="M450 96 H486" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line-bad" d="M490 120 H454" marker-end="url(#k-arrow-bad)" data-show="5"/>
+  <path class="k-line-ok" d="M490 120 H454" marker-end="url(#k-arrow-ok)" data-show="7"/>
+
+  <rect class="k-box" x="490" y="30" width="210" height="120" rx="10" data-hl="3,5,7"/>
+  <use href="#i-user" class="i-helm" x="502" y="40" width="32" height="32"/>
+  <text class="k-t k-t-b" x="542" y="56">bob's checkout</text>
+  <text class="k-t-sm" x="542" y="72">transaction T2</text>
+  <text class="k-t k-t-mono" x="502" y="110" data-text="1:stock = ?;3:stock = 3;5:wrote 3 - 1 = 2;7:retry: 2 - 1 = 1">stock = ?</text>
+  <text class="k-t-sm" x="502" y="134" data-text="1:clicks Buy;3:reads the same 3;5:writes and commits;6:sold 1 mug too;7:0 rows: re-read, retry">clicks Buy</text>
+
+  <rect class="k-box" x="20" y="170" width="680" height="70" rx="8"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="360" y="198" data-text="1:-- both run: read the stock, subtract one, write it back;2:T1: SELECT stock FROM products WHERE id = 'p_1'   -- 3;3:T2: SELECT stock FROM products WHERE id = 'p_1'   -- still 3;4:T1: UPDATE products SET stock = 2 WHERE id = 'p_1', COMMIT;5:T2: UPDATE products SET stock = 2 WHERE id = 'p_1', COMMIT;6:-- two mugs sold, stock went from 3 to 2;7:T2: UPDATE products SET stock = 2, version = 8 WHERE id = 'p_1' AND version = 7">-- both run: read the stock, subtract one, write it back</text>
+  <text class="k-t-sm k-t-c" x="360" y="224" data-text="1:each checkout is correct on its own: the trouble is two of them at once;2:alice's transaction reads 3 units left;3:bob's transaction reads before alice writes, so it also sees 3;4:alice's transaction writes 2 and commits;5:bob's writes 2 as well, overwriting alice's change without ever seeing it;6:a lost update: the stock says 2, but only 1 mug is really left;7:0 rows updated, so bob's re-reads 2 at version 8 and writes 1: nothing lost">each checkout is correct on its own: the trouble is two of them at once</text>
+</svg>
+<ol class="anim-steps">
+  <li>The mug has 3 units left. alice and bob press Buy at the same moment, and the shop runs the same read-modify-write code for each: read the stock, subtract one in the application, write the new number back.</li>
+  <li>alice's transaction T1 reads the stock: 3.</li>
+  <li>bob's transaction T2 reads before T1 has written anything, so it also sees 3. Under <code>READ COMMITTED</code>, PostgreSQL's default, nothing stops this: both reads are of committed data.</li>
+  <li>T1 computes 3 - 1 = 2, writes it and commits.</li>
+  <li>T2 also computes 3 - 1 = 2 from its stale read, writes it and commits. Its write replaces T1's without either transaction noticing.</li>
+  <li>Two mugs were sold, but the stock went from 3 to 2. One decrement is <strong>lost</strong>, and the shop will eventually sell a mug it does not have. With 2 million shoppers in a flash sale, this happens constantly, not rarely.</li>
+  <li>The same race with <strong>optimistic concurrency</strong>: each row carries a version number, and every update says "only if the version is still the one I read". T1 bumps the version to 8. T2's update matches 0 rows, so T2 knows it lost the race, re-reads (2, version 8) and writes 1. The fixes below compare this with locking and atomic updates.</li>
+</ol>
+</figure>
+
+<h3 id="isolation-levels">Isolation levels and what each one prevents</h3>
+
+<p>The SQL standard defines four levels by the anomalies they forbid. Real databases implement them differently, and <strong>snapshot isolation</strong> (each transaction reads from a consistent snapshot taken when it starts) sits between the standard's levels. This table describes the levels as PostgreSQL 17 implements them.</p>
+
+<table>
+  <thead><tr><th>Level</th><th>Dirty read</th><th>Non-repeatable read</th><th>Phantom</th><th>Lost update</th><th>Write skew</th></tr></thead>
+  <tbody>
+    <tr><td><code>READ UNCOMMITTED</code></td><td>Prevented in PostgreSQL (treated as read committed)</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+    <tr><td><code>READ COMMITTED</code> (PostgreSQL default)</td><td>Prevented</td><td>Possible</td><td>Possible</td><td>Possible with read-then-write</td><td>Possible</td></tr>
+    <tr><td><code>REPEATABLE READ</code> (snapshot isolation)</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented: the later writer gets an error</td><td>Possible</td></tr>
+    <tr><td><code>SERIALIZABLE</code> (serializable snapshot isolation)</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td></tr>
+  </tbody>
+</table>
+
+<p>What the levels mean in PostgreSQL 17:</p>
+
+<ul>
+  <li><strong><code>READ COMMITTED</code></strong>, the default, gives each <em>statement</em> a fresh snapshot of committed data. A single <code>UPDATE products SET stock = stock - 1 WHERE id = 'p_1'</code> is safe, because when two such updates collide the second waits for the first to commit and then re-evaluates its row against the new version. Read-then-write in separate statements, as in the stepper, is not safe.</li>
+  <li><strong><code>REPEATABLE READ</code></strong> gives the whole transaction one snapshot, taken at its first statement. If it tries to update or lock a row that a concurrent transaction changed and committed, it fails with <code>ERROR: could not serialize access due to concurrent update</code> (SQLSTATE <code>40001</code>), and the application must retry the whole transaction. That stops lost updates, but not write skew.</li>
+  <li><strong><code>SERIALIZABLE</code></strong> uses serializable snapshot isolation (SSI, since PostgreSQL 9.1): transactions run on snapshots without extra blocking, and PostgreSQL tracks which transactions read data that others wrote. When a pattern that could not happen in any one-at-a-time order appears, it aborts one of them with <code>could not serialize access due to read/write dependencies among transactions</code>, again SQLSTATE <code>40001</code>.</li>
+</ul>
+
+<p>Other databases differ, so check yours. MySQL's InnoDB defaults to <code>REPEATABLE READ</code> but does <em>not</em> detect lost updates in it: a plain <code>SELECT</code> reads the snapshot while an <code>UPDATE</code> acts on the latest row. Oracle's <code>SERIALIZABLE</code> is really snapshot isolation and allows write skew. SQL Server defaults to <code>READ COMMITTED</code> with locks unless <code>READ_COMMITTED_SNAPSHOT</code> is on.</p>
+
+<div class="callout warn">
+  <strong>Stronger levels need a retry loop</strong>
+  <p>At <code>REPEATABLE READ</code> and <code>SERIALIZABLE</code>, aborts with SQLSTATE <code>40001</code> are normal under contention, not bugs. Wrap each transaction in a function that retries it a few times with a short random backoff, keep transactions short, and do no external side effects (emails, payments) inside them, because the transaction may run more than once.</p>
+</div>
+
+<h3 id="prevent-lost-updates">Four ways to prevent a lost update</h3>
+
+<pre class="code" data-lang="SQL"><code>-- 1. Atomic update: let the database do the arithmetic. Best for counters.
+UPDATE products SET stock = stock - 1
+ WHERE id = 'p_1' AND stock &gt; 0;            -- 1 row updated: sold. 0 rows: sold out.
+
+-- 2. Pessimistic lock: lock the row, then read and write it.
+BEGIN;
+SELECT stock FROM products WHERE id = 'p_1' FOR UPDATE;   -- others wait here
+UPDATE products SET stock = 2 WHERE id = 'p_1';
+COMMIT;
+
+-- 3. Optimistic concurrency: a version column and a conditional write.
+SELECT stock, version FROM products WHERE id = 'p_1';     -- 3, version 7
+UPDATE products SET stock = 2, version = 8
+ WHERE id = 'p_1' AND version = 7;          -- 0 rows: someone else won, re-read and retry
+
+-- 4. A stronger isolation level, plus a retry loop on SQLSTATE 40001.
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT stock FROM products WHERE id = 'p_1';
+UPDATE products SET stock = 2 WHERE id = 'p_1';
+COMMIT;</code></pre>
+
+<div class="grid-2">
+  <div class="panel"><h4>Pessimistic: lock first</h4><p><code>SELECT ... FOR UPDATE</code> makes other writers (and other <code>FOR UPDATE</code> readers) wait until you commit. Simple and correct, but waiting transactions hold connections, long transactions block everyone, and locking rows in different orders causes deadlocks, which PostgreSQL detects and breaks by aborting one transaction. Use it when conflicts are frequent and the critical section is short. <code>FOR UPDATE SKIP LOCKED</code> lets workers grab different rows from a job table without waiting.</p></div>
+  <div class="panel"><h4>Optimistic: check at write time</h4><p>Read freely, then write only if nothing changed (a version number, a timestamp or a hash). No locks are held while the user thinks or the code calls other services, so it suits low contention and long "think time", such as an admin editing a product page. Under heavy contention most attempts fail and retry, wasting work. Over HTTP the same idea is an <code>ETag</code> with <code>If-Match</code> and <code>412 Precondition Failed</code> (<a href="../apis/05-reliability-performance.html#optimistic-concurrency">Reliable and fast APIs</a>).</p></div>
+</div>
+
+<h3 id="write-skew">Write skew: the last unit sold twice</h3>
+
+<p>Suppose the flash sale records each sale as a row in a <code>reservations</code> table, and the checkout code says: count the reservations for the product; if fewer than 10,000, insert one. At 9,999 reservations, alice's and bob's transactions both count 9,999, both decide there is one unit left, and both insert. Neither touched a row the other wrote (they inserted two different rows), so <code>REPEATABLE READ</code> sees no conflict, and the sale ends at 10,001. Row locks cannot help either, because you cannot lock a row that does not exist yet: this is a phantom causing write skew.</p>
+
+<pre class="code" data-lang="SQL"><code>-- Runs in two sessions at once, both at REPEATABLE READ
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM reservations WHERE product_id = 'p_1';   -- 9999 in both
+INSERT INTO reservations (product_id, customer) VALUES ('p_1', 'alice');  -- bob inserts too
+COMMIT;                                                         -- both succeed: 10001</code></pre>
+
+<p>Run the same two transactions at <code>SERIALIZABLE</code> and PostgreSQL lets the first commit and aborts the second:</p>
+
+<pre class="output"><code>ERROR:  could not serialize access due to read/write dependencies among transactions
+DETAIL:  Reason code: Canceled on identification as a pivot, during commit attempt.
+HINT:  The transaction might succeed if retried.</code></pre>
+
+<p>On retry, bob's transaction counts 10,000 and stops. The other fixes all turn the hidden conflict into a visible one on a single row or key:</p>
+
+<ul>
+  <li><strong>Materialise the conflict.</strong> Keep a counter on the product row and claim units with an atomic conditional update, <code>UPDATE products SET reserved = reserved + 1 WHERE id = 'p_1' AND reserved &lt; 10000</code>. Every checkout now writes the same row, so the database serialises them. This is what most flash-sale designs do, usually in Redis or a dedicated inventory service (<a href="17-capstone-flash-sale.html">Capstone: design a flash sale end to end</a>).</li>
+  <li><strong>Lock the parent row</strong> with <code>SELECT ... FROM products WHERE id = 'p_1' FOR UPDATE</code> before counting, so checkouts for the same product queue up.</li>
+  <li><strong>Use a constraint.</strong> Number the units 1 to 10,000 and put <code>UNIQUE (product_id, unit_no)</code> on reservations; two transactions claiming the same unit cannot both commit.</li>
+</ul>
+
+<p>Write skew appears wherever a rule spans several rows: "at least one doctor on call", "a meeting room booked once per slot", "a coupon used at most 100 times", "the account balance across two accounts stays positive". When you write "check, then insert or update something else", ask what happens when two run at once.</p>
+
+<h2 id="distributed-transactions">Distributed transactions and two-phase commit</h2>
+
+<p>A wedding needs both people to say "I do", and the officiant asks each of them before declaring anything. Once you have said "I do" you cannot walk out quietly; you wait for the declaration. If the officiant faints at that moment, the couple stands at the altar, unable to leave and unable to celebrate, until someone who knows what was said takes over. That is <strong>two-phase commit</strong> (2PC), including its weak spot.</p>
+
+<p>A single database makes a transaction atomic on its own. When one business action writes to two independent systems (the shop's orders database and a separate inventory database, say), you need a protocol so that either both commit or neither does. 2PC uses a <strong>coordinator</strong> (often a transaction manager inside the application server) and <strong>participants</strong> (the databases or queues that hold the data).</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Two-phase commit: prepare, vote, commit, and what happens when the coordinator dies</figcaption>
+<svg viewBox="0 0 720 270" role="img" aria-labelledby="tpc-title">
+  <title id="tpc-title">A checkout coordinator asks the orders and inventory databases to prepare, collects their votes and sends commit or abort; if it crashes after the votes, both participants are stuck holding locks until it recovers</title>
+
+  <text class="k-t-sm" x="20" y="34">phase</text>
+  <text class="k-t k-t-b" x="20" y="56" data-text="1:before 2PC;2:1. prepare;3:1. vote;4:2. commit;5:2. abort;6:failure;7:recovery">before 2PC</text>
+
+  <rect class="k-box" x="250" y="20" width="220" height="80" rx="10" data-cls="1:k-box;6:k-pod-bad;7:k-box" data-hl="4,7"/>
+  <use href="#i-gear" x="262" y="30" width="32" height="32"/>
+  <text class="k-t k-t-b" x="302" y="46">checkout service</text>
+  <text class="k-t-sm" x="302" y="62">coordinator</text>
+  <text class="k-t-sm" x="262" y="88" data-text="1:wants to commit ord_42;2:sends PREPARE to both;3:collects the votes;4:logs COMMIT, then sends it;5:one NO, so ABORT for all;6:logs COMMIT, then crashes;7:restarts, reads its log">wants to commit ord_42</text>
+  <use href="#i-cross" class="i-bad" x="436" y="28" width="26" height="26" data-show="6"/>
+
+  <rect class="k-store" x="490" y="24" width="210" height="70" rx="8" data-hl="4,6,7"/>
+  <use href="#i-doc" x="502" y="34" width="28" height="28"/>
+  <text class="k-t k-t-b" x="538" y="52">decision log</text>
+  <text class="k-t k-t-mono" x="502" y="82" data-text="1:(empty);4:COMMIT ord_42;5:ABORT ord_42;6:COMMIT ord_42">(empty)</text>
+
+  <path class="k-line-helm" d="M330 100 L202 166" marker-end="url(#k-arrow-helm)" data-show="2,4,7"/>
+  <path class="k-line-helm" d="M390 100 L518 166" marker-end="url(#k-arrow-helm)" data-show="2,4,7"/>
+  <path class="k-line-ok" d="M214 168 L338 104" marker-end="url(#k-arrow-ok)" data-show="3"/>
+  <path class="k-line-ok" d="M506 168 L382 104" marker-end="url(#k-arrow-ok)" data-show="3"/>
+  <path class="k-line-bad" d="M330 100 L202 166" marker-end="url(#k-arrow-bad)" data-show="5"/>
+  <path class="k-line-bad" d="M390 100 L518 166" marker-end="url(#k-arrow-bad)" data-show="5"/>
+  <path class="k-line k-dash" d="M330 100 L202 166" data-show="6"/>
+  <path class="k-line k-dash" d="M390 100 L518 166" data-show="6"/>
+  <text class="k-t-sm k-t-b k-t-e" x="250" y="128" data-text="1:;2:PREPARE;3:YES;4:COMMIT;5:ABORT;6:silence;7:COMMIT"></text>
+  <text class="k-t-sm k-t-b" x="470" y="128" data-text="1:;2:PREPARE;3:YES;4:COMMIT;5:NO, then ABORT;6:silence;7:COMMIT"></text>
+
+  <rect class="k-box" x="40" y="170" width="260" height="86" rx="10" data-cls="1:k-box;4:k-pod;5:k-box;6:s-warn;7:k-pod"/>
+  <use href="#i-db" x="52" y="180" width="32" height="32"/>
+  <text class="k-t k-t-b" x="92" y="198">orders DB</text>
+  <text class="k-t-sm" x="92" y="214">participant</text>
+  <text class="k-t k-t-b k-t-e" x="288" y="198" data-text="1:working;3:YES;4:committed;5:aborted;6:in doubt;7:committed" data-cls="1:;3:k-t-ok;5:k-t-bad;6:k-t-warn;7:k-t-ok">working</text>
+  <text class="k-t-sm" x="52" y="242" data-text="1:ord_42 row written, not committed;2:PREPARE received;3:durable, locks held, voted YES;4:committed, locks released;5:rolled back, locks released;6:cannot commit or abort alone;7:committed, locks released">ord_42 row written, not committed</text>
+  <use href="#i-lock" class="i-warn" x="264" y="222" width="24" height="24" data-show="3,6"/>
+
+  <rect class="k-box" x="420" y="170" width="260" height="86" rx="10" data-cls="1:k-box;4:k-pod;5:k-box;6:s-warn;7:k-pod"/>
+  <use href="#i-db" x="432" y="180" width="32" height="32"/>
+  <text class="k-t k-t-b" x="472" y="198">inventory DB</text>
+  <text class="k-t-sm" x="472" y="214">participant</text>
+  <text class="k-t k-t-b k-t-e" x="668" y="198" data-text="1:working;3:YES;4:committed;5:NO;6:in doubt;7:committed" data-cls="1:;3:k-t-ok;5:k-t-bad;6:k-t-warn;7:k-t-ok">working</text>
+  <text class="k-t-sm" x="432" y="242" data-text="1:mug reserved, not committed;2:PREPARE received;3:durable, locks held, voted YES;4:committed, locks released;5:sold out: votes NO, rolls back;6:cannot commit or abort alone;7:committed, locks released">mug reserved, not committed</text>
+  <use href="#i-lock" class="i-warn" x="644" y="222" width="24" height="24" data-show="3,6"/>
+</svg>
+<ol class="anim-steps">
+  <li>Checkout for <code>ord_42</code> has written the order row in the orders database and reserved the mug in the inventory database, each inside a local transaction that is not yet committed. Now both must commit, or neither.</li>
+  <li><strong>Phase 1, prepare.</strong> The coordinator asks every participant: can you promise to commit this if I tell you to?</li>
+  <li>Each participant writes its changes and a "prepared" record durably to disk, keeps its row locks, and votes <strong>YES</strong>. From this moment it has given up the right to abort on its own: it must do whatever the coordinator decides, even after a crash and restart.</li>
+  <li><strong>Phase 2, commit.</strong> All votes are YES, so the coordinator writes COMMIT to its own durable log (this write is the moment the transaction commits) and tells every participant. They commit, release their locks and acknowledge.</li>
+  <li>Replay with a different answer: the inventory database finds the mug sold out and votes <strong>NO</strong>. One NO is enough: the coordinator logs ABORT and tells everyone to roll back.</li>
+  <li>The weak spot. Both voted YES, the coordinator logged COMMIT and crashed before sending it. The participants are <strong>in doubt</strong>: they cannot commit (maybe the decision was abort) and cannot abort (maybe it was commit). They hold their locks, so other checkouts touching the same rows wait. This is why 2PC is called a <strong>blocking</strong> protocol.</li>
+  <li>The coordinator restarts, reads COMMIT from its log and re-sends it. The participants finally commit and release their locks. Had it crashed before logging a decision, it would send ABORT instead ("presumed abort"). Recovery can take minutes, or need an operator.</li>
+</ol>
+</figure>
+
+<h3 id="2pc-costs">What 2PC costs</h3>
+
+<ul>
+  <li><strong>Blocking.</strong> A coordinator failure at the wrong moment freezes participants with locks held, as the stepper shows. Participants cannot safely ask each other either: if every participant they can reach voted YES, the decision could still have been either.</li>
+  <li><strong>Latency and throughput.</strong> Two round trips to every participant plus several forced disk writes per transaction, while locks are held for the whole protocol. Under contention, the slowest participant sets everyone's pace.</li>
+  <li><strong>Coupling.</strong> Every participant must speak the same protocol (the X/Open XA standard, or PostgreSQL's <code>PREPARE TRANSACTION</code> and <code>COMMIT PREPARED</code>, which are off until you raise <code>max_prepared_transactions</code> from its default of 0). Most message brokers, HTTP APIs and SaaS services do not take part at all.</li>
+  <li><strong>Orphans.</strong> A prepared transaction that nobody resolves keeps its locks and stops PostgreSQL's vacuum from cleaning up old rows. Monitor <code>pg_prepared_xacts</code>.</li>
+</ul>
+
+<p><strong>Three-phase commit</strong> (3PC) adds a "pre-commit" phase so participants can finish without the coordinator, but it is only safe if messages arrive within known time bounds, which real networks do not promise, so it is rarely used. The modern fix is to make the coordinator itself fault-tolerant by replicating its log with consensus: Google Spanner and CockroachDB run 2PC across shards whose state is replicated by Paxos or Raft groups, so a crashed coordinator is replaced by another replica that already knows the decision.</p>
+
+<h3 id="sagas-instead">Why microservices prefer sagas</h3>
+
+<p>In a microservice architecture each service owns its database, talks over HTTP or messages, and must stay up when its neighbours are down. Holding locks across services for the length of a network conversation contradicts all three, so microservices almost never use 2PC. Instead they use a <strong>saga</strong>: a sequence of local transactions, one per service, where each step publishes an event that triggers the next, and a failure triggers <strong>compensating</strong> transactions that undo the earlier steps (release the reserved mug, refund the card). Sagas give up isolation (other requests can see the half-done state) in exchange for availability and loose coupling. They are taught in full, with the transactional outbox that makes "update my database and publish an event" reliable, in <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>.</p>
+
+<table>
+  <thead><tr><th></th><th>Two-phase commit</th><th>Saga</th></tr></thead>
+  <tbody>
+    <tr><td>Atomicity</td><td>All or nothing, enforced by the protocol</td><td>Eventually all or nothing, through compensations you write</td></tr>
+    <tr><td>Isolation</td><td>Yes: locks held until the end</td><td>No: intermediate states are visible</td></tr>
+    <tr><td>Availability</td><td>Blocks if the coordinator or a participant is down</td><td>Each step runs when its service is up; the saga waits and retries</td></tr>
+    <tr><td>Fits</td><td>A few databases in one trust domain that support XA or prepared transactions</td><td>Independent services, brokers and third-party APIs</td></tr>
+  </tbody>
+</table>
+
+<h2 id="consensus">Consensus: agreeing on one answer</h2>
+
+<p>Five friends planning dinner by text message, with phones that sometimes lose signal, need to settle on one restaurant. Nobody is in charge, messages arrive late or not at all, and someone's battery may die mid-conversation. Still, they must not end up at two restaurants. A sensible rule is that a plan counts once three of the five have confirmed it: any two groups of three share at least one person, so two different plans can never both be confirmed.</p>
+
+<p><strong>Consensus</strong> is that problem for computers: several nodes must agree on a single value even though some may crash and messages may be delayed or lost. Formally, a consensus algorithm guarantees <strong>agreement</strong> (no two nodes decide differently), <strong>validity</strong> (the decided value was actually proposed by someone) and <strong>termination</strong> (every node that keeps running eventually decides). Agreeing on one value sounds modest, but it is the building block for everything that must be decided exactly once in a distributed system:</p>
+
+<ul>
+  <li><strong>Who is the leader?</strong> Exactly one primary database, one active scheduler, one owner of a shard.</li>
+  <li><strong>What is the configuration?</strong> Which nodes are in the cluster, which replica holds which shard, which feature flags are on.</li>
+  <li><strong>What happened, in what order?</strong> An ordered, replicated log of commands. If every replica applies the same commands in the same order, they all end in the same state. This is <strong>state machine replication</strong>, and it is how etcd, ZooKeeper and every Raft-based database work.</li>
+</ul>
+
+<p>A famous result, the FLP impossibility proof (Fischer, Lynch and Paterson, 1985), shows that in a fully asynchronous network, where messages can take arbitrarily long, no deterministic algorithm can guarantee termination if even one node may crash. Practical algorithms get around it with timeouts: they are always <em>safe</em> (never decide two different values) and they make progress whenever the network behaves reasonably for long enough. Raft and Paxos also assume nodes fail by crashing, not by lying. Tolerating nodes that send malicious or corrupted messages, known as Byzantine faults, needs different algorithms with 3f + 1 nodes, as used in some blockchains.</p>
+
+<h3 id="quorums">Majority quorums: 2f + 1 nodes survive f failures</h3>
+
+<p>Consensus algorithms decide by <strong>majority quorum</strong>: a value is chosen once more than half the voting nodes have accepted it. Because any two majorities of the same group overlap in at least one node, a later majority always includes someone who knows what the earlier one decided. That overlap is the whole trick. It also sets the arithmetic: to survive <strong>f</strong> crashed or unreachable nodes, you need <strong>2f + 1</strong> nodes, so that the f + 1 survivors are still a majority.</p>
+
+<table>
+  <thead><tr><th>Voting nodes</th><th>Majority (quorum)</th><th>Failures tolerated</th><th>Comment</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>1</td><td>0</td><td>No fault tolerance; fine for development</td></tr>
+    <tr><td>2</td><td>2</td><td>0</td><td>Worse than one: either node failing stops writes</td></tr>
+    <tr><td>3</td><td>2</td><td>1</td><td>The usual minimum for production (the lab below)</td></tr>
+    <tr><td>4</td><td>3</td><td>1</td><td>Same tolerance as 3, slower writes: avoid even sizes</td></tr>
+    <tr><td>5</td><td>3</td><td>2</td><td>Survives one failure during maintenance of another</td></tr>
+    <tr><td>7</td><td>4</td><td>3</td><td>Rarely worth it: every write waits for 4 nodes</td></tr>
+  </tbody>
+</table>
+
+<p>More nodes do not make consensus faster: every write must reach a majority, so a larger cluster does more work per write and waits for slower members. etcd recommends 3 or 5 members, which is why Kubernetes control planes have 3 or 5 (<a href="../modules/02-architecture.html#ha-topologies">high-availability control plane</a>). To spread reads, add non-voting members (etcd calls them <strong>learners</strong>, ZooKeeper calls them observers) that copy the log but do not count towards the quorum. Place the voters across failure domains: three nodes in three availability zones survive the loss of any one zone; three nodes in two zones do not survive losing the zone with two.</p>
+
+<p>Majority quorums are a special case of the read and write quorums that leaderless stores use (<a href="08-replication-sharding.html">Replication and sharding</a>): with N replicas, a write quorum W and a read quorum R overlap whenever R + W &gt; N. Try a five-node cluster with majority writes and reads (W = 3, R = 3), then lower R to 1 to see reads become fast but possibly stale, and lower W to 2 to see two writes miss each other.</p>
+
+<div class="play" data-play="quorum" data-n="5" data-w="3" data-r="3"></div>
+
+<h3 id="raft">Raft, step by step</h3>
+
+<p>Raft (Diego Ongaro and John Ousterhout, 2014) was designed to be understandable, and it is the consensus algorithm in etcd, Consul, CockroachDB, TiKV, Redpanda and Kafka's KRaft controller quorum. Every node is in one of three roles: <strong>follower</strong> (passive, answers requests from others), <strong>candidate</strong> (asking for votes) or <strong>leader</strong> (accepts all writes and replicates them). Time is divided into numbered <strong>terms</strong>; each term starts with an election and has at most one leader. A term number works like a logical clock: any node that sees a higher term than its own immediately adopts it and steps down to follower, so a stale leader cannot keep acting once it hears from the new one.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Raft: an election, log replication, commit on a majority, and a follower catching up</figcaption>
+<svg viewBox="0 0 720 272" role="img" aria-labelledby="raft-title">
+  <title id="raft-title">Three Raft nodes elect node B as leader, B replicates a new log entry, commits it once a majority has it, brings a slow follower up to date and is replaced by A when it crashes</title>
+
+  <rect class="k-box" x="20" y="20" width="180" height="64" rx="10" data-cls="1:k-box;8:k-cp"/>
+  <use href="#i-server" x="32" y="32" width="32" height="32"/>
+  <text class="k-t k-t-b" x="72" y="48">node A</text>
+  <text class="k-t-sm" x="72" y="66" data-text="1:follower, term 1;3:follower, term 2;8:leader, term 3">follower, term 1</text>
+
+  <rect class="k-box" x="270" y="20" width="180" height="64" rx="10" data-cls="1:k-box;2:s-warn;3:k-cp;8:k-pod-bad" data-hl="2,3,6"/>
+  <use href="#i-server" x="282" y="32" width="32" height="32"/>
+  <text class="k-t k-t-b" x="322" y="48">node B</text>
+  <text class="k-t-sm" x="322" y="66" data-text="1:follower, term 1;2:candidate, term 2;3:leader, term 2;8:crashed">follower, term 1</text>
+
+  <rect class="k-box" x="520" y="20" width="180" height="64" rx="10" data-cls="1:k-box;6:s-warn;7:k-box"/>
+  <use href="#i-server" x="532" y="32" width="32" height="32"/>
+  <text class="k-t k-t-b" x="572" y="48">node C</text>
+  <text class="k-t-sm" x="572" y="66" data-text="1:follower, term 1;3:follower, term 2;6:slow, term 2;7:follower, term 2;8:follower, term 3">follower, term 1</text>
+
+  <path class="k-line-helm" d="M268 44 H204" marker-end="url(#k-arrow-helm)" data-show="2,4,5"/>
+  <path class="k-line-helm" d="M452 44 H516" marker-end="url(#k-arrow-helm)" data-show="2,4,5,7"/>
+  <path class="k-line-ok" d="M202 62 H266" marker-end="url(#k-arrow-ok)" data-show="3,6"/>
+  <path class="k-line-ok" d="M518 62 H454" marker-end="url(#k-arrow-ok)" data-show="3,7"/>
+  <path class="k-line-bad k-dash" d="M452 44 H516" data-show="6"/>
+  <use href="#i-cross" class="i-bad" x="474" y="32" width="22" height="22" data-show="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="235" y="102" data-text="1:;2:RequestVote;3:vote yes;4:heartbeat;5:append 4;6:ack 4;7:;8:"></text>
+  <text class="k-t-sm k-t-b k-t-c" x="485" y="102" data-text="1:;2:RequestVote;3:vote yes;4:heartbeat;5:append 4;6:lost;7:retry, ack;8:"></text>
+
+  <text class="k-t-sm k-t-c" x="52" y="116">1</text>
+  <text class="k-t-sm k-t-c" x="92" y="116">2</text>
+  <text class="k-t-sm k-t-c" x="132" y="116">3</text>
+  <text class="k-t-sm k-t-c" x="172" y="116">4</text>
+  <rect class="k-pod" x="34" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="74" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="114" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-ghost" x="154" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="154" y="122" width="36" height="28" rx="4" data-show="6-" data-cls="6:k-pod-new;7:k-pod"/>
+  <text class="k-t-sm k-t-c" x="52" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="92" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="132" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="172" y="140" data-show="6-">t2</text>
+
+  <text class="k-t-sm k-t-c" x="302" y="116">1</text>
+  <text class="k-t-sm k-t-c" x="342" y="116">2</text>
+  <text class="k-t-sm k-t-c" x="382" y="116">3</text>
+  <text class="k-t-sm k-t-c" x="422" y="116">4</text>
+  <rect class="k-pod" x="284" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="324" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="364" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-ghost" x="404" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="404" y="122" width="36" height="28" rx="4" data-show="5-" data-cls="5:k-pod-new;6:k-pod" data-hl="5,6"/>
+  <text class="k-t-sm k-t-c" x="302" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="342" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="382" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="422" y="140" data-show="5-">t2</text>
+
+  <text class="k-t-sm k-t-c" x="552" y="116">1</text>
+  <text class="k-t-sm k-t-c" x="592" y="116">2</text>
+  <text class="k-t-sm k-t-c" x="632" y="116">3</text>
+  <text class="k-t-sm k-t-c" x="672" y="116">4</text>
+  <rect class="k-pod" x="534" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="574" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="614" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-ghost" x="654" y="122" width="36" height="28" rx="4"/>
+  <rect class="k-pod" x="654" y="122" width="36" height="28" rx="4" data-show="7-" data-hl="7"/>
+  <text class="k-t-sm k-t-c" x="552" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="592" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="632" y="140">t1</text>
+  <text class="k-t-sm k-t-c" x="672" y="140" data-show="7-">t2</text>
+
+  <g data-show="1-2">
+    <rect class="k-ghost" x="34" y="160" width="156" height="10" rx="3"/>
+    <rect class="k-svc" x="34" y="160" width="132" height="10" rx="3"/>
+    <rect class="k-ghost" x="284" y="160" width="156" height="10" rx="3"/>
+    <rect class="k-svc" x="284" y="160" width="86" height="10" rx="3" data-cls="1:k-svc;2:k-pod-bad"/>
+    <rect class="k-ghost" x="534" y="160" width="156" height="10" rx="3"/>
+    <rect class="k-svc" x="534" y="160" width="110" height="10" rx="3"/>
+  </g>
+  <text class="k-t-sm" x="34" y="188" data-text="1:timeout 1.7 s;2:still waiting;3:votes for B;4:timer reset;5:receives entry 4;6:stores 4, acks;7:knows 4 is committed;8:times out first, wins">timeout 1.7 s</text>
+  <text class="k-t-sm" x="284" y="188" data-text="1:timeout 1.1 s;2:fires first, votes for self;3:has a majority: leader;4:heartbeat every 100 ms;5:appends entry 4;6:majority has 4: commit;7:resends 4 to C;8:crashed">timeout 1.1 s</text>
+  <text class="k-t-sm" x="534" y="188" data-text="1:timeout 1.4 s;2:still waiting;3:votes for B;4:timer reset;5:message delayed;6:missed entry 4;7:caught up;8:votes for A">timeout 1.4 s</text>
+
+  <rect class="k-box" x="20" y="204" width="680" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="227" data-text="1:Three followers in term 1 and no leader yet;2:B times out first and becomes a candidate for term 2;3:A and C vote for B: a majority, so B leads term 2;4:The leader sends heartbeats to keep its authority;5:A client writes stock/mug = 0 and B appends entry 4;6:A stores entry 4: two of three have it, so it commits;7:C is reachable again and the leader fills in its log;8:B crashes, and A wins the election for term 3">Three followers in term 1 and no leader yet</text>
+  <text class="k-t-sm k-t-c" x="360" y="248" data-text="1:each waits a random election timeout (etcd default: between 1 and 2 s), so they rarely fire together;2:it votes for itself and asks the others with RequestVote;3:a node votes once per term, and only for a candidate whose log is at least as complete as its own;4:each heartbeat resets the followers' timers, so no new election starts;5:the entry is not committed yet: it travels to the followers in AppendEntries;6:the leader applies it and answers the client, even though C does not have it yet;7:AppendEntries checks that the previous entry matches, then adds what C is missing;8:only a node holding every committed entry can win a vote, so entry 4 survives">each waits a random election timeout (etcd default: between 1 and 2 s), so they rarely fire together</text>
+</svg>
+<ol class="anim-steps">
+  <li>Three nodes start as followers in term 1, each with the same three log entries (numbered 1 to 3, all written in term 1). A follower that hears nothing from a leader for its <strong>election timeout</strong> assumes there is none. The timeouts are <strong>randomised</strong> per node (in etcd, between the configured 1,000 ms and twice that), so one node usually fires well before the others.</li>
+  <li>B's timer fires first. B becomes a <strong>candidate</strong>, increments the term to 2, votes for itself and sends <code>RequestVote</code> to A and C, including the index and term of its last log entry.</li>
+  <li>A and C have not voted in term 2, and B's log is at least as up to date as theirs, so both grant their vote. With a majority (it needed 2 of 3), B becomes <strong>leader</strong> for term 2. If two candidates had split the vote, both would time out and try again with a higher term; the random timeouts make repeated splits unlikely.</li>
+  <li>The leader sends <strong>heartbeats</strong> (empty <code>AppendEntries</code> messages) to every follower, by default every 100 ms in etcd. Each one resets the follower's election timer, so no election starts while the leader is healthy.</li>
+  <li>A client asks to write <code>stock/mug = 0</code>. Only the leader accepts writes (followers redirect or forward to it). B appends the command to its log as entry 4, tagged with term 2, and sends it to both followers. The entry is not committed yet: it is shown in blue.</li>
+  <li>A stores entry 4 and acknowledges. Leader plus A is 2 of 3, a majority, so entry 4 is <strong>committed</strong>: it will survive any future leader change. B applies it to its state machine (the key-value store) and replies to the client. C's copy of the message was lost, and that does not matter for this write.</li>
+  <li>C is reachable again. The leader keeps sending it entries, each <code>AppendEntries</code> naming the index and term of the entry just before the new ones. C has entry 3 from term 1, which matches, so it appends entry 4. If it had not matched, the leader would step back one entry at a time until the logs agreed, then overwrite C's conflicting tail. A follower that is very far behind receives a <strong>snapshot</strong> instead.</li>
+  <li>B crashes. A's timer fires first, it starts term 3, and C votes for it. The <strong>election restriction</strong> (vote only for candidates whose log is at least as up to date as yours) guarantees that a new leader holds every committed entry: a node missing entry 4 could not have collected a majority, because the majority that stored entry 4 would refuse it.</li>
+</ol>
+</figure>
+
+<h3 id="raft-guarantees">Why Raft is safe, and what it costs</h3>
+
+<ul>
+  <li><strong>One leader per term.</strong> Each node votes at most once per term, and winning needs a majority, so two leaders in the same term are impossible. Two nodes can briefly <em>believe</em> they are leader in different terms (an old leader cut off from the others), which is why reads need care, below.</li>
+  <li><strong>Log matching.</strong> If two logs have an entry with the same index and term, they are identical up to that point. The consistency check in <code>AppendEntries</code> keeps this true.</li>
+  <li><strong>Commit only by majority, and from the current term.</strong> A leader counts replicas only for entries of its own term; older entries become committed along with them. This subtle rule closes a corner case described in the Raft paper.</li>
+  <li><strong>Linearizable reads need a check.</strong> A leader that has been partitioned away may not know it was replaced. etcd's default reads use <strong>ReadIndex</strong>: the leader confirms with a heartbeat round to a majority that it is still leader before answering. The lab shows the alternative, a <strong>serializable</strong> read served from a node's local copy, which is faster but may be stale.</li>
+  <li><strong>Costs.</strong> Every write waits for a majority to write it to disk (etcd calls <code>fsync</code> on its write-ahead log), so disk latency dominates: etcd wants SSDs and recommends keeping its database small (the default storage quota is 2 GB). All writes funnel through one leader, so a single Raft group scales to thousands of writes per second, not millions. Systems that need more, such as CockroachDB and TiKV, split data into many ranges, each its own Raft group.</li>
+</ul>
+
+<p>Membership changes (adding or removing a voter) are themselves log entries, added one member at a time so that the old and new majorities always overlap. etcd also supports <strong>pre-vote</strong> (<code>--pre-vote</code>): a node returning from a partition first checks whether it could win before raising the term, so it does not depose a healthy leader.</p>
+
+<h3 id="paxos">Paxos and its relatives</h3>
+
+<p><strong>Paxos</strong>, described by Leslie Lamport in "The Part-Time Parliament" (written in 1989, published 1998) and restated in "Paxos Made Simple" (2001), was the first practical consensus algorithm and is still used in Google's Chubby lock service and Spanner. Single-decree Paxos chooses one value in two phases: a <strong>proposer</strong> picks a ballot number and asks a majority of <strong>acceptors</strong> to promise to ignore lower ballots (prepare and promise), then asks them to accept its value, adopting any value an acceptor has already accepted (accept and accepted). Running it for a sequence of values with a stable leader, <strong>Multi-Paxos</strong>, ends up very close to Raft; Raft's contribution was to specify the leader, log and membership details that Paxos papers left open. ZooKeeper uses its own protocol, ZAB (ZooKeeper Atomic Broadcast), and Viewstamped Replication (1988) is an older relative of Raft.</p>
+
+<h3 id="consensus-in-practice">Where consensus runs</h3>
+
+<table>
+  <thead><tr><th>System</th><th>Algorithm</th><th>What it agrees on</th></tr></thead>
+  <tbody>
+    <tr><td>etcd</td><td>Raft</td><td>A replicated key-value store; holds all Kubernetes cluster state (<a href="../modules/02-architecture.html#etcd">etcd in Kubernetes</a>)</td></tr>
+    <tr><td>Apache ZooKeeper</td><td>ZAB</td><td>Configuration, leader election and locks for Hadoop, HBase, Solr and older Kafka clusters</td></tr>
+    <tr><td>HashiCorp Consul</td><td>Raft</td><td>Service catalogue, key-value configuration and sessions for locks</td></tr>
+    <tr><td>Apache Kafka (KRaft)</td><td>Raft variant</td><td>Cluster metadata: topics, partitions, leaders. Kafka 4.0 (2025) removed ZooKeeper mode entirely.</td></tr>
+    <tr><td>CockroachDB, TiKV, YugabyteDB</td><td>Raft per range</td><td>Each range of keys is its own Raft group, so writes scale across many leaders</td></tr>
+    <tr><td>Google Spanner</td><td>Paxos per split</td><td>Replicated data across zones and regions, with 2PC across splits</td></tr>
+    <tr><td>Redpanda</td><td>Raft per partition</td><td>Each topic partition's log is a Raft group</td></tr>
+  </tbody>
+</table>
+
+<p>You rarely implement consensus yourself, and you should not. You use it through one of these systems: store the fact that must be agreed (who is leader, the current config, the next ID range) in etcd, ZooKeeper or Consul, or pick a database that runs consensus internally.</p>
+
+<h2 id="leader-election">Leader election, leases and fencing</h2>
+
+<p>Many jobs must be done by exactly one worker at a time: the nightly price import, the scheduler that releases flash-sale stock at 12:00, the primary database that accepts writes. Running two copies for redundancy is easy; making sure only one of them is <em>active</em> is the hard part. That is <strong>leader election</strong>, and the safe way to do it is to let a consensus system decide, using a lease.</p>
+
+<h3 id="leases">Leases: locks that expire</h3>
+
+<p>A hotel key card opens your room until checkout time and then simply stops working, even if you never hand it back. A <strong>lease</strong> is a lock with the same property: the holder gets it for a fixed time (its TTL, time to live) and must renew it before it runs out. If the holder crashes, it stops renewing, the lease expires, and someone else can take over without anyone having to detect the crash. That is exactly what leader election needs.</p>
+
+<ul>
+  <li><strong>etcd</strong> grants leases with a TTL; keys attached to a lease disappear when it expires. Its <code>etcdctl elect</code> and <code>etcdctl lock</code> commands build election and locking on top, and the lab uses both.</li>
+  <li><strong>ZooKeeper</strong> uses <em>ephemeral</em> nodes, deleted when the client's session times out, and sequential nodes to queue candidates.</li>
+  <li><strong>Kubernetes</strong> controllers elect a leader with <code>Lease</code> objects stored, ultimately, in etcd (<a href="../modules/02-architecture.html#kube-controller-manager">the controller manager</a>).</li>
+</ul>
+
+<p>Choosing the TTL is a trade-off: short leases mean fast failover but more renewal traffic and more risk of losing the lease during a brief hiccup; long leases mean fewer false failovers but a longer outage when the holder really dies. Ten to thirty seconds is typical for jobs; Kubernetes controllers default to 15 seconds.</p>
+
+<h3 id="fencing">Fencing tokens: protecting against a zombie leader</h3>
+
+<p>A lease has a dangerous gap. The holder checks that it holds the lease, then does its work, but between the check and the work it can be paused: a long garbage-collection pause, a virtual machine being live-migrated, a laptop lid closed, a process swapped to disk. The pause can outlast the lease. When the process resumes, it does not know time has passed and carries on as the leader, alongside the real new leader. Checking the lease again just before writing narrows the gap but never closes it.</p>
+
+<p>The fix is to let the <em>resource being protected</em> reject the old leader. Every time the lock service grants the lock, it hands out a <strong>fencing token</strong>, a number that increases with every grant. The holder sends its token with every write, and the storage remembers the highest token it has seen and rejects anything lower.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Fencing tokens: a paused worker with an expired lock tries to write, and the storage refuses</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="fence-title">
+  <title id="fence-title">Worker 1 takes a lock with token 33, freezes in a pause, the lease expires and worker 2 takes the lock with token 34; when worker 1 wakes and writes with token 33, the storage rejects it because it has already seen 34</title>
+
+  <rect class="k-cp" x="260" y="20" width="200" height="76" rx="10" data-hl="1,3"/>
+  <use href="#i-lock" class="i-helm" x="272" y="30" width="32" height="32"/>
+  <text class="k-t k-t-b" x="312" y="48">lock service</text>
+  <text class="k-t-sm" x="312" y="64">etcd, lease 10 s</text>
+  <text class="k-t-sm" x="272" y="86" data-text="1:holder: worker 1, token 33;2:lease running out;3:holder: worker 2, token 34">holder: worker 1, token 33</text>
+
+  <path class="k-line-helm" d="M270 96 L170 118" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <path class="k-line-helm" d="M450 96 L550 118" marker-end="url(#k-arrow-helm)" data-show="3"/>
+
+  <rect class="k-box" x="20" y="120" width="200" height="80" rx="10" data-cls="1:k-box;2:s-warn;5:k-box;7:k-pod-bad" data-hl="5"/>
+  <use href="#i-server" x="32" y="130" width="32" height="32"/>
+  <text class="k-t k-t-b" x="72" y="148">worker 1</text>
+  <use href="#i-clock" class="i-warn" x="184" y="128" width="26" height="26" data-show="2-4"/>
+  <text class="k-t-sm" x="72" y="166" data-text="1:holds lock, token 33;2:paused (GC), 15 s;3:still paused;5:resumes, unaware;7:rejected: gives up">holds lock, token 33</text>
+  <text class="k-t-sm" x="32" y="188" data-text="1:importing prices;2:frozen mid-import;5:writes old prices">importing prices</text>
+
+  <rect class="k-box" x="500" y="120" width="200" height="80" rx="10" data-cls="1:k-box;3:k-pod" data-hl="3,4"/>
+  <use href="#i-server" x="512" y="130" width="32" height="32"/>
+  <text class="k-t k-t-b" x="552" y="148">worker 2</text>
+  <text class="k-t-sm" x="552" y="166" data-text="1:standby;3:holds lock, token 34;4:writes, token 34">standby</text>
+  <text class="k-t-sm" x="512" y="188" data-text="1:waiting for the lock;3:takes over the import;4:new prices written">waiting for the lock</text>
+
+  <path class="k-line-helm" d="M500 170 H464" marker-end="url(#k-arrow-helm)" data-show="4"/>
+  <path class="k-line-helm" d="M220 170 H256" marker-end="url(#k-arrow-helm)" data-show="5"/>
+  <path class="k-line-bad" d="M220 170 H256" marker-end="url(#k-arrow-bad)" data-show="6"/>
+  <path class="k-line-bad k-dash" d="M220 170 H256" data-show="7"/>
+  <use href="#i-cross" class="i-bad" x="226" y="158" width="24" height="24" data-show="7"/>
+
+  <rect class="k-store" x="260" y="130" width="200" height="96" rx="10" data-cls="1:k-store;6:k-pod-bad;7:k-pod" data-hl="4,6,7"/>
+  <use href="#i-db" x="272" y="140" width="32" height="32"/>
+  <text class="k-t k-t-b" x="312" y="158">prices table</text>
+  <text class="k-t-sm" x="312" y="174">the storage</text>
+  <text class="k-t-sm" x="272" y="198" data-text="1:highest token seen: 0;4:highest token seen: 34">highest token seen: 0</text>
+  <text class="k-t-sm k-t-b" x="272" y="216" data-text="1:mug price: 12.00;4:mug price: 13.00 (new);6:mug price: 12.00 (stale);7:mug price: 13.00 (kept)" data-cls="1:;4:k-t-ok;6:k-t-bad;7:k-t-ok">mug price: 12.00</text>
+
+  <rect class="k-box" x="20" y="238" width="680" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="260" data-text="1:Worker 1 takes the lock and gets fencing token 33;2:Worker 1 freezes in a 15-second garbage-collection pause;3:The lease expires and worker 2 gets the lock, token 34;4:Worker 2 writes the new prices with token 34;5:Worker 1 wakes up and sends its write, with token 33;6:Without fencing, the stale write lands;7:With fencing, the storage rejects token 33 because 34 is newer">Worker 1 takes the lock and gets fencing token 33</text>
+  <text class="k-t-sm k-t-c" x="360" y="281" data-text="1:the lock is a lease: it expires after 10 s unless the holder renews it;2:it cannot renew its lease, and it has no idea that time is passing;3:from the lock service's point of view, everything is correct;4:the storage remembers 34 as the highest token it has seen;5:it still believes it holds the lock: it checked just before the pause;6:worker 2's new prices are overwritten with old ones, and nobody notices;7:worker 1 learns it lost the lock, and the data stays correct">the lock is a lease: it expires after 10 s unless the holder renews it</text>
+</svg>
+<ol class="anim-steps">
+  <li>Worker 1 acquires the lock for the nightly price import. The lock service grants a 10-second lease and a <strong>fencing token</strong>, 33: a number that grows with every grant. etcd's revision numbers and ZooKeeper's <code>zxid</code> make natural fencing tokens.</li>
+  <li>Worker 1 freezes in a 15-second garbage-collection pause, halfway through its work. A frozen process cannot renew its lease, and when it resumes it will not know it was frozen.</li>
+  <li>The lease expires and worker 2, which was waiting, gets the lock with token 34. The lock service has done nothing wrong: as far as it can tell, worker 1 died.</li>
+  <li>Worker 2 runs the import and writes the new prices, sending token 34. The storage records 34 as the highest token it has seen.</li>
+  <li>Worker 1 wakes up and finishes what it was doing: writing the prices it computed before the pause, with token 33. It checked the lock before the pause, so it believes it is still the leader.</li>
+  <li>Without fencing, the storage accepts the write, and the old prices overwrite the new ones. Two workers acted as leader at once, and the result is silently wrong data.</li>
+  <li>With fencing, the storage compares tokens: 33 is lower than 34, so it rejects the write. Worker 1 learns it has lost the lock and stops. Correctness no longer depends on timing, only on the storage checking one number.</li>
+</ol>
+</figure>
+
+<p>Fencing needs the storage to cooperate. In a database it is a condition on the write, <code>UPDATE prices SET ... WHERE fencing_token &lt;= 34</code> with the token stored on the row or in a small table; in object storage it can be a conditional write on a version; in Kafka, producer epochs and leader epochs play the same role. When the resource cannot check a token (a third-party email API, say), a lock cannot fully protect it, and you should make the operation idempotent instead.</p>
+
+<h3 id="distributed-locks">Distributed locks</h3>
+
+<p>A lock is mutual exclusion across processes on different machines. Before you take one, decide which kind you need, because the right tool differs:</p>
+
+<div class="grid-2">
+  <div class="panel"><h4>Lock for efficiency</h4><p>Stops two workers doing the same work twice, such as regenerating the same thumbnail or sending the same daily report. If the lock occasionally fails, you waste some CPU or send a duplicate email. A single Redis instance is fine.</p></div>
+  <div class="panel"><h4>Lock for correctness</h4><p>Stops two workers corrupting data, such as two leaders writing the stock count. If the lock fails, the data is wrong. Use a consensus-backed system (etcd, ZooKeeper, Consul) <em>and</em> fencing tokens at the storage, or avoid the lock with an atomic database operation.</p></div>
+</div>
+
+<p><strong>A Redis lock</strong> is one command: set the key only if it does not exist (<code>NX</code>) with an expiry in milliseconds (<code>PX</code>), and a random value that identifies the holder. Release it only if the value is still yours, which must be one atomic step, so it is a small Lua script:</p>
+
+<pre class="code" data-lang="Redis"><code># Acquire for 30 seconds. Reply OK means you hold it, (nil) means someone else does.
+SET lock:price-import worker-1-8f3a9c NX PX 30000
+
+# Release only your own lock: compare and delete in one atomic script.
+EVAL "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end" 1 lock:price-import worker-1-8f3a9c</code></pre>
+
+<p>With one Redis server, this lock is lost if the server crashes or fails over before the key reaches a replica, because Redis replication is asynchronous. <strong>Redlock</strong>, proposed by Redis's creator Salvatore Sanfilippo, takes the lock on a majority of five independent Redis servers. In 2016 Martin Kleppmann argued ("How to do distributed locking") that Redlock is unsafe for correctness: it depends on bounded pauses and clock behaviour, and it provides no fencing token, so the zombie-worker problem above remains. Sanfilippo replied that the assumptions are reasonable in practice. The practical conclusion most engineers draw: Redis locks (single or Redlock) are fine for efficiency; for correctness, use a consensus system and fence the resource.</p>
+
+<p><strong>etcd and ZooKeeper locks</strong> are built from leases plus ordering. In etcd, each contender creates a key under the lock's prefix attached to its own lease, and the key with the lowest creation revision holds the lock; the others watch the key just ahead of them, so a release wakes exactly one waiter instead of a stampede. The holder's revision is a ready-made fencing token. ZooKeeper's recipe is the same with ephemeral sequential nodes.</p>
+
+<h3 id="no-lock-needed">When you do not need a lock at all</h3>
+
+<p>Distributed locks are slow, fragile and easy to misuse. Most problems that seem to need one have a simpler answer:</p>
+
+<ul>
+  <li><strong>Atomic conditional writes.</strong> <code>UPDATE products SET stock = stock - 1 WHERE id = 'p_1' AND stock &gt; 0</code>, Redis <code>DECR</code> or <code>SET NX</code>, DynamoDB condition expressions and etcd transactions (the lab tries one) all do check-and-set in one step inside the store.</li>
+  <li><strong>Unique constraints and idempotency keys.</strong> If a duplicate would be harmful, make the second attempt fail or become a no-op: a unique index on <code>(order_id)</code> in the payments table, or an idempotency key on the API (<a href="../apis/05-reliability-performance.html#idempotency-keys">idempotency keys</a>).</li>
+  <li><strong>Optimistic concurrency.</strong> Version numbers or ETags, as shown earlier, for edits that rarely collide.</li>
+  <li><strong>A single writer by design.</strong> Route all work for one key to one consumer, for example by partitioning a Kafka topic by product ID, so there is never a second writer to exclude (<a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a>).</li>
+  <li><strong>Let the scheduler do it.</strong> A Kubernetes <code>CronJob</code> with <code>concurrencyPolicy: Forbid</code> or a single-replica controller with built-in leader election.</li>
+</ul>
+
+<h2 id="clocks">Time and clocks</h2>
+
+<p>Two witnesses to a car accident each note the time on their own watch: one says 14:02, the other 14:05. Which car entered the junction first? If one watch runs a few minutes fast, comparing the notes gives the wrong answer, and nobody can tell from the notes alone. Every server in the shop has its own clock, and every clock is a little wrong. Anything that orders events by comparing timestamps from different machines inherits that error.</p>
+
+<h3 id="wall-monotonic">Wall-clock time and monotonic time</h3>
+
+<dl class="terms">
+  <dt>Wall-clock time (time of day)</dt>
+  <dd>The date and time, such as Python's <code>time.time()</code> or Java's <code>System.currentTimeMillis()</code>. It is synchronised with NTP (Network Time Protocol), and it can jump: backwards when NTP corrects a fast clock with a step, forwards after a VM resumes, or by an hour when someone fixes a time zone mistake. Use it for timestamps that humans read, never for measuring durations.</dd>
+  <dt>Monotonic time</dt>
+  <dd>A counter that only moves forward, such as Python's <code>time.monotonic()</code>, Java's <code>System.nanoTime()</code> or Linux's <code>CLOCK_MONOTONIC</code>. Its absolute value is meaningless and differs between machines, but the difference between two readings on the same machine is a reliable duration. Use it for timeouts, lease expiry, retry backoff and latency measurement.</dd>
+  <dt>Clock skew</dt>
+  <dd>The difference between two clocks at the same instant. NTP typically keeps servers within a millisecond or so of each other inside a well-run data centre and within tens of milliseconds over the internet; a broken NTP setup, a paused VM or a bad hardware clock can make it seconds or more. Cloud providers offer better references (AWS Time Sync Service and Google's public NTP, for example), but no setup makes skew zero.</dd>
+</dl>
+
+<h3 id="lww">Why last-write-wins with wall clocks loses data</h3>
+
+<p><strong>Last-write-wins</strong> (LWW) resolves conflicting writes to the same item by keeping the one with the highest timestamp. It is simple and it always converges, which is why Cassandra (per cell) and DynamoDB global tables use it. But "highest timestamp" is not "happened last" when the timestamps come from different clocks. In the top half of the figure, alice sets her address to Elm St through a node whose clock is 3 seconds fast, then corrects it to Oak Rd a second later through an accurate node. The correction carries the <em>smaller</em> timestamp, so LWW keeps Elm St and throws Oak Rd away without any error. Only the order is wrong, so nothing alerts anyone.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="clock-title clock-desc">
+  <title id="clock-title">Clock skew breaks last-write-wins; logical clocks capture causality</title>
+  <desc id="clock-desc">Top: alice writes Elm St through node A, whose clock is 3 seconds fast, then Oak Rd through node B a second later. Node A's stamp reads 12:00:03 and node B's 12:00:01, so last-write-wins keeps the older Elm St. Bottom: two replicas edit alice's cart. Lamport timestamps 2 and 3 put the concurrent edits in an order, while vector clocks A2 B0 and A1 B2 show that neither happened before the other, so both must be kept and merged.</desc>
+
+  <rect class="k-panel" x="10" y="8" width="700" height="150" rx="8"/>
+  <text class="k-t k-t-b" x="20" y="30">Last-write-wins with skewed clocks</text>
+  <text class="k-t-sm" x="20" y="68">node A, 3 s fast</text>
+  <path class="k-line" d="M130 64 H500"/>
+  <text class="k-t-sm" x="20" y="108">node B, accurate</text>
+  <path class="k-line" d="M130 104 H500"/>
+  <circle class="k-dot-helm" cx="260" cy="64" r="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="260" y="52">alice: Elm St</text>
+  <text class="k-t-sm k-t-bad k-t-c" x="260" y="84">stamp 12:00:03.0</text>
+  <circle class="k-dot-helm" cx="400" cy="104" r="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="400" y="92">alice: Oak Rd</text>
+  <text class="k-t-sm k-t-c" x="400" y="124">stamp 12:00:01.0</text>
+  <path class="k-line k-dash" d="M130 136 H500" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm" x="20" y="140">real time</text>
+  <text class="k-t-sm k-t-c" x="260" y="152">12:00:00.0</text>
+  <text class="k-t-sm k-t-c" x="400" y="152">12:00:01.0</text>
+  <rect class="s-bad" x="520" y="36" width="180" height="96" rx="8"/>
+  <text class="k-t-sm" x="532" y="58">Last-write-wins keeps</text>
+  <text class="k-t-sm" x="532" y="76">the larger stamp: Elm St.</text>
+  <text class="k-t-sm k-t-b k-t-bad" x="532" y="98">Oak Rd, written later,</text>
+  <text class="k-t-sm k-t-b k-t-bad" x="532" y="116">is silently lost.</text>
+
+  <rect class="k-panel" x="10" y="166" width="700" height="146" rx="8"/>
+  <text class="k-t k-t-b" x="20" y="188">Lamport and vector clocks on alice's cart</text>
+  <text class="k-t-sm" x="20" y="226">replica A</text>
+  <path class="k-line" d="M130 222 H500"/>
+  <text class="k-t-sm" x="20" y="284">replica B</text>
+  <path class="k-line" d="M130 280 H500"/>
+  <circle class="k-dot-helm" cx="180" cy="222" r="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="180" y="210">add mug (L1)</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="172" y="242">[A1 B0]</text>
+  <path class="k-line-helm" d="M185 227 L274 275" marker-end="url(#k-arrow-helm)"/>
+  <circle class="k-dot-helm" cx="280" cy="280" r="6"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="280" y="300">[A1 B1] L2</text>
+  <circle class="k-dot-bad" cx="400" cy="222" r="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="400" y="210">remove mug (L2)</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="400" y="242">[A2 B0]</text>
+  <circle class="k-dot-bad" cx="430" cy="280" r="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="430" y="270">add pen (L3)</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="430" y="300">[A1 B2]</text>
+  <rect class="s-trust" x="520" y="196" width="180" height="108" rx="8"/>
+  <text class="k-t-sm" x="532" y="216">Lamport stamps 2 and 3</text>
+  <text class="k-t-sm" x="532" y="232">order them, but hide</text>
+  <text class="k-t-sm" x="532" y="248">that they are concurrent.</text>
+  <text class="k-t-sm k-t-b" x="532" y="268">Vectors [A2 B0], [A1 B2]:</text>
+  <text class="k-t-sm k-t-b" x="532" y="284">neither is ahead, so</text>
+  <text class="k-t-sm k-t-b" x="532" y="300">keep both and merge.</text>
+</svg>
+<figcaption>Top: physical timestamps from different machines can disagree with real time, and last-write-wins then discards the newer write. Bottom: logical clocks count events instead of reading a clock. Lamport timestamps give every event a number that respects cause and effect; vector clocks keep one counter per replica, which is enough to tell "happened before" from "happened at the same time".</figcaption>
+</figure>
+
+<p>Ways to live with it: avoid concurrent writes to the same item (send all writes for a key to one leader), keep conflicting versions and merge them (shopping carts, CRDTs), or replace wall-clock timestamps with logical ones. Never use LWW for data where losing a write matters, and never compare timestamps from two machines to decide which event came first unless you know the bound on their skew.</p>
+
+<h3 id="logical-clocks">Lamport timestamps and vector clocks</h3>
+
+<p>Leslie Lamport's 1978 paper "Time, Clocks, and the Ordering of Events in a Distributed System" observed that what usually matters is not the time of day but <strong>happened-before</strong>: event a happened before b if they occurred in that order on one node, or if a was sending a message and b was receiving it, or through a chain of such steps. Events with no such chain are <strong>concurrent</strong>: neither could have influenced the other.</p>
+
+<ul>
+  <li><strong>Lamport timestamps.</strong> Each node keeps a counter. It increments the counter for every event, attaches it to every message it sends, and on receiving a message sets its counter to the larger of its own and the received value, plus one. If a happened before b, then L(a) &lt; L(b). The converse does not hold: a smaller number does not prove a came first, as the figure's 2 and 3 show. Breaking ties with the node ID gives a total order that every node agrees on, which is enough for things like ordering lock requests.</li>
+  <li><strong>Vector clocks.</strong> Each node keeps a vector with one counter per node, increments its own entry for each event, and on receiving takes the element-wise maximum. Comparing two vectors tells you everything: if every entry of V(a) is less than or equal to V(b), a happened before b; if each has an entry larger than the other's, they are concurrent and you have a real conflict to resolve. Riak used vector clocks (later dotted version vectors) to keep conflicting versions as "siblings" for the application to merge. The cost is size: one entry per node or client that ever wrote the item.</li>
+</ul>
+
+<h3 id="hlc-truetime">Hybrid logical clocks and TrueTime</h3>
+
+<p><strong>Hybrid logical clocks</strong> (HLC, Kulkarni and others, 2014) combine both worlds: a timestamp is the wall-clock time plus a small logical counter, updated with Lamport-style rules so that it never goes backwards and always respects happened-before, while staying close to real time so it is still meaningful to humans and usable for "read as of 10 seconds ago". CockroachDB, YugabyteDB and MongoDB's cluster time use HLC-style timestamps. CockroachDB adds a maximum clock offset (500 ms by default) and stops a node whose clock drifts too far from its peers.</p>
+
+<p><strong>TrueTime</strong> is Google Spanner's approach: GPS receivers and atomic clocks in every data centre, and an API that returns not a time but an interval, <code>[earliest, latest]</code>, guaranteed to contain the true time. The uncertainty is a few milliseconds. When a transaction commits, Spanner waits until the uncertainty interval of its commit timestamp has passed ("commit wait") before making it visible, so any transaction that starts afterwards is guaranteed a larger timestamp. That gives <strong>external consistency</strong> (strict serializability) across the globe, paid for with special hardware and a few milliseconds per commit. Cloud providers now offer comparable precision clocks to customers, but your system has to be designed around the uncertainty bound to benefit.</p>
+
+<h2 id="tradeoffs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th><th>Use it for</th></tr></thead>
+  <tbody>
+    <tr><td>CP under partition</td><td>No conflicting or lost writes</td><td>The minority side (or everyone, without a majority) refuses requests</td><td>Stock counts, payments, locks, configuration, leader election</td></tr>
+    <tr><td>AP under partition</td><td>Every replica keeps answering</td><td>Stale reads, conflicts to merge later, possible oversell</td><td>Carts, sessions, likes, catalogue browsing, telemetry</td></tr>
+    <tr><td>Linearizable reads (EC)</td><td>Reads never go back in time or miss a finished write</td><td>A round trip to the leader or a quorum on every read</td><td>"Is the last unit still free?", uniqueness checks</td></tr>
+    <tr><td>Stale or eventual reads (EL)</td><td>Local, fast, cheap reads that scale with replicas</td><td>Users may see old data; add session guarantees where it shows</td><td>Most read traffic, behind caches</td></tr>
+    <tr><td><code>SERIALIZABLE</code> isolation</td><td>No anomalies at all, including write skew</td><td>Aborts under contention, retry loops, somewhat lower throughput</td><td>Rules that span several rows, financial logic</td></tr>
+    <tr><td><code>READ COMMITTED</code> plus atomic updates</td><td>High concurrency, few aborts</td><td>You must spot every read-then-write and fix it by hand</td><td>The default for most OLTP code</td></tr>
+    <tr><td>Pessimistic locks (<code>FOR UPDATE</code>)</td><td>Simple, no retries</td><td>Waiting, deadlocks, long transactions block others</td><td>Short, hot critical sections</td></tr>
+    <tr><td>Optimistic concurrency (versions, ETags)</td><td>No locks held while users think</td><td>Wasted work and retries when conflicts are frequent</td><td>Edit forms, APIs, low-contention updates</td></tr>
+    <tr><td>Two-phase commit</td><td>Atomic commit across databases</td><td>Blocking on coordinator failure, latency, tight coupling</td><td>A few XA-capable databases in one trust domain</td></tr>
+    <tr><td>Sagas</td><td>Availability and loose coupling between services</td><td>No isolation; compensations to design and test</td><td>Business transactions across microservices</td></tr>
+    <tr><td>Consensus store (etcd, ZooKeeper, Consul)</td><td>One agreed answer that survives f of 2f + 1 failures</td><td>Write latency of a majority fsync, small data sizes, one leader's throughput</td><td>Leaders, locks, configuration, membership, metadata</td></tr>
+    <tr><td>Redis lock (<code>SET NX PX</code>)</td><td>Fast and simple mutual exclusion</td><td>Can be lost on failover, no fencing token</td><td>Efficiency: avoiding duplicate work</td></tr>
+    <tr><td>Lease plus fencing token</td><td>Safety even with paused processes and expired leases</td><td>The protected resource must check tokens</td><td>Correctness-critical single-writer jobs</td></tr>
+    <tr><td>Last-write-wins on wall clocks</td><td>Simple, always converges</td><td>Silently drops writes under clock skew or concurrency</td><td>Data where losing a write is acceptable</td></tr>
+    <tr><td>Vector clocks, HLC, CRDTs</td><td>Detect or merge concurrent writes correctly</td><td>Metadata per item, merge logic, more complex reads</td><td>Multi-leader and leaderless replication, offline-first apps</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: a three-node etcd cluster under failure</h2>
+<p class="lab-goal">Goal: run a three-node etcd 3.5 cluster in Docker, find its Raft leader, write and read keys, do a compare-and-swap, kill the leader and watch a new one take over while writes continue, lose quorum and see writes stop while stale reads still work, recover, and then use leases and locks. You need Docker, <code>curl</code> and <code>jq</code>, and three terminal windows; it takes about 30 minutes. Everything runs in containers on the <code>sdlab</code> network, and only etcd1's client port 2379 is published to your laptop.</p>
+<ol class="steps">
+<li>
+<p>Create the lab network and start three etcd members. Each one listens on all interfaces inside its container, advertises its container name to the others (Docker's DNS resolves names on a user-defined network), and is told the full initial membership. Port 2380 carries Raft traffic between members; port 2379 serves clients. If the network already exists from another lab, Docker says so and you can carry on.</p>
+<pre class="shell"><code>docker network create sdlab
+CLUSTER=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+docker run -d --name etcd1 --network sdlab -p 2379:2379 quay.io/coreos/etcd:v3.5.17 \
+  /usr/local/bin/etcd --name etcd1 --data-dir /etcd-data \
+  --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://etcd1:2379 \
+  --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls http://etcd1:2380 \
+  --initial-cluster "$CLUSTER" --initial-cluster-state new --initial-cluster-token shop-etcd
+docker run -d --name etcd2 --network sdlab quay.io/coreos/etcd:v3.5.17 \
+  /usr/local/bin/etcd --name etcd2 --data-dir /etcd-data \
+  --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://etcd2:2379 \
+  --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls http://etcd2:2380 \
+  --initial-cluster "$CLUSTER" --initial-cluster-state new --initial-cluster-token shop-etcd
+docker run -d --name etcd3 --network sdlab quay.io/coreos/etcd:v3.5.17 \
+  /usr/local/bin/etcd --name etcd3 --data-dir /etcd-data \
+  --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://etcd3:2379 \
+  --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls http://etcd3:2380 \
+  --initial-cluster "$CLUSTER" --initial-cluster-state new --initial-cluster-token shop-etcd</code></pre>
+</li>
+<li>
+<p>The etcd image has no shell, and your laptop cannot resolve the names <code>etcd1</code> to <code>etcd3</code>, so run <code>etcdctl</code> in a throwaway container on the same network. A small shell function saves typing; it gives the client all three endpoints, so it keeps working whichever member is down. List the members, then ask each one for its status.</p>
+<pre class="shell"><code>ectl() { docker run --rm -i --network sdlab quay.io/coreos/etcd:v3.5.17 /usr/local/bin/etcdctl --endpoints=http://etcd1:2379,http://etcd2:2379,http://etcd3:2379 "$@"; }
+ectl member list -w table
+ectl endpoint status --cluster -w table</code></pre>
+<pre class="output"><code>+------------------+---------+-------+-------------------+-------------------+------------+
+|        ID        | STATUS  | NAME  |    PEER ADDRS     |   CLIENT ADDRS    | IS LEARNER |
++------------------+---------+-------+-------------------+-------------------+------------+
+| 2c7d3e0b8f2a1c49 | started | etcd1 | http://etcd1:2380 | http://etcd1:2379 |      false |
+| 7a1e5f3c9d4b6e20 | started | etcd2 | http://etcd2:2380 | http://etcd2:2379 |      false |
+| e4b9c2d6a8f1035b | started | etcd3 | http://etcd3:2380 | http://etcd3:2379 |      false |
++------------------+---------+-------+-------------------+-------------------+------------+
++-------------------+------------------+---------+---------+-----------+------------+-----------+------------+--------------------+--------+
+|     ENDPOINT      |        ID        | VERSION | DB SIZE | IS LEADER | IS LEARNER | RAFT TERM | RAFT INDEX | RAFT APPLIED INDEX | ERRORS |
++-------------------+------------------+---------+---------+-----------+------------+-----------+------------+--------------------+--------+
+| http://etcd1:2379 | 2c7d3e0b8f2a1c49 |  3.5.17 |   20 kB |     false |      false |         2 |          9 |                  9 |        |
+| http://etcd2:2379 | 7a1e5f3c9d4b6e20 |  3.5.17 |   20 kB |      true |      false |         2 |          9 |                  9 |        |
+| http://etcd3:2379 | e4b9c2d6a8f1035b |  3.5.17 |   20 kB |     false |      false |         2 |          9 |                  9 |        |
++-------------------+------------------+---------+---------+-----------+------------+-----------+------------+--------------------+--------+</code></pre>
+<p>Your IDs will differ, and so may the leader. Exactly one row says <code>IS LEADER true</code>, all three share the same <code>RAFT TERM</code>, and the <code>RAFT INDEX</code> (the position in the replicated log) matches. Save the leader's name in a variable; the simple output format separates columns with commas, and the fifth column is <code>IS LEADER</code>.</p>
+<pre class="shell"><code>LEADER=$(ectl endpoint status --cluster -w simple | awk -F', ' '$5 == "true" {print $1}' | sed -E 's#http://([^:]+):2379#\1#')
+echo "the leader is $LEADER"</code></pre>
+<pre class="output"><code>the leader is etcd2</code></pre>
+</li>
+<li>
+<p>Write and read a key. Then read it again through the port published on your laptop, using etcd's JSON gateway with <code>curl</code>; keys and values travel base64-encoded, so <code>jq</code> decodes the value.</p>
+<pre class="shell"><code>ectl put stock/mug 1
+ectl get stock/mug
+curl -s http://localhost:2379/version
+curl -s http://localhost:2379/v3/kv/range -d "{\"key\": \"$(printf stock/mug | base64)\"}" | jq -r '.kvs[0].value | @base64d'</code></pre>
+<pre class="output"><code>OK
+stock/mug
+1
+{"etcdserver":"3.5.17","etcdcluster":"3.5.0"}
+1</code></pre>
+</li>
+<li>
+<p>Sell the last mug with a compare-and-swap, the atomic check-and-set that removes the need for a lock. An etcd transaction reads from standard input: the comparisons, a blank line, the operations to run if they all hold, a blank line, and the operations to run otherwise. Send the same transaction twice, as two shoppers with the same stale view would.</p>
+<pre class="shell"><code>printf 'value("stock/mug") = "1"\n\nput stock/mug 0\n\nget stock/mug\n\n' | ectl txn
+printf 'value("stock/mug") = "1"\n\nput stock/mug 0\n\nget stock/mug\n\n' | ectl txn</code></pre>
+<pre class="output"><code>SUCCESS
+
+OK
+FAILURE
+
+stock/mug
+0</code></pre>
+<p>The first shopper's comparison held, so the put ran. The second found 0, not 1, so the failure branch ran instead and reported the current value. The check and the write happened as one step on the leader, so no interleaving can sell the mug twice.</p>
+</li>
+<li>
+<p>Now kill the leader while writes are flowing. Open a second terminal, define the same function there (shell functions belong to the shell that defined them) and start a loop that writes a counter twice a second or so and prints a timestamped line for each attempt.</p>
+<pre class="shell"><code>ectl() { docker run --rm -i --network sdlab quay.io/coreos/etcd:v3.5.17 /usr/local/bin/etcdctl --endpoints=http://etcd1:2379,http://etcd2:2379,http://etcd3:2379 "$@"; }
+for i in $(seq 1 40); do ectl put shop/tick $i &gt; /dev/null &amp;&amp; echo "$(date +%T) wrote $i" || echo "$(date +%T) FAILED $i"; sleep 0.5; done</code></pre>
+<p>Back in the first terminal, kill the leader with <code>SIGKILL</code>. (A plain <code>docker stop</code> sends <code>SIGTERM</code>, and a gracefully stopping etcd leader hands leadership over before exiting, so no election would be needed. Killing it simulates a crash.) Then look at the cluster again and find the new leader. The dead member's status request fails with a warning, which is expected.</p>
+<pre class="shell"><code>docker kill $LEADER
+sleep 3
+ectl endpoint status --cluster -w table
+NEW=$(ectl endpoint status --cluster -w simple | awk -F', ' '$5 == "true" {print $1}' | sed -E 's#http://([^:]+):2379#\1#')
+echo "the new leader is $NEW"
+docker logs $NEW 2&gt;&amp;1 | grep 'became leader' | jq -r .msg</code></pre>
+<pre class="output"><code>the new leader is etcd3
+e4b9c2d6a8f1035b became leader at term 3</code></pre>
+<p>The two survivors noticed the missing heartbeats after the election timeout (1 second by default), held an election in a new, higher term, and one of them won with the other's vote: two of three is still a majority. In the second terminal, the loop kept going: at most one write took noticeably longer while the election ran, and none was lost.</p>
+</li>
+<li>
+<p>Kill the new leader too, leaving one of three members: no majority. Look at what still works. Writes and default (linearizable) reads wait for a leader and fail after the client's 5-second timeout, while a <strong>serializable</strong> read answers immediately from the surviving member's local copy, which may be stale. If the loop in the second terminal is still running, it now prints <code>FAILED</code> lines.</p>
+<pre class="shell"><code>docker kill $NEW
+ectl endpoint status -w table
+ectl put stock/mug 5
+ectl get stock/mug
+ectl get stock/mug --consistency=s</code></pre>
+<pre class="output"><code>Error: context deadline exceeded
+Error: context deadline exceeded
+stock/mug
+0</code></pre>
+<p>This is CAP's CP choice in action: the lone member could answer writes, but it refuses because it cannot know whether the other two have elected a leader and moved on without it. (The client may also print a JSON warning line before each error.)</p>
+</li>
+<li>
+<p>Restart both killed members. Their data survived in the stopped containers, so they rejoin with their old identity (the <code>--initial-cluster</code> flags are ignored when a data directory already exists), an election restores a leader, and the members that missed writes catch up from the leader's log.</p>
+<pre class="shell"><code>docker start $LEADER $NEW
+sleep 5
+ectl endpoint status --cluster -w table
+docker exec $LEADER /usr/local/bin/etcdctl get shop/tick --consistency=s</code></pre>
+<p>All three rows are back, with one leader and matching <code>RAFT INDEX</code> values. The last command asks the original leader, which was dead for the whole write loop, for its <em>local</em> copy of <code>shop/tick</code>: it shows the last value the loop managed to write, proving the member caught up.</p>
+</li>
+<li>
+<p>Leases: grant one with a 20-second time to live, attach a key to it, check it, then wait for it to expire. The key vanishes with the lease. This is how a worker advertises "I am alive" without anyone having to clean up after it crashes.</p>
+<pre class="shell"><code>LEASE=$(ectl lease grant 20 | awk '{print $2}')
+ectl put --lease=$LEASE shop/workers/price-import worker-1
+ectl lease timetolive $LEASE --keys
+sleep 21
+ectl get shop/workers/price-import
+ectl lease timetolive $LEASE</code></pre>
+<pre class="output"><code>OK
+lease 3a6e93b1d5c3f41c granted with TTL(20s), remaining(18s), attached keys([shop/workers/price-import])
+lease 3a6e93b1d5c3f41c already expired</code></pre>
+<p>The <code>get</code> after the sleep prints nothing: the key is gone.</p>
+</li>
+<li>
+<p>Locks: run two contenders for the price-import lock in two terminals. Each <code>etcdctl lock</code> holds a 10-second session lease that it keeps renewing, prints the key that represents its claim and holds the lock until you stop it. In the second terminal (stop the loop with <kbd>Ctrl</kbd>+<kbd>C</kbd> first if it is still running):</p>
+<pre class="shell"><code>docker run --rm -it --name holder-a --network sdlab quay.io/coreos/etcd:v3.5.17 /usr/local/bin/etcdctl --endpoints=http://etcd1:2379,http://etcd2:2379,http://etcd3:2379 lock --ttl=10 shop/locks/price-import</code></pre>
+<pre class="output"><code>shop/locks/price-import/3a6e93b1d5c3f450</code></pre>
+<p>In a third terminal, start the second contender. It prints nothing and waits.</p>
+<pre class="shell"><code>docker run --rm -it --name holder-b --network sdlab quay.io/coreos/etcd:v3.5.17 /usr/local/bin/etcdctl --endpoints=http://etcd1:2379,http://etcd2:2379,http://etcd3:2379 lock --ttl=10 shop/locks/price-import</code></pre>
+<p>In the first terminal, look at the keys behind the lock. Both contenders have a key; the one with the lower creation revision holds the lock, and that revision is a ready-made fencing token. Then crash the holder without letting it release the lock.</p>
+<pre class="shell"><code>ectl get --prefix shop/locks/price-import -w json | jq -r '.kvs[] | "\(.key | @base64d)  create_revision=\(.create_revision)"'
+docker kill holder-a</code></pre>
+<pre class="output"><code>shop/locks/price-import/3a6e93b1d5c3f450  create_revision=61
+shop/locks/price-import/3a6e93b1d5c3f456  create_revision=62</code></pre>
+<p>Within about 10 seconds, when holder-a's lease expires, the third terminal prints its key: holder-b now owns the lock, with a higher revision than any write holder-a could still attempt. Press <kbd>Ctrl</kbd>+<kbd>C</kbd> there to release it cleanly; a clean release is instant because the client revokes its lease. (<code>etcdctl elect</code> builds leader election the same way: <code>elect shop/leader worker-1</code> campaigns, and <code>elect -l shop/leader</code> watches who leads.)</p>
+</li>
+<li>
+<p>Clean up the containers, the network (skip this if another lab's containers still use <code>sdlab</code>) and the shell variables and function.</p>
+<pre class="shell"><code>docker rm -f etcd1 etcd2 etcd3
+docker network rm sdlab
+unset -f ectl
+unset CLUSTER LEADER NEW LEASE</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared Docker network the track's labs use.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl member list -w table</code></td><td>List the cluster's members with their peer and client URLs.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl endpoint status --cluster -w table</code></td><td>Show every member's version, leader flag, Raft term and Raft index.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl endpoint health --cluster</code></td><td>Check that every member answers and can commit a proposal.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl put stock/mug 1</code></td><td>Write a key through Raft (needs a majority).</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl get stock/mug</code></td><td>Linearizable read: confirmed with the leader and a majority.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl get stock/mug --consistency=s</code></td><td>Serializable read from the member's local copy: fast, works without quorum, may be stale.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl get --prefix shop/ -w json</code></td><td>Read every key under a prefix with revisions and lease IDs.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl lease grant 20</code></td><td>Create a lease that expires in 20 seconds unless kept alive.</td></tr>
+    <tr><td><code>docker exec etcd1 /usr/local/bin/etcdctl lease timetolive $LEASE --keys</code></td><td>Show a lease's remaining time and the keys attached to it.</td></tr>
+    <tr><td><code>docker exec -it etcd1 /usr/local/bin/etcdctl lock --ttl=10 shop/locks/price-import</code></td><td>Acquire a distributed lock and hold it until <kbd>Ctrl</kbd>+<kbd>C</kbd>.</td></tr>
+    <tr><td><code>docker exec -it etcd1 /usr/local/bin/etcdctl elect shop/leader worker-1</code></td><td>Campaign in a leader election and stay leader until stopped.</td></tr>
+    <tr><td><code>docker kill etcd2</code></td><td>Crash a member with <code>SIGKILL</code>, so no graceful leadership handover happens.</td></tr>
+    <tr><td><code>docker start etcd2</code></td><td>Restart a stopped member; it rejoins and catches up from the leader.</td></tr>
+    <tr><td><code>docker logs etcd2 2&gt;&amp;1 | grep 'became leader'</code></td><td>Find the Raft log lines where a member won an election.</td></tr>
+    <tr><td><code>curl -s http://localhost:2379/health</code></td><td>Ask the published member whether it is healthy.</td></tr>
+    <tr><td><code>docker rm -f etcd1 etcd2 etcd3</code></td><td>Remove the lab's etcd members.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A vendor says its replicated database is "CA: consistent and available". What is wrong with that claim, and what question should you ask instead?</summary>
+  <div><p>A system whose replicas talk over a network cannot opt out of partitions, so "CA" only describes its behaviour while the network works. Ask what it does <em>during</em> a partition: does the minority side refuse writes (CP) or accept them and reconcile later (AP)? And ask the PACELC question: when nothing is broken, do reads pay a round trip for consistency or answer locally with possibly stale data?</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your etcd cluster has five members spread over three availability zones as 2, 2 and 1. How many member failures does it survive, and what happens if one zone with two members loses its network?</summary>
+  <div><p>Five members need a majority of three, so the cluster survives any two failures. If a two-member zone is cut off, the other three members still form a majority: they keep (or elect) a leader and keep accepting writes. The two isolated members cannot reach a majority, so they refuse writes and linearizable reads until the network returns, and then catch up from the leader's log.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop's checkout code reads a product's stock, subtracts one in Python and writes the result back, at PostgreSQL's default isolation level. What goes wrong under load, and what is the simplest fix?</summary>
+  <div><p>Two concurrent checkouts can read the same value and both write value minus one: a <strong>lost update</strong>, so stock is overstated and units are oversold. <code>READ COMMITTED</code> does not prevent it. The simplest fix is to let the database do the arithmetic atomically, <code>UPDATE products SET stock = stock - 1 WHERE id = 'p_1' AND stock &gt; 0</code>, and treat "0 rows updated" as sold out. Alternatives are <code>SELECT ... FOR UPDATE</code>, a version column with a conditional update, or <code>REPEATABLE READ</code> with a retry loop.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Two transactions at REPEATABLE READ each count 9,999 reservations, each insert one more, and both commit, ending at 10,001 for a 10,000-unit sale. Which anomaly is this, and why did snapshot isolation not catch it?</summary>
+  <div><p>It is <strong>write skew</strong> (caused by a phantom). Snapshot isolation only detects two transactions writing the <em>same</em> row; here each inserted a different row, so there was no write-write conflict, even though each decision depended on data the other changed. <code>SERIALIZABLE</code> detects the read-write dependency and aborts one, or you can materialise the conflict on a single counter row, lock the product row first, or enforce it with a unique constraint on unit numbers.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>In two-phase commit, both participants voted YES and then the coordinator crashed. Why can't the participants simply decide among themselves?</summary>
+  <div><p>Having voted YES, a participant has promised to follow the coordinator's decision, and that decision may already have been made and logged as either commit (all voted yes) or abort (for example on a timeout). The participants cannot know which, so committing or aborting on their own could disagree with what the coordinator, or another participant that heard the decision, did. They stay <em>in doubt</em>, holding locks, until the coordinator recovers. That is why 2PC is called blocking, and why systems like Spanner replicate the coordinator with consensus.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A worker holds an etcd lease-based lock, checks it, and then writes to the database. Why can this still produce two writers, and how do fencing tokens fix it?</summary>
+  <div><p>Between checking the lock and writing, the process can pause (garbage collection, VM migration) for longer than the lease. The lease expires, another worker takes the lock, and the first one wakes up and writes anyway, believing it is still the holder. With fencing, each grant comes with an increasing token (such as the lock key's etcd revision), every write carries it, and the database rejects any token lower than the highest it has seen, so the stale writer is refused no matter how long it paused.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Two replicas use last-write-wins with wall-clock timestamps. alice updates her address on replica A, then a second later corrects it on replica B. Under what condition is her correction lost, and what would have prevented it?</summary>
+  <div><p>If replica A's clock is ahead of B's by more than the second between the writes, the first write gets the larger timestamp and LWW keeps it, discarding the correction without any error. Prevent it by sending all writes for one item to a single leader, by using logical clocks (vector clocks detect that the writes conflict, and causal tracking would have ordered them) or hybrid logical clocks, or by merging conflicting versions instead of discarding one.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why does adding members to a Raft cluster make it more fault-tolerant but not faster for writes?</summary>
+  <div><p>Each write must be stored by a majority before it commits, so a larger cluster needs more acknowledgements and waits for slower members, while all writes still pass through the single leader. Read capacity can grow by adding non-voting learners, and write capacity grows by splitting data into many independent Raft groups, as CockroachDB and TiKV do, not by enlarging one group.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>CAP says that during a network partition a replicated system must refuse some requests (CP) or risk inconsistent answers (AP); it is not "pick two of three", and it applies per operation, not per product.</li>
+  <li>PACELC adds the everyday trade-off: even without a partition, consistency costs latency, because someone has to check with someone else.</li>
+  <li>Consistency models form a ladder from linearizable to eventual; give each feature the weakest model it can live with, and add session guarantees (read-your-writes, monotonic reads) where users would notice.</li>
+  <li>Isolation levels allow named anomalies. PostgreSQL defaults to <code>READ COMMITTED</code>, which allows lost updates through read-then-write and write skew; use atomic updates, <code>FOR UPDATE</code>, version checks or <code>SERIALIZABLE</code> with retries.</li>
+  <li>Two-phase commit gives atomicity across databases but blocks when the coordinator fails; microservices use sagas with compensations instead.</li>
+  <li>Consensus (Raft, Paxos, ZAB) lets 2f + 1 nodes agree on a leader, a configuration or an ordered log while surviving f failures; use it through etcd, ZooKeeper, Consul or a database built on it rather than writing your own.</li>
+  <li>Raft elects a leader per term with randomised timeouts and majority votes, replicates entries with <code>AppendEntries</code>, commits once a majority has them, and only lets up-to-date nodes win elections.</li>
+  <li>Leases make leader election survive crashes; fencing tokens make it survive pauses. A lock without fencing is only safe for efficiency, not correctness, and many problems need no lock at all.</li>
+  <li>Wall clocks drift and jump: measure durations with monotonic clocks, never trust last-write-wins with data you cannot lose, and use logical, vector or hybrid clocks to order events.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

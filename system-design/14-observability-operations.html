@@ -1,0 +1,1297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Observability, deployment and operations | System Design | Field Guide</title>
+<meta name="description" content="Observability, deployment and operations explained: metrics, logs and traces, OpenTelemetry and W3C Trace Context, golden signals, RED and USE, histograms, SLIs, SLOs, error budgets and burn-rate alerts, on-call and postmortems, rolling, blue-green and canary releases, feature flags, expand and contract migrations, autoscaling, capacity planning, cost and a security review, with a Prometheus lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="observability-operations">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">14</p>
+  <h1>Observability, deployment and operations</h1>
+  <p class="plate-lede">Learn how to see inside a running system and change it without breaking it: metrics, logs and traces, service level objectives and error budgets, alerts that wake you only for real trouble, canary releases, zero-downtime migrations, autoscaling, capacity, cost and a security review.</p>
+</header>
+
+<p class="lede">A design is not finished when it is drawn; it is finished when you can run it. Running the shop means knowing, from the outside, whether alice's checkout is fast and correct right now, being woken only when customers are hurting, shipping code many times a day without breaking it, changing the database under live traffic, and paying only for what you need. This module is the operations manual for the whole system.</p>
+
+<p>It follows <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>: those patterns contain failures, and this module is how you notice them, measure them against a target and learn from them. The numbers come from <a href="02-estimation.html">Back-of-the-envelope estimation</a>: 10 million daily users, about 11,600 requests per second on average and 35,000 at peak, 500,000 orders a day. For the Kubernetes view of the same ideas (Prometheus in a cluster, probes, the Horizontal Pod Autoscaler), the Kubernetes track has <a href="../modules/20-observability.html">Logging, monitoring and observability</a> and <a href="../modules/16-autoscaling.html">Autoscaling</a>.</p>
+
+<h2 id="observability">Seeing inside a running system</h2>
+
+<p>Think about how you drive a car. The dashboard shows a few numbers all the time: speed, fuel, engine temperature. You glance at them without thinking, and they cost almost nothing to show. When something goes wrong, a <strong>check-engine light</strong> comes on; it tells you <em>that</em> something is wrong, not what. To find out what, the mechanic plugs a reader into the diagnostic port and reads the fault codes and the record of recent events. A hospital monitor works the same way: it shows vital signs continuously and sounds an alarm when the patient's symptoms change, not when one lab value looks odd.</p>
+
+<p>A running system needs the same three things: cheap numbers that are always on, an alarm that fires on symptoms that matter, and detailed records you can dig into when the alarm fires.</p>
+
+<h3 id="monitoring-vs-observability">Monitoring and observability</h3>
+
+<p><strong>Monitoring</strong> is collecting measurements you chose in advance and alerting when they cross known limits. It answers questions you already thought of: is the error rate above 1 percent, is the disk 90 percent full, is the payment provider answering. It catches the failures you predicted.</p>
+
+<p><strong>Observability</strong> is a property of the system: how well you can work out what is happening inside it from the data it emits, including for questions nobody thought of in advance. "Why are checkouts slow only for customers on the iOS app in one region since 14:00?" is easy to answer if every request carries those details and you can slice by them; impossible if all you kept was one average latency per minute. Observability comes from rich, detailed, connected telemetry (the data a system emits about itself), not from more dashboards.</p>
+
+<p>You need both. Monitoring tells you that something is wrong, quickly and cheaply; observability lets you find out why, including the first time a new kind of failure happens.</p>
+
+<h3 id="three-signals">Metrics, logs and traces</h3>
+
+<p>Telemetry comes in a few kinds, usually called signals. Three carry most of the load, and two more are increasingly common:</p>
+
+<dl class="terms">
+  <dt>Metrics</dt>
+  <dd>Numbers measured over time and stored as <strong>time series</strong>: requests per second, errors, latency distributions, CPU use, queue length. Each data point is tiny, so you can keep them for months and query them fast. They are aggregated: they tell you that 2 percent of checkouts failed in the last 5 minutes, not which ones. Three types cover almost everything: a <strong>counter</strong> only goes up (requests served), a <strong>gauge</strong> goes up and down (requests in flight, queue length), and a <strong>histogram</strong> counts observations into buckets (how many requests took under 100 ms, under 250 ms, and so on).</dd>
+  <dt>Logs</dt>
+  <dd>Timestamped records of individual events: "order ord_42 for alice failed: payment provider timeout". They carry the most detail, and they are the most expensive at volume, because you pay for every byte you ingest, index and keep.</dd>
+  <dt>Traces</dt>
+  <dd>The path of one request through every service it touched, recorded as a tree of timed operations called <strong>spans</strong>. A trace shows where the time went and which call failed, across process and network boundaries.</dd>
+  <dt>Profiles</dt>
+  <dd>Continuous profiling samples which functions use CPU and memory in production, so you can see that 30 percent of checkout's CPU goes to JSON encoding.</dd>
+  <dt>Events</dt>
+  <dd>Records of changes: deploys, configuration changes, feature flag flips, scaling actions. Shown as markers on dashboards, they answer the first question of every incident: what changed?</dd>
+</dl>
+
+<table>
+  <thead><tr><th>Signal</th><th>Answers</th><th>Cost grows with</th><th>Common tools</th></tr></thead>
+  <tbody>
+    <tr><td>Metrics</td><td>How many, how fast, how full, over time</td><td>Number of distinct time series</td><td>Prometheus, Thanos, Grafana Mimir, Amazon CloudWatch</td></tr>
+    <tr><td>Logs</td><td>What exactly happened to this request or this object</td><td>Bytes ingested and days retained</td><td>Fluent Bit and Fluentd (collection), Grafana Loki, Elasticsearch and OpenSearch</td></tr>
+    <tr><td>Traces</td><td>Where the time went and which call failed, across services</td><td>Spans stored, so the sampling rate</td><td>Jaeger, Grafana Tempo, Zipkin, AWS X-Ray</td></tr>
+    <tr><td>Profiles</td><td>Which code uses the CPU and memory</td><td>Sampling frequency and retention</td><td>Grafana Pyroscope, Parca, Go's pprof</td></tr>
+  </tbody>
+</table>
+
+<p>The signals are most useful when they are connected. One identifier, the <strong>trace ID</strong>, ties them together: every log line written while handling a request includes it, and a metric can carry an example trace ID (an <strong>exemplar</strong>) next to a histogram bucket. From a latency spike on a dashboard you jump to a slow request's trace, and from a span in the trace to its log lines.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="sig-title">
+  <title id="sig-title">One checkout request by alice produces three kinds of telemetry: two metric updates with an exemplar trace ID, one structured log line with the same trace ID, and a trace that shows the slow database query</title>
+
+  <rect class="k-box" x="20" y="125" width="170" height="80" rx="8"/>
+  <use href="#i-user" x="30" y="137" width="28" height="28"/>
+  <text class="k-t k-t-b" x="66" y="150">alice</text>
+  <text class="k-t-sm" x="66" y="166">checks out ord_42</text>
+  <text class="k-t-sm k-t-mono" x="30" y="192">POST /v1/orders</text>
+  <path class="k-line" d="M190 150 C210 150 208 65 226 65" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M190 165 H226" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M190 180 C210 180 208 268 226 268" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-panel" x="230" y="20" width="470" height="90" rx="8"/>
+  <use href="#i-chart" x="242" y="30" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="272" y="46">Metrics: counted and aggregated</text>
+  <text class="k-t-sm k-t-mono" x="242" y="72">shop_http_requests_total{route="/v1/orders",status="201"} +1</text>
+  <text class="k-t-sm k-t-mono" x="242" y="94">..._bucket{le="2.5"} 48213 # {trace_id="4bf92f35"} 2.16</text>
+
+  <rect class="k-panel" x="230" y="120" width="470" height="90" rx="8"/>
+  <use href="#i-log" x="242" y="130" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="272" y="146">Logs: one structured record per event</text>
+  <text class="k-t-sm k-t-mono" x="242" y="172">{"level":"info","route":"/v1/orders","status":201,</text>
+  <text class="k-t-sm k-t-mono" x="242" y="194"> "duration_ms":2160,"trace_id":"4bf92f35","order":"ord_42"}</text>
+
+  <rect class="k-panel" x="230" y="220" width="470" height="96" rx="8"/>
+  <use href="#i-search" x="242" y="230" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="272" y="246">Trace 4bf92f35: where the 2.16 s went</text>
+  <text class="k-t-sm" x="242" y="265">gateway</text>
+  <rect class="k-pod" x="380" y="256" width="280" height="10" rx="2"/>
+  <text class="k-t-sm" x="242" y="280">checkout</text>
+  <rect class="k-pod" x="381" y="271" width="277" height="10" rx="2"/>
+  <text class="k-t-sm" x="242" y="295">payments</text>
+  <rect class="k-pod" x="389" y="286" width="263" height="10" rx="2"/>
+  <text class="k-t-sm" x="242" y="310">SELECT payment</text>
+  <rect class="k-pod-bad" x="390" y="301" width="246" height="10" rx="2"/>
+  <text class="k-t-sm k-t-bad" x="644" y="310">1.9 s</text>
+</svg>
+<figcaption>One checkout, three views. The metrics say how many checkouts succeeded and how long they took, cheaply and in aggregate; the histogram bucket keeps an exemplar pointing at this request's trace. The log line records this one request in detail. The trace shows that almost all of the 2.16 seconds went to one database query. The trace ID <code>4bf92f35</code> (shortened here) connects all three.</figcaption>
+</figure>
+
+<h3 id="structured-logs">Structured logs and correlation IDs</h3>
+
+<p>A plain text log line such as <code>14:02:11 ERROR payment failed for ord_42 after 1900ms</code> is easy to write and hard to use: to find every slow payment you need a fragile regular expression. A <strong>structured log</strong> writes each event as named fields, usually one JSON object per line, so the log store can index and filter them like database columns:</p>
+
+<pre class="code"><code>{"ts":"2026-12-16T14:02:11.482Z","level":"error","service":"checkout","version":"2.31.0",
+ "msg":"payment failed","order":"ord_42","customer":"cus_8f3a","route":"/v1/orders",
+ "status":502,"duration_ms":1900,"error":"payments: timeout after 1900 ms",
+ "trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"b7ad6b7169203331"}</code></pre>
+
+<p>A few conventions make logs useful across a whole system:</p>
+
+<ul>
+  <li><strong>Timestamps in UTC with milliseconds</strong>, in ISO 8601 format, so events from different machines line up.</li>
+  <li><strong>The same field names everywhere</strong> (<code>trace_id</code>, <code>route</code>, <code>status</code>, <code>duration_ms</code>), agreed across teams; OpenTelemetry's semantic conventions are a good starting list.</li>
+  <li><strong>A correlation ID on every line.</strong> The edge (the gateway behind <code>api.shop.example</code>) assigns each incoming request an ID if it does not already carry one, every service passes it on with each call, and every log line includes it. Return it to the client too (for example in an <code>X-Request-Id</code> header), so when alice reports a failed order, support can find every log line of that request in seconds. With tracing in place, the trace ID serves as the correlation ID.</li>
+  <li><strong>Levels that mean something</strong>: <code>error</code> for failures someone may need to act on, <code>warn</code> for degraded but handled, <code>info</code> for one line per request or business event, <code>debug</code> off in production unless switched on for a short time.</li>
+  <li><strong>Never log secrets or sensitive data</strong>: passwords, tokens, card numbers, full addresses. Log a customer ID instead of an email address. See <a href="../security/16-security-operations.html#log-never">what never to log</a> in the Security track.</li>
+</ul>
+
+<p>Volume is the trap. At the shop's average 11,600 requests per second, one 500-byte line per request is about 5.8 MB per second, or 500 GB a day, before any service writes a second line. Keep every error, sample routine success lines (keep 1 in 10 or 1 in 100), keep detailed logs for days and aggregated metrics for months, and let traces carry the per-request detail.</p>
+
+<h3 id="trace-context">W3C Trace Context</h3>
+
+<p>For a trace to cross service boundaries, each call must carry the trace's identity. The <strong>W3C Trace Context</strong> standard defines the HTTP header for that, <code>traceparent</code>, so that services written in different languages, with different tracing libraries, still join the same trace:</p>
+
+<pre class="code"><code>traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01</code></pre>
+
+<p>It has four fields separated by dashes: the version (<code>00</code>), the <strong>trace ID</strong> (16 bytes as 32 hex digits, the same for every span in the trace), the <strong>parent ID</strong> (8 bytes as 16 hex digits: the span ID of the caller's span), and flags (<code>01</code> means the trace is sampled, so downstream services should record it too). A companion header, <code>tracestate</code>, carries vendor-specific data, and the separate W3C <code>baggage</code> header carries application key-value pairs such as <code>customer_tier=gold</code> to every downstream service; never put secrets or personal data in baggage, because it travels everywhere, including to third parties you call.</p>
+
+<p>Each service does the same three things: read the incoming <code>traceparent</code>, start its own span with a new span ID whose parent is the incoming parent ID, and send a <code>traceparent</code> with the same trace ID and its own span ID on every outgoing call. For asynchronous work, put the header in the message (for example a Kafka record header), so that the consumer's spans join the trace; see <a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a>.</p>
+
+<h3 id="opentelemetry">OpenTelemetry</h3>
+
+<p><strong>OpenTelemetry</strong> (OTel), a CNCF project, is the vendor-neutral standard for producing and shipping telemetry. It has several parts:</p>
+
+<ul>
+  <li>An <strong>API</strong> your code calls to create spans, record metrics and write logs, and an <strong>SDK</strong> that implements it: sampling, batching and exporting.</li>
+  <li><strong>Automatic instrumentation</strong> for common libraries (HTTP servers and clients, gRPC, database drivers, Kafka clients), so you get spans and metrics for every inbound and outbound call with little or no code.</li>
+  <li><strong>Semantic conventions</strong>: standard attribute names such as <code>http.request.method</code>, <code>http.route</code>, <code>http.response.status_code</code> and <code>db.system</code>, so dashboards work across services and languages.</li>
+  <li><strong>OTLP</strong>, the OpenTelemetry protocol, over gRPC (port 4317) or HTTP (port 4318).</li>
+  <li>The <strong>Collector</strong>, a separate process that receives telemetry, processes it (batching, filtering, redacting sensitive fields, tail sampling) and exports it to one or more backends.</li>
+</ul>
+
+<p>Because applications speak OTLP to a Collector, switching from Jaeger to Grafana Tempo or to a commercial service is a Collector configuration change, not a code change. The CNCF track covers the project itself in <a href="../cncf/observability.html#opentelemetry">OpenTelemetry</a>, and Prometheus in <a href="../cncf/observability.html#prometheus">Prometheus</a>.</p>
+
+<h2 id="what-to-measure">What to measure</h2>
+
+<p>A service can expose thousands of metrics. A handful of them tell you whether users are happy, and a few frameworks help you pick them so that every service's dashboard looks alike and an on-call engineer who has never seen a service can read it at 3 a.m.</p>
+
+<h3 id="golden-signals">The four golden signals</h3>
+
+<p>Google's site reliability engineering (SRE) book says that if you can measure only four things about a user-facing system, measure these:</p>
+
+<table>
+  <thead><tr><th>Signal</th><th>What it means</th><th>For the shop's checkout</th></tr></thead>
+  <tbody>
+    <tr><td>Latency</td><td>How long requests take. Track successful and failed requests separately: a fast <code>500</code> makes average latency look better while users suffer.</td><td>p50, p95 and p99 of <code>POST /v1/orders</code>; share of checkouts under 1 second</td></tr>
+    <tr><td>Traffic</td><td>Demand on the system, in a unit that suits it.</td><td>Requests per second (35,000 at peak across the API), checkouts per minute</td></tr>
+    <tr><td>Errors</td><td>The rate of failed requests: explicit (<code>5xx</code>), implicit (<code>200</code> with the wrong content), and by policy (slower than the promise counts as failed).</td><td>Share of checkouts that return <code>5xx</code> or take more than 1 second</td></tr>
+    <tr><td>Saturation</td><td>How full the service is: the most constrained resource. It warns before latency and errors rise.</td><td>Database connections in use (95 of 100), payment worker queue length, CPU</td></tr>
+  </tbody>
+</table>
+
+<h3 id="red-use">RED for services, USE for resources</h3>
+
+<p>Two shorter checklists split the same idea by what you are looking at:</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>RED, for every service and endpoint</h4>
+    <p>From Tom Wilkie: <strong>Rate</strong> (requests per second), <strong>Errors</strong> (failed requests per second) and <strong>Duration</strong> (the latency distribution). Draw these three for each service in the same layout and you can compare checkout, catalog and payments at a glance. RED suits anything that handles requests.</p>
+  </div>
+  <div class="panel">
+    <h4>USE, for every resource</h4>
+    <p>From Brendan Gregg: <strong>Utilisation</strong> (share of time the resource was busy), <strong>Saturation</strong> (work waiting because it was busy: run queue length, connection pool waiters, swap) and <strong>Errors</strong>. Walk CPU, memory, disks, network interfaces, connection pools and queues with it to find the bottleneck behind a slow service.</p>
+  </div>
+</div>
+
+<p>In practice the golden signals and RED tell you <em>that</em> a service is hurting its users, and USE tells you <em>which resource</em> is the reason.</p>
+
+<h3 id="histograms">Percentiles come from histograms</h3>
+
+<p>Never judge latency by its average. If 98 checkouts take 100 ms and 2 take 5 seconds, the average is 198 ms, which describes no real request, while 2 customers in 100 waited 5 seconds. Use percentiles: the 99th percentile (p99) is the latency that 99 percent of requests beat. Tails matter more than they look, because one page makes about 5 API calls: if each call has a 1 percent chance of being slower than its p99, about 4.9 percent of page views (1 &#8722; 0.99<sup>5</sup>) include at least one such slow call. The APIs track explains percentiles from the client's side in <a href="../apis/05-reliability-performance.html#percentiles">Percentiles, not averages</a>.</p>
+
+<p>Two rules follow for a system with many instances:</p>
+
+<ul>
+  <li><strong>You cannot average percentiles.</strong> If one checkout instance has a p99 of 200 ms and another 900 ms, the fleet's p99 is not 550 ms; it depends on how many requests each one served and on their whole distributions.</li>
+  <li><strong>You can add histograms.</strong> A histogram is a set of counters, one per bucket: requests that took at most 5 ms, at most 10 ms, ... at most 5 s, and a <code>+Inf</code> bucket for all of them. In Prometheus the buckets are cumulative and named by their upper bound, <code>le</code> (less than or equal). Counters add up across instances, so you sum the buckets of every instance and compute the quantile of the total.</li>
+</ul>
+
+<p>In PromQL, Prometheus's query language, the fleet-wide p99 over the last 5 minutes is:</p>
+
+<pre class="code"><code>histogram_quantile(0.99, sum by (le) (rate(shop_http_request_duration_seconds_bucket[5m])))</code></pre>
+
+<p>The result is an estimate: Prometheus finds the bucket that holds the 99th percentile and interpolates linearly inside it, so it is only as precise as the buckets are narrow. In this module's lab the true p99 is about 120 ms, but the estimate says about 225 ms, because the bucket from 100 ms to 250 ms is wide. Put bucket boundaries where decisions are made, especially at your latency objective (for example exactly at 250 ms, 500 ms and 1 s). Then "what share of checkouts finished within 1 second?" is exact, not interpolated:</p>
+
+<pre class="code"><code>sum(rate(shop_http_request_duration_seconds_bucket{route="/v1/orders",le="1.0"}[5m]))
+  / sum(rate(shop_http_request_duration_seconds_count{route="/v1/orders"}[5m]))</code></pre>
+
+<p>Two alternatives exist. A <strong>summary</strong> computes quantiles inside each instance; it is accurate for that instance but cannot be aggregated across instances, so prefer histograms for services with more than one replica. <strong>Native histograms</strong> in Prometheus (and exponential histograms in OpenTelemetry) choose many fine-grained buckets automatically, which removes most of the bucket-choice problem.</p>
+
+<h3 id="cardinality">Labels and cardinality</h3>
+
+<p>Metrics have <strong>labels</strong>, such as <code>route</code> and <code>status</code>, and every distinct combination of label values is a separate time series that the metrics system stores and indexes. The number of combinations is the metric's <strong>cardinality</strong>. Three routes, two methods and five status codes give at most 30 series: no problem. Add a <code>customer</code> label and the shop's 10 million daily users can create 10 million series for one counter, and a histogram multiplies that by its 11 buckets; the metrics database runs out of memory, and a hosted service bills you for every series.</p>
+
+<p>The rule: label values must come from a small, bounded set: route templates (<code>/v1/products/{id}</code>, never the raw path <code>/v1/products/p_1234</code>), status codes, regions, versions. Unbounded details such as customer IDs, order IDs and full URLs belong in logs and traces, which are built for them; exemplars connect the two worlds.</p>
+
+<h2 id="distributed-tracing">Distributed tracing</h2>
+
+<p>When you send a parcel, it gets a tracking number. Every depot scans it on the way in and out, so when the parcel is late you can see exactly where it sat for two days. Distributed tracing gives each request a tracking number, the trace ID, and every service records when the request arrived and left, so a slow checkout shows you which hop held it up.</p>
+
+<p>A <strong>trace</strong> is a tree of <strong>spans</strong>. Each span records one operation: its name (<code>payments: charge</code>), trace ID, own span ID, parent span ID, start time and duration, attributes (route, status code, database system, query), events such as exceptions, and a status. The first span has no parent and is the <strong>root span</strong>; every call a span makes becomes a <strong>child span</strong>. Tracing backends such as Jaeger and Grafana Tempo draw the tree as a <strong>waterfall</strong>: one row per span, bars placed on a shared time axis. Here is the trace of alice's slow checkout.</p>
+
+<figure class="anim" data-autoplay data-interval="4600">
+<figcaption class="anim-title">Reading the trace of one slow checkout, level by level</figcaption>
+<svg viewBox="0 0 720 350" role="img" aria-labelledby="trace-title">
+  <title id="trace-title">A waterfall of seven spans for one checkout: gateway, checkout, inventory, payments, a database SELECT, the card network and a database INSERT. The SELECT inside payments takes 1,900 of the 2,160 milliseconds</title>
+
+  <text class="k-t-sm k-t-mono" x="20" y="22">trace 4bf92f3577b34da6a3ce929d0e0e4736</text>
+  <text class="k-t-sm k-t-b" x="20" y="40">span</text>
+  <text class="k-t-sm k-t-b k-t-e" x="258" y="40">duration</text>
+  <text class="k-t-sm k-t-c" x="272" y="40">0</text>
+  <text class="k-t-sm k-t-c" x="372" y="40">500 ms</text>
+  <text class="k-t-sm k-t-c" x="472" y="40">1,000 ms</text>
+  <text class="k-t-sm k-t-c" x="572" y="40">1,500 ms</text>
+  <text class="k-t-sm k-t-c" x="672" y="40">2,000 ms</text>
+  <path class="k-line" d="M272 46 H704"/>
+  <path class="k-line" d="M372 46 V50 M472 46 V50 M572 46 V50 M672 46 V50"/>
+
+  <g data-show="1-">
+    <text class="k-t-sm" x="20" y="69">gateway: POST /v1/orders</text>
+    <text class="k-t-sm k-t-e" x="258" y="69">2,160 ms</text>
+    <rect class="k-pod" x="272" y="56" width="432" height="18" rx="3" data-hl="1,6"/>
+  </g>
+  <g data-show="2-">
+    <path class="k-line" d="M26 77 V95 H31"/>
+    <text class="k-t-sm" x="34" y="99">checkout: create order</text>
+    <text class="k-t-sm k-t-e" x="258" y="99">2,140 ms</text>
+    <rect class="k-pod" x="274" y="86" width="428" height="18" rx="3" data-hl="2,6"/>
+  </g>
+  <g data-show="3-">
+    <path class="k-line" d="M40 107 V125 H45"/>
+    <text class="k-t-sm" x="48" y="129">inventory: reserve p_42</text>
+    <text class="k-t-sm k-t-e" x="258" y="129">40 ms</text>
+    <rect class="k-pod" x="276" y="116" width="8" height="18" rx="2" data-hl="3"/>
+  </g>
+  <g data-show="4-">
+    <path class="k-line" d="M40 125 V155 H45"/>
+    <text class="k-t-sm" x="48" y="159">payments: charge</text>
+    <text class="k-t-sm k-t-e" x="258" y="159">2,030 ms</text>
+    <rect class="k-pod" x="286" y="146" width="406" height="18" rx="3" data-hl="4,6"/>
+  </g>
+  <g data-show="5-">
+    <path class="k-line" d="M54 167 V185 H59"/>
+    <text class="k-t-sm k-t-bad" x="62" y="189">db: SELECT payment</text>
+    <text class="k-t-sm k-t-e k-t-bad" x="258" y="189">1,900 ms</text>
+    <rect class="k-pod-bad" x="287" y="176" width="380" height="18" rx="3" data-hl="5-7"/>
+  </g>
+  <g data-show="5-">
+    <path class="k-line" d="M54 185 V215 H59"/>
+    <text class="k-t-sm" x="62" y="219">card network: authorise</text>
+    <text class="k-t-sm k-t-e" x="258" y="219">110 ms</text>
+    <rect class="k-pod" x="668" y="206" width="22" height="18" rx="2"/>
+  </g>
+  <g data-show="6-">
+    <path class="k-line" d="M40 155 V245 H45"/>
+    <text class="k-t-sm" x="48" y="249">db: INSERT order</text>
+    <text class="k-t-sm k-t-e" x="258" y="249">35 ms</text>
+    <rect class="k-pod" x="693" y="236" width="7" height="18" rx="2"/>
+  </g>
+
+  <rect class="k-panel" x="20" y="266" width="680" height="70" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="292" data-text="1:Root span: the gateway receives alice's checkout;2:Child span: checkout, called with the trace context;3:inventory reserves p_42 in 40 ms;4:payments: 2,030 of the 2,160 ms are in here;5:db: SELECT payment takes 1,900 ms;6:Critical path: gateway, checkout, payments, SELECT;7:The slow span's attributes name the cause">Root span: the gateway receives alice's checkout</text>
+  <text class="k-t-sm k-t-mono" x="36" y="318" data-text="1:new trace_id 4bf92f3577b34da6a3ce929d0e0e4736, span_id 00f067aa0ba902b7, no parent;2:traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01;3:fast: not where the time went;4:a span shows the total, its children show the parts: expand it;5:the card network needs only 110 ms: the provider is not the problem;6:one query is 88% of the request (1,900 of 2,160 ms);7:db.system=postgresql  db.query.text=SELECT * FROM payments WHERE idempotency_key = $1">new trace_id 4bf92f3577b34da6a3ce929d0e0e4736, span_id 00f067aa0ba902b7, no parent</text>
+</svg>
+<ol class="anim-steps">
+  <li>Alice's checkout reaches the gateway, which finds no <code>traceparent</code> header, so it starts a new trace: a random 16-byte trace ID and a root span for <code>POST /v1/orders</code>. The whole request took 2,160 ms, far above the 1 second the shop promises. You open the trace to find out why.</li>
+  <li>The gateway called checkout and sent the trace context in a <code>traceparent</code> header: the same trace ID, and the gateway's span ID as the parent ID. Checkout's span is therefore a child of the gateway's span. This propagation is what turns separate services' records into one tree.</li>
+  <li>Checkout first asked inventory to reserve one unit of <code>p_42</code>. Its span is a short bar: 40 ms. Whatever made the request slow, it was not this call.</li>
+  <li>Then checkout called payments, and that span covers 2,030 of the 2,160 ms. A span's bar includes all the work its children did, so the next step is to look inside it.</li>
+  <li>Payments made two calls. The database query that looks up the payment by its idempotency key took 1,900 ms, while the call to the card network, the obvious suspect, took only 110 ms. Without the trace, the team would probably have opened a ticket with the payment provider.</li>
+  <li>The <strong>critical path</strong> is the chain of spans that determines the total time: gateway, checkout, payments, then the SELECT. Speeding up anything off that path (inventory, the INSERT) would not help this request at all. One query is 88 percent of the latency.</li>
+  <li>The span's attributes, recorded by the database driver's automatic instrumentation, show the exact query. Running <code>EXPLAIN</code> on it shows a sequential scan over millions of rows: the <code>idempotency_key</code> column has no index. The fix, an index built without blocking writes, is in <a href="#online-schema-change">Changing big tables online</a> below.</li>
+</ol>
+</figure>
+
+<h3 id="sampling">Head and tail sampling</h3>
+
+<p>Recording every span is expensive. At 11,600 requests per second with about 10 spans each, the shop would produce 116,000 spans per second, more than most budgets allow. <strong>Sampling</strong> keeps a subset, and when the decision is made matters a great deal:</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Head sampling</h4>
+    <p>The decision is made at the root span, when the trace starts: keep, say, 1 in 100 traces. The decision travels in the <code>traceparent</code> flags, so every service records the same traces and none are half kept. It is cheap and simple, but it decides before anything has happened, so it keeps 1 percent of the failed and slow requests too: exactly the ones you wanted.</p>
+  </div>
+  <div class="panel">
+    <h4>Tail sampling</h4>
+    <p>Every service records every span and sends it to a collector, which holds all spans of a trace until the trace is complete (for example 10 to 30 seconds), then decides: keep every trace with an error, every trace slower than 1 second, and 1 percent of the rest. It keeps the interesting traces, at the cost of memory in the collectors and of routing all spans of one trace to the same collector instance (the OpenTelemetry Collector does this with a load-balancing exporter keyed by trace ID).</p>
+  </div>
+</div>
+
+<p>Many teams combine them: head sampling at a generous rate to limit volume, tail sampling in the Collector to keep all errors and slow traces from what remains. Either way, record the sampling rate, so counts derived from traces can be scaled back up; for exact counts, use metrics.</p>
+
+<h3 id="tracing-mistakes">Common tracing mistakes</h3>
+
+<ul>
+  <li><strong>Broken propagation.</strong> One service, proxy or message queue that does not forward the trace headers splits every trace in two. Check propagation through every hop, including asynchronous ones.</li>
+  <li><strong>Missing spans.</strong> A trace that shows a 1,900 ms gap inside payments with no child span tells you little. Instrument database, cache and outbound HTTP calls, which automatic instrumentation does for most libraries.</li>
+  <li><strong>Span names with IDs in them.</strong> Name spans after the route template (<code>GET /v1/products/{id}</code>), never the raw path, or the backend cannot group them.</li>
+  <li><strong>Trusting timestamps across machines.</strong> Each span is timed by its own host's clock; clock skew can make a child appear to start before its parent. Durations within one span are reliable, offsets between hosts less so.</li>
+  <li><strong>Personal data in attributes.</strong> Query parameters, emails and card numbers end up in span attributes surprisingly often. Redact them in the SDK or the Collector.</li>
+</ul>
+
+<h2 id="slos">SLIs, SLOs and error budgets</h2>
+
+<p>A train company does not promise that every train will be on time; it promises, say, that 92 percent of trains will arrive within 5 minutes of the timetable, measures it every month, and refunds season-ticket holders if punctuality falls below a lower contractual line. That is the whole idea of service levels: an honest, measurable promise that is less than perfect, and a separate, looser contract with consequences.</p>
+
+<dl class="terms">
+  <dt>Service level indicator (SLI)</dt>
+  <dd>A measurement of the service as users experience it, best expressed as a ratio of good events to valid events: the share of checkout requests that succeeded, the share of product pages served in under 300 ms. A ratio is always between 0 and 100 percent, which makes it easy to compare and to set targets on.</dd>
+  <dt>Service level objective (SLO)</dt>
+  <dd>A target for an SLI over a time window: "99.9 percent of checkout requests succeed, measured over a rolling 30 days". It is an internal engineering target that decides how much effort reliability gets.</dd>
+  <dt>Service level agreement (SLA)</dt>
+  <dd>A contract with customers that names consequences, usually service credits, if a level is missed. It should be looser than the SLO (for example 99.5 percent against an SLO of 99.9 percent), so you notice and fix trouble long before you owe money.</dd>
+</dl>
+
+<h3 id="choosing-slis">Choosing SLIs</h3>
+
+<p>Start from what users do, not from what is easy to measure. List the critical user journeys, and for each pick one or two SLIs that would move if users were unhappy:</p>
+
+<table>
+  <thead><tr><th>User journey</th><th>SLI (good events / valid events)</th><th>SLO over 30 days</th></tr></thead>
+  <tbody>
+    <tr><td>Browse products</td><td>Product page API requests served without a <code>5xx</code> in under 300 ms</td><td>99.5%</td></tr>
+    <tr><td>Search</td><td>Search requests answered in under 500 ms</td><td>99%</td></tr>
+    <tr><td>Check out</td><td>Checkout requests that succeed (no <code>5xx</code>, no timeout)</td><td>99.9%</td></tr>
+    <tr><td>Check out</td><td>Successful checkouts completed in under 1 second</td><td>99%</td></tr>
+    <tr><td>Order confirmation</td><td>Confirmation emails sent within 5 minutes of the order (freshness)</td><td>99%</td></tr>
+  </tbody>
+</table>
+
+<p>Where you measure matters. Measurements in the user's browser or app (real user monitoring) are closest to the truth but noisy; the load balancer's logs see every request that reached you, including ones your service never answered; your service's own metrics miss requests that never reached it. Many teams use load balancer or gateway data for the SLI and add <strong>synthetic probes</strong> (scripted requests every minute from several regions) for journeys with little traffic. Client errors such as <code>404</code> and <code>429</code> are usually counted as valid and good, because the service did its job.</p>
+
+<h3 id="error-budgets">Error budgets</h3>
+
+<p>An SLO of 100 percent is the wrong target. Users cannot tell 99.99 percent from 100 percent through their own flaky Wi-Fi and phone networks, every extra nine costs far more than the last, and a team that may never fail can never change anything. The gap between perfect and the SLO is the <strong>error budget</strong>: the amount of unreliability you are allowed to spend, on incidents, risky releases, migrations and experiments.</p>
+
+<p>For checkout's 99.9 percent over 30 days the budget is 0.1 percent. In time, that is 30 &#215; 24 &#215; 60 &#215; 0.001 = <strong>43.2 minutes</strong> of complete outage a month. In requests, which is how a request-based SLI counts it: 500,000 checkouts a day is 15 million a month, so the budget is <strong>15,000 failed checkouts</strong>. A 10-minute outage at 3 a.m. and the same outage at the evening peak spend very different amounts of a request-based budget, which matches how much users actually suffered. Try other targets in the calculator below; the row for a 30-day month is the time budget.</p>
+
+<div class="play" data-play="nines" data-value="99.9"></div>
+
+<h3 id="error-budget-policy">The error budget policy</h3>
+
+<p>An error budget is only useful if everyone has agreed in advance what happens as it is spent. Product and engineering write down an <strong>error budget policy</strong>, for example:</p>
+
+<ul>
+  <li>While budget remains, the team ships as fast as it likes; spending budget on releases and experiments is the point.</li>
+  <li>If the budget for the last 30 days is exhausted, feature releases stop. Only fixes and reliability work ship until the SLI is back above the SLO.</li>
+  <li>Any single incident that uses more than 10 percent of the monthly budget gets a postmortem with prioritised action items.</li>
+  <li>If one dependency causes most of the spend, the team escalates to its owners with the numbers.</li>
+  <li>If the budget is never close to spent, the SLO may be too loose, or the team could take more risk and move faster.</li>
+</ul>
+
+<p>The policy turns arguments about "is the system reliable enough?" into a number both sides accepted beforehand.</p>
+
+<h3 id="burn-rate-alerts">Alerting on burn rate</h3>
+
+<p>"Page when the error rate is above 1 percent for 5 minutes" sounds reasonable, but it pages for short blips that barely touch the budget and stays quiet for a steady 0.5 percent that spends the whole month's budget in a week. Alert instead on how fast you are spending the budget. The <strong>burn rate</strong> is the observed error ratio divided by the budget ratio:</p>
+
+<pre class="code"><code>burn rate = error ratio / (1 - SLO)</code></pre>
+
+<p>A burn rate of 1 spends exactly the whole budget over the 30 days. A burn rate of 14.4 sustained for 1 hour spends 14.4 &#215; 1 hour / 720 hours = 2 percent of the monthly budget in that hour; at that pace, the budget is gone in about 2 days. For checkout's 99.9 percent SLO, a burn rate of 14.4 means an error ratio of 14.4 &#215; 0.1% = 1.44 percent.</p>
+
+<p>The Google SRE workbook recommends <strong>multi-window, multi-burn-rate</strong> alerts. Each alert checks a long window (is this significant?) and a short window one twelfth as long (is it still happening?), and fires only when both are above the threshold. The short window makes the alert stop within minutes of a fix instead of an hour later.</p>
+
+<table>
+  <thead><tr><th>Budget spent</th><th>Long window</th><th>Short window</th><th>Burn rate</th><th>Error ratio at 99.9%</th><th>Action</th></tr></thead>
+  <tbody>
+    <tr><td>2%</td><td>1 hour</td><td>5 minutes</td><td>14.4</td><td>1.44%</td><td>Page</td></tr>
+    <tr><td>5%</td><td>6 hours</td><td>30 minutes</td><td>6</td><td>0.6%</td><td>Page</td></tr>
+    <tr><td>10%</td><td>3 days</td><td>6 hours</td><td>1</td><td>0.1%</td><td>Ticket</td></tr>
+  </tbody>
+</table>
+
+<p>In Prometheus, recording rules compute the error ratio over each window once, and the alerting rule compares both windows with the threshold. These are the rules you load in this module's lab, written for a 99.5 percent SLO:</p>
+
+<pre class="yaml"><code>groups:
+  - name: shop-slo
+    rules:
+      - record: job:slo_errors_per_request:ratio_rate5m
+        expr: sum by (job) (rate(shop_http_requests_total{status=~"5.."}[5m])) / sum by (job) (rate(shop_http_requests_total[5m]))
+      - record: job:slo_errors_per_request:ratio_rate1h
+        expr: sum by (job) (rate(shop_http_requests_total{status=~"5.."}[1h])) / sum by (job) (rate(shop_http_requests_total[1h]))
+      - alert: ShopErrorBudgetFastBurn
+        expr: job:slo_errors_per_request:ratio_rate1h &gt; (14.4 * 0.005) and job:slo_errors_per_request:ratio_rate5m &gt; (14.4 * 0.005)
+        labels:
+          severity: page
+        annotations:
+          summary: "The shop is spending its 30-day error budget 14.4 times too fast"</code></pre>
+
+<p>Here is the fast-burn alert at work on checkout during a bad deploy.</p>
+
+<figure class="anim" data-interval="5000">
+<figcaption class="anim-title">A bad deploy burns the checkout error budget, and the two-window alert pages, then resolves</figcaption>
+<svg viewBox="0 0 720 322" role="img" aria-labelledby="burn-title">
+  <title id="burn-title">A timeline from 13:50 to 14:30. A deploy at 14:00 makes half of all checkouts fail until a rollback at 14:10. A 5-minute and a 1-hour window move with the current time; the page fires when both exceed 14.4 times the budget rate and resolves when the 5-minute window recovers. A bar shows the error budget left for the month</title>
+
+  <text class="k-t k-t-b" x="20" y="24">Checkout SLO: 99.9% succeed over 30 days</text>
+  <text class="k-t-sm k-t-e" x="700" y="24">budget: 15,000 failed checkouts a month</text>
+
+  <text class="k-t-sm k-t-helm" x="204" y="48" data-show="2-">14:00 deploy v2.31</text>
+  <text class="k-t-sm k-t-ok" x="364" y="48" data-show="4-">14:10 rollback</text>
+  <text class="k-t-sm" x="44" y="88">0.05% errors</text>
+  <path class="k-line-ok" d="M40 104 H168" data-show="1"/>
+  <path class="k-line-ok" d="M40 104 H200" data-show="2-"/>
+  <path class="k-line-ok" d="M360 104 H440" data-show="5-"/>
+  <rect class="s-bad" x="200" y="58" width="16" height="48" data-show="2"/>
+  <rect class="s-bad" x="200" y="58" width="32" height="48" data-show="3"/>
+  <rect class="s-bad" x="200" y="58" width="160" height="48" data-show="4-"/>
+  <text class="k-t-sm k-t-c k-t-bad" x="280" y="86" data-show="4-">50% of checkouts fail</text>
+  <path class="k-line-helm k-dash" d="M200 52 V112" data-show="2-"/>
+  <path class="k-line-ok k-dash" d="M360 52 V112" data-show="4-"/>
+
+  <path class="k-line" d="M40 112 H680"/>
+  <path class="k-line" d="M40 112 V118 M200 112 V118 M360 112 V118 M520 112 V118 M680 112 V118"/>
+  <text class="k-t-sm k-t-c" x="40" y="132">13:50</text>
+  <text class="k-t-sm k-t-c" x="200" y="132">14:00</text>
+  <text class="k-t-sm k-t-c" x="360" y="132">14:10</text>
+  <text class="k-t-sm k-t-c" x="520" y="132">14:20</text>
+  <text class="k-t-sm k-t-c" x="680" y="132">14:30</text>
+
+  <rect class="k-box" x="40" y="164" width="128" height="18" data-show="1"/>
+  <rect class="k-box" x="40" y="164" width="176" height="18" data-show="2"/>
+  <rect class="k-box" x="40" y="164" width="192" height="18" data-show="3"/>
+  <rect class="k-box" x="40" y="164" width="320" height="18" data-show="4"/>
+  <rect class="k-box" x="40" y="164" width="400" height="18" data-show="5-"/>
+  <text class="k-t-sm" x="48" y="177">last 1 hour</text>
+  <g data-pos="1:0,0;2:48,0;3:64,0;4:192,0;5:272,0">
+    <path class="k-line k-dash" d="M168 52 V116 M168 136 V186"/>
+    <rect class="k-pod-new" x="88" y="140" width="80" height="18"/>
+    <text class="k-t-sm k-t-c" x="128" y="153">5 min</text>
+    <text class="k-t-sm k-t-c k-t-b" x="168" y="198">now</text>
+  </g>
+
+  <rect class="s-good" x="40" y="208" width="200" height="48" rx="8" data-cls="1:s-good;2:s-bad;5:s-good"/>
+  <text class="k-t-sm k-t-c" x="140" y="226">5-minute window</text>
+  <text class="k-t k-t-b k-t-c" x="140" y="246" data-text="1:0.05% = 0.5&#215;;2:10% = 100&#215;;3:20% = 200&#215;;4:50% = 500&#215;;5:0.05% = 0.5&#215;">0.05% = 0.5&#215;</text>
+  <rect class="s-good" x="260" y="208" width="200" height="48" rx="8" data-cls="1:s-good;3:s-bad"/>
+  <text class="k-t-sm k-t-c" x="360" y="226">1-hour window</text>
+  <text class="k-t k-t-b k-t-c" x="360" y="246" data-text="1:0.05% = 0.5&#215;;2:0.9% = 9&#215;;3:1.7% = 17&#215;;4:8.4% = 84&#215;">0.05% = 0.5&#215;</text>
+  <rect class="s-good" x="480" y="208" width="200" height="48" rx="8" data-cls="1:s-good;3:s-bad;5:s-good"/>
+  <text class="k-t-sm k-t-c" x="580" y="226">page: both above 14.4&#215;</text>
+  <text class="k-t k-t-b k-t-c" x="580" y="246" data-text="1:quiet;2:quiet: 1 h still low;3:PAGE firing;4:firing, rolled back;5:resolved">quiet</text>
+
+  <text class="k-t-sm k-t-b" x="40" y="278">error budget left this month</text>
+  <text class="k-t-sm k-t-e" x="680" y="278">day 12 of 30</text>
+  <rect class="k-ghost" x="40" y="286" width="640" height="24"/>
+  <rect class="s-good" x="40" y="286" width="512" height="24" data-show="1"/>
+  <rect class="s-good" x="40" y="286" width="504" height="24" data-show="2"/>
+  <rect class="s-bad" x="544" y="286" width="8" height="24" data-show="2"/>
+  <rect class="s-good" x="40" y="286" width="497" height="24" data-show="3"/>
+  <rect class="s-bad" x="537" y="286" width="15" height="24" data-show="3"/>
+  <rect class="s-good" x="40" y="286" width="435" height="24" data-show="4-"/>
+  <rect class="s-bad" x="475" y="286" width="77" height="24" data-show="4-"/>
+  <text class="k-t-sm k-t-b" x="50" y="302" data-text="1:12,000 of 15,000 left (80%);2:11,820 left: 180 lost every minute;3:11,640 left (77.6%);4:10,200 left (68%): 1,800 spent;6:10,200 left (68%): postmortem due">12,000 of 15,000 left (80%)</text>
+</svg>
+<ol class="anim-steps">
+  <li>Day 12 of the month, 13:58. Checkout fails 0.05 percent of the time, a burn rate of 0.5: half the sustainable pace. Both windows are far below the threshold of 14.4 (an error ratio of 1.44 percent), and 80 percent of the month's budget of 15,000 failed checkouts is left.</li>
+  <li>At 14:00 version 2.31 is deployed everywhere at once, and half of all checkouts start failing. With about 6 checkouts a second, that is 180 failed checkouts a minute. At 14:01 the 5-minute window already shows a 10 percent error ratio (100 times the budget rate), but the 1-hour window, still full of good minutes, shows 0.9 percent: below 14.4 times. No page yet, which is what stops a one-minute blip from waking anyone.</li>
+  <li>At about 14:02 the 1-hour window also passes 1.44 percent. Both windows are above the threshold, so the alert pages the on-call engineer. 360 checkouts have failed so far.</li>
+  <li>The on-call engineer opens the dashboard, sees the deploy marker lined up with the jump in errors, and rolls back. By 14:10 errors are back to normal. Ten minutes at 50 percent cost 1,800 failed checkouts: 12 percent of the whole month's budget.</li>
+  <li>At 14:15 the 5-minute window contains only healthy minutes again and falls below the threshold, so the alert resolves. The 1-hour window still says 8.4 percent and will for most of the hour; if the alert used only the long window, it would keep paging for an hour after the fix.</li>
+  <li>68 percent of the budget is left, so releases may continue, but the policy says an incident that uses more than 10 percent gets a postmortem. Its obvious action item: release to 1 percent of traffic first. A canary at 1 percent would have caught it after fewer than 20 failed checkouts instead of 1,800.</li>
+</ol>
+</figure>
+
+<h3 id="alerting">Alert on symptoms, not causes</h3>
+
+<p>A <strong>page</strong> interrupts a person, perhaps at 3 a.m. It must be urgent, actionable and about something users feel. That points to three tiers:</p>
+
+<ul>
+  <li><strong>Page on symptoms</strong>: SLO burn rate, the checkout being down, the site returning errors. Users are hurting now, and a human must act.</li>
+  <li><strong>Ticket on causes that will become symptoms</strong>: a disk 80 percent full and growing, a TLS certificate expiring in 14 days, a replica falling behind. Someone should fix it this week, during the day.</li>
+  <li><strong>Dashboard everything else</strong>: CPU at 90 percent on one instance is not an emergency if latency is fine. It is useful context while you investigate.</li>
+</ul>
+
+<p>Review every page afterwards: if nobody needed to do anything, fix the alert or delete it. Alerts that cry wolf teach people to ignore pages, which is how a real incident goes unanswered; the Security track discusses this as <a href="../security/16-security-operations.html#alert-fatigue">alert fatigue</a>.</p>
+
+<h3 id="on-call">On-call, runbooks and incidents</h3>
+
+<p>Someone must answer the page. An <strong>on-call rotation</strong> shares that duty: a primary who responds within minutes and a secondary as backup, usually for a week at a time, with a clean handoff of open issues at each change. A sustainable 24-hour rotation needs enough people that each is on call rarely (the Google SRE book suggests at least eight engineers for one site, or six per site for two sites that split the day); teams in several time zones can "follow the sun" so nobody is paged at night.</p>
+
+<p>Every alert links to a <strong>runbook</strong>: what the alert means and how users are affected, the dashboards and queries to open first, safe first actions (roll back, flip a kill switch, fail over), how to tell whether they worked, and whom to escalate to. Runbooks turn a 3 a.m. puzzle into a checklist, and the steps that work every time are candidates for automation.</p>
+
+<p>When an incident is serious, give people clear roles so they do not all debug the same thing: an <strong>incident commander</strong> who coordinates and decides, an <strong>operations lead</strong> who changes the system, and a <strong>communications lead</strong> who updates the status page and stakeholders. Measure how long incidents take to detect and to resolve (mean time to detect, MTTD, and mean time to resolve, MTTR), because both spend error budget. The Security track's <a href="../security/16-security-operations.html#incident-response">incident response</a> section covers the same lifecycle for security incidents.</p>
+
+<h3 id="postmortems">Blameless postmortems</h3>
+
+<p>After an incident, write a <strong>postmortem</strong>: a short document that records what happened and what will change so it does not happen again. A useful one has a summary, the impact (which users, for how long, how much error budget), a timeline with times in UTC, the root cause and contributing factors, what went well, what went badly, where you got lucky, and action items, each with an owner and a due date.</p>
+
+<p>Make it <strong>blameless</strong>. Assume that everyone acted reasonably given what they knew at the time, and ask why the system let a reasonable action cause harm: "the deploy pipeline allowed a full rollout with no canary" leads to a fix; "Sam deployed a bad build" leads to people hiding mistakes. Share postmortems widely, track their action items to completion, and look across them for patterns: the same contributing factor in three postmortems is a project, not an accident.</p>
+
+<h2 id="deployments">Shipping changes safely</h2>
+
+<p>A restaurant with a new dish does not replace the whole menu on a Saturday night. It offers the dish as a special to a few tables, watches their faces and the plates that come back, and only then prints it on the menu. If diners hate it, it disappears quietly and the evening goes on. Software releases work best the same way: expose a change to a few users, compare, then widen or withdraw.</p>
+
+<p>Changes cause most outages; the Google SRE book estimates that roughly 70 percent of outages come from changes to a live system. You cannot stop changing, so make every change small, expose it gradually, watch the right metrics while you do, and make rolling back fast and boring. The main strategies:</p>
+
+<dl class="terms">
+  <dt>Recreate</dt>
+  <dd>Stop every old instance, then start the new ones. Simple, and the only option when two versions cannot run side by side, but users see downtime between the two.</dd>
+  <dt>Rolling update</dt>
+  <dd>Replace instances a few at a time (say 25 percent), waiting for each new one to pass its readiness check. No downtime and little extra capacity, but for a while old and new versions serve traffic together, and a bad version reaches more users with every batch until someone stops it.</dd>
+  <dt>Blue-green</dt>
+  <dd>Run the new version (green) at full size next to the old one (blue), test it, then switch all traffic at once at the load balancer or DNS. Rolling back is switching back, in seconds. It costs double capacity during the switch, and both colours usually share one database, so the schema must suit both.</dd>
+  <dt>Canary</dt>
+  <dd>Send a small share of real traffic (1 percent, then 10, then 50) to the new version, compare its metrics with the old version's at each step, and promote or roll back automatically. A bad version hurts few users for a few minutes.</dd>
+  <dt>Feature flag</dt>
+  <dd>Ship the new code switched off, then turn it on at run time for chosen users, a percentage or a region, without a deploy. Separates deploying code from releasing a feature.</dd>
+  <dt>Dark launch and shadow traffic</dt>
+  <dd>Run the new code on real traffic without showing users its results: either call it and discard the answer, or copy (mirror) production requests to it. You learn how it performs under real load before anyone depends on it.</dd>
+</dl>
+
+<p>Here is a canary release of the catalog service, which serves the product pages: version 4.12 replaces 4.11.</p>
+
+<figure class="anim" data-interval="4800">
+<figcaption class="anim-title">A canary release: 1 percent, analysis, 10 percent, a failed analysis, automatic rollback, then a fixed version promoted</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="canary-title">
+  <title id="canary-title">A router splits shoppers' traffic between ten stable pods running version 4.11 and one canary pod running version 4.12. An automated analysis compares error rate and p99 latency at 1 percent and 10 percent. At 10 percent the canary fails and traffic returns to stable; a fixed version 4.12.1 later passes every step and takes all traffic</title>
+
+  <text class="k-t-sm k-t-b" x="20" y="30">canary steps</text>
+  <rect class="k-box" x="20" y="40" width="70" height="30" rx="6" data-cls="1:k-box;2:s-warn;4:s-good"/>
+  <text class="k-t k-t-b k-t-c" x="55" y="60">1%</text>
+  <path class="k-line" d="M90 55 H101" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="105" y="40" width="70" height="30" rx="6" data-cls="1:k-box;4:s-warn;5:s-bad;7:s-good"/>
+  <text class="k-t k-t-b k-t-c" x="140" y="60">10%</text>
+  <path class="k-line" d="M175 55 H186" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="190" y="40" width="70" height="30" rx="6" data-cls="1:k-box;7:s-good"/>
+  <text class="k-t k-t-b k-t-c" x="225" y="60">50%</text>
+  <path class="k-line" d="M260 55 H271" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="275" y="40" width="70" height="30" rx="6" data-cls="1:k-box;7:s-good"/>
+  <text class="k-t k-t-b k-t-c" x="310" y="60">100%</text>
+
+  <rect class="k-box" x="20" y="120" width="120" height="70" rx="8"/>
+  <use href="#i-user" x="30" y="132" width="28" height="28"/>
+  <text class="k-t k-t-b" x="66" y="151">shoppers</text>
+  <text class="k-t-sm" x="30" y="178">alice, bob, ...</text>
+  <path class="k-line" d="M140 155 H166" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="170" y="115" width="150" height="80" rx="8"/>
+  <use href="#i-lb" x="180" y="127" width="26" height="26"/>
+  <text class="k-t k-t-b" x="214" y="145">router</text>
+  <text class="k-t-sm" x="180" y="172" data-text="1:stable 100%;2:stable 99%, canary 1%;4:stable 90%, canary 10%;6:stable 100%, canary 0%;7:canary 100%">stable 100%</text>
+  <text class="k-t-sm" x="180" y="188">split by weight</text>
+
+  <path class="k-line-ok" d="M320 140 C350 140 350 80 376 80" marker-end="url(#k-arrow-ok)" data-show="1-6"/>
+  <path class="k-line k-dash" d="M320 140 C350 140 350 80 376 80" data-show="7"/>
+  <path class="k-line-helm" d="M320 170 C350 170 350 230 376 230" marker-end="url(#k-arrow-helm)" data-show="2-5,7"/>
+  <path class="k-line k-dash" d="M320 170 C350 170 350 230 376 230" data-show="1,6"/>
+
+  <rect class="k-panel" x="380" y="30" width="320" height="110" rx="8"/>
+  <text class="k-t k-t-b" x="392" y="54">stable: v4.11</text>
+  <rect class="k-pod" x="392" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="422" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="452" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="482" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="512" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="542" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="572" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="602" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="632" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <rect class="k-pod" x="662" y="68" width="24" height="24" rx="4" data-cls="1:k-pod;7:k-ghost"/>
+  <text class="k-t-sm" x="392" y="118" data-text="1:10 pods take all traffic;2:10 pods take 99% of traffic;4:10 pods take 90% of traffic;6:10 pods take all traffic again;7:scaled to 0 after the promotion">10 pods take all traffic</text>
+
+  <rect class="k-panel" x="380" y="180" width="320" height="110" rx="8"/>
+  <text class="k-t k-t-b" x="392" y="204" data-text="1:canary: none yet;2:canary: v4.12;7:canary: v4.12.1, promoted">canary: none yet</text>
+  <rect class="k-pod-new" x="392" y="218" width="24" height="24" rx="4" data-show="2-" data-cls="1:k-pod-new;5:k-pod-bad;6:k-ghost;7:k-pod-new"/>
+  <rect class="k-pod-new" x="422" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="452" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="482" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="512" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="542" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="572" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="602" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="632" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <rect class="k-pod-new" x="662" y="218" width="24" height="24" rx="4" data-show="7"/>
+  <text class="k-t-sm" x="392" y="268" data-text="1:the new version is not running yet;2:1 pod, weighted to 1% of traffic;4:the same pod, weighted to 10%;5:errors and latency far above baseline;6:weight 0, then scaled to 0;7:10 pods take all traffic">the new version is not running yet</text>
+
+  <rect class="k-panel" x="20" y="215" width="330" height="95" rx="8"/>
+  <text class="k-t-sm k-t-b" x="34" y="236">automated analysis: canary vs baseline</text>
+  <text class="k-t-sm" x="34" y="258" data-text="1:errors: no canary to compare;2:errors: collecting for 10 minutes;3:errors: baseline 0.05%, canary 0.06%;4:errors: collecting for 10 minutes;5:errors: baseline 0.05%, canary 2.4%;6:errors: the canary gets no traffic;7:errors: equal at 1%, 10% and 50%">errors: no canary to compare</text>
+  <text class="k-t-sm" x="34" y="278" data-text="1:p99: no canary to compare;2:p99: collecting;3:p99: baseline 180 ms, canary 190 ms;4:p99: collecting;5:p99: baseline 180 ms, canary 1,250 ms;6:p99: not measured;7:p99: 180 ms vs 185 ms">p99: no canary to compare</text>
+  <text class="k-t-sm k-t-b" x="34" y="298" data-cls="1:;3:k-t-ok;4:;5:k-t-bad;6:;7:k-t-ok" data-text="1:verdict: none;2:verdict: pending;3:verdict: PASS, step up to 10%;4:verdict: pending;5:verdict: FAIL, roll back;6:rolled back automatically in 30 s;7:verdict: PASS at every step">verdict: none</text>
+</svg>
+<ol class="anim-steps">
+  <li>Version 4.11 runs on 10 stable pods and takes all traffic. The router (a service mesh, an ingress controller or the API gateway) can split requests by weight, independent of how many pods each version has.</li>
+  <li>The pipeline starts one pod of version 4.12 and sets its weight to 1 percent. The catalog serves about 8,000 requests a second on average (70 percent of the shop's 11,600), so 1 percent is about 80 a second: nearly 50,000 requests to compare over the 10 minutes the analysis collects metrics.</li>
+  <li>The analysis compares the canary with the baseline: error rate 0.06 percent against 0.05, p99 latency 190 ms against 180. Both are within the limits set in advance (for example no more than 0.5 percent errors and no more than 20 percent slower), so the verdict is pass.</li>
+  <li>The canary's weight goes up to 10 percent, and the analysis starts again. Some problems only show at higher traffic: a cache that fills up, a lock that starts to contend, a slow query that only some customers trigger.</li>
+  <li>At 10 percent, the canary fails 2.4 percent of requests and its p99 is 1,250 ms. The analysis fails. In the error budget walkthrough above, a bad release reached every customer for 10 minutes; this one reached 10 percent of them.</li>
+  <li>The rollout controller sets the canary's weight to 0 and scales it down, without waiting for a human; the stable version takes all traffic again within seconds. The on-call engineer gets a notification, not a 3 a.m. page about a live outage.</li>
+  <li>The team finds the bug and ships 4.12.1. It passes the analysis at 1, 10 and 50 percent and is promoted to 100 percent; it becomes the new stable version, and the old pods are scaled to 0.</li>
+</ol>
+</figure>
+
+<h3 id="canary-analysis">Automated canary analysis</h3>
+
+<p>A canary is only as good as the comparison behind it. Compare the canary with a <strong>baseline</strong>: a few pods of the current version started at the same moment and given the same share of traffic, so you compare like with like (fresh pods with cold caches on both sides, the same traffic mix), not a new pod with long-warmed ones. Compare the golden signals (error rate, latency percentiles, saturation) and at least one business metric, such as orders per minute per pod, because a bug that makes the "buy" button disappear produces no errors at all. Decide the pass and fail thresholds before the release, and let the controller act on them. Low-traffic services need longer steps: 1 percent of checkout's 6 orders a second is only about 36 checkouts in 10 minutes, enough to catch a version that fails half of them but not a small regression.</p>
+
+<p>Tools that do this include <strong>Argo Rollouts</strong> (an <code>AnalysisTemplate</code> runs Prometheus queries at each step), <strong>Flagger</strong>, and <strong>Spinnaker</strong> with Kayenta, which applies a statistical test to the two sets of metrics. Weighted routing usually comes from a service mesh (Istio, Linkerd), an ingress controller or Envoy, so 1 percent does not require 100 pods. The CNCF track covers Argo in <a href="../cncf/delivery.html#argo">Packaging, CI/CD and GitOps</a>, and the Kubernetes track shows the basic Deployment versions of these strategies in <a href="../modules/07-deployments.html#canary">ReplicaSets and Deployments</a>.</p>
+
+<p>Roll out <strong>across failure domains</strong> too: one availability zone, one region or one cell at a time, with a bake time between them, so that a bad change that passes the canary still cannot take down every region at once.</p>
+
+<h3 id="feature-flags">Feature flags</h3>
+
+<p>A feature flag is a run-time switch in the code: <code>if flags.enabled("new-checkout", user) { ... }</code>. The new code ships to production switched off; you then turn it on for employees, for 1 percent of customers, for one country, and finally for everyone, with no deploy at each step. If something goes wrong you switch it off in seconds, and the same mechanism gives you kill switches for expensive features during overload (see <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>).</p>
+
+<p><strong>OpenFeature</strong> is a CNCF standard API for flags, so application code does not depend on one vendor; providers include LaunchDarkly, Unleash, Flagsmith and the open-source flagd. See <a href="../cncf/platform.html#openfeature">OpenFeature</a> in the CNCF track. Two costs come with flags: every flag doubles the code paths to test, and old flags pile up as dead code. Give each flag an owner and an expiry date, and remove it once the feature is fully released.</p>
+
+<h3 id="dark-launch-shadow">Dark launches and shadow traffic</h3>
+
+<p>In a <strong>dark launch</strong> the new code runs for real users but its result is hidden: the product page calls the new recommendation service and logs its answer next to the old one, while still showing the old recommendations. In <strong>shadow traffic</strong> (also called mirroring), the proxy copies production requests to the new version and throws its responses away; Envoy, Istio and nginx (with its <code>mirror</code> directive) can all do this. Both let you measure latency, errors and correctness under real load before anyone relies on the result.</p>
+
+<p>The danger is side effects. A mirrored <code>POST /v1/orders</code> would place a second order and charge alice twice. Mirror only reads, or point the shadow at stubbed dependencies, and make sure it cannot send emails or call the payment provider. Remember that shadowing doubles the load on everything the new version calls.</p>
+
+<h3 id="strategy-compare">Choosing a strategy</h3>
+
+<table>
+  <thead><tr><th>Strategy</th><th>Downtime</th><th>Extra capacity</th><th>Rollback</th><th>Users exposed to a bad version</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>Recreate</td><td>Yes</td><td>None</td><td>Redeploy the old version (minutes)</td><td>All</td><td>Only for development or versions that cannot coexist</td></tr>
+    <tr><td>Rolling update</td><td>None</td><td>A few instances</td><td>Roll back the same way (minutes)</td><td>A growing share until stopped</td><td>Two versions at once; readiness checks must be meaningful</td></tr>
+    <tr><td>Blue-green</td><td>None</td><td>Double during the switch</td><td>Switch back (seconds)</td><td>All, after the switch</td><td>Shared database; cost</td></tr>
+    <tr><td>Canary</td><td>None</td><td>Small</td><td>Weight to 0 (seconds, automatic)</td><td>1 to 10 percent, for minutes</td><td>Needs good metrics, enough traffic and weighted routing</td></tr>
+    <tr><td>Feature flag</td><td>None</td><td>None</td><td>Flip the flag (seconds)</td><td>Whoever you choose</td><td>Flag debt; combinations to test</td></tr>
+    <tr><td>Shadow traffic</td><td>None</td><td>A full copy</td><td>Nothing to roll back</td><td>None</td><td>Duplicated side effects; double load on dependencies</td></tr>
+  </tbody>
+</table>
+
+<p>Most mature teams combine them: every deploy goes out as a canary, across one region at a time, and risky features also sit behind a flag. The common mistakes are deploying a code change and a database change in one step, having no tested way back (a migration that cannot be undone, a new data format the old version cannot read), deploying to every region at once, pushing configuration changes outside the pipeline (configuration is code and fails like code), and judging a canary on too little traffic or on technical metrics alone.</p>
+
+<h2 id="schema-migrations">Zero-downtime schema migrations</h2>
+
+<p>Engineers who replace a road bridge do not close the road for a year. They build the new bridge next to the old one, open it, move the traffic across lane by lane, and only then demolish the old bridge. At every point, traffic has a working way across, and until the old bridge is gone they can still move traffic back.</p>
+
+<p>Databases need the same care, for two reasons. First, during a rolling update or a canary, old and new versions of the code run at the same time against the same database, and a rollback brings the old version back after the migration. So every schema change must work with the code before and after it. Renaming a column in one step breaks whichever version expects the other name. Second, some changes lock or rewrite the whole table: the shop's <code>orders</code> table grows by 500,000 rows a day, about 182 million rows a year, and a change that rewrites it under an exclusive lock blocks every checkout for as long as the rewrite takes.</p>
+
+<p>The answer is <strong>expand and contract</strong> (also called parallel change): split one breaking change into several small, backward-compatible steps, each deployed and verified on its own. Here the shop replaces <code>orders.total</code>, a decimal amount, with <code>total_cents</code>, an integer, a common fix for rounding errors in money.</p>
+
+<figure class="anim" data-interval="5000">
+<figcaption class="anim-title">Expand and contract: replacing a column without downtime in six deploys</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="migrate-title">
+  <title id="migrate-title">The application moves from writing and reading the old total column to the new total_cents column in six steps: add the column, write both, backfill old rows, read the new column, stop writing the old one, and drop it</title>
+
+  <rect class="k-box" x="20" y="96" width="170" height="96" rx="8"/>
+  <use href="#i-code" x="30" y="108" width="26" height="26"/>
+  <text class="k-t k-t-b" x="64" y="126" data-text="1:app v1;2:app v2;4:app v3;5:app v4">app v1</text>
+  <text class="k-t-sm" x="64" y="144">rolling deploys</text>
+  <text class="k-t-sm" x="30" y="174" data-text="1:old code, unchanged;2:writes both columns;4:reads the new column;5:new column only">old code, unchanged</text>
+
+  <path class="k-line-helm" d="M24 226 H52"/>
+  <text class="k-t-sm" x="58" y="230">writes</text>
+  <path class="k-line-ok" d="M110 226 H138"/>
+  <text class="k-t-sm" x="144" y="230">reads</text>
+
+  <g data-show="3">
+    <rect class="k-pod-new" x="215" y="26" width="170" height="50" rx="8"/>
+    <text class="k-t-sm k-t-b" x="225" y="46">backfill job</text>
+    <text class="k-t-sm" x="225" y="64">batches of 10,000 rows</text>
+    <path class="k-line-helm" d="M385 51 H396" marker-end="url(#k-arrow-helm)"/>
+  </g>
+
+  <path class="k-line-helm" d="M190 118 C300 118 330 148 408 148" marker-end="url(#k-arrow-helm)" data-show="1-4"/>
+  <path class="k-line-helm" d="M190 136 C300 136 330 184 408 184" marker-end="url(#k-arrow-helm)" data-show="2-"/>
+  <path class="k-line-ok" d="M408 158 C330 158 300 154 194 154" marker-end="url(#k-arrow-ok)" data-show="1-3"/>
+  <path class="k-line-ok" d="M408 194 C330 194 300 172 194 172" marker-end="url(#k-arrow-ok)" data-show="4-"/>
+
+  <rect class="k-panel" x="400" y="30" width="300" height="190" rx="8"/>
+  <use href="#i-db" x="412" y="38" width="24" height="24"/>
+  <text class="k-t k-t-b" x="444" y="56">orders (182 million rows)</text>
+  <rect class="k-box" x="412" y="66" width="276" height="30" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="422" y="86">id bigint</text>
+  <text class="k-t-sm k-t-e" x="680" y="86">primary key</text>
+  <rect class="k-box" x="412" y="102" width="276" height="30" rx="4"/>
+  <text class="k-t-sm k-t-mono" x="422" y="122">customer_id bigint</text>
+  <rect class="k-box" x="412" y="138" width="276" height="30" rx="4" data-cls="1:k-box;6:k-ghost"/>
+  <text class="k-t-sm k-t-mono" x="422" y="158">total numeric(10,2)</text>
+  <text class="k-t-sm k-t-e" x="680" y="158" data-text="1:read and written;2:read, dual-written;4:written only;5:no longer used;6:dropped">read and written</text>
+  <rect class="k-pod-new" x="412" y="174" width="276" height="30" rx="4" data-cls="1:k-pod-new;5:k-pod"/>
+  <text class="k-t-sm k-t-mono" x="422" y="194">total_cents bigint</text>
+  <text class="k-t-sm k-t-e" x="680" y="194" data-text="1:new: NULL everywhere;2:filled for new rows;3:being backfilled;4:read and written;5:the only total">new: NULL everywhere</text>
+
+  <rect class="k-panel" x="20" y="246" width="680" height="54" rx="8"/>
+  <text class="k-t k-t-b" x="32" y="268" data-text="1:1. Expand: add the new column, nullable;2:2. Dual write: new code writes both columns;3:3. Backfill old rows in small batches;4:4. Switch reads to the new column;5:5. Stop writing the old column;6:6. Contract: drop the old column">1. Expand: add the new column, nullable</text>
+  <text class="k-t-sm k-t-e" x="688" y="268" data-text="1:safe to roll back;6:no way back but a restore">safe to roll back</text>
+  <text class="k-t-sm k-t-mono" x="32" y="288" data-text="1:ALTER TABLE orders ADD COLUMN total_cents bigint;2:INSERT INTO orders (..., total, total_cents) VALUES (..., 19.99, 1999);3:UPDATE orders SET total_cents = round(total * 100) WHERE id BETWEEN $1 AND $2;4:SELECT id, total_cents FROM orders WHERE id = $1;5:ALTER TABLE orders ALTER COLUMN total DROP NOT NULL;6:ALTER TABLE orders DROP COLUMN total">ALTER TABLE orders ADD COLUMN total_cents bigint</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Expand.</strong> Add <code>total_cents</code> as a nullable column with no default. In PostgreSQL this changes only the catalog and finishes in milliseconds, whatever the table's size. The running code (v1) does not know the column exists, so nothing changes for it.</li>
+  <li><strong>Dual write.</strong> Deploy v2, which writes both columns on every insert and update but still reads <code>total</code>. During the rolling update v1 and v2 run side by side, and both work. New rows now have both values; old rows still have <code>NULL</code> in <code>total_cents</code>.</li>
+  <li><strong>Backfill.</strong> A background job fills <code>total_cents</code> for the old rows, 10,000 rows per transaction, pausing when replica lag or database load rises. Each batch is idempotent, so the job can stop and resume safely. Afterwards, a check confirms that no row has <code>total_cents IS NULL</code> and that both columns agree.</li>
+  <li><strong>Switch reads.</strong> Deploy v3, which reads <code>total_cents</code> (often behind a feature flag, so you can switch back instantly) and still writes both. If anything looks wrong, turn the flag off: the old column is still complete and correct.</li>
+  <li><strong>Stop writing the old column.</strong> First drop any <code>NOT NULL</code> constraint on <code>total</code>, so inserts that leave it out still succeed, then deploy v4, which writes only <code>total_cents</code>. Rolling back to v3 is still possible, though rows written by v4 have no <code>total</code>, so a rollback that far would need a small backfill in the other direction.</li>
+  <li><strong>Contract.</strong> Once nothing reads <code>total</code> (check reports, analytics jobs, data exports and any query that uses <code>SELECT *</code>), drop it. This is the only step that cannot be undone without restoring a backup, which is why it comes last, often weeks later.</li>
+</ol>
+</figure>
+
+<h3 id="online-schema-change">Changing big tables online</h3>
+
+<p>Even backward-compatible changes can hurt if they take strong locks on a busy table. In PostgreSQL 17, the usual safe forms are:</p>
+
+<ul>
+  <li><strong>Adding a column</strong> that is nullable or has a constant default only updates the catalog (since PostgreSQL 11); changing a column's type usually rewrites the whole table, so do that with expand and contract instead.</li>
+  <li><strong>Creating an index</strong> with <code>CREATE INDEX CONCURRENTLY</code> builds it without blocking writes. It is slower, cannot run inside a transaction block, and if it fails it leaves an invalid index that you drop and build again.</li>
+  <li><strong>Adding a constraint</strong> in two steps: <code>ADD CONSTRAINT ... NOT VALID</code> applies it to new rows at once, and <code>VALIDATE CONSTRAINT</code> checks the existing rows later under a weaker lock that lets reads and writes continue. A validated <code>CHECK (column IS NOT NULL)</code> constraint also lets <code>SET NOT NULL</code> skip its full-table scan.</li>
+  <li><strong>Setting <code>lock_timeout</code></strong> before any DDL. An <code>ALTER TABLE</code> that waits behind a long-running query holds its place in the lock queue, and every query that arrives after it waits too; a short timeout makes it give up and retry instead of freezing checkout.</li>
+</ul>
+
+<p>This is how the shop fixes the slow payment lookup from the trace, and how it makes <code>total_cents</code> mandatory after the backfill:</p>
+
+<pre class="code" data-lang="SQL"><code>SET lock_timeout = '3s';
+CREATE INDEX CONCURRENTLY payments_idempotency_key_idx ON payments (idempotency_key);
+ALTER TABLE orders ADD CONSTRAINT total_cents_not_null CHECK (total_cents IS NOT NULL) NOT VALID;
+ALTER TABLE orders VALIDATE CONSTRAINT total_cents_not_null;
+ALTER TABLE orders ALTER COLUMN total_cents SET NOT NULL;</code></pre>
+
+<p>Other tools fill the gaps. For MySQL, <strong>gh-ost</strong> (from GitHub, which follows the binary log) and <strong>pt-online-schema-change</strong> (from Percona, which uses triggers) create a copy of the table with the new schema, copy rows across in small chunks while keeping the copy in sync, and then swap the tables with a quick rename; MySQL 8 can also apply some changes instantly with <code>ALGORITHM=INSTANT</code>. For PostgreSQL, <strong>pgroll</strong> automates expand and contract, and <strong>pg_repack</strong> rebuilds bloated tables without long locks. Whatever you use, keep migrations as versioned files run by one tool (Flyway, Liquibase, Alembic or your framework's migrations) from the deploy pipeline, never by hand.</p>
+
+<p>The common mistakes: renaming or retyping a column in one step; backfilling millions of rows in a single transaction, which holds locks, bloats the table and makes replicas fall behind; dropping a column that a report or an ORM's <code>SELECT *</code> still reads; and running the contract step without a fresh, tested backup.</p>
+
+<h2 id="autoscaling">Autoscaling</h2>
+
+<p>A supermarket opens more tills when the queues get long and closes them when the shop is quiet. It also puts extra staff on every Saturday without waiting for the queues, and hires extra help weeks before the holidays. Those are the three kinds of autoscaling: reacting to load, following a schedule, and predicting demand.</p>
+
+<dl class="terms">
+  <dt>Reactive (target tracking)</dt>
+  <dd>Keep a metric near a target by adding or removing instances: "keep average CPU at 60 percent", "keep 600 requests per second per instance". Simple and automatic, but always a step behind, because the load has to arrive before the metric moves, and a new instance takes time to start.</dd>
+  <dt>Scheduled</dt>
+  <dd>Change capacity at set times: more instances every weekday at 08:00, fewer at midnight, many more 30 minutes before a flash sale starts.</dd>
+  <dt>Predictive</dt>
+  <dd>Forecast the next hours from past daily and weekly patterns and scale ahead of them, as AWS EC2 Auto Scaling's predictive scaling does. It handles regular peaks well and surprises not at all, so it is combined with reactive scaling.</dd>
+</dl>
+
+<p>Pick the signal that tracks the real bottleneck. CPU suits CPU-bound services. Requests per second per instance suits web APIs, whose CPU use can lag. Queue depth per worker, or Kafka consumer lag, suits background workers, which KEDA scales on in Kubernetes. Latency is a poor scaling signal, because it also rises when a dependency is slow, and adding instances then only adds load on that dependency.</p>
+
+<p>The numbers for the shop's API: suppose one instance serves 1,000 requests per second at full CPU, and you target 60 percent, so 600 each. The average 11,600 requests per second needs 20 instances and the 35,000 peak needs 59. A new virtual machine takes one to a few minutes to boot and warm up, and a container on an existing node a few seconds to a minute, so reactive scaling cannot catch a flash sale where 2 million shoppers arrive in one minute. For that, scale up on a schedule before the sale and rely on load shedding for the rest.</p>
+
+<p>Damp the control loop so it does not flap. Scale up quickly and down slowly: the Kubernetes Horizontal Pod Autoscaler, for example, waits 300 seconds by default before acting on a lower recommendation. Use <strong>cooldowns</strong> so the effect of one scaling action is visible before the next, <strong>scale-in protection</strong> for instances in the middle of long jobs, connection draining before an instance is removed (see <a href="05-load-balancing.html">Load balancing</a>), and <strong>warm pools</strong> of pre-initialised, stopped instances that start much faster than new ones. Keep a minimum per availability zone, so a scaled-in fleet still survives losing a zone.</p>
+
+<p>Set a maximum too, and think about what the maximum does downstream. 59 instances with 20 database connections each want 1,180 connections, while PostgreSQL's default <code>max_connections</code> is 100: put a connection pooler such as PgBouncer in between, or autoscaling will take down the database. New instances start with cold caches, and a metric that misbehaves can scale you into a large bill. The Kubernetes track teaches the Horizontal Pod Autoscaler, KEDA, the Cluster Autoscaler and Karpenter in <a href="../modules/16-autoscaling.html">Autoscaling</a>.</p>
+
+<h2 id="capacity-planning">Capacity planning and load testing</h2>
+
+<p>A wedding caterer plans from the number of guests, how much each one eats, and a margin for the cousins nobody mentioned, and does a tasting before the day. Capacity planning is the same: forecast demand, measure what one unit of capacity serves, add margin for failures and surprises, and test the result before the big day.</p>
+
+<ol>
+  <li><strong>Forecast demand</strong>: organic growth, the daily and weekly cycle, seasonal peaks (holiday traffic can be several times a normal peak), and planned events such as marketing campaigns and flash sales.</li>
+  <li><strong>Measure capacity per instance</strong> with a load test: increase the load until latency starts to climb steeply. That knee, not the point where it falls over, is the instance's usable capacity.</li>
+  <li><strong>Add headroom</strong>: plan to run at no more than about 60 to 70 percent at peak, so that bursts and slow dependencies do not push you over the knee.</li>
+  <li><strong>Survive failures</strong>: with three availability zones, losing one must leave enough. If the shop needs 50 instances at peak (35,000 requests per second at 70 percent of 1,000 each), the two surviving zones must hold 50 between them, so run 25 per zone: 75 in total.</li>
+  <li><strong>Respect lead times</strong>: cloud quotas, reserved capacity and database hardware take days to weeks to change. A bigger database is the slowest thing to get, so plan it furthest ahead (estimation techniques are in <a href="02-estimation.html">Back-of-the-envelope estimation</a>).</li>
+</ol>
+
+<h3 id="load-testing">Load testing</h3>
+
+<p>Different tests answer different questions:</p>
+
+<table>
+  <thead><tr><th>Test</th><th>Shape of the load</th><th>What it finds</th><th>For the shop</th></tr></thead>
+  <tbody>
+    <tr><td>Load test</td><td>The expected peak, held for 30 to 60 minutes</td><td>Whether you meet your SLOs at peak</td><td>35,000 requests per second with the real mix of browsing, search and checkout</td></tr>
+    <tr><td>Stress test</td><td>Ramp up beyond the peak until something breaks</td><td>The breaking point and how the system fails: shedding gracefully, or collapsing</td><td>Ramp to 100,000 requests per second</td></tr>
+    <tr><td>Soak (endurance) test</td><td>Normal load for many hours or days</td><td>Memory and connection leaks, disks filling, slow degradation</td><td>11,600 requests per second for 24 hours</td></tr>
+    <tr><td>Spike test</td><td>A sudden jump from low to very high</td><td>Autoscaling lag, cold caches, queue build-up, thundering herds</td><td>2 million shoppers arriving in the first minute of a flash sale</td></tr>
+  </tbody>
+</table>
+
+<p>Popular tools are <strong>k6</strong> (test scripts in JavaScript, from Grafana Labs), <strong>Locust</strong> (Python), <strong>Gatling</strong> (Scala, Java or Kotlin) and Apache JMeter. Generate load at a fixed arrival rate (an <strong>open model</strong>), not with a fixed number of clients that each wait for their previous reply (a closed model): a closed-model generator slows down when the server slows down, which hides exactly the latency you are trying to measure, an effect called coordinated omission. The load script in this module's lab sends a fixed 50 requests per second for that reason, and the APIs track covers load testing further in <a href="../apis/05-reliability-performance.html#load-testing">Load testing</a>.</p>
+
+<p>Test against production-like data and infrastructure, with a realistic mix of endpoints (for the shop roughly 70 percent product pages, 20 percent search and 10 percent checkout) and a warm-up period. Stub or sandbox third parties such as the payment provider, and never load test someone else's service without permission. Watch your servers' saturation metrics during the test, not only the load tool's report.</p>
+
+<h2 id="cost">Cost as a design constraint</h2>
+
+<p>A good restaurant knows what each dish costs to make, not just the monthly bills, so it can price the menu and notice when one dish starts losing money. A system should be run the same way: cost is a non-functional requirement like latency, and every design decision in this track moves it.</p>
+
+<p>Start with <strong>unit economics</strong>: cost per business unit, tracked over time. If the shop's cloud bill is $240,000 a month and it takes 15 million orders a month, it spends 1.6 cents per order, and about $8 per million API requests (30 billion a month). The absolute number matters less than its trend: if cost per order rises 30 percent in a quarter while traffic is flat, something got less efficient. Show each team its own cost next to its SLOs.</p>
+
+<table>
+  <thead><tr><th>Lever</th><th>How</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>Right-sizing</td><td>Match instance and container sizes to measured use; an instance whose p95 CPU is 15 percent can usually be half the size</td><td>Cutting into the headroom you planned above</td></tr>
+    <tr><td>Scaling and schedules</td><td>Autoscale production; switch development and test environments off at night and at weekends (on 50 of 168 hours they cost about 30 percent of always-on)</td><td>Slow starts in the morning</td></tr>
+    <tr><td>Commitments</td><td>Reserved instances, savings plans or committed-use discounts for the steady baseline you will run anyway</td><td>Paying for commitments you stop using</td></tr>
+    <tr><td>Spot or preemptible capacity</td><td>Spare cloud capacity at a large discount (AWS advertises up to 90 percent), reclaimable with 2 minutes' notice on AWS or 30 seconds on Google Cloud</td><td>Only for interruptible work: stateless workers, batch jobs, CI</td></tr>
+    <tr><td>Storage tiers</td><td>Lifecycle rules move old objects (order exports, old backups, images of discontinued products) to cheaper infrequent-access and archive tiers</td><td>Retrieval fees and hours of delay for archive tiers</td></tr>
+    <tr><td>Network egress</td><td>Data sent to the internet and between zones and regions is billed per GB: serve images from a CDN, compress responses, keep chatty services in one zone where availability allows</td><td>Inter-zone traffic is easy to forget: at AWS's $0.01 per GB in each direction, 50 TB a month between zones costs about $1,000</td></tr>
+    <tr><td>Caching</td><td>A CDN and Redis serve repeated reads more cheaply than the origin and the database (<a href="06-caching.html">Caching</a>)</td><td>Staleness, and the cache's own cost</td></tr>
+    <tr><td>Telemetry</td><td>Sample success logs and traces, shorten retention for detail, drop unused metrics and high-cardinality labels</td><td>Cutting the data you need in the next incident</td></tr>
+  </tbody>
+</table>
+
+<p>Cloud prices change, so check your provider's current price list before relying on any figure above. The practice of managing cloud cost as a team sport, with engineering, finance and product sharing the numbers, is called <strong>FinOps</strong>; the FinOps Foundation describes it as a cycle of three phases: inform (allocate and show costs, which needs every resource tagged with team, service and environment), optimise (apply the levers above) and operate (budgets, anomaly alerts and regular reviews). For Kubernetes, <a href="../cncf/observability.html#opencost">OpenCost</a> allocates cluster cost to namespaces and workloads.</p>
+
+<h2 id="security-review">Security review checklist</h2>
+
+<p>Before a new building opens, an inspector walks through it: are the fire exits clear, do the locks work, who has keys to which rooms, are the cameras recording? A security review is that walk-through for a system design, done when the design is drawn and again before launch, because security added after launch is expensive and partial.</p>
+
+<p>Start with a threat model: draw the data flows and, for each one, ask the six questions of <strong>STRIDE</strong>. The Security track teaches threat modelling in <a href="../security/01-security-fundamentals.html#threat-modelling">Security fundamentals</a>.</p>
+
+<table>
+  <thead><tr><th>Threat</th><th>Question</th><th>Shop example</th><th>Typical control</th></tr></thead>
+  <tbody>
+    <tr><td>Spoofing</td><td>Can someone pretend to be a user or a service?</td><td>A stolen session token; an unknown workload calling payments</td><td>Strong authentication, MFA, mutual TLS between services</td></tr>
+    <tr><td>Tampering</td><td>Can someone change data in transit or at rest?</td><td>Editing the price in a cart request</td><td>TLS, prices looked up on the server, checksums and signatures</td></tr>
+    <tr><td>Repudiation</td><td>Can someone deny doing something?</td><td>"I never placed ord_42"; an admin denying a refund</td><td>Audit logs that record who, what and when, stored tamper-evident</td></tr>
+    <tr><td>Information disclosure</td><td>Can someone read data they should not?</td><td>bob reads alice's order by changing the ID in the URL</td><td>Per-object authorisation, encryption, least privilege</td></tr>
+    <tr><td>Denial of service</td><td>Can someone make it unavailable?</td><td>A flood of expensive search requests during the flash sale</td><td>CDN and web application firewall, rate limiting, load shedding</td></tr>
+    <tr><td>Elevation of privilege</td><td>Can someone gain rights they were not given?</td><td>SQL injection that reaches admin tables</td><td>Parameterised queries, input validation, least privilege, patching</td></tr>
+  </tbody>
+</table>
+
+<p>Then walk the checklist:</p>
+
+<ul>
+  <li><strong>Authentication at the edge and in every service.</strong> The gateway validates tokens for <code>api.shop.example</code> (<a href="../apis/06-api-authentication.html">API authentication</a>), and each service still verifies who is calling it, by mutual TLS identity or a token meant for it, instead of trusting the internal network (<a href="../security/13-network-security.html#zero-trust">zero trust</a>).</li>
+  <li><strong>Authorisation per object</strong>, in the service that owns the data: checkout must check that <code>ord_42</code> belongs to the caller, or bob can read alice's orders (<a href="../apis/07-api-authorization.html">API authorization</a>).</li>
+  <li><strong>Encryption in transit</strong>: TLS 1.2 or later (prefer 1.3) at the edge, mutual TLS inside (<a href="../security/09-mtls-cert-automation.html">Mutual TLS and certificate automation</a>). <strong>Encryption at rest</strong> for databases, object storage and backups, with keys in a key management service (<a href="../security/12-secrets-management.html#kms-envelope">envelope encryption</a>).</li>
+  <li><strong>Secrets</strong> in a secret manager, delivered at run time, short-lived where possible and rotated; never in images, repositories, environment files or logs (<a href="../security/12-secrets-management.html">Secrets management and encryption at rest</a>).</li>
+  <li><strong>Least privilege</strong>: one identity per service, a database user per service with only the grants it needs, no shared administrator accounts, and audited emergency access (<a href="../security/01-security-fundamentals.html#least-privilege">least privilege</a>).</li>
+  <li><strong>Audit logs</strong> for administrative actions, permission changes and data exports, written append-only to a separate account and kept as long as regulation requires.</li>
+  <li><strong>Denial of service and abuse</strong>: absorb floods at the CDN and anycast edge, filter with a web application firewall, rate limit per key and per IP address, protect the flash sale from bots, and cap autoscaling so an attack cannot become an unlimited bill (<a href="../security/13-network-security.html#ddos">DDoS protection</a>, <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>).</li>
+  <li><strong>Supply chain and patching</strong>: scan dependencies and images, sign what you build, patch on a schedule (<a href="../security/15-cloud-supply-chain.html">Cloud, container and supply chain security</a>).</li>
+  <li><strong>Personal data</strong>: know where it lives, collect only what you need, delete it on schedule, and keep it out of logs, traces and metric labels.</li>
+</ul>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>Gains</th><th>Costs and risks</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td>Metrics</td><td>Cheap, fast, long retention, good for alerts</td><td>Aggregated; cardinality limits detail</td><td>Always: golden signals, RED and USE for everything</td></tr>
+    <tr><td>Logs</td><td>Full detail per event</td><td>Expensive at volume; personal data risk</td><td>Errors always; routine events sampled</td></tr>
+    <tr><td>Traces</td><td>Where time goes across services</td><td>Instrumentation, propagation, storage</td><td>More than a couple of services per request</td></tr>
+    <tr><td>Head sampling</td><td>Cheap and simple</td><td>Misses most failures and slow requests</td><td>High volume, uniform traffic</td></tr>
+    <tr><td>Tail sampling</td><td>Keeps errors and slow traces</td><td>Collector memory, trace-aware routing</td><td>When interesting traces are rare</td></tr>
+    <tr><td>Strict SLO (more nines)</td><td>Happier users, stronger promise</td><td>Cost and slower change grow with each nine</td><td>Journeys that earn money or trust, such as checkout</td></tr>
+    <tr><td>Burn-rate alerts</td><td>Page only when the budget is at risk, resolve quickly</td><td>Needs good SLIs and some PromQL</td><td>Every SLO-backed service</td></tr>
+    <tr><td>Canary releases</td><td>Bad versions reach few users, rollback is automatic</td><td>Weighted routing, analysis, enough traffic</td><td>Every production deploy of a busy service</td></tr>
+    <tr><td>Blue-green</td><td>Instant switch and switch-back</td><td>Double capacity; shared database</td><td>When you need one clean cut-over</td></tr>
+    <tr><td>Feature flags</td><td>Release separate from deploy, kill switches</td><td>Flag debt, more code paths</td><td>Risky or gradual features</td></tr>
+    <tr><td>Expand and contract</td><td>Schema changes with no downtime and a way back</td><td>Several deploys and a backfill instead of one</td><td>Any breaking schema change on a live system</td></tr>
+    <tr><td>Reactive autoscaling</td><td>Follows load, saves money</td><td>Lags by minutes; can overload dependencies</td><td>Gradual daily curves</td></tr>
+    <tr><td>Scheduled or predictive scaling</td><td>Ready before the peak</td><td>Wrong forecasts waste money or fall short</td><td>Known peaks, flash sales</td></tr>
+    <tr><td>Spot capacity</td><td>Large discounts</td><td>Interruptions at short notice</td><td>Stateless, interruptible work</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: metrics, an SLO and a burn-rate alert with Prometheus</h2>
+<p class="lab-goal">Goal: run a small shop API that exposes a request counter, a hand-written latency histogram and structured logs with trace IDs; scrape it with Prometheus; drive it with an open-model load generator; then query request rate, error ratio, p99 latency and burn rate against a 99.5 percent SLO, break the service, watch a multi-window burn-rate alert fire, fix it and watch the alert resolve. You need Docker, Python 3.10 or later, <code>curl</code> and <code>jq</code>; it takes about 30 minutes and uses ports 8081 and 9090.</p>
+<ol class="steps">
+<li>
+<p>Create a folder for the lab and the shared Docker network (the command creates <code>sdlab</code> only if it does not exist yet).</p>
+<pre class="shell"><code>mkdir -p ~/sd-observability-lab
+cd ~/sd-observability-lab
+docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab</code></pre>
+</li>
+<li>
+<p>Write the shop API with the Python standard library. It serves product pages, search and checkout with realistic delays (2 percent of searches are slow, 0.5 percent of checkouts fail), counts every request by method, route template and status, records latency into cumulative histogram buckets, and prints one JSON log line per request with the trace ID taken from an incoming <code>traceparent</code> header. An <code>/admin/fault</code> endpoint lets you inject errors and delay later. Run it in a container on <code>sdlab</code>, so Prometheus can reach it by name, and send it one request of each kind.</p>
+<pre class="shell"><code>cat &gt; shop.py &lt;&lt;'EOF'
+import json, os, random, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8081"))
+# Histogram bucket upper bounds in seconds (Prometheus's default buckets).
+BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+lock = threading.Lock()
+log_lock = threading.Lock()
+requests = {}       # (method, route, status) -&gt; count: a counter
+latency = {}        # route -&gt; bucket counts, sum and count: a histogram
+in_flight = 0       # requests being handled right now: a gauge
+fault = {"error_rate": 0.0, "delay": 0.0}
+
+def observe(method, route, status, seconds):
+    with lock:
+        key = (method, route, str(status))
+        requests[key] = requests.get(key, 0) + 1
+        h = latency.setdefault(route, {"buckets": [0] * len(BUCKETS), "sum": 0.0, "count": 0})
+        for i, bound in enumerate(BUCKETS):
+            if seconds &lt;= bound:
+                h["buckets"][i] += 1    # cumulative: every bucket whose bound is at least the value
+        h["sum"] += seconds
+        h["count"] += 1
+
+def exposition():
+    out = ["# HELP shop_http_requests_total HTTP requests handled, by method, route and status code.",
+           "# TYPE shop_http_requests_total counter"]
+    with lock:
+        for (method, route, status), n in sorted(requests.items()):
+            out.append(f'shop_http_requests_total{{method="{method}",route="{route}",status="{status}"}} {n}')
+        out += ["# HELP shop_http_request_duration_seconds HTTP request latency in seconds, by route.",
+                "# TYPE shop_http_request_duration_seconds histogram"]
+        for route, h in sorted(latency.items()):
+            for bound, n in zip(BUCKETS, h["buckets"]):
+                out.append(f'shop_http_request_duration_seconds_bucket{{route="{route}",le="{bound}"}} {n}')
+            out.append(f'shop_http_request_duration_seconds_bucket{{route="{route}",le="+Inf"}} {h["count"]}')
+            out.append(f'shop_http_request_duration_seconds_sum{{route="{route}"}} {h["sum"]:.6f}')
+            out.append(f'shop_http_request_duration_seconds_count{{route="{route}"}} {h["count"]}')
+        out += ["# HELP shop_http_requests_in_flight Requests being handled right now.",
+                "# TYPE shop_http_requests_in_flight gauge",
+                f"shop_http_requests_in_flight {in_flight}"]
+    return "\n".join(out) + "\n"
+
+def work(method, path, body):
+    time.sleep(fault["delay"])
+    if method == "GET" and path.startswith("/v1/products/"):
+        route = "/v1/products/{id}"
+        time.sleep(random.uniform(0.005, 0.03))
+        result = (200, {"id": path.rsplit("/", 1)[1], "price_cents": 1999})
+    elif method == "GET" and path == "/v1/search":
+        route = "/v1/search"
+        # 2 percent of searches miss the cache and are slow
+        time.sleep(random.uniform(0.3, 0.6) if random.random() &lt; 0.02 else random.uniform(0.02, 0.08))
+        result = (200, {"results": ["p_1", "p_2"]})
+    elif method == "POST" and path == "/v1/orders":
+        route = "/v1/orders"
+        time.sleep(random.uniform(0.04, 0.12))
+        if random.random() &lt; 0.005:
+            result = (500, {"error": "payment provider error"})
+        else:
+            result = (201, {"id": "ord_%d" % random.randint(43, 99999), "customer": body.get("customer")})
+    else:
+        return "other", 404, {"error": "no such route"}
+    if random.random() &lt; fault["error_rate"]:
+        result = (500, {"error": "database timeout"})
+    return (route,) + result
+
+class Shop(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def send(self, status, text, ctype="application/json", headers=()):
+        data = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.serve("GET")
+
+    def do_POST(self):
+        self.serve("POST")
+
+    def serve(self, method):
+        global in_flight
+        path = self.path.split("?")[0]
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if path == "/metrics":
+            return self.send(200, exposition(), "text/plain; version=0.0.4; charset=utf-8")
+        if path == "/healthz":
+            return self.send(200, '{"status": "ok"}\n')
+        if path == "/admin/fault":
+            if method == "POST":
+                fault.update({k: float(v) for k, v in body.items() if k in fault})
+            return self.send(200, json.dumps(fault) + "\n")
+        # Join the caller's trace if it sent a W3C traceparent header, else start a new one.
+        parts = (self.headers.get("traceparent") or "").split("-")
+        trace_id = parts[1] if len(parts) == 4 and len(parts[1]) == 32 else os.urandom(16).hex()
+        start = time.perf_counter()
+        with lock:
+            in_flight += 1
+        try:
+            route, status, reply = work(method, path, body)
+        finally:
+            with lock:
+                in_flight -= 1
+        seconds = time.perf_counter() - start
+        observe(method, route, status, seconds)
+        line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           "level": "error" if status &gt;= 500 else "info", "msg": "request handled",
+                           "method": method, "route": route, "status": status,
+                           "duration_ms": round(seconds * 1000, 1), "trace_id": trace_id,
+                           "customer": body.get("customer")})
+        with log_lock:
+            print(line, flush=True)
+        self.send(status, json.dumps(reply) + "\n", headers=[("X-Trace-Id", trace_id)])
+
+    def log_message(self, fmt, *args):
+        pass
+
+print(json.dumps({"level": "info", "msg": "shop listening", "port": PORT}), flush=True)
+ThreadingHTTPServer(("0.0.0.0", PORT), Shop).serve_forever()
+EOF
+docker run -d --name shop --network sdlab -p 127.0.0.1:8081:8081 -v "$PWD":/lab:ro python:3.13-slim python -u /lab/shop.py
+sleep 3
+curl -s localhost:8081/v1/products/p_1
+curl -s 'localhost:8081/v1/search?q=shoes'
+curl -s -H 'Content-Type: application/json' -d '{"customer": "alice", "sku": "p_42", "qty": 1}' localhost:8081/v1/orders</code></pre>
+<pre class="output"><code>{"id": "p_1", "price_cents": 1999}
+{"results": ["p_1", "p_2"]}
+{"id": "ord_10637", "customer": "alice"}</code></pre>
+</li>
+<li>
+<p>Read the metrics the way Prometheus will. Each <code># TYPE</code> line declares a metric's type. The histogram is a set of cumulative counters: the checkout took about 120 ms, so it is counted in every bucket from <code>le="0.25"</code> upwards, and the <code>+Inf</code> bucket always equals <code>_count</code>. Then check the <code>Content-Type</code> header: Prometheus 3 refuses to scrape a target whose response has a missing or unknown content type, which is why the app sets it explicitly.</p>
+<pre class="shell"><code>curl -s localhost:8081/metrics | grep -E 'orders|# TYPE'
+curl -s -o /dev/null -D - localhost:8081/metrics | grep -i content-type</code></pre>
+<pre class="output"><code># TYPE shop_http_requests_total counter
+shop_http_requests_total{method="POST",route="/v1/orders",status="201"} 1
+# TYPE shop_http_request_duration_seconds histogram
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="0.005"} 0
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="0.01"} 0
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="0.025"} 0
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="0.05"} 0
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="0.1"} 0
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="0.25"} 1
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="0.5"} 1
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="1.0"} 1
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="2.5"} 1
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="5.0"} 1
+shop_http_request_duration_seconds_bucket{route="/v1/orders",le="+Inf"} 1
+shop_http_request_duration_seconds_sum{route="/v1/orders"} 0.123465
+shop_http_request_duration_seconds_count{route="/v1/orders"} 1
+# TYPE shop_http_requests_in_flight gauge
+Content-Type: text/plain; version=0.0.4; charset=utf-8</code></pre>
+<p>Note the label <code>route="/v1/products/{id}"</code> on product requests: the template, not the raw path, so 2 million products still make one time series.</p>
+</li>
+<li>
+<p>Follow one request from the outside to its log line. Send a checkout with a W3C <code>traceparent</code> header, as an upstream service would; the response carries the trace ID back, and the log line written while handling it contains the same ID, so you can find it among thousands of others.</p>
+<pre class="shell"><code>curl -s -o /dev/null -D - -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' -H 'Content-Type: application/json' -d '{"customer": "alice", "sku": "p_42", "qty": 1}' localhost:8081/v1/orders | grep -i x-trace-id
+docker logs shop 2&gt;&amp;1 | grep 4bf92f3577b34da6a3ce929d0e0e4736 | jq -c</code></pre>
+<pre class="output"><code>X-Trace-Id: 4bf92f3577b34da6a3ce929d0e0e4736
+{"ts":"2026-12-16T05:03:02Z","level":"info","msg":"request handled","method":"POST","route":"/v1/orders","status":201,"duration_ms":59.8,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","customer":"alice"}</code></pre>
+</li>
+<li>
+<p>Configure Prometheus to scrape the shop every 5 seconds and to load the SLO rules from <a href="#burn-rate-alerts">Alerting on burn rate</a>: two recording rules for the error ratio over 5 minutes and 1 hour, and a fast-burn alert at 14.4 times the budget rate of a 99.5 percent SLO (an error ratio of 7.2 percent). Start <code>prom/prometheus:v3.0.1</code> on <code>sdlab</code>, check the rules with <code>promtool</code>, which ships in the image, and confirm that the target is up.</p>
+<pre class="shell"><code>cat &gt; prometheus.yml &lt;&lt;'EOF'
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: shop
+    static_configs:
+      - targets: ["shop:8081"]
+EOF
+cat &gt; rules.yml &lt;&lt;'EOF'
+groups:
+  - name: shop-slo
+    rules:
+      - record: job:slo_errors_per_request:ratio_rate5m
+        expr: sum by (job) (rate(shop_http_requests_total{status=~"5.."}[5m])) / sum by (job) (rate(shop_http_requests_total[5m]))
+      - record: job:slo_errors_per_request:ratio_rate1h
+        expr: sum by (job) (rate(shop_http_requests_total{status=~"5.."}[1h])) / sum by (job) (rate(shop_http_requests_total[1h]))
+      - alert: ShopErrorBudgetFastBurn
+        expr: job:slo_errors_per_request:ratio_rate1h &gt; (14.4 * 0.005) and job:slo_errors_per_request:ratio_rate5m &gt; (14.4 * 0.005)
+        labels:
+          severity: page
+        annotations:
+          summary: "The shop is spending its 30-day error budget 14.4 times too fast"
+EOF
+docker run -d --name prometheus --network sdlab -p 127.0.0.1:9090:9090 -v "$PWD/prometheus.yml":/etc/prometheus/prometheus.yml:ro -v "$PWD/rules.yml":/etc/prometheus/rules.yml:ro prom/prometheus:v3.0.1
+sleep 10
+docker exec prometheus promtool check rules /etc/prometheus/rules.yml
+curl -s localhost:9090/api/v1/targets | jq -c '.data.activeTargets[] | {job: .labels.job, health, lastError}'</code></pre>
+<pre class="output"><code>Checking /etc/prometheus/rules.yml
+  SUCCESS: 3 rules found
+
+{"job":"shop","health":"up","lastError":""}</code></pre>
+<p>If <code>health</code> says <code>unknown</code>, the first scrape has not happened yet; run the last command again. The Prometheus web interface is at <code>http://localhost:9090</code> if you want to graph the queries below.</p>
+</li>
+<li>
+<p>Write a load generator and start it in the background. It uses an open model: it starts a new request every 20 ms (50 a second) whatever the server does, so a slow server cannot slow the test down and hide its own latency. The mix is 70 percent product pages, 20 percent search and 10 percent checkout. Every 10 seconds it prints what the client saw; it stops by itself after 15 minutes.</p>
+<pre class="shell"><code>cat &gt; load.py &lt;&lt;'EOF'
+import json, random, sys, threading, time, urllib.error, urllib.request
+
+BASE = "http://127.0.0.1:8081"
+SECONDS = int(sys.argv[1]) if len(sys.argv) &gt; 1 else 900
+RATE = 50
+results = []
+lock = threading.Lock()
+
+def one_request():
+    pick = random.random()
+    if pick &lt; 0.7:
+        req = urllib.request.Request(f"{BASE}/v1/products/p_{random.randint(1, 2000)}")
+    elif pick &lt; 0.9:
+        req = urllib.request.Request(f"{BASE}/v1/search?q=" + random.choice(["shoes", "socks", "kettle", "lamp"]))
+    else:
+        order = {"customer": random.choice(["alice", "bob"]), "sku": "p_42", "qty": 1}
+        req = urllib.request.Request(f"{BASE}/v1/orders", data=json.dumps(order).encode(),
+                                     headers={"Content-Type": "application/json"})
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+            status = resp.status
+    except urllib.error.HTTPError as err:
+        status = err.code
+    except OSError:
+        status = 0
+    with lock:
+        results.append((status, time.perf_counter() - start))
+
+def report():
+    began = time.time()
+    while True:
+        time.sleep(10)
+        with lock:
+            batch = results[:]
+            results.clear()
+        if batch:
+            failed = sum(1 for status, _ in batch if status == 0 or status &gt;= 500)
+            durations = sorted(seconds for _, seconds in batch)
+            p99 = durations[int(0.99 * (len(durations) - 1))]
+            print(f"{time.time() - began:4.0f}s  {len(batch) / 10:5.1f} req/s  "
+                  f"errors {failed / len(batch):6.2%}  p99 {p99 * 1000:4.0f} ms", flush=True)
+
+threading.Thread(target=report, daemon=True).start()
+next_at = time.time()
+stop_at = next_at + SECONDS
+while next_at &lt; stop_at:
+    threading.Thread(target=one_request, daemon=True).start()
+    next_at += 1 / RATE
+    time.sleep(max(0, next_at - time.time()))
+EOF
+python3 load.py &gt; load.log 2&gt;&amp;1 &amp;
+echo $! &gt; load.pid
+sleep 60
+tail -3 load.log</code></pre>
+<pre class="output"><code>  40s   50.0 req/s  errors  0.00%  p99  122 ms
+  50s   50.1 req/s  errors  0.20%  p99  121 ms
+  60s   49.9 req/s  errors  0.00%  p99  125 ms</code></pre>
+</li>
+<li>
+<p>Query Prometheus's HTTP API. The small shell function <code>q</code> sends a PromQL query and prints each result's labels and value, rounded to four decimals; define it once in this terminal. Then ask for the request rate per route, the error ratio, the fleet-wide p99 latency, the p99 per route, the exact share of requests faster than 250 ms, and the burn rate over 5 minutes (the recorded error ratio divided by the 0.5 percent budget).</p>
+<pre class="shell"><code>q() { curl -s localhost:9090/api/v1/query -G --data-urlencode "query=$1" | jq -r '.data.result[] | "\(.metric) \(.value[1] | tonumber | . * 10000 | round / 10000)"'; }
+q 'sum by (route) (rate(shop_http_requests_total[1m]))'
+q 'sum(rate(shop_http_requests_total{status=~"5.."}[1m])) / sum(rate(shop_http_requests_total[1m]))'
+q 'histogram_quantile(0.99, sum by (le) (rate(shop_http_request_duration_seconds_bucket[1m])))'
+q 'histogram_quantile(0.99, sum by (route, le) (rate(shop_http_request_duration_seconds_bucket[1m])))'
+q 'sum(rate(shop_http_request_duration_seconds_bucket{le="0.25"}[1m])) / sum(rate(shop_http_request_duration_seconds_count[1m]))'
+q 'job:slo_errors_per_request:ratio_rate5m / 0.005'</code></pre>
+<pre class="output"><code>{"route":"/v1/products/{id}"} 33.8909
+{"route":"/v1/search"} 10.8364
+{"route":"/v1/orders"} 5.2182
+{} 0.0004
+{} 0.2238
+{"route":"/v1/orders"} 0.2448
+{"route":"/v1/products/{id}"} 0.0492
+{"route":"/v1/search"} 0.4456
+{} 0.9953
+{"job":"shop"} 0.1471</code></pre>
+<p>Your numbers will differ slightly. Traffic adds up to the 50 requests a second the generator sends, in the 70, 20 and 10 percent mix. The error ratio of 0.04 percent is a burn rate of about 0.15: the service is spending its budget at 15 percent of the sustainable pace. Compare the p99: the load generator measured about 122 ms, but Prometheus estimates 224 ms, because the 99th percentile falls in the wide bucket from 100 to 250 ms and <code>histogram_quantile</code> interpolates across it. The per-route view shows that search's slow cache misses dominate the tail. The share of requests faster than 250 ms, 99.53 percent, is exact, because 250 ms is a bucket boundary: that is how you measure a latency SLI.</p>
+</li>
+<li>
+<p>Cause an incident: make 20 percent of requests fail and add 250 ms to every request, as a struggling database would. Wait three minutes, look at what the clients saw, then ask Prometheus for the error ratio, the p99, both burn rates and the active alerts. If the alert list is still empty, wait another minute and ask again: the 1-hour window must first absorb enough bad minutes.</p>
+<pre class="shell"><code>curl -s -X POST localhost:8081/admin/fault -d '{"error_rate": 0.2, "delay": 0.25}'
+sleep 180
+tail -2 load.log
+q 'sum(rate(shop_http_requests_total{status=~"5.."}[1m])) / sum(rate(shop_http_requests_total[1m]))'
+q 'histogram_quantile(0.99, sum by (le) (rate(shop_http_request_duration_seconds_bucket[1m])))'
+q 'job:slo_errors_per_request:ratio_rate5m / 0.005'
+q 'job:slo_errors_per_request:ratio_rate1h / 0.005'
+curl -s localhost:9090/api/v1/alerts | jq -c '.data.alerts[] | {alert: .labels.alertname, state, activeAt}'</code></pre>
+<pre class="output"><code>{"error_rate": 0.2, "delay": 0.25}
+ 320s   50.0 req/s  errors 21.60%  p99  367 ms
+ 330s   50.0 req/s  errors 20.20%  p99  365 ms
+{} 0.211
+{} 0.4984
+{"job":"shop"} 30.0611
+{"job":"shop"} 26.1711
+{"alert":"ShopErrorBudgetFastBurn","state":"firing","activeAt":"2026-12-16T04:55:23.705980426Z"}</code></pre>
+<p>A 21 percent error ratio against a 0.5 percent budget is a burn rate of about 40 in the latest minute; the 5-minute window says 30 and the 1-hour window 26, because they still include healthy minutes. Both are above 14.4, so the alert fired, about a minute after the incident started in this run. The p99 estimate of 0.498 s sits just under the 0.5 s bucket boundary, because almost every request now lands in the bucket from 250 to 500 ms; the clients saw about 365 ms. With better-placed buckets the estimate would be closer, which is the argument for native histograms.</p>
+</li>
+<li>
+<p>Fix the incident and watch the alert resolve. After about four minutes, the 5-minute window has dropped below 14.4 while the 1-hour window is still above it. Because the alert needs both, it stops firing, and the alert list is empty.</p>
+<pre class="shell"><code>curl -s -X POST localhost:8081/admin/fault -d '{"error_rate": 0, "delay": 0}'
+sleep 240
+q 'job:slo_errors_per_request:ratio_rate5m / 0.005'
+q 'job:slo_errors_per_request:ratio_rate1h / 0.005'
+curl -s localhost:9090/api/v1/alerts | jq -c '.data.alerts[]'</code></pre>
+<pre class="output"><code>{"error_rate": 0.0, "delay": 0.0}
+{"job":"shop"} 13.076
+{"job":"shop"} 17.8666</code></pre>
+<p>An alert on the 1-hour window alone would keep paging for most of the next hour, long after the fix. If you want to explore further, open <code>http://localhost:9090</code> and graph <code>job:slo_errors_per_request:ratio_rate5m</code> and <code>job:slo_errors_per_request:ratio_rate1h</code> together to see the two windows rise and fall.</p>
+</li>
+<li>
+<p>Clean up: stop the load generator if it is still running, remove the containers and the network, and delete the folder.</p>
+<pre class="shell"><code>kill $(cat ~/sd-observability-lab/load.pid) 2&gt;/dev/null
+docker rm -f shop prometheus
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-observability-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network the lab's containers use.</td></tr>
+    <tr><td><code>docker run -d --name shop --network sdlab -p 127.0.0.1:8081:8081 -v "$PWD":/lab:ro python:3.13-slim python -u /lab/shop.py</code></td><td>Run the standard-library shop API in a container on port 8081.</td></tr>
+    <tr><td><code>curl -s localhost:8081/metrics | grep -E 'orders|# TYPE'</code></td><td>Show the checkout counter and histogram in Prometheus text format.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -D - localhost:8081/metrics | grep -i content-type</code></td><td>Check the content type that Prometheus 3 requires.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -D - -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' localhost:8081/v1/products/p_1</code></td><td>Send a request that joins an existing W3C trace and print the response headers.</td></tr>
+    <tr><td><code>docker logs shop 2&gt;&amp;1 | grep 4bf92f3577b34da6a3ce929d0e0e4736 | jq -c</code></td><td>Find the structured log lines of one trace.</td></tr>
+    <tr><td><code>docker run -d --name prometheus --network sdlab -p 127.0.0.1:9090:9090 -v "$PWD/prometheus.yml":/etc/prometheus/prometheus.yml:ro -v "$PWD/rules.yml":/etc/prometheus/rules.yml:ro prom/prometheus:v3.0.1</code></td><td>Run Prometheus with the lab's scrape configuration and SLO rules.</td></tr>
+    <tr><td><code>docker exec prometheus promtool check rules /etc/prometheus/rules.yml</code></td><td>Validate recording and alerting rules.</td></tr>
+    <tr><td><code>curl -s localhost:9090/api/v1/targets | jq -c '.data.activeTargets[] | {job: .labels.job, health, lastError}'</code></td><td>Check that every scrape target is up.</td></tr>
+    <tr><td><code>curl -s localhost:9090/api/v1/query -G --data-urlencode 'query=sum by (route) (rate(shop_http_requests_total[1m]))' | jq</code></td><td>Run an instant PromQL query over the HTTP API.</td></tr>
+    <tr><td><code>curl -s localhost:9090/api/v1/alerts | jq -c '.data.alerts[]'</code></td><td>List the alerts that are pending or firing.</td></tr>
+    <tr><td><code>curl -s -X POST localhost:8081/admin/fault -d '{"error_rate": 0.2, "delay": 0.25}'</code></td><td>Inject errors and delay into the lab's shop API.</td></tr>
+    <tr><td><code>docker rm -f shop prometheus</code></td><td>Remove the lab's containers.</td></tr>
+    <tr><td><code>docker network rm sdlab</code></td><td>Remove the shared network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Three checkout instances report a p99 of 200 ms, 250 ms and 900 ms. A dashboard shows their average, 450 ms, as "checkout p99". What is wrong, and how should the fleet's p99 be computed?</summary>
+  <div><p>Percentiles cannot be averaged: the fleet's p99 depends on how many requests each instance served and on their full distributions, so 450 ms may be far from the truth in either direction. Export histograms instead, sum the bucket counters across instances, and compute the quantile of the sum, for example <code>histogram_quantile(0.99, sum by (le) (rate(..._bucket[5m])))</code>.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A developer adds a <code>customer_id</code> label to the request counter and the latency histogram "to debug slow customers". What happens, and where should that information go instead?</summary>
+  <div><p>Every customer becomes a separate set of time series: with millions of customers and 11 buckets plus a sum and a count per histogram, the metrics system's memory and the monitoring bill explode, and queries slow down. Keep metric labels bounded (route template, status, region, version) and put customer IDs in logs and trace attributes, linked to metrics by exemplars.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Checkout has an SLO of 99.9 percent over 30 days. How much downtime is that, how many failed checkouts at 500,000 a day, and how long does the budget last at a steady 0.5 percent error ratio?</summary>
+  <div><p>The budget is 0.1 percent: 43.2 minutes of full outage, or 15,000 failed checkouts out of 15 million a month. A 0.5 percent error ratio is a burn rate of 5, so the 30-day budget is gone in 30 / 5 = 6 days.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The fast-burn alert checks the error ratio over 1 hour and over 5 minutes, both above 14.4 times the budget. What goes wrong if you keep only the 1-hour window, or only the 5-minute one?</summary>
+  <div><p>With only the 1-hour window, the alert keeps firing for up to an hour after the problem is fixed, because the bad minutes stay in the window. With only the 5-minute window, short blips that spend almost no budget page someone, and the alert flaps. Together they page only for significant burns and resolve within minutes of a fix.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop uses 1 percent head sampling for traces, and 0.01 percent of requests fail with a rare error. At 11,600 requests per second, how many error traces do you keep per hour, and what would tail sampling change?</summary>
+  <div><p>Errors happen 11,600 &#215; 0.0001 = about 1.2 times a second, or about 4,200 an hour; head sampling keeps 1 percent of them, about 42 an hour, chosen at random. Tail sampling decides after each trace completes, so it can keep every trace that contains an error (and every slow one) while still keeping only 1 percent of the healthy traffic.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>You want to rename <code>orders.address</code> to <code>orders.shipping_address</code> with a rolling deploy. Why not just run <code>ALTER TABLE ... RENAME COLUMN</code>, and what do you do instead?</summary>
+  <div><p>During the rollout, old instances query <code>address</code> and new ones <code>shipping_address</code>; whichever name the database has, one version fails, and a rollback fails too. Use expand and contract: add <code>shipping_address</code>, deploy code that writes both, backfill old rows in batches, switch reads (behind a flag), stop writing <code>address</code>, and drop it only when nothing reads it.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop's API autoscales on CPU with a 60 percent target. A flash sale starts at 10:00 and 2 million shoppers arrive in the first minute. Why will reactive scaling not save it, and what do you do?</summary>
+  <div><p>Reactive scaling acts only after CPU rises, and new instances take a minute or more to start and warm up, so the spike hits the existing fleet at full force. Scale up on a schedule before 10:00 (and make sure the database and connection pool can take the extra instances), keep a waiting room or load shedding in front for whatever exceeds capacity, and test it beforehand with a spike test.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A canary for a service that receives 6 requests a second runs at 1 percent for 10 minutes and passes. Why is that weak evidence, and what can you change?</summary>
+  <div><p>1 percent of 6 a second for 10 minutes is about 36 requests: enough to catch a version that fails half of them, far too few to detect a regression from 0.1 to 1 percent errors. Use longer steps, a larger first step, synthetic traffic, or a comparison with a fresh baseline over more requests, and include business metrics.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Monitoring answers the questions you predicted; observability lets you answer new ones from rich, connected telemetry. You need both.</li>
+  <li>Metrics are cheap and aggregated, logs are detailed and expensive, traces show where time goes across services; a trace ID connects all three, and exemplars link metrics to traces.</li>
+  <li>Write structured logs with consistent fields and a correlation ID, and never log secrets or personal data. Propagate W3C <code>traceparent</code> through every hop, including queues; OpenTelemetry standardises the rest.</li>
+  <li>Measure the golden signals (latency, traffic, errors, saturation), RED for services and USE for resources. Compute percentiles from summed histograms, put bucket boundaries at your thresholds, and keep label cardinality bounded.</li>
+  <li>An SLI is good events over valid events; an SLO is a target for it over a window; an SLA is a looser contract. The error budget, 1 minus the SLO, is what you may spend on change: 43.2 minutes a month at 99.9 percent.</li>
+  <li>Alert on burn rate with two windows (14.4 over 1 hour and 5 minutes pages), page only on user-facing symptoms, give every alert a runbook, and write blameless postmortems with owned action items.</li>
+  <li>Most outages come from changes: ship small, use canaries with automated analysis against a fresh baseline, roll out one region at a time, separate deploy from release with feature flags, and mirror only reads.</li>
+  <li>Change schemas with expand and contract so old and new code both work at every step; use online operations such as <code>CREATE INDEX CONCURRENTLY</code>, <code>NOT VALID</code> constraints and a short <code>lock_timeout</code>.</li>
+  <li>Autoscale on the signal that tracks the bottleneck, scale up fast and down slowly, pre-scale for known peaks, and cap scaling so it cannot overwhelm the database or the budget. Plan capacity with headroom and zone loss in mind, and prove it with load, stress, soak and spike tests using an open model.</li>
+  <li>Treat cost and security as design requirements: track cost per order, use the cost levers deliberately, and review every design with STRIDE and a checklist covering authentication, authorisation, encryption, secrets, least privilege, audit logs and abuse.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

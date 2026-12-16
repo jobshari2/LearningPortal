@@ -1,0 +1,1434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Choosing a database | System Design | Field Guide</title>
+<meta name="description" content="Choosing a database explained: the relational model and SQL, ACID transactions, key-value, document, wide-column, graph, time-series, search and vector stores, distributed SQL, BASE, B-trees and LSM-trees, indexes, normalisation, OLTP and OLAP, object storage, connection pooling and how to pick, with a hands-on PostgreSQL 17 lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="databases">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">07</p>
+  <h1>Choosing a database</h1>
+  <p class="plate-lede">Learn what a database really promises, how the relational and NoSQL families differ, how B-trees, LSM-trees and indexes decide what is fast and what is slow, where object storage fits, and how to pick the right store for each part of a system and defend the choice.</p>
+</header>
+
+<p class="lede">Every system design ends up as a question about data: where it lives, how you find it again, and what happens when two people change it at once. The database you choose fixes your consistency guarantees, your query flexibility, your write ceiling and your operations workload for years, and moving off it later is one of the most expensive changes a team can make. This module gives you the mental models to choose well and to explain why.</p>
+
+<p>It builds on <a href="06-caching.html">Caching</a>, which keeps hot data in memory in front of a database. Here you look at the database itself. The next two modules take data beyond one machine: <a href="08-replication-sharding.html">Replication and sharding</a> and <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>. Throughout, the examples use the shop at <code>www.shop.example</code> and <code>api.shop.example</code>: customers alice and bob, orders such as <code>ord_42</code>, 2 million products with 10 images each, 500,000 orders a day at about 2 KB per order row, and a read-to-write ratio of 100 to 1.</p>
+
+<h2 id="library">A database is a library</h2>
+
+<p>Think of a large public library. It does four jobs, and every database does the same four:</p>
+
+<ul>
+  <li><strong>Shelves</strong> hold the books. In a database this is the <strong>storage engine</strong>: how bytes are laid out in files on disk and in memory.</li>
+  <li><strong>The card catalogue</strong> lets you find a book without walking every aisle. That is an <strong>index</strong>: a second, smaller structure sorted by something you search on.</li>
+  <li><strong>The librarian enforces rules</strong>: every book has a call number, a book on loan cannot be lent twice, and a loan is recorded in the ledger and on the shelf together or not at all. Those are <strong>constraints</strong> and <strong>transactions</strong>.</li>
+  <li><strong>Reading room rules</strong> let hundreds of people use the library at once without tearing pages out of each other's hands. That is <strong>concurrency control</strong>.</li>
+</ul>
+
+<p>Libraries are also organised differently for different collections. A lending library shelves books by subject, a newspaper archive files issues by date, a map room keeps large sheets flat in drawers, and a photo archive stores negatives in envelopes with a catalogue card for each. Nobody thinks one arrangement is "best": each suits how its collection is used. Databases are the same. Each family below makes a different bet about the shape of the data and the questions you will ask of it.</p>
+
+<p>When you compare databases, compare them on these five decisions:</p>
+
+<dl class="terms">
+  <dt>Data model</dt><dd>What you store: tables of rows, JSON documents, key-value pairs, partitions of sorted rows, nodes and edges, time-stamped points.</dd>
+  <dt>Query model</dt><dd>How you ask: SQL with joins, get by key, full-text search, graph traversal, aggregation over time.</dd>
+  <dt>Storage engine</dt><dd>How it stores and finds bytes: B-tree or LSM-tree, row-oriented or column-oriented.</dd>
+  <dt>Guarantees</dt><dd>What it promises: transactions, constraints, durability on commit, how fresh a read is.</dd>
+  <dt>Scale model</dt><dd>How it grows: a bigger machine, read replicas, or data split across many machines.</dd>
+</dl>
+
+<h2 id="relational-model">The relational model</h2>
+
+<p>In 1970 Edgar F. Codd proposed storing data as <strong>relations</strong>: tables of rows, where every row has the same typed columns, and asking questions in a declarative language that says <em>what</em> you want rather than <em>how</em> to fetch it. That language became <strong>SQL</strong> (Structured Query Language). More than fifty years later, relational databases (PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite) still hold most of the world's business data, because the model fits records that relate to each other: customers place orders, orders contain products.</p>
+
+<h3 id="tables-keys">Tables, keys and relationships</h3>
+
+<dl class="terms">
+  <dt>Primary key</dt><dd>One or more columns whose value identifies exactly one row, such as <code>orders.id = 'ord_42'</code>. The database refuses a second row with the same key. A <em>natural key</em> comes from the data (an email address); a <em>surrogate key</em> is generated (an identity number or UUID) and never changes, which is why most tables use one.</dd>
+  <dt>Foreign key</dt><dd>A column that refers to another table's primary key, such as <code>orders.customer_id</code>. The database rejects an order for a customer who does not exist and stops you deleting a customer who still has orders. This is called <strong>referential integrity</strong>.</dd>
+  <dt>One-to-many</dt><dd>One customer has many orders: the foreign key sits on the "many" side.</dd>
+  <dt>Many-to-many</dt><dd>An order holds many products and a product appears in many orders, so a <em>join table</em> (<code>order_items</code>) holds one row per pair.</dd>
+</dl>
+
+<p>Here is the core of the shop's schema in PostgreSQL. Notice how much of the business is written down as rules the database will enforce for every program that ever writes to it:</p>
+
+<pre class="code" data-lang="SQL"><code>CREATE TABLE customers (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  username    text NOT NULL UNIQUE,                  -- 'alice', 'bob'
+  email       text NOT NULL UNIQUE
+);
+
+CREATE TABLE products (
+  id          bigint  PRIMARY KEY,
+  name        text    NOT NULL,
+  price_cents integer NOT NULL CHECK (price_cents &gt;= 0),
+  stock       integer NOT NULL CHECK (stock &gt;= 0)     -- can never go negative
+);
+
+CREATE TABLE orders (
+  id          text        PRIMARY KEY,               -- 'ord_42'
+  customer_id bigint      NOT NULL REFERENCES customers (id),
+  status      text        NOT NULL DEFAULT 'pending',
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE order_items (
+  order_id    text    NOT NULL REFERENCES orders (id),
+  product_id  bigint  NOT NULL REFERENCES products (id),
+  quantity    integer NOT NULL CHECK (quantity &gt; 0),
+  price_cents integer NOT NULL,                      -- the price paid, frozen at checkout
+  PRIMARY KEY (order_id, product_id)
+);</code></pre>
+
+<h3 id="sql-joins">SQL and joins</h3>
+
+<p>Because each fact is stored once, a question that spans several tables recombines rows at query time with a <strong>join</strong>. This query lists alice's orders and what was in them:</p>
+
+<pre class="code" data-lang="SQL"><code>SELECT o.id, o.created_at, p.name, i.quantity
+FROM customers c
+JOIN orders o      ON o.customer_id = c.id
+JOIN order_items i ON i.order_id = o.id
+JOIN products p    ON p.id = i.product_id
+WHERE c.username = 'alice'
+ORDER BY o.created_at DESC;</code></pre>
+
+<p>You did not say which table to read first, whether to use an index, or how to match rows. The <strong>query planner</strong> decides, using statistics about each table (row counts, distinct values, value distributions) to estimate the cost of each possible plan: a nested loop, a hash join or a merge join for each pair of tables, an index scan or a full scan for each table. <code>EXPLAIN</code> shows the plan it picked, and <code>EXPLAIN ANALYZE</code> runs the query and shows what actually happened; you will use both in the lab. Declarative queries are the relational model's superpower: a question nobody planned for when the schema was designed is still one SQL statement away.</p>
+
+<h3 id="schemas">Schemas and constraints</h3>
+
+<p>A relational database is <strong>schema-on-write</strong>: the table definition is checked on every insert, so bad data never gets in. Document stores are usually <strong>schema-on-read</strong>: they accept any shape and the code that reads the data has to cope with whatever it finds. Neither is free. Schema-on-write means changing the shape needs a <strong>migration</strong> (an <code>ALTER TABLE</code> plus a deploy plan; how to run one without downtime is in <a href="14-observability-operations.html">Observability and operations</a>). Schema-on-read means every reader carries the old shapes forever.</p>
+
+<p>The useful constraints are <code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code> (any true-or-false rule on a row), <code>FOREIGN KEY</code> and the column types themselves. Put rules here rather than only in application code: a constraint is checked for every writer, including the script someone runs at 2 a.m. Modern relational databases also store semi-structured data when you need it: PostgreSQL's <code>jsonb</code> type (with indexes into it) and MySQL's <code>JSON</code> type let one column hold a document.</p>
+
+<h2 id="acid">Transactions and ACID</h2>
+
+<p>When you buy a house, the money leaves your account and the deed changes hands at the same signing. Nobody accepts "the money moved but the deed did not, because the notary's pen ran out". A <strong>transaction</strong> gives you the same all-or-nothing deal for a group of database writes.</p>
+
+<p>Placing <code>ord_42</code> is three writes: insert the order, insert its items, and take the mug off the stock count. If the server crashes between the second and third, you have sold a mug you never took off the shelf; if the stock update runs and the insert fails, a mug vanishes. Wrap them in one transaction and the database guarantees that either all three happen or none do:</p>
+
+<pre class="code" data-lang="SQL"><code>BEGIN;
+INSERT INTO orders (id, customer_id) VALUES ('ord_42', 1);
+INSERT INTO order_items (order_id, product_id, quantity, price_cents)
+VALUES ('ord_42', 7, 1, 1200);
+UPDATE products SET stock = stock - 1 WHERE id = 7;   -- CHECK (stock &gt;= 0) stops overselling
+COMMIT;</code></pre>
+
+<p>The guarantees a transaction gives are summed up as <strong>ACID</strong>, a term coined in 1983. Each letter is worth knowing precisely, because people use them loosely:</p>
+
+<dl class="terms">
+  <dt>Atomicity</dt><dd>All of the transaction's writes take effect, or none do. If the <code>UPDATE</code> breaks a rule, the client disconnects, or the machine loses power before <code>COMMIT</code>, the order rows disappear as well. "Abortability" would be a better name: the database can always undo a transaction that did not finish, so your code never has to clean up half an order.</dd>
+  <dt>Consistency</dt><dd>A transaction moves the database from one valid state to another: every constraint you declared (primary keys, foreign keys, <code>CHECK (stock &gt;= 0)</code>) holds when it commits. The database enforces only the rules you write down; an invariant such as "an order's total equals the sum of its items" is your application's job unless you encode it. This "C" has nothing to do with the C in CAP, which is about replicas agreeing (<a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>).</dd>
+  <dt>Isolation</dt><dd>Transactions running at the same time do not see each other's unfinished work. The strongest level, <em>serializable</em>, makes concurrent transactions behave as if they ran one after another; weaker levels allow specific anomalies in exchange for speed. PostgreSQL defaults to Read Committed and MySQL's InnoDB engine to Repeatable Read; the levels and their anomalies are taught in <a href="09-consistency-consensus.html">module 09</a>. One practical point here: <code>UPDATE products SET stock = stock - 1</code> is safe even at Read Committed, because a second buyer's update waits for the row lock and then re-reads the new stock. Reading the stock into application code, subtracting there and writing it back is <em>not</em> safe at that level.</dd>
+  <dt>Durability</dt><dd>Once <code>COMMIT</code> returns, the data survives a crash or power cut. The database writes the change to its <strong>write-ahead log</strong> (WAL) and forces it to disk with <code>fsync</code> before it replies. Copies on other machines (<a href="08-replication-sharding.html">replication</a>) protect against losing the disk itself.</dd>
+</dl>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="txn-title txn-desc">
+  <title id="txn-title">A transaction either commits all of its changes or rolls back all of them</title>
+  <desc id="txn-desc">Two lanes. In the top lane alice's transaction begins, inserts order ord_42, lowers the mug's stock from 40 to 39 and commits once the commit record is on disk, so the order and the stock change become visible together. In the bottom lane bob's transaction inserts order ord_43, tries to lower stock from 0 to minus 1, the CHECK constraint fails, and the rollback removes the order row too, leaving nothing changed.</desc>
+
+  <text class="k-t k-t-b" x="25" y="24">Commit: alice buys a mug</text>
+  <rect class="k-box" x="25" y="36" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="84" y="62">BEGIN</text>
+  <text class="k-t-sm k-t-c" x="84" y="82">start one</text>
+  <text class="k-t-sm k-t-c" x="84" y="98">unit of work</text>
+  <rect class="k-box" x="163" y="36" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="222" y="62">INSERT</text>
+  <text class="k-t-mono k-t-c" x="222" y="82">ord_42</text>
+  <text class="k-t-sm k-t-c" x="222" y="98">for alice</text>
+  <rect class="k-box" x="301" y="36" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="62">UPDATE</text>
+  <text class="k-t-sm k-t-c" x="360" y="82">mug stock</text>
+  <text class="k-t-sm k-t-c" x="360" y="98">40 → 39</text>
+  <rect class="k-pod" x="439" y="36" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="498" y="62">COMMIT</text>
+  <text class="k-t-sm k-t-c" x="498" y="82">commit record</text>
+  <text class="k-t-sm k-t-c" x="498" y="98">flushed to disk</text>
+  <rect class="s-good" x="577" y="36" width="118" height="74" rx="8"/>
+  <use href="#i-check" x="667" y="42" width="22" height="22" class="i-ok"/>
+  <text class="k-t k-t-b" x="589" y="62">Saved</text>
+  <text class="k-t-sm" x="589" y="82">order and stock</text>
+  <text class="k-t-sm" x="589" y="98">visible together</text>
+  <path class="k-line" d="M143 73 H160" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M281 73 H298" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M419 73 H436" marker-end="url(#k-arrow)"/>
+  <path class="k-line-ok" d="M557 73 H574" marker-end="url(#k-arrow-ok)"/>
+
+  <text class="k-t k-t-b" x="25" y="144">Rollback: bob tries to buy a mug that has sold out</text>
+  <rect class="k-box" x="25" y="156" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="84" y="182">BEGIN</text>
+  <text class="k-t-sm k-t-c" x="84" y="202">start one</text>
+  <text class="k-t-sm k-t-c" x="84" y="218">unit of work</text>
+  <rect class="k-box" x="163" y="156" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="222" y="182">INSERT</text>
+  <text class="k-t-mono k-t-c" x="222" y="202">ord_43</text>
+  <text class="k-t-sm k-t-c" x="222" y="218">for bob</text>
+  <rect class="k-pod-bad" x="301" y="156" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="182">UPDATE</text>
+  <text class="k-t-sm k-t-c" x="360" y="202">stock 0 → -1</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="360" y="218">CHECK fails</text>
+  <rect class="k-pod-bad" x="439" y="156" width="118" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="498" y="182">ROLLBACK</text>
+  <text class="k-t-sm k-t-c" x="498" y="202">undo all of</text>
+  <text class="k-t-sm k-t-c" x="498" y="218">its changes</text>
+  <rect class="s-bad" x="577" y="156" width="118" height="74" rx="8"/>
+  <use href="#i-cross" x="667" y="162" width="22" height="22" class="i-bad"/>
+  <text class="k-t k-t-b" x="589" y="182">Unchanged</text>
+  <text class="k-t-sm" x="589" y="202">no ord_43 row</text>
+  <text class="k-t-sm" x="589" y="218">stock still 0</text>
+  <path class="k-line" d="M143 193 H160" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M281 193 H298" marker-end="url(#k-arrow)"/>
+  <path class="k-line-bad" d="M419 193 H436" marker-end="url(#k-arrow-bad)"/>
+  <path class="k-line-bad" d="M557 193 H574" marker-end="url(#k-arrow-bad)"/>
+
+  <text class="k-t-sm" x="25" y="264">Other sessions see the database as it was before BEGIN, or as it is after COMMIT, never in between.</text>
+  <text class="k-t-sm" x="25" y="284">A crash before the commit record reaches the disk is treated exactly like a rollback.</text>
+</svg>
+<figcaption>Atomicity in one picture. alice's order and the stock change are written together. bob's transaction breaks the <code>CHECK (stock &gt;= 0)</code> rule halfway through, so the order row it had already inserted is thrown away too: nobody ever sees an order without its stock change.</figcaption>
+</figure>
+
+<h3 id="acid-how">How databases keep these promises</h3>
+
+<p>Two mechanisms do most of the work, and you will meet them again in every later module:</p>
+
+<ul>
+  <li><strong>Write-ahead logging.</strong> Before changing any data page, the database appends a description of the change to a sequential log. <code>COMMIT</code> appends a commit record and flushes the log to disk; the data pages themselves can be written later, in the background. After a crash, recovery replays the log to redo committed work and ignores or undoes anything without a commit record. PostgreSQL calls this the WAL, InnoDB has a redo log plus undo logs, and the same log is what replicas consume (<a href="08-replication-sharding.html">Replication and sharding</a>).</li>
+  <li><strong>Locks and multi-version concurrency control (MVCC).</strong> Writers take row locks so two transactions cannot change the same row at once. With MVCC, an update writes a new version of the row instead of overwriting it, so readers keep seeing a consistent snapshot without waiting for writers. PostgreSQL, MySQL InnoDB, Oracle and CockroachDB all use MVCC; the cost is old versions that must be cleaned up later (PostgreSQL's <code>VACUUM</code>, InnoDB's purge).</li>
+</ul>
+
+<div class="callout tip">
+  <strong>Keep transactions short</strong>
+  <p>A transaction holds its locks until it ends. Never call a payment provider, send an email or wait for a user while one is open: every other buyer of that mug queues behind you. Do the database work quickly, commit, and do slow external work afterwards; the <a href="12-distributed-data-patterns.html">transactional outbox</a> pattern makes that reliable.</p>
+</div>
+
+<div class="callout warn">
+  <strong>A transaction covers one database</strong>
+  <p><code>BEGIN</code> and <code>COMMIT</code> protect writes inside one database. When the order lives in the orders service's database and the payment in the payments service's database, no single transaction spans both. Coordinating them needs two-phase commit (<a href="09-consistency-consensus.html">module 09</a>) or, more often, a saga (<a href="12-distributed-data-patterns.html">module 12</a>). This is one strong reason to keep data that must change together in the same database.</p>
+</div>
+
+<h2 id="nosql">NoSQL families</h2>
+
+<p>Not every collection fits on bookshelves. A coat check hands you a numbered ticket and finds your coat by that number alone. A filing cabinet keeps one folder per customer with everything about them inside. A weather station writes one line in its logbook every minute and never edits an old line. A detective's wall pins photos together with string. Each of these is a better fit for its job than shelves sorted by subject, and each matches a family of databases.</p>
+
+<p><strong>NoSQL</strong> ("not only SQL") is the umbrella name, popular since about 2009, for databases that gave up parts of the relational model (joins, a fixed schema, multi-row transactions, sometimes up-to-date reads) to gain something else: spreading data over many machines easily, a flexible shape, or a data model built around one access pattern. The line has blurred since: PostgreSQL stores and indexes JSON documents, MongoDB and DynamoDB support multi-item transactions, and Cassandra speaks a SQL-like language. Judge a product by what it does, not by which side of the old divide it started on.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 412" role="img" aria-labelledby="shapes-title shapes-desc">
+  <title id="shapes-title">Six data shapes: key-value, document, wide-column, graph, time-series and search</title>
+  <desc id="shapes-desc">Six panels. Key-value maps keys such as cart:alice to opaque values. Document stores a nested JSON product with tags and specs. Wide-column groups rows under the partition key alice, sorted by date. Graph links alice and bob to the products they bought with BOUGHT edges and alice to bob with a FOLLOWS edge. Time-series plots checkout latency against time. A search engine maps words such as mug and blue to the product IDs that contain them.</desc>
+
+  <rect class="k-box" x="10" y="10" width="220" height="190" rx="10"/>
+  <use href="#i-key" x="188" y="22" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="24" y="40">Key-value</text>
+  <text class="k-t-sm" x="24" y="57">Redis, DynamoDB, etcd</text>
+  <rect class="s-trust" x="22" y="66" width="92" height="24" rx="4"/>
+  <text class="k-t-mono" x="30" y="82">cart:alice</text>
+  <path class="k-line" d="M116 78 H132" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="136" y="66" width="80" height="24" rx="4"/>
+  <text class="k-t-sm" x="146" y="82">p_7 × 2</text>
+  <rect class="s-trust" x="22" y="96" width="92" height="24" rx="4"/>
+  <text class="k-t-mono" x="30" y="112">sess:9f2c</text>
+  <path class="k-line" d="M116 108 H132" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="136" y="96" width="80" height="24" rx="4"/>
+  <text class="k-t-sm" x="146" y="112">user alice</text>
+  <rect class="s-trust" x="22" y="126" width="92" height="24" rx="4"/>
+  <text class="k-t-mono" x="30" y="142">user:bob</text>
+  <path class="k-line" d="M116 138 H132" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="136" y="126" width="80" height="24" rx="4"/>
+  <text class="k-t-sm" x="146" y="142">opaque blob</text>
+  <text class="k-t-sm" x="24" y="188">get and put by exact key</text>
+
+  <rect class="k-box" x="250" y="10" width="220" height="190" rx="10"/>
+  <use href="#i-doc" x="428" y="22" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="264" y="40">Document</text>
+  <text class="k-t-sm" x="264" y="57">MongoDB, Couchbase</text>
+  <rect class="k-store" x="262" y="68" width="196" height="100" rx="6"/>
+  <text class="k-t-mono" x="272" y="88">{"_id": "p_7",</text>
+  <text class="k-t-mono" x="280" y="104">"name": "Blue mug",</text>
+  <text class="k-t-mono" x="280" y="120">"price": 1200,</text>
+  <text class="k-t-mono" x="280" y="136">"tags": ["kitchen"],</text>
+  <text class="k-t-mono" x="280" y="152">"specs": {"ml": 350}}</text>
+  <text class="k-t-sm" x="264" y="188">nested fields, flexible shape</text>
+
+  <rect class="k-box" x="490" y="10" width="220" height="190" rx="10"/>
+  <use href="#i-shards" x="668" y="22" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="504" y="40">Wide-column</text>
+  <text class="k-t-sm" x="504" y="57">Cassandra, Bigtable</text>
+  <rect class="s-trust" x="502" y="68" width="58" height="100" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="531" y="122">alice</text>
+  <rect class="k-store" x="566" y="68" width="136" height="28" rx="4"/>
+  <text class="k-t-mono" x="574" y="87">12-01 ord_40</text>
+  <rect class="k-store" x="566" y="104" width="136" height="28" rx="4"/>
+  <text class="k-t-mono" x="574" y="123">12-09 ord_41</text>
+  <rect class="k-store" x="566" y="140" width="136" height="28" rx="4"/>
+  <text class="k-t-mono" x="574" y="159">12-14 ord_42</text>
+  <text class="k-t-sm" x="504" y="188">sorted rows per partition key</text>
+
+  <rect class="k-box" x="10" y="212" width="220" height="190" rx="10"/>
+  <use href="#i-user" x="188" y="224" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="24" y="242">Graph</text>
+  <text class="k-t-sm" x="24" y="259">Neo4j, Amazon Neptune</text>
+  <rect class="s-trust" x="60" y="274" width="56" height="24" rx="12"/>
+  <text class="k-t-sm k-t-b k-t-c" x="88" y="290">alice</text>
+  <rect class="s-trust" x="60" y="338" width="56" height="24" rx="12"/>
+  <text class="k-t-sm k-t-b k-t-c" x="88" y="354">bob</text>
+  <rect class="s-good" x="160" y="274" width="56" height="24" rx="12"/>
+  <text class="k-t-sm k-t-b k-t-c" x="188" y="290">mug</text>
+  <rect class="s-good" x="160" y="338" width="56" height="24" rx="12"/>
+  <text class="k-t-sm k-t-b k-t-c" x="188" y="354">kettle</text>
+  <path class="k-line" d="M116 286 H157" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="137" y="279">BOUGHT</text>
+  <path class="k-line" d="M116 350 H157" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="137" y="372">BOUGHT</text>
+  <path class="k-line" d="M116 342 L158 300" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M88 298 V335" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-e" x="82" y="321">FOLLOWS</text>
+  <text class="k-t-sm" x="24" y="390">relationships, many hops deep</text>
+
+  <rect class="k-box" x="250" y="212" width="220" height="190" rx="10"/>
+  <use href="#i-chart" x="428" y="224" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="264" y="242">Time-series</text>
+  <text class="k-t-sm" x="264" y="259">TimescaleDB, InfluxDB</text>
+  <path class="k-line" d="M270 278 V360 H456"/>
+  <polyline class="k-line-helm" points="276,344 296,338 316,342 336,330 356,334 376,300 396,322 416,326 436,316 452,320"/>
+  <text class="k-t-sm" x="276" y="290">p99 ms</text>
+  <text class="k-t-sm k-t-c" x="276" y="377">10:00</text>
+  <text class="k-t-sm k-t-c" x="444" y="377">10:05</text>
+  <text class="k-t-sm" x="264" y="390">append by time, roll up, expire</text>
+
+  <rect class="k-box" x="490" y="212" width="220" height="190" rx="10"/>
+  <use href="#i-search" x="668" y="224" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="504" y="242">Search engine</text>
+  <text class="k-t-sm" x="504" y="259">OpenSearch, Elasticsearch</text>
+  <rect class="s-warn" x="502" y="276" width="70" height="22" rx="4"/>
+  <text class="k-t-mono" x="510" y="292">blue</text>
+  <path class="k-line" d="M572 287 H590" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="594" y="276" width="108" height="22" rx="4"/>
+  <text class="k-t-mono" x="602" y="292">p_3 p_7</text>
+  <rect class="s-warn" x="502" y="306" width="70" height="22" rx="4"/>
+  <text class="k-t-mono" x="510" y="322">kettle</text>
+  <path class="k-line" d="M572 317 H590" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="594" y="306" width="108" height="22" rx="4"/>
+  <text class="k-t-mono" x="602" y="322">p_2</text>
+  <rect class="s-warn" x="502" y="336" width="70" height="22" rx="4"/>
+  <text class="k-t-mono" x="510" y="352">mug</text>
+  <path class="k-line" d="M572 347 H590" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="594" y="336" width="108" height="22" rx="4"/>
+  <text class="k-t-mono" x="602" y="352">p_7 p_9</text>
+  <text class="k-t-sm" x="504" y="390">words to documents, ranked</text>
+</svg>
+<figcaption>The same shop seen through six data shapes. Each family stores data in the shape of the question it answers fastest: by key, by whole document, by partition and sort order, by relationship, by time, or by word.</figcaption>
+</figure>
+
+<h3 id="key-value">Key-value stores</h3>
+
+<p>A <strong>key-value store</strong> is a giant dictionary: you <code>put</code> a value under a key and <code>get</code> it back by that exact key. The store does not look inside the value, so it can find any key in constant time and spread keys across machines by hashing them. That simplicity buys speed and scale: an in-memory store such as Redis answers in well under a millisecond, and a managed service such as Amazon DynamoDB keeps single-digit millisecond latency at any request rate you pay for.</p>
+
+<p>In Redis, the session below expires after 30 minutes (<code>EX 1800</code>), and the cart is a hash that maps product IDs to quantities:</p>
+
+<pre class="code" data-lang="Redis"><code>SET session:9f2c '{"user": "alice"}' EX 1800
+HSET cart:alice p_7 2 p_9 1
+HGETALL cart:alice</code></pre>
+
+<ul>
+  <li><strong>Use it for</strong> sessions, shopping carts, feature flags, rate-limit counters, caches (<a href="06-caching.html">Caching</a>), leaderboards, and any lookup by ID at very high rates.</li>
+  <li><strong>Avoid it when</strong> you need to search by value ("all carts holding <code>p_7</code>"), join, or report: you would have to read every key.</li>
+  <li><strong>Real systems:</strong> Redis (in memory, rich data structures, optional persistence) and Valkey, the Linux Foundation fork of Redis; Memcached (cache only); Amazon DynamoDB (managed, key-value and document, with sort keys); etcd (small, strongly consistent configuration data, the store behind Kubernetes); embedded engines such as RocksDB that other databases are built on.</li>
+</ul>
+
+<h3 id="document">Document stores</h3>
+
+<p>A <strong>document store</strong> keeps each record as a self-contained document, usually JSON (MongoDB stores a binary form called BSON), with nested objects and arrays. Unlike a key-value store it understands the inside of the document: you can query and index any field. The product catalogue suits it well: a mug has a capacity, a T-shirt has sizes and colours, a laptop has twenty specifications, and each product page reads one whole document.</p>
+
+<pre class="code" data-lang="JSON"><code>{
+  "_id": "p_7",
+  "name": "Blue mug",
+  "price_cents": 1200,
+  "tags": ["kitchen", "gift"],
+  "specs": { "capacity_ml": 350, "dishwasher_safe": true },
+  "images": ["products/p_7/9f2c.jpg", "products/p_7/a41b.jpg"]
+}</code></pre>
+
+<p>The modelling question is <strong>embed or reference</strong>. Embed data that is read together and owned by the parent (a product's specifications); reference data that is shared or grows without bound (the reviews of a product, which may number in the thousands). Documents give you <em>locality</em>: one read fetches everything for one page. They make relationships between documents harder: joins (MongoDB's <code>$lookup</code>) and multi-document transactions (MongoDB since 4.0) exist but are slower and more limited than in a relational database.</p>
+
+<ul>
+  <li><strong>Use it for</strong> catalogues, content management, user profiles, event payloads: records with varied shapes, read and written as a whole.</li>
+  <li><strong>Avoid it when</strong> the data is highly interconnected and queried across many records in different ways, which is what relational databases are for.</li>
+  <li><strong>Real systems:</strong> MongoDB, Couchbase, Amazon DocumentDB, Azure Cosmos DB, and PostgreSQL's <code>jsonb</code> columns with GIN indexes when you want documents next to relational data.</li>
+</ul>
+
+<h3 id="wide-column">Wide-column stores</h3>
+
+<p>A <strong>wide-column store</strong> (also called a column-family store) is a distributed map of sorted maps. Every row belongs to a <strong>partition</strong>, chosen by a <em>partition key</em>; the partition key decides which machines hold it. Inside a partition, rows are kept sorted by one or more <em>clustering columns</em>, so "the latest 10 orders for alice" is a single sequential read on one machine. The name is misleading: the data is stored row by row within each partition, and the "wide" refers to partitions that can hold huge numbers of rows.</p>
+
+<p>The rule of wide-column modelling is <strong>one table per query</strong>. You design tables backwards from the queries you need, and you duplicate data freely so each query hits one partition. Here is the "my orders" page in Cassandra's CQL (Cassandra Query Language):</p>
+
+<pre class="code" data-lang="CQL"><code>CREATE TABLE orders_by_customer (
+  customer_id text,
+  created_at  timestamp,
+  order_id    text,
+  total_cents int,
+  PRIMARY KEY ((customer_id), created_at, order_id)
+) WITH CLUSTERING ORDER BY (created_at DESC, order_id ASC);
+
+SELECT order_id, total_cents FROM orders_by_customer
+WHERE customer_id = 'alice' LIMIT 10;</code></pre>
+
+<p>A query that does not name the partition key (say, "all orders over 100 euros") is refused unless you add <code>ALLOW FILTERING</code>, which reads every partition in the cluster. That refusal is a feature: it keeps every query predictable at any data size.</p>
+
+<ul>
+  <li><strong>Use it for</strong> very high write rates and large data spread over many machines and regions: order and activity histories, messaging, IoT readings, fraud signals, anything keyed by an entity and sorted by time.</li>
+  <li><strong>Avoid it when</strong> you cannot list your queries up front, or you need joins, ad hoc reporting or multi-row transactions.</li>
+  <li><strong>Real systems:</strong> Apache Cassandra, ScyllaDB (a Cassandra-compatible rewrite in C++), Apache HBase, Google Cloud Bigtable. Most use LSM-tree storage (<a href="#lsm-tree">below</a>), which is why they absorb writes so well.</li>
+</ul>
+
+<h3 id="graph">Graph databases</h3>
+
+<p>A <strong>graph database</strong> stores <em>nodes</em> (alice, bob, the mug) and <em>edges</em> between them (<code>BOUGHT</code>, <code>FOLLOWS</code>), each with properties. Following an edge is a pointer hop rather than an index lookup, so queries that walk several relationships deep stay fast where the same query in SQL would need a self-join per hop. "People who bought what alice bought also bought" in Cypher, Neo4j's query language:</p>
+
+<pre class="code" data-lang="Cypher"><code>MATCH (a:Customer {name: 'alice'})-[:BOUGHT]-&gt;(p:Product)&lt;-[:BOUGHT]-(other:Customer),
+      (other)-[:BOUGHT]-&gt;(rec:Product)
+WHERE NOT (a)-[:BOUGHT]-&gt;(rec)
+RETURN rec.name, count(*) AS score
+ORDER BY score DESC LIMIT 5;</code></pre>
+
+<ul>
+  <li><strong>Use it for</strong> recommendations, fraud rings (accounts sharing cards, devices and addresses), social networks, network and dependency maps, knowledge graphs, access-control graphs.</li>
+  <li><strong>Avoid it when</strong> relationships are shallow (one join), or the workload is mostly bulk writes and aggregates: graphs are harder to split across machines than key-based data.</li>
+  <li><strong>Real systems:</strong> Neo4j (Cypher), Amazon Neptune (openCypher, Gremlin and SPARQL), Memgraph, JanusGraph. GQL, an ISO standard graph query language, was published in 2024.</li>
+</ul>
+
+<h3 id="time-series">Time-series databases</h3>
+
+<p>A <strong>time-series database</strong> is built for measurements stamped with a time: checkout latency every 10 seconds, the price of a share, the temperature of a freezer. The workload is unusual: almost all writes are appends of new points, almost no row is ever updated, queries ask for a time range and aggregate it ("p99 per minute for the last hour"), and old data is first downsampled and then deleted. Time-series stores exploit this with time-partitioned storage (dropping a day of data is deleting a file), heavy compression of similar consecutive values (often 10 times or more), and built-in roll-ups and retention policies.</p>
+
+<pre class="code" data-lang="SQL"><code>-- TimescaleDB: worst p99 checkout latency per minute over the last hour
+SELECT time_bucket('1 minute', time) AS minute, max(p99_ms)
+FROM checkout_latency
+WHERE time &gt; now() - interval '1 hour'
+GROUP BY minute ORDER BY minute;</code></pre>
+
+<ul>
+  <li><strong>Use it for</strong> metrics, monitoring, IoT and sensor data, financial ticks, energy readings.</li>
+  <li><strong>Real systems:</strong> Prometheus (pull-based metrics; its local storage keeps 15 days by default), TimescaleDB (a PostgreSQL extension, so you keep SQL and joins), InfluxDB, VictoriaMetrics, QuestDB. The shop's own monitoring is covered in <a href="14-observability-operations.html">Observability and operations</a>.</li>
+</ul>
+
+<h3 id="search-engines">Search engines</h3>
+
+<p>A relational <code>WHERE name LIKE '%mug%'</code> reads every row and still cannot rank results, forgive the typo "mugg", match "mugs" to "mug", or count results per brand for the filters down the side of the page. A <strong>search engine</strong> can, because it stores an <strong>inverted index</strong>: for every word, the list of documents that contain it, the same idea as the index at the back of a book. A query looks up its words, combines their lists and ranks the matches by relevance (BM25 by default in Elasticsearch and OpenSearch). How inverted indexes are built is covered in <a href="15-scale-techniques.html">Techniques for scale</a>.</p>
+
+<pre class="code" data-lang="JSON"><code>GET /products/_search
+{
+  "query": {
+    "multi_match": { "query": "blue mugg", "fields": ["name^2", "description"], "fuzziness": "AUTO" }
+  },
+  "aggs": { "brands": { "terms": { "field": "brand" } } }
+}</code></pre>
+
+<ul>
+  <li><strong>Use it for</strong> product and site search, autocomplete, faceted filtering, log search and analytics.</li>
+  <li><strong>Remember</strong> that it is <em>near real time</em> (new documents become searchable after a refresh, every second by default) and it is <strong>not your system of record</strong>. Keep the truth in the database and feed the index from it, ideally with change data capture (<a href="12-distributed-data-patterns.html">module 12</a>), so you can rebuild the index at any time.</li>
+  <li><strong>Real systems:</strong> Elasticsearch and OpenSearch (its open source fork from 2021), both built on the Apache Lucene library; Apache Solr; Meilisearch and Typesense for simpler site search; PostgreSQL's built-in full-text search for modest needs.</li>
+</ul>
+
+<h3 id="vector-search">Vector search, in brief</h3>
+
+<p>A machine-learning model can turn a product description or photo into an <strong>embedding</strong>: a list of a few hundred numbers placed so that similar items sit close together. <strong>Vector search</strong> answers "find the 10 items nearest to this one", which powers "similar products", semantic search ("a mug that keeps coffee hot") and retrieval for AI assistants. Exact nearest-neighbour search compares against every vector, so vector indexes use <em>approximate</em> algorithms such as HNSW (hierarchical navigable small world graphs) that trade a little recall for a lot of speed. You rarely need a separate product: the pgvector extension adds a vector type and HNSW indexes to PostgreSQL, and OpenSearch, Elasticsearch and Redis have vector search built in.</p>
+
+<pre class="code" data-lang="SQL"><code>CREATE EXTENSION vector;
+CREATE TABLE product_embeddings (product_id bigint PRIMARY KEY, embedding vector(768));
+CREATE INDEX ON product_embeddings USING hnsw (embedding vector_cosine_ops);
+-- the 10 products most similar to the query vector $1 (cosine distance)
+SELECT product_id FROM product_embeddings ORDER BY embedding &lt;=&gt; $1 LIMIT 10;</code></pre>
+
+<h3 id="newsql">NewSQL and distributed SQL</h3>
+
+<p>For years the choice seemed binary: SQL and transactions on one machine, or scale-out without them. <strong>Distributed SQL</strong> databases (also called NewSQL) refuse the trade. They split tables into ranges of keys, keep each range on three or more machines that agree on every write using a consensus protocol (Raft or Paxos, explained in <a href="09-consistency-consensus.html">module 09</a>), and run SQL transactions across ranges. You get SQL, ACID and horizontal scale; you pay with higher write latency (every commit waits for a majority of replicas, across regions if you spread them), more complex operations and higher cost per transaction than a single PostgreSQL node.</p>
+
+<ul>
+  <li><strong>Google Spanner</strong> pioneered the design, using GPS and atomic clocks (TrueTime) to order transactions globally.</li>
+  <li><strong>CockroachDB</strong> speaks the PostgreSQL wire protocol, runs serializable isolation by default and replicates each range with Raft.</li>
+  <li><strong>YugabyteDB</strong> reuses PostgreSQL's query layer on a distributed storage layer built on RocksDB.</li>
+  <li><strong>TiDB</strong> is MySQL-compatible, stores data in TiKV (Raft over RocksDB) and adds a columnar copy for analytics.</li>
+</ul>
+
+<p>Reach for distributed SQL when you truly need relational transactions beyond one machine's write capacity or across regions; most systems, the shop included, are a long way from that point.</p>
+
+<h3 id="families-compared">The families side by side</h3>
+
+<table>
+  <thead><tr><th>Family</th><th>Data model</th><th>Fast at</th><th>Weak at</th><th>Examples</th></tr></thead>
+  <tbody>
+    <tr><td>Relational</td><td>Tables, rows, foreign keys</td><td>Joins, ad hoc queries, transactions, constraints</td><td>Scaling writes beyond one machine</td><td>PostgreSQL, MySQL, SQL Server</td></tr>
+    <tr><td>Key-value</td><td>Key to opaque value</td><td>Get and put by key at huge rates</td><td>Any query not by key</td><td>Redis, DynamoDB, etcd</td></tr>
+    <tr><td>Document</td><td>Nested JSON documents</td><td>Reading and writing whole records of varied shape</td><td>Relationships across documents</td><td>MongoDB, Couchbase</td></tr>
+    <tr><td>Wide-column</td><td>Partitions of sorted rows</td><td>Massive writes, queries by partition key</td><td>Ad hoc queries, joins</td><td>Cassandra, ScyllaDB, Bigtable</td></tr>
+    <tr><td>Graph</td><td>Nodes and edges</td><td>Multi-hop relationship queries</td><td>Bulk aggregates, splitting across machines</td><td>Neo4j, Neptune</td></tr>
+    <tr><td>Time-series</td><td>Time-stamped points</td><td>Appends, time-range aggregates, retention</td><td>Updates and random lookups</td><td>Prometheus, TimescaleDB, InfluxDB</td></tr>
+    <tr><td>Search engine</td><td>Inverted index of documents</td><td>Full text, relevance, facets</td><td>Being the source of truth, transactions</td><td>OpenSearch, Elasticsearch</td></tr>
+    <tr><td>Distributed SQL</td><td>Tables over replicated key ranges</td><td>SQL and ACID across machines and regions</td><td>Per-write latency, cost, operations</td><td>Spanner, CockroachDB, YugabyteDB, TiDB</td></tr>
+  </tbody>
+</table>
+
+<h2 id="base">ACID and BASE</h2>
+
+<p>Many NoSQL stores of the late 2000s described their guarantees with a deliberately chemical pun, <strong>BASE</strong>, from a 2008 article by Dan Pritchett:</p>
+
+<dl class="terms">
+  <dt>Basically available</dt><dd>The system answers requests even when some machines or links have failed, possibly with older data.</dd>
+  <dt>Soft state</dt><dd>Copies of the data may differ from each other for a while, even with no new writes arriving.</dd>
+  <dt>Eventually consistent</dt><dd>If writes stop, all copies converge to the same value given enough time. Until then, two readers may see different answers.</dd>
+</dl>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>ACID</h4>
+    <p>All-or-nothing transactions, enforced constraints, isolation between concurrent users, durable commits. Easy to reason about: the database protects your invariants. Harder to keep fast and available across many machines and regions, because replicas must coordinate on every write.</p>
+    <p>Fits money, stock, orders, bookings: anything where a wrong answer costs more than a slow one.</p>
+  </div>
+  <div class="panel">
+    <h4>BASE</h4>
+    <p>Stay up and fast during failures; let copies disagree briefly and converge later. Scales out and spans regions easily. Your application must cope with stale reads and resolve conflicting writes (<a href="08-replication-sharding.html">module 08</a> shows how).</p>
+    <p>Fits carts, likes, view counts, feeds, recommendations: anything where a briefly stale answer is fine.</p>
+  </div>
+</div>
+
+<p>Today this is a spectrum rather than two camps. Cassandra lets you choose consistency per query, DynamoDB offers eventually or strongly consistent reads per request plus transactions, MongoDB tunes it with read and write concerns, and PostgreSQL replicas are eventually consistent copies of an ACID primary. The precise menu of consistency models, and the CAP theorem that explains why you must choose, are the subject of <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>.</p>
+
+<h2 id="storage-engines">Storage engines: B-trees and LSM-trees</h2>
+
+<p>Picture two offices that receive a stream of paperwork. The first files every sheet in its proper folder the moment it arrives: finding a sheet later is quick, but every arrival means walking to the cabinet, opening the right drawer and squeezing the sheet in. The second drops each sheet into an in-tray, and when the tray is full it sorts the whole pile and files it as one new bundle; now and then it merges bundles. Arrivals are quick, but finding a sheet may mean checking the in-tray and several bundles. The first office is a <strong>B-tree</strong>; the second is a <strong>log-structured merge-tree</strong> (LSM-tree). Nearly every database you will meet uses one of the two, and the choice explains much of how it behaves.</p>
+
+<h3 id="b-tree">B-trees: update in place</h3>
+
+<p>A <strong>B-tree</strong> stores data in fixed-size <strong>pages</strong> (8 KB in PostgreSQL, 16 KB in MySQL's InnoDB) arranged as a shallow, wide tree. Each internal page holds hundreds of keys that split the key range among its children; the leaf pages hold the keys in sorted order and, depending on the database, the rows themselves or pointers to them. Because each page has hundreds of children, a tree three or four levels deep covers billions of keys, so any lookup reads only three or four pages, and the top levels are almost always cached in memory. You will walk one step by step in <a href="#index-lookup">How a B-tree lookup works</a>.</p>
+
+<p>Writes <strong>update pages in place</strong>: find the leaf, change it, and when a leaf is full, <em>split</em> it into two and add a key to its parent. Overwriting pages is dangerous (a crash halfway through a split leaves a corrupt tree), so every B-tree database pairs the tree with a <strong>write-ahead log</strong>: the change is appended to the log and flushed first, and the pages are written back later. After a crash, replaying the log repairs the pages.</p>
+
+<ul>
+  <li><strong>Strengths:</strong> fast, predictable reads; efficient range scans along the sorted leaves; each key lives in exactly one place, which makes locking and transactions straightforward.</li>
+  <li><strong>Costs:</strong> a one-byte change rewrites a whole page; writes land at random places on disk; pages left half-empty by splits waste space.</li>
+  <li><strong>Real systems:</strong> PostgreSQL, MySQL InnoDB, SQL Server, Oracle, SQLite, LMDB, and WiredTiger (MongoDB's default engine).</li>
+</ul>
+
+<p>One PostgreSQL detail matters later: its tables are <em>heaps</em>, unordered pages of rows, and every index (including the primary key) is a separate B-tree pointing into the heap. InnoDB instead stores the rows inside the primary key's B-tree, a <strong>clustered index</strong>, and its other indexes point to rows by primary key value.</p>
+
+<h3 id="lsm-tree">LSM-trees: append, sort, merge</h3>
+
+<p>An <strong>LSM-tree</strong> never updates data in place. Every write is appended to a log for safety and inserted into a sorted in-memory table; full in-memory tables are written out as sorted, immutable files; background <strong>compaction</strong> merges those files. Reads check the newest data first and work backwards, skipping most files with <strong>Bloom filters</strong>. Step through it:</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">Inside an LSM-tree: how a write is stored and how a read finds it</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="lsm-title">
+  <title id="lsm-title">An LSM-tree appends each write to a log and a sorted memtable, flushes full memtables to immutable SSTables, uses Bloom filters to skip files when reading, and compacts SSTables in the background</title>
+
+  <use href="#i-server" x="48" y="96" width="44" height="44" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="70" y="160">orders API</text>
+  <text class="k-t-mono k-t-c" x="70" y="180" data-text="1:PUT cart:alice;4:GET cart:bob;7:(background)">PUT cart:alice</text>
+  <text class="k-t-sm k-t-c" x="70" y="198" data-text="1:value v2;2:acknowledged;3:;4:in memory?;5:on disk?;6:found: v1;7:">value v2</text>
+
+  <rect class="k-panel" x="150" y="12" width="556" height="124" rx="10"/>
+  <text class="k-t-sm k-t-b" x="162" y="30">MEMORY</text>
+  <rect class="s-trust" x="164" y="40" width="200" height="88" rx="8" data-hl="2,4"/>
+  <text class="k-t-sm k-t-b" x="176" y="58">memtable (sorted)</text>
+  <text class="k-t-mono" x="176" y="80" data-text="1:cart:carol;2:cart:alice;3:(empty);4:order:78">cart:carol</text>
+  <text class="k-t-mono" x="306" y="80" data-text="1:v5;2:v2;3:;4:v1">v5</text>
+  <text class="k-t-mono" x="176" y="98" data-text="1:order:77;2:cart:carol;3:">order:77</text>
+  <text class="k-t-mono" x="306" y="98" data-text="1:v1;2:v5;3:">v1</text>
+  <text class="k-t-mono" x="176" y="116" data-text="1:;2:order:77;3:"></text>
+  <text class="k-t-mono" x="306" y="116" data-text="1:;2:v1;3:"></text>
+  <use href="#i-cross" x="334" y="46" width="22" height="22" class="i-bad" data-show="4"/>
+  <text class="k-t-sm k-t-b k-t-helm" x="374" y="125" data-show="3">flush when full</text>
+
+  <g data-show="3-">
+    <rect class="k-box" x="416" y="40" width="84" height="64" rx="6" data-hl="5"/>
+    <text class="k-t-sm k-t-b k-t-c" x="458" y="57">Bloom 3</text>
+    <rect class="k-dot-helm" x="423" y="64" width="7" height="9"/>
+    <rect class="k-box" x="432" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="441" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="450" y="64" width="7" height="9"/>
+    <rect class="k-box" x="459" y="64" width="7" height="9"/>
+    <rect class="k-box" x="468" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="477" y="64" width="7" height="9"/>
+    <rect class="k-box" x="486" y="64" width="7" height="9"/>
+    <text class="k-t-sm k-t-b k-t-bad k-t-c" x="458" y="94" data-text="3:;5:no: skip;6:"></text>
+  </g>
+  <g data-show="-6">
+    <rect class="k-box" x="510" y="40" width="84" height="64" rx="6" data-hl="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="552" y="57">Bloom 2</text>
+    <rect class="k-box" x="517" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="526" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="535" y="64" width="7" height="9"/>
+    <rect class="k-box" x="544" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="553" y="64" width="7" height="9"/>
+    <rect class="k-box" x="562" y="64" width="7" height="9"/>
+    <rect class="k-box" x="571" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="580" y="64" width="7" height="9"/>
+    <text class="k-t-sm k-t-b k-t-warn k-t-c" x="552" y="94" data-text="1:;6:maybe: read"></text>
+    <rect class="k-box" x="604" y="40" width="84" height="64" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="646" y="57">Bloom 1</text>
+    <rect class="k-dot-helm" x="611" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="620" y="64" width="7" height="9"/>
+    <rect class="k-box" x="629" y="64" width="7" height="9"/>
+    <rect class="k-box" x="638" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="647" y="64" width="7" height="9"/>
+    <rect class="k-box" x="656" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="665" y="64" width="7" height="9"/>
+    <rect class="k-box" x="674" y="64" width="7" height="9"/>
+  </g>
+  <g data-show="7">
+    <rect class="k-box" x="510" y="40" width="178" height="64" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="599" y="57">Bloom (level 1)</text>
+    <rect class="k-dot-helm" x="527" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="536" y="64" width="7" height="9"/>
+    <rect class="k-box" x="545" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="554" y="64" width="7" height="9"/>
+    <rect class="k-box" x="563" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="572" y="64" width="7" height="9"/>
+    <rect class="k-box" x="581" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="590" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="599" y="64" width="7" height="9"/>
+    <rect class="k-box" x="608" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="617" y="64" width="7" height="9"/>
+    <rect class="k-box" x="626" y="64" width="7" height="9"/>
+    <rect class="k-box" x="635" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="644" y="64" width="7" height="9"/>
+    <rect class="k-box" x="653" y="64" width="7" height="9"/>
+    <rect class="k-dot-helm" x="662" y="64" width="7" height="9"/>
+  </g>
+
+  <rect class="k-panel" x="150" y="146" width="556" height="172" rx="10"/>
+  <text class="k-t-sm k-t-b" x="162" y="164">DISK</text>
+  <text class="k-t-sm" x="164" y="188">write-ahead log (append only)</text>
+  <rect class="k-box" x="164" y="196" width="200" height="30" rx="4" data-hl="1"/>
+  <g data-show="-2">
+    <rect class="s-trust" x="168" y="200" width="16" height="22"/>
+    <rect class="s-trust" x="186" y="200" width="16" height="22"/>
+    <rect class="s-trust" x="204" y="200" width="16" height="22"/>
+    <rect class="s-trust" x="222" y="200" width="16" height="22"/>
+    <rect class="s-trust" x="240" y="200" width="16" height="22"/>
+  </g>
+  <rect class="s-warn" x="258" y="200" width="16" height="22" data-show="1-2"/>
+  <text class="k-t-sm" x="174" y="216" data-show="3-">old segment deleted</text>
+  <text class="k-t-sm" x="164" y="250">sequential appends: fast</text>
+  <text class="k-t-sm" x="164" y="268">replayed after a crash</text>
+
+  <text class="k-t-sm k-t-b" x="416" y="274">SSTables</text>
+  <g data-show="3-">
+    <rect class="s-good" x="416" y="196" width="84" height="56" rx="6" data-hl="3"/>
+    <text class="k-t-sm k-t-b k-t-c" x="458" y="219">SSTable 3</text>
+    <text class="k-t-sm k-t-c" x="458" y="237">newest</text>
+  </g>
+  <rect class="k-box" x="510" y="196" width="84" height="56" rx="6" data-hl="6" data-cls="1:k-box;7:k-ghost"/>
+  <text class="k-t-sm k-t-b k-t-c" x="552" y="219">SSTable 2</text>
+  <text class="k-t-sm k-t-c" x="552" y="237">older</text>
+  <rect class="k-box" x="604" y="196" width="84" height="56" rx="6" data-cls="1:k-box;7:k-ghost"/>
+  <text class="k-t-sm k-t-b k-t-c" x="646" y="219">SSTable 1</text>
+  <text class="k-t-sm k-t-c" x="646" y="237">oldest</text>
+  <text class="k-t-mono k-t-ok k-t-c" x="552" y="276" data-show="6">cart:bob v1</text>
+  <g data-show="7">
+    <path class="k-line-helm" d="M552 252 V271" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M646 252 V271" marker-end="url(#k-arrow-helm)"/>
+    <rect class="s-good" x="510" y="274" width="178" height="34" rx="6" data-hl="7"/>
+    <text class="k-t-sm k-t-b k-t-c" x="599" y="295">level 1: merged, sorted</text>
+  </g>
+
+  <path class="k-line-helm" d="M96 122 C146 122, 136 211, 160 211" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <path class="k-line-helm" d="M96 112 H160" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-helm" d="M264 128 C264 170, 458 160, 458 193" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line k-dash" d="M96 112 H160" marker-end="url(#k-arrow)" data-show="4"/>
+  <path class="k-line k-dash" d="M364 72 H412" marker-end="url(#k-arrow)" data-show="5"/>
+  <path class="k-line-ok" d="M552 104 V193" marker-end="url(#k-arrow-ok)" data-show="6"/>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Write, part one: the log.</strong> The orders API saves alice's cart (<code>PUT cart:alice</code>). The engine first appends the change to the write-ahead log, a file it only ever adds to the end of. Appending is the cheapest write a disk can do, and the log is what lets the write survive a crash.</li>
+  <li><strong>Write, part two: the memtable.</strong> The same change goes into the <strong>memtable</strong>, a sorted structure in memory (usually a skip list). <code>cart:alice</code> slots in before <code>cart:carol</code>. The write is now acknowledged: no page on disk was searched or rewritten.</li>
+  <li><strong>Flush.</strong> When the memtable reaches its size limit (tens of megabytes; 64 MB by default in RocksDB), it is frozen and written out in one sequential pass as a new <strong>SSTable</strong> (sorted string table): a sorted, immutable file with a small index and its own Bloom filter. A fresh memtable takes new writes, and the log segment that covered the old one is deleted.</li>
+  <li><strong>Read: memory first.</strong> Now the API asks for <code>cart:bob</code>. The newest data is in memory, so the engine checks the memtable first. It is not there.</li>
+  <li><strong>Skip files with Bloom filters.</strong> Next it checks SSTables from newest to oldest. Each has a Bloom filter in memory: a small bit array that answers either "definitely not in this file" or "maybe in this file". SSTable 3's filter says no, so that file is skipped without touching the disk. (How Bloom filters work: <a href="15-scale-techniques.html">Techniques for scale</a>.)</li>
+  <li><strong>Read the one file that may have it.</strong> SSTable 2's filter says maybe. The engine uses the file's sparse index to jump to the right block, reads it and finds <code>cart:bob v1</code>. Because files are checked newest first, the first match is the latest version.</li>
+  <li><strong>Compaction.</strong> In the background, the engine merges SSTables 1 and 2 into one larger sorted file at the next level, keeping only the newest version of each key and dropping deleted keys. (A delete is written as a marker called a <em>tombstone</em>, which compaction eventually removes.) Reads now check fewer files, at the price of rewriting data that was already on disk.</li>
+</ol>
+</figure>
+
+<p>Two compaction styles dominate. <strong>Size-tiered</strong> compaction merges files of similar size: cheap on writes, but reads may check more files and a big merge can temporarily need as much free space again as the data. <strong>Leveled</strong> compaction keeps each level about ten times larger than the one above, with non-overlapping key ranges inside a level: reads check at most one file per level, at the cost of rewriting data more often. Cassandra offers both, plus a unified strategy since version 5.0; RocksDB defaults to leveled.</p>
+
+<ul>
+  <li><strong>Strengths:</strong> very high write throughput, because all disk writes are large and sequential; good compression, because files are immutable and sorted; no fragmentation.</li>
+  <li><strong>Costs:</strong> a read may check several files; range scans must merge several sorted files; compaction competes with foreground traffic for disk and CPU and, if it falls behind, latency spikes and disk usage grows.</li>
+  <li><strong>Real systems:</strong> RocksDB and LevelDB (embedded engines), and everything built on them: Cassandra, ScyllaDB, HBase, Bigtable, CockroachDB (Pebble, a Go engine modelled on RocksDB), TiKV, YugabyteDB, MyRocks for MySQL, InfluxDB's storage engine.</li>
+</ul>
+
+<h3 id="amplification">Read, write and space amplification</h3>
+
+<p>Storage engines are compared with three ratios. <strong>Write amplification</strong> is bytes written to disk per byte your application wrote. <strong>Read amplification</strong> is disk reads per query. <strong>Space amplification</strong> is bytes on disk per byte of live data. You can make any two small, never all three: B-trees favour reads, LSM-trees favour writes and space, and tuning (fill factors, compaction style, Bloom filter size) moves each engine along the curve.</p>
+
+<table>
+  <thead><tr><th></th><th>B-tree</th><th>LSM-tree</th></tr></thead>
+  <tbody>
+    <tr><td>Write amplification</td><td>A small change rewrites a whole page (8 or 16 KB) plus the log record; writes are random</td><td>Each byte is rewritten once per compaction level, often 10 to 30 times with leveled compaction, but in large sequential writes</td></tr>
+    <tr><td>Read amplification</td><td>One root-to-leaf path, 3 or 4 pages, the upper levels cached</td><td>Memtable plus possibly several SSTables; Bloom filters cut point reads to about one disk read, range scans merge files</td></tr>
+    <tr><td>Space amplification</td><td>Pages often 50 to 90 percent full after splits; old row versions until vacuumed</td><td>Old versions and tombstones until compacted: about 10 percent extra with leveled compaction, up to double during size-tiered merges</td></tr>
+    <tr><td>Latency profile</td><td>Predictable</td><td>Fast writes, occasional spikes when compaction falls behind</td></tr>
+    <tr><td>Best fit</td><td>Read-heavy transactional work, range queries, strict transactions</td><td>Write-heavy ingestion: events, time series, logs, messages, counters</td></tr>
+  </tbody>
+</table>
+
+<p>The shop's order tables are read far more than written (100 to 1), need transactions and are modest in size, which is B-tree territory: PostgreSQL. A clickstream that records every page view of 10 million daily users, roughly 200 million events a day, is LSM territory. The common mistake is choosing an engine for a benchmark rather than your workload: an LSM store chosen for "fast writes" behind a read-heavy page with ad hoc filters, or a B-tree database asked to ingest a firehose of events while also serving customers.</p>
+
+<h2 id="indexes">Indexes</h2>
+
+<p>To find every mention of "Bloom filter" in a 900-page book, you do not read 900 pages: you turn to the index at the back, find the entry in alphabetical order and jump to the listed pages. A database <strong>index</strong> is exactly that: a separate structure, kept sorted by one or more columns, that maps each value to the rows holding it. Without one, the database must do a <strong>sequential scan</strong> (also called a full table scan): read every page and test every row. With one, it can find a row among millions in a handful of page reads.</p>
+
+<p>The default index in almost every relational database is a B-tree, the same structure as above, sorted by the indexed columns. Its leaves hold the index keys and the address of each row.</p>
+
+<h3 id="index-lookup">How a B-tree lookup works</h3>
+
+<figure class="anim">
+<figcaption class="anim-title">Finding order 742000 through the primary key's B-tree</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="btree-title">
+  <title id="btree-title">A lookup walks from the root page through an internal page to a leaf page, then fetches one table page, instead of scanning every page of the table</title>
+
+  <text class="k-t-sm k-t-b" x="16" y="51">root page</text>
+  <text class="k-t-sm k-t-b" x="16" y="135">internal pages</text>
+  <text class="k-t-sm k-t-b" x="16" y="225">leaf pages</text>
+  <text class="k-t-sm k-t-b" x="16" y="303">table heap</text>
+
+  <text class="k-t-mono k-t-b" x="580" y="42">WHERE id = 742000</text>
+  <text class="k-t-sm" x="580" y="60" data-text="1:pages read: 0;2:pages read: 1;3:pages read: 2;4:pages read: 3;5:pages read: 4;6:then walk right">pages read: 0</text>
+
+  <rect class="k-box" x="330" y="26" width="220" height="40" rx="4" data-hl="2"/>
+  <path class="k-line" d="M403 26 V66"/>
+  <path class="k-line" d="M477 26 V66"/>
+  <text class="k-t-mono k-t-c" x="366" y="51">250000</text>
+  <text class="k-t-mono k-t-c" x="440" y="51">500000</text>
+  <text class="k-t-mono k-t-c" x="513" y="51">750000</text>
+
+  <path class="k-line" d="M334 66 L165 108"/>
+  <path class="k-line" d="M403 66 L284 108"/>
+  <path class="k-line" d="M477 66 L470 108" data-cls="1:k-line;2:k-line-helm"/>
+  <path class="k-line" d="M546 66 L650 108"/>
+
+  <rect class="k-ghost" x="120" y="110" width="90" height="40" rx="4"/>
+  <text class="k-t k-t-c" x="165" y="135">…</text>
+  <rect class="k-ghost" x="236" y="110" width="96" height="40" rx="4"/>
+  <text class="k-t k-t-c" x="284" y="135">…</text>
+  <rect class="k-box" x="360" y="110" width="220" height="40" rx="4" data-hl="3"/>
+  <path class="k-line" d="M433 110 V150"/>
+  <path class="k-line" d="M507 110 V150"/>
+  <text class="k-t-mono k-t-c" x="396" y="135">737000</text>
+  <text class="k-t-mono k-t-c" x="470" y="135">741000</text>
+  <text class="k-t-mono k-t-c" x="543" y="135">745000</text>
+  <rect class="k-ghost" x="600" y="110" width="100" height="40" rx="4"/>
+  <text class="k-t k-t-c" x="650" y="135">…</text>
+
+  <path class="k-line" d="M433 150 L293 188"/>
+  <path class="k-line" d="M507 150 L495 188" data-cls="1:k-line;3:k-line-helm"/>
+  <path class="k-line" d="M580 150 L684 188"/>
+
+  <rect class="k-ghost" x="250" y="190" width="86" height="62" rx="4"/>
+  <text class="k-t k-t-c" x="293" y="226">…</text>
+  <rect class="k-box" x="380" y="190" width="230" height="62" rx="4" data-hl="4"/>
+  <rect class="s-warn" x="388" y="213" width="200" height="17" rx="3" data-show="4-"/>
+  <text class="k-t-mono" x="394" y="208">741999</text>
+  <text class="k-t-mono" x="480" y="208">(5796,111)</text>
+  <text class="k-t-mono k-t-b" x="394" y="225">742000</text>
+  <text class="k-t-mono k-t-b" x="480" y="225">(5796,112)</text>
+  <text class="k-t-mono" x="394" y="242">742001</text>
+  <text class="k-t-mono" x="480" y="242">(5796,113)</text>
+  <rect class="k-ghost" x="664" y="190" width="40" height="62" rx="4"/>
+  <text class="k-t k-t-c" x="684" y="226">…</text>
+  <path class="k-line" d="M340 221 H376" marker-start="url(#k-arrow)" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M614 221 H660" marker-start="url(#k-arrow)" marker-end="url(#k-arrow)" data-cls="1:k-line;6:k-line-helm" data-hl="6"/>
+
+  <path class="k-line-helm" d="M495 254 V277" marker-end="url(#k-arrow-helm)" data-show="5-"/>
+  <g data-show="2-">
+    <rect class="k-store" x="120" y="280" width="110" height="38" rx="4"/>
+    <text class="k-t-sm k-t-c" x="175" y="303">page 0</text>
+    <rect class="k-ghost" x="250" y="280" width="86" height="38" rx="4"/>
+    <text class="k-t k-t-c" x="293" y="303">…</text>
+    <rect class="k-store" x="380" y="280" width="230" height="38" rx="4" data-hl="5"/>
+    <text class="k-t-sm k-t-c" x="495" y="303">page 5796, item 112: order 742000</text>
+    <rect class="k-ghost" x="664" y="280" width="40" height="38" rx="4"/>
+    <text class="k-t k-t-c" x="684" y="303">…</text>
+  </g>
+  <g data-show="1">
+    <rect class="s-bad" x="120" y="280" width="584" height="38" rx="4"/>
+    <text class="k-t-sm k-t-b k-t-bad k-t-c" x="412" y="303">no index: read all 7,800 pages and test every row</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>The lab's table holds 1,000,000 orders in about 7,800 pages of 8 KB. Without an index, <code>WHERE id = 742000</code> is a sequential scan: read every page and test every row. The primary key, though, has its own B-tree of pages sorted by <code>id</code>.</li>
+  <li>Start at the <strong>root page</strong>. Its keys split the whole key range: 742000 lies between 500000 and 750000, so follow that pointer down. A real root page holds hundreds of keys, and because every lookup reads it, it is always in memory.</li>
+  <li>The <strong>internal page</strong> splits that range more finely: 742000 lies between 741000 and 745000. Each page fans out to hundreds of children, which is why three or four levels cover billions of keys.</li>
+  <li>The <strong>leaf page</strong> holds the keys themselves, in order, each with the address of its row. In PostgreSQL that address is a tuple ID: <code>(5796,112)</code> means table page 5796, item 112.</li>
+  <li>Fetch that one table page and return the row: four page reads instead of 7,800, and the first three usually come from memory. In the lab this shows up in <code>EXPLAIN ANALYZE</code> as an <em>index scan</em>.</li>
+  <li>Leaf pages are linked to their neighbours, so a range such as <code>id BETWEEN 742000 AND 742100</code> finds the first key and then walks right along the leaves. That is why a B-tree serves ranges, prefixes and <code>ORDER BY</code> as well as exact matches.</li>
+</ol>
+</figure>
+
+<h3 id="primary-secondary">Primary, secondary and clustered indexes</h3>
+
+<ul>
+  <li>A <strong>primary index</strong> is the one on the primary key; databases create it for you, and with it the uniqueness check.</li>
+  <li>A <strong>secondary index</strong> is any other index, such as one on <code>orders.customer_id</code> for the "my orders" page. You create these yourself, one per important access path. Foreign key columns are the classic omission: PostgreSQL does not index them automatically, so joins and cascading deletes on them scan the whole table.</li>
+  <li>A <strong>clustered index</strong> stores the table rows themselves in index order. InnoDB clusters every table on its primary key, so its secondary index leaves hold the primary key value, and a lookup by a secondary index walks two B-trees. PostgreSQL tables are unordered heaps and every index, primary included, points at a tuple ID; the <code>CLUSTER</code> command reorders a table once but does not keep it ordered.</li>
+</ul>
+
+<h3 id="composite-indexes">Composite indexes and the leftmost-prefix rule</h3>
+
+<p>A paper phone book is sorted by surname, then by first name. It is perfect for "Smith, John" and for "every Smith", and useless for "every John": the Johns are scattered across the whole book. A <strong>composite index</strong> (an index on several columns) works the same way. An index on <code>(customer_id, created_at)</code> is sorted by customer first and, within each customer, by time. It can serve any query that constrains a <strong>leftmost prefix</strong> of its columns:</p>
+
+<table>
+  <thead><tr><th>Query</th><th>Uses the index on <code>(customer_id, created_at)</code>?</th></tr></thead>
+  <tbody>
+    <tr><td><code>WHERE customer_id = 42</code></td><td>Yes: the first column alone is a prefix.</td></tr>
+    <tr><td><code>WHERE customer_id = 42 AND created_at &gt; '2026-12-01'</code></td><td>Yes: equality on the first column, then a range on the second, all one contiguous slice of the index.</td></tr>
+    <tr><td><code>WHERE customer_id = 42 ORDER BY created_at DESC LIMIT 10</code></td><td>Yes, and no sort is needed: read the customer's slice backwards and stop after 10 entries.</td></tr>
+    <tr><td><code>WHERE created_at &gt; '2026-12-01'</code></td><td>Not efficiently: matching entries are spread under every customer. PostgreSQL 17 scans the table instead; PostgreSQL 18 and MySQL 8.0.13+ can sometimes "skip scan" through each distinct customer, which only helps when there are few of them.</td></tr>
+  </tbody>
+</table>
+
+<p>Rules of thumb for column order: put columns tested with <strong>equality</strong> first and the column used for a <strong>range or sort</strong> last; among equality columns, lead with the one that most of your queries share. A second index with the columns the other way round is sometimes worth its cost. The lab shows the planner using and ignoring a composite index.</p>
+
+<h3 id="covering-indexes">Covering indexes and index-only scans</h3>
+
+<p>After an index lookup, the database usually visits the table to fetch the rest of the row. If the index already contains every column the query needs, it can skip the table entirely: an <strong>index-only scan</strong>, and the index is said to <strong>cover</strong> the query. You can add extra columns to an index purely to cover queries, without making them part of the sort key, with <code>INCLUDE</code> (PostgreSQL 11 and later, SQL Server):</p>
+
+<pre class="code" data-lang="SQL"><code>-- "My orders" page: date and total for one customer, newest first, never touching the table
+CREATE INDEX orders_cust_cover_idx ON orders (customer_id, created_at) INCLUDE (total_cents);</code></pre>
+
+<p>In PostgreSQL an index-only scan still has to know that each row is visible to your transaction, which it learns from the table's <em>visibility map</em>; pages changed since the last <code>VACUUM</code> still cost a table visit ("Heap Fetches" in <code>EXPLAIN ANALYZE</code>). Autovacuum keeps the map up to date on most tables.</p>
+
+<h3 id="unique-partial">Unique, partial and expression indexes</h3>
+
+<ul>
+  <li>A <strong>unique index</strong> enforces that no two rows share a value (<code>customers.email</code>). It is how <code>UNIQUE</code> and primary key constraints are implemented, and the only race-free way to stop duplicates: checking in application code first leaves a gap between the check and the insert.</li>
+  <li>A <strong>partial index</strong> indexes only rows matching a condition. If 1% of orders are still <code>pending</code> and a job polls for them, <code>CREATE INDEX ON orders (created_at) WHERE status = 'pending'</code> is a hundredth of the size of a full index and stays in memory. A partial unique index can express rules such as "one active cart per customer".</li>
+  <li>An <strong>expression index</strong> indexes a computed value. <code>WHERE lower(email) = 'alice@example.com'</code> cannot use an index on <code>email</code>, but it can use <code>CREATE INDEX ON customers (lower(email))</code>.</li>
+</ul>
+
+<h3 id="hash-indexes">Hash indexes and other index types</h3>
+
+<p>A <strong>hash index</strong> stores a hash of each key in buckets. It answers equality (<code>= 'alice'</code>) in one step but knows nothing about order, so it cannot serve ranges, prefixes or sorting. In-memory key-value stores are essentially one big hash index, and so are log-structured stores such as Bitcask that keep a hash map from key to file offset. In PostgreSQL, hash indexes have been crash-safe since version 10 but are rarely better than a B-tree; use a B-tree unless you have measured otherwise. Other index types solve specific problems:</p>
+
+<table>
+  <thead><tr><th>Index type</th><th>Good for</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td>B-tree (the default)</td><td>Equality, ranges, prefixes, sorting</td><td><code>orders (customer_id, created_at)</code></td></tr>
+    <tr><td>Hash</td><td>Equality only</td><td>Session lookups by token</td></tr>
+    <tr><td>GIN (generalised inverted index)</td><td>Values that contain many items: JSON keys, arrays, words</td><td><code>products USING gin (specs jsonb_path_ops)</code>, full-text search</td></tr>
+    <tr><td>GiST and SP-GiST</td><td>Geometry, ranges, nearest neighbour</td><td>Stores within 5 km of a delivery address (PostGIS)</td></tr>
+    <tr><td>BRIN (block range)</td><td>Huge tables whose column follows physical order</td><td>A timestamp on an append-only events table: a tiny index of min and max per block range</td></tr>
+    <tr><td>HNSW, IVFFlat (pgvector)</td><td>Approximate nearest neighbours of embeddings</td><td>"Similar products"</td></tr>
+    <tr><td>Inverted index (search engines)</td><td>Full text with relevance ranking</td><td>Catalogue search in OpenSearch</td></tr>
+  </tbody>
+</table>
+
+<h3 id="index-costs">What indexes cost</h3>
+
+<p>An index is a second copy of some of your data, kept in sync on every write. Each one adds:</p>
+
+<ul>
+  <li><strong>Write work.</strong> An insert into a table with five indexes is six B-tree insertions, each possibly splitting pages and writing WAL. Updates that change an indexed column update the index too. (PostgreSQL can skip index updates for an update that changes no indexed column and fits on the same page, a "HOT" update; adding an index on a frequently updated column removes that optimisation.)</li>
+  <li><strong>Storage and memory.</strong> In the lab, two indexes on a 61 MB table take about 60 MB more, and they compete with the table for cache.</li>
+  <li><strong>Planning choices.</strong> More indexes give the planner more ways to choose badly, and each must be maintained by vacuum and rebuilt after bloat.</li>
+</ul>
+
+<p>So index for the queries you actually run, measure with <code>EXPLAIN ANALYZE</code>, and remove indexes nobody uses (PostgreSQL counts scans per index in <code>pg_stat_user_indexes</code>). On a write-heavy table, every index is a tax on every write.</p>
+
+<div class="callout warn">
+  <strong>Common index mistakes</strong>
+  <p>Indexing every column "just in case". Composite columns in the wrong order. Wrapping an indexed column in a function or cast (<code>WHERE date(created_at) = ...</code>), which hides it from the index. A leading wildcard (<code>LIKE '%mug'</code>), which no B-tree can serve. Indexing a column with two values, such as a boolean, where a scan is cheaper anyway (a partial index is the fix). Forgetting foreign key columns. And adding an index to a large production table with plain <code>CREATE INDEX</code>, which blocks writes for the whole build: use <code>CREATE INDEX CONCURRENTLY</code> in PostgreSQL.</p>
+</div>
+
+<h2 id="data-modelling">Data modelling</h2>
+
+<h3 id="normalisation">Normalisation</h3>
+
+<p>Imagine the shop stored the customer's name and email on every order row. When alice changes her email, you must update every one of her orders; miss one and the data contradicts itself. <strong>Normalisation</strong> is the discipline of storing each fact exactly once and referring to it by key. The normal forms formalise it; in plain language:</p>
+
+<dl class="terms">
+  <dt>First normal form (1NF)</dt><dd>Every column holds one value: no comma-separated lists of product IDs in an order row; use the <code>order_items</code> table.</dd>
+  <dt>Second normal form (2NF)</dt><dd>Every column depends on the whole key: in <code>order_items (order_id, product_id)</code>, the product's name depends only on <code>product_id</code>, so it belongs in <code>products</code>.</dd>
+  <dt>Third normal form (3NF)</dt><dd>Every column depends on nothing but the key: the customer's email depends on the customer, not on the order, so it belongs in <code>customers</code>.</dd>
+</dl>
+
+<p>Normalised data has no update anomalies, takes less space and accepts new questions easily. The price is joins at read time. Note what is <em>not</em> duplication: <code>order_items.price_cents</code> records the price alice actually paid. It is a historical fact about the order, not a copy of the product's current price, and it must not change when the price does.</p>
+
+<h3 id="denormalisation">When to denormalise</h3>
+
+<p><strong>Denormalisation</strong> deliberately stores a copy or a precomputed result so reads avoid work: an <code>order_count</code> on the customer row, the product name copied into a search document, a daily sales summary table. It makes sense when a read is far more frequent than the write that changes it, when a join crosses machines or services, or when a query must answer in one lookup. Every copy is a promise to keep it in step: in the same transaction when it lives in the same database, through change data capture or events when it does not (<a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>). Normalise by default, then denormalise specific, measured hot paths, and write down which copy is the source of truth.</p>
+
+<h3 id="access-patterns">Modelling around access patterns</h3>
+
+<p>Relational design starts from the data and lets queries follow. Most NoSQL design runs the other way: <strong>list your access patterns first</strong>, then shape the data so each pattern is a single key lookup or a single range read. DynamoDB's <em>single-table design</em> takes this furthest: unrelated entity types share one table, and generic partition and sort keys are composed so that related items sit together:</p>
+
+<pre class="code" data-lang="Text"><code>PK               SK                          other attributes
+CUSTOMER#alice   PROFILE                     email, default address
+CUSTOMER#alice   ORDER#2026-12-09#ord_41     total 1200, status shipped
+CUSTOMER#alice   ORDER#2026-12-14#ord_42     total 2500, status paid
+PRODUCT#p_7      PRODUCT                     name "Blue mug", price 1200</code></pre>
+
+<p>"alice's profile and her latest orders" is now one query on <code>PK = CUSTOMER#alice</code>, newest first, and "order <code>ord_42</code> by ID" is served by a secondary index keyed on the order ID. The approach is extremely fast and scalable for the patterns you listed and awkward for any pattern you did not, which is why it suits mature, stable access patterns better than a product that is still finding its shape.</p>
+
+<h3 id="oltp-olap">OLTP and OLAP: row and column storage</h3>
+
+<p>The shop asks its data two very different kinds of question. <strong>Online transaction processing</strong> (OLTP) is the live shop: "fetch order <code>ord_42</code>", "decrement this product's stock", thousands of small reads and writes a second, each touching a few rows. <strong>Online analytical processing</strong> (OLAP) is the finance team: "revenue per category per week for the last two years", a few queries an hour, each scanning hundreds of millions of rows but only a few columns. The two want opposite storage layouts:</p>
+
+<pre class="diagram">Row store (PostgreSQL, MySQL): each row's values sit together on a page
+  page 1: [ord_40 | alice | paid    | 2500 | 2026-12-01] [ord_41 | bob | shipped | 1200 | ...]
+  fetching one whole order = one page read
+
+Column store (ClickHouse, BigQuery, Snowflake, Parquet files): each column is stored on its own
+  status: paid, shipped, paid, paid, delivered, ...     repeated values compress very well
+  total:  2500, 1200, 4100, 900, 3300, ...              sum(total) reads only this column</pre>
+
+<p>A query that sums one column over a billion rows reads a few gigabytes from a column store instead of the whole table from a row store, and runs on many cores at once. The same layout makes single-row inserts and updates slow, so analytical stores load data in batches or streams rather than serving the live shop.</p>
+
+<h3 id="warehouses-lakes">Warehouses and lakes, in brief</h3>
+
+<ul>
+  <li>A <strong>data warehouse</strong> is a columnar database for analytics, fed from the operational databases: Snowflake, Google BigQuery, Amazon Redshift, ClickHouse, or DuckDB on a laptop. Data arrives by <em>ETL</em> (extract, transform, load) or, more often now, <em>ELT</em> (load raw, transform inside the warehouse with SQL), and increasingly by streaming change data capture.</li>
+  <li>A <strong>data lake</strong> is raw files, usually columnar Parquet, in object storage, queried by engines such as Spark, Trino or Athena. Open <em>table formats</em> (Apache Iceberg, Delta Lake, Apache Hudi) add tables, schema changes and transactions on top of those files; a lake used that way is often called a <em>lakehouse</em>.</li>
+  <li>Never point heavy reports at the primary OLTP database: one long analytical query can fill the cache with cold data and slow every customer. Use a replica at minimum, a warehouse properly.</li>
+</ul>
+
+<h2 id="object-storage">Object storage for files and blobs</h2>
+
+<p>At a theatre cloakroom you hand over your coat and get a numbered ticket. You cannot ask the attendant to "find all the blue coats" or to sew a button onto yours while it hangs there; you can only hand in a coat, collect it with the ticket, or swap it for a different one. In return, the cloakroom holds thousands of coats cheaply and almost never loses one. <strong>Object storage</strong> is that cloakroom for files.</p>
+
+<p>An <strong>object store</strong> such as Amazon S3 (Simple Storage Service), Google Cloud Storage or Azure Blob Storage keeps <strong>objects</strong> (any bytes, from a few bytes to terabytes, plus a little metadata) in <strong>buckets</strong>, addressed by a <strong>key</strong> such as <code>products/p_7/9f2c.jpg</code>. The namespace is flat; the slashes only look like folders. You use it over HTTP: <code>PUT</code> an object, <code>GET</code> it (or a byte range of it), <code>DELETE</code> it, <code>LIST</code> keys by prefix. There is no query language and no partial update: to change an object you replace it whole. Large uploads are split with <em>multipart upload</em>; S3 accepts up to 5 GB in a single <code>PUT</code>.</p>
+
+<p>What you get in exchange is remarkable:</p>
+
+<ul>
+  <li><strong>Durability.</strong> S3 Standard is designed for 99.999999999% (eleven nines) durability over a year, by storing each object redundantly across at least three Availability Zones (separate data centres in a region). AWS's own illustration: store ten million objects and expect to lose one every 10,000 years on average.</li>
+  <li><strong>Scale and cost.</strong> Practically unlimited capacity, priced per gigabyte-month at a fraction of the cost of database storage, with no servers or disks for you to manage.</li>
+  <li><strong>Consistency.</strong> S3 has given strong read-after-write consistency for every <code>PUT</code> and <code>DELETE</code> since December 2020: a read after a successful write sees it.</li>
+</ul>
+
+<p>Self-hosted, S3-compatible options include Ceph's RADOS Gateway, SeaweedFS and MinIO, and the Kubernetes track's storage operators can run them in a cluster (<a href="../cncf/storage.html">CNCF storage projects</a>).</p>
+
+<h3 id="presigned-urls">Blobs in the bucket, facts in the database</h3>
+
+<p>The shop's catalogue has 2 million products with 10 images of about 500 KB each: roughly 10 TB. Stored in PostgreSQL, those bytes would bloat backups and replicas, evict useful rows from the cache, and push every image download through the database and the API servers. The standard design splits the job: <strong>the bucket holds the bytes, the database holds the facts about them</strong> (key, owner, size, dimensions, checksum), and a CDN (content delivery network) serves the bytes to shoppers. Uploads skip the API servers too, using a <strong>presigned URL</strong>: a time-limited URL that carries a signature granting permission for one specific operation on one key.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">How a product photo reaches the shop: presigned upload, metadata row, CDN delivery</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="upload-title">
+  <title id="upload-title">An admin uploads a product photo straight to object storage with a presigned URL from the shop API, a worker writes thumbnails and a metadata row, and shoppers receive the image from a CDN</title>
+
+  <use href="#i-browser" x="36" y="40" width="48" height="48" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="60" y="104">admin browser</text>
+
+  <rect class="k-box" x="200" y="30" width="170" height="70" rx="8" data-hl="1,2"/>
+  <use href="#i-server" x="210" y="42" width="32" height="32"/>
+  <text class="k-t k-t-b" x="250" y="58">shop API</text>
+  <text class="k-t-sm" x="250" y="78" data-text="1:receives request;2:signs a URL;3:not involved;5:not involved;6:serves pages">receives request</text>
+
+  <rect class="k-box" x="470" y="30" width="230" height="110" rx="8" data-hl="3,4"/>
+  <use href="#i-cloud" x="480" y="40" width="32" height="32" class="i-helm"/>
+  <text class="k-t k-t-b" x="520" y="54">object storage</text>
+  <text class="k-t-sm" x="520" y="72">bucket: shop-images</text>
+  <text class="k-t-mono" x="482" y="104" data-show="4-">products/p_7/9f2c.jpg</text>
+  <text class="k-t-mono" x="482" y="124" data-show="5-">products/p_7/9f2c-800.jpg</text>
+
+  <use href="#i-user" x="36" y="205" width="40" height="40" data-show="6" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="56" y="266" data-show="6">shoppers</text>
+
+  <rect class="k-box" x="120" y="190" width="120" height="90" rx="8" data-hl="6"/>
+  <use href="#i-globe" x="130" y="202" width="28" height="28"/>
+  <text class="k-t k-t-b" x="166" y="221">CDN</text>
+  <text class="k-t-sm" x="132" y="250">edge caches</text>
+  <text class="k-t-sm" x="132" y="266">img.shop.example</text>
+
+  <rect class="k-box" x="290" y="190" width="150" height="90" rx="8" data-hl="5"/>
+  <use href="#i-db" x="300" y="202" width="28" height="28"/>
+  <text class="k-t k-t-b" x="336" y="221">PostgreSQL</text>
+  <text class="k-t-sm" x="302" y="248">images table</text>
+  <text class="k-t-mono" x="302" y="268" data-show="5-">p_7 | 9f2c | 2 MB</text>
+
+  <rect class="k-box" x="520" y="190" width="160" height="90" rx="8" data-hl="4,5"/>
+  <use href="#i-gear" x="530" y="202" width="28" height="28"/>
+  <text class="k-t k-t-b" x="566" y="221">image worker</text>
+  <text class="k-t-sm" x="532" y="250" data-text="1:waits for events;4:event received;5:made thumbnails;6:idle">waits for events</text>
+
+  <g data-show="1">
+    <path class="k-line-helm" d="M86 64 H196" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-mono k-t-c" x="141" y="56">POST /images</text>
+  </g>
+  <g data-show="2">
+    <path class="k-line-ok" d="M198 86 H88" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-b k-t-ok k-t-c" x="143" y="102">signed URL</text>
+  </g>
+  <g data-show="3">
+    <path class="k-line-helm" d="M60 112 V150 H580 V144" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-b k-t-c" x="330" y="170">PUT the 2 MB file straight to storage</text>
+  </g>
+  <g data-show="4">
+    <path class="k-line" d="M640 142 V186" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm" x="648" y="168">event</text>
+  </g>
+  <g data-show="5">
+    <path class="k-line-helm" d="M560 188 V144" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-e" x="552" y="168">thumbnails</text>
+    <path class="k-line-helm" d="M518 236 H444" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="481" y="228">metadata</text>
+  </g>
+  <g data-show="6">
+    <path class="k-line k-dash" d="M180 188 V124 H466" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-c" x="330" y="118">first request only, then cached</text>
+    <path class="k-line-ok" d="M118 236 H82" marker-end="url(#k-arrow-ok)"/>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>A catalogue admin adds a 2 MB photo to product <code>p_7</code>. The browser does not send the file to the API; it asks for permission to upload: <code>POST /v1/products/p_7/images</code>.</li>
+  <li>The API checks that this admin may edit <code>p_7</code>, chooses the object key <code>products/p_7/9f2c.jpg</code> and returns a <strong>presigned URL</strong>: the storage address plus a signature made with the API's credentials, valid for one <code>PUT</code> of that key for, say, 15 minutes (S3 allows up to seven days). Signing is local computation: no call to storage is needed.</li>
+  <li>The browser uploads the file straight to the bucket with that URL. The API servers never carry the bytes, so a burst of uploads does not tie up their threads or bandwidth.</li>
+  <li>The store keeps the object durably and publishes an "object created" event, here to a queue that an image worker listens on.</li>
+  <li>The worker writes resized versions back to the bucket and inserts one small metadata row (key, size, dimensions, checksum) into PostgreSQL. The database holds the facts about the image; the bucket holds the bytes.</li>
+  <li>Product pages point at <code>img.shop.example</code>, a CDN in front of the bucket. The CDN fetches each image from the bucket once and serves it from edge caches after that (<a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>). Downloads, like uploads, never touch the API or the database.</li>
+</ol>
+</figure>
+
+<h3 id="storage-tiers">Storage classes and lifecycle rules</h3>
+
+<p>Object stores charge less for data you rarely read, in exchange for retrieval fees, minimum storage periods or slower access. S3's classes run from Standard (frequent access) through Standard-Infrequent Access (30-day minimum) and Glacier Instant Retrieval (millisecond access, 90-day minimum) to Glacier Flexible Retrieval (minutes to hours to restore) and Glacier Deep Archive (the cheapest, restores within 12 hours, 180-day minimum); Intelligent-Tiering moves objects between tiers automatically based on access. Google Cloud Storage (Standard, Nearline, Coldline, Archive) and Azure Blob Storage (hot, cool, cold, archive) offer the same idea. <strong>Lifecycle rules</strong> apply it automatically: "move images of discontinued products to Infrequent Access after 90 days", "delete abandoned multipart uploads after 7 days", "expire raw upload files after 30 days".</p>
+
+<div class="callout warn">
+  <strong>Common object storage mistakes</strong>
+  <p>Storing large blobs in database rows. Making a bucket public to serve images instead of putting a CDN in front of a private bucket. Treating <code>LIST</code> as a query ("find every image of product 7" belongs in the metadata table). Millions of tiny objects, where per-request fees and overhead dominate. Forgetting that downloads leaving the cloud (egress) cost money, which a CDN reduces. And no lifecycle rules, so storage grows forever.</p>
+</div>
+
+<h2 id="choosing">Choosing a database</h2>
+
+<p>Choosing a database is like choosing a vehicle: a van, a sports car and a bus are all "good", and the question is what you need to carry, how far, how often and who will maintain it. Work through five questions, in this order:</p>
+
+<ol>
+  <li><strong>What shape is the data?</strong> Related records with rules (orders, stock, payments)? Self-contained documents? Simple values looked up by ID? A network of relationships? Measurements over time? Big files?</li>
+  <li><strong>How will you read and write it?</strong> List the main queries and their rates: by key, by range, ad hoc filters, full text, aggregates over millions of rows. Note the read-to-write ratio and the latency each needs.</li>
+  <li><strong>How correct must it be?</strong> Can two buyers ever get the last mug? Can a page show data a few seconds old? Do several records have to change together?</li>
+  <li><strong>How big will it get?</strong> Data size in a year and in three, peak writes per second, peak reads per second (<a href="02-estimation.html">Back-of-the-envelope estimation</a> shows how to work these out). Most systems fit on one well-sized machine far longer than their designers expect.</li>
+  <li><strong>Who will run it?</strong> A managed service or your own servers, the skills your team already has, backup and restore, upgrades, monitoring, cost, and licensing.</li>
+</ol>
+
+<table>
+  <thead><tr><th>If you need</th><th>Start with</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>Transactions across several tables, joins, constraints, ad hoc queries</td><td>A relational database: PostgreSQL or MySQL</td><td>One writer machine; plan read replicas and, much later, partitioning</td></tr>
+    <tr><td>Lookups by key at very high rates with low latency</td><td>Redis or Valkey in memory; DynamoDB managed</td><td>No queries by value; memory cost; persistence settings</td></tr>
+    <tr><td>Self-contained records of varied shape, read whole</td><td>MongoDB, or PostgreSQL <code>jsonb</code></td><td>Relationships across documents are slower and weaker</td></tr>
+    <tr><td>Huge write volume and data size, known queries by partition, several regions</td><td>Cassandra, ScyllaDB, Bigtable, DynamoDB</td><td>Every query designed up front; eventual consistency by default</td></tr>
+    <tr><td>Many-hop relationship queries</td><td>Neo4j or Neptune</td><td>Harder to scale writes; specialist skills</td></tr>
+    <tr><td>Metrics and events over time</td><td>Prometheus, TimescaleDB, InfluxDB</td><td>Poor at updates and random lookups</td></tr>
+    <tr><td>Full-text search, relevance, facets</td><td>OpenSearch or Elasticsearch, fed from the database</td><td>Not a system of record; near real time</td></tr>
+    <tr><td>Similarity search over embeddings</td><td>pgvector, or the vector features of your search engine</td><td>Approximate results; memory-hungry indexes</td></tr>
+    <tr><td>SQL and ACID beyond one machine or across regions</td><td>Spanner, CockroachDB, YugabyteDB, TiDB</td><td>Higher write latency, cost and operational complexity</td></tr>
+    <tr><td>Large files: images, video, backups, exports</td><td>Object storage plus a CDN</td><td>No queries or partial updates; keep metadata in a database</td></tr>
+    <tr><td>Analytics over billions of rows</td><td>A columnar warehouse: BigQuery, Snowflake, Redshift, ClickHouse</td><td>Not for serving live traffic or single-row updates</td></tr>
+  </tbody>
+</table>
+
+<p>When nothing points clearly elsewhere, <strong>start with PostgreSQL</strong>. It handles relational data, JSON documents, full-text search, geospatial data (PostGIS), time series (TimescaleDB) and vectors (pgvector) well enough for a long time; it is open source, widely hosted as a managed service, and well understood. Add a specialised store when a measured need outgrows it, not because a feature list looked exciting.</p>
+
+<h3 id="polyglot">Polyglot persistence</h3>
+
+<p>Large systems rarely use one database. <strong>Polyglot persistence</strong> means using several stores, each for the access pattern it handles best. It is the right answer at scale, with a price: every extra store is another system to secure, monitor, back up, upgrade and staff, and every copy of data between stores is a consistency problem. Keep one store as the <strong>source of truth</strong> for each piece of data, feed the others from it asynchronously (<a href="12-distributed-data-patterns.html">change data capture and the outbox pattern</a>), and make sure each derived store can be rebuilt from the source.</p>
+
+<h3 id="shop-choices">The shop's choices</h3>
+
+<p>Put the shared numbers to work. 500,000 orders a day is about 6 writes a second on average and perhaps 20 at the daily peak, plus their items and stock updates: tens of row writes a second, which one PostgreSQL server handles comfortably. At about 2 KB per order row that is roughly 1 GB a day or 365 GB a year before indexes, which fits one machine for years. The 1 billion API requests a day (35,000 a second at peak) are mostly reads, absorbed by caches, the CDN, the search engine and read replicas rather than the primary. Sessions for 10 million daily users at about 1 KB each are roughly 10 GB, which fits in memory. 2 million product documents at a few kilobytes each make a modest search index. The 10 TB of images belong in object storage.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="shop-db-title shop-db-desc">
+  <title id="shop-db-title">The shop's data stores</title>
+  <desc id="shop-db-desc">Shoppers call the shop API, which uses Redis for sessions and carts, PostgreSQL for orders, stock and customers, and OpenSearch for catalogue search. Product images live in object storage and reach shoppers through a CDN. Change data capture carries changes from PostgreSQL into OpenSearch and into a data warehouse for analytics.</desc>
+
+  <use href="#i-user" x="40" y="36" width="40" height="40" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="60" y="96">shoppers</text>
+  <path class="k-line" d="M82 74 L158 128" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="160" y="110" width="160" height="80" rx="8"/>
+  <use href="#i-server" x="172" y="124" width="32" height="32"/>
+  <text class="k-t k-t-b" x="212" y="145">shop API</text>
+  <text class="k-t-sm" x="172" y="176">api.shop.example</text>
+
+  <rect class="k-box" x="40" y="232" width="120" height="58" rx="8"/>
+  <use href="#i-globe" x="50" y="246" width="28" height="28"/>
+  <text class="k-t k-t-b" x="86" y="258">CDN</text>
+  <text class="k-t-sm" x="86" y="276">images</text>
+  <path class="k-line-ok" d="M70 230 V106" marker-end="url(#k-arrow-ok)"/>
+
+  <path class="k-line" d="M322 138 L376 42" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M322 150 L376 102" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M322 162 L376 164" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M378 228 L164 258" marker-end="url(#k-arrow)"/>
+
+  <rect class="s-warn" x="380" y="14" width="320" height="52" rx="8"/>
+  <use href="#i-chip" x="392" y="25" width="30" height="30"/>
+  <text class="k-t k-t-b" x="432" y="36">Redis</text>
+  <text class="k-t-sm" x="432" y="54">sessions and carts, in memory</text>
+
+  <rect class="s-trust" x="380" y="76" width="320" height="52" rx="8"/>
+  <use href="#i-db" x="392" y="87" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="432" y="98">PostgreSQL</text>
+  <text class="k-t-sm" x="432" y="116">orders, stock, customers: ACID, source of truth</text>
+
+  <rect class="k-box" x="380" y="138" width="320" height="52" rx="8"/>
+  <use href="#i-search" x="392" y="149" width="30" height="30"/>
+  <text class="k-t k-t-b" x="432" y="160">OpenSearch</text>
+  <text class="k-t-sm" x="432" y="178">catalogue search, fed from PostgreSQL</text>
+
+  <rect class="k-box" x="380" y="200" width="320" height="52" rx="8"/>
+  <use href="#i-cloud" x="392" y="211" width="30" height="30"/>
+  <text class="k-t k-t-b" x="432" y="222">Object storage</text>
+  <text class="k-t-sm" x="432" y="240">10 TB of product images</text>
+
+  <rect class="k-box" x="380" y="262" width="320" height="52" rx="8"/>
+  <use href="#i-chart" x="392" y="273" width="30" height="30"/>
+  <text class="k-t k-t-b" x="432" y="284">Data warehouse</text>
+  <text class="k-t-sm" x="432" y="302">analytics, loaded by CDC from PostgreSQL</text>
+
+  <path class="k-line-helm k-dash" d="M700 102 H712 V288 H706" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm k-dash" d="M712 164 H706" marker-end="url(#k-arrow-helm)"/>
+</svg>
+<figcaption>Polyglot persistence in the shop. PostgreSQL is the source of truth for everything that must be correct; Redis, OpenSearch and the warehouse are fast, specialised views fed from it (the dashed blue line is change data capture), and images never touch a database.</figcaption>
+</figure>
+
+<p>If the shop grew a hundredfold, the first pressure would be read traffic (answered by caches and replicas), then the size and write rate of the order tables (answered by partitioning them, <a href="08-replication-sharding.html">module 08</a>), long before PostgreSQL itself had to be replaced.</p>
+
+<div class="callout warn">
+  <strong>Common mistakes when choosing</strong>
+  <p>Picking a database because a famous company uses it at a scale you will never reach. Choosing NoSQL to "avoid schemas", then rebuilding joins, constraints and transactions badly in application code. Adding a new store for every feature, so a three-person team runs six databases. Treating a cache or search index as the source of truth. Ignoring operations: backups that were never restored, no plan for upgrades. And not writing the choice down: record the requirements, the options and the reasons in a short decision record (<a href="01-what-is-system-design.html">What is system design?</a>).</p>
+</div>
+
+<h2 id="connection-pooling">Connection pooling</h2>
+
+<p>A busy restaurant does not hire a new waiter for every guest who walks in and fire them when the guest leaves; a fixed team serves many tables in turn. Database connections deserve the same treatment. Opening one costs a TCP handshake, often TLS, authentication and, in PostgreSQL, a whole new server process using several megabytes of memory. PostgreSQL's <code>max_connections</code> defaults to 100, and performance drops well before a server runs out of connections, because hundreds of active processes fight over CPU, memory and locks.</p>
+
+<p>A <strong>connection pool</strong> keeps a small set of open connections and lends one to each request for as long as it needs. Application frameworks have pools built in (HikariCP for Java, SQLAlchemy's pool for Python, <code>pgxpool</code> for Go), but in a horizontally scaled service they multiply: 50 API pods with a pool of 20 each is 1,000 connections. An external pooler sits between the pods and the database and multiplexes them onto a few dozen real connections. For PostgreSQL the classic one is <strong>PgBouncer</strong> (port 6432 by default), with three modes:</p>
+
+<dl class="terms">
+  <dt>Session pooling</dt><dd>A client keeps a server connection for its whole session. Safe for every feature, but saves little.</dd>
+  <dt>Transaction pooling</dt><dd>A client holds a server connection only for the length of one transaction. This is the mode that lets thousands of clients share a few dozen connections. Session state does not survive between transactions: <code>SET</code>, advisory locks, <code>LISTEN</code> and temporary tables need care, and prepared statements need PgBouncer 1.21 or later with <code>max_prepared_statements</code> set.</dd>
+  <dt>Statement pooling</dt><dd>A connection per statement; multi-statement transactions are not allowed. Rarely used.</dd>
+</dl>
+
+<p>Size pools from the database's capacity, not the number of clients: a few active connections per CPU core is a good start, and a queue in the pooler is better than a thrashing database. Managed alternatives include Amazon RDS Proxy, and on Kubernetes the CloudNativePG operator can run PgBouncer for you (<a href="../cncf/storage.html#cloudnativepg">CloudNativePG</a>).</p>
+
+<h2 id="beyond-one-machine">Beyond one machine</h2>
+
+<p>Everything so far ran on one database server. Two techniques take data further, and they are the subject of the next module, <a href="08-replication-sharding.html">Replication and sharding</a>:</p>
+
+<ul>
+  <li><strong>Replication</strong> keeps copies of the same data on several machines, for availability when one fails, for more read capacity and for copies close to users. The write-ahead log you met above is what gets shipped to the copies.</li>
+  <li><strong>Sharding</strong> (partitioning) splits the data so each machine holds a part, for write throughput and data sizes that no single machine can handle.</li>
+</ul>
+
+<p>As soon as there are copies, "what does a read see?" has several possible answers. The isolation levels between concurrent transactions, the consistency models between replicas and the CAP theorem are covered in <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>. Caching in front of the database is in <a href="06-caching.html">Caching</a>.</p>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th></tr></thead>
+  <tbody>
+    <tr><td>Relational database</td><td>Joins, ad hoc SQL, ACID transactions, enforced constraints</td><td>Writes scale up rather than out; schema changes need migrations</td></tr>
+    <tr><td>NoSQL store</td><td>Easy scale-out, flexible shape, very fast known access patterns</td><td>Queries designed up front; weaker joins and transactions</td></tr>
+    <tr><td>ACID transactions</td><td>All-or-nothing changes and isolation: simple correctness</td><td>Locking and coordination; hard to stretch across machines</td></tr>
+    <tr><td>BASE, eventual consistency</td><td>Availability and low latency during failures</td><td>Stale reads and conflicts your application must handle</td></tr>
+    <tr><td>B-tree engine</td><td>Fast, predictable reads and range scans</td><td>Random writes; whole pages rewritten for small changes</td></tr>
+    <tr><td>LSM-tree engine</td><td>Very high write throughput, good compression</td><td>Reads may check several files; compaction costs I/O</td></tr>
+    <tr><td>Adding an index</td><td>Fast lookups, sorted reads, index-only scans</td><td>Slower writes, more storage and memory</td></tr>
+    <tr><td>Normalised schema</td><td>One copy of each fact, no update anomalies</td><td>Joins at read time</td></tr>
+    <tr><td>Denormalised copies</td><td>Answers in a single lookup</td><td>Copies to keep in sync; more storage</td></tr>
+    <tr><td>Row store (OLTP)</td><td>Fast single-row reads and writes</td><td>Slow scans of a few columns over many rows</td></tr>
+    <tr><td>Column store (OLAP)</td><td>Fast aggregates over billions of rows, high compression</td><td>Slow single-row writes; batch loading</td></tr>
+    <tr><td>Object storage for blobs</td><td>Cheap, durable, unlimited files, delivered by a CDN</td><td>No queries or partial updates; metadata lives elsewhere</td></tr>
+    <tr><td>Polyglot persistence</td><td>The best store for each access pattern</td><td>More systems to run and secure; data to keep in sync</td></tr>
+    <tr><td>Connection pooler</td><td>Thousands of clients on a few dozen connections</td><td>Another hop; session features limited in transaction mode</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: indexes, plans and transactions in PostgreSQL 17</h2>
+<p class="lab-goal">Goal: run PostgreSQL 17 in Docker, load a million orders, and watch the query planner switch from scanning the whole table to walking an index. Then see the leftmost-prefix rule, an index-only scan with a covering index, a transaction rolling back, and what indexes cost in disk space. You need Docker; everything runs through <code>psql</code> inside the container. It takes about 20 minutes. Timings and sizes on your machine will differ a little from the sample output; the plan shapes will not.</p>
+<ol class="steps">
+<li>
+<p>Create the lab network (skip this if it already exists from another lab; Docker then says so) and start PostgreSQL 17 on port 5432. The loop waits until the server accepts TCP connections, which happens only after the image has finished initialising the database.</p>
+<pre class="shell"><code>docker network create sdlab
+docker run -d --name sd-pg --network sdlab -p 5432:5432 \
+  -e POSTGRES_PASSWORD=labpass -e POSTGRES_DB=shop \
+  postgres:17
+until docker exec sd-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done</code></pre>
+<pre class="output"><code>127.0.0.1:5432 - no response
+127.0.0.1:5432 - accepting connections</code></pre>
+<p>If port 5432 is already taken by a local PostgreSQL, stop that first or change <code>-p 5432:5432</code> to <code>-p 5434:5432</code>; the lab only talks to the server from inside the container.</p>
+</li>
+<li>
+<p>Create an <code>orders</code> table and load one million random orders with <code>generate_series</code>: 100,000 customers, four statuses, a year of timestamps. <code>VACUUM ANALYZE</code> then refreshes the planner's statistics and the visibility map. Loading takes a few seconds.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres -d shop &lt;&lt;'SQL'
+CREATE TABLE orders (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id integer     NOT NULL,
+  status      text        NOT NULL,
+  total_cents integer     NOT NULL CHECK (total_cents &gt;= 0),
+  created_at  timestamptz NOT NULL
+);
+INSERT INTO orders (customer_id, status, total_cents, created_at)
+SELECT 1 + floor(random() * 100000)::int,
+       (ARRAY['paid', 'shipped', 'delivered', 'cancelled'])[1 + floor(random() * 4)::int],
+       500 + floor(random() * 20000)::int,
+       now() - random() * interval '365 days'
+FROM generate_series(1, 1000000);
+VACUUM ANALYZE orders;
+SELECT count(*), pg_size_pretty(pg_relation_size('orders')) AS table_size FROM orders;
+SQL</code></pre>
+<pre class="output"><code>CREATE TABLE
+INSERT 0 1000000
+VACUUM
+  count  | table_size
+---------+------------
+ 1000000 | 61 MB
+(1 row)</code></pre>
+</li>
+<li>
+<p>Ask for one customer's orders. There is no index on <code>customer_id</code>, so PostgreSQL scans the whole table: a <strong>Parallel Seq Scan</strong>, split across two worker processes plus the leader (the <code>Gather</code> node collects their results), each throwing away about 333,000 rows.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres -d shop &lt;&lt;'SQL'
+EXPLAIN ANALYZE
+SELECT id, total_cents FROM orders WHERE customer_id = 4242;
+SQL</code></pre>
+<pre class="output"><code>                                                     QUERY PLAN
+---------------------------------------------------------------------------------------------------------------------
+ Gather  (cost=1000.00..14046.43 rows=10 width=12) (actual time=2.101..38.470 rows=11 loops=1)
+   Workers Planned: 2
+   Workers Launched: 2
+   -&gt;  Parallel Seq Scan on orders  (cost=0.00..13045.43 rows=4 width=12) (actual time=10.240..31.902 rows=4 loops=3)
+         Filter: (customer_id = 4242)
+         Rows Removed by Filter: 333330
+ Planning Time: 0.402 ms
+ Execution Time: 38.512 ms
+(8 rows)</code></pre>
+<p>Read a plan from the most indented line outwards. <code>cost</code> is the planner's estimate in arbitrary units, <code>rows</code> its estimate of matching rows, and <code>actual time</code> and <code>rows</code> what really happened (per loop; <code>loops=3</code> means three processes).</p>
+</li>
+<li>
+<p>Add an index on <code>customer_id</code> and run the same query. The time drops from tens of milliseconds to a fraction of one. PostgreSQL may show a <strong>Bitmap Heap Scan</strong> (collect matching row addresses from the index, then read those table pages in order) or a plain <strong>Index Scan</strong>; both use the index.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres -d shop &lt;&lt;'SQL'
+CREATE INDEX orders_customer_idx ON orders (customer_id);
+EXPLAIN ANALYZE
+SELECT id, total_cents FROM orders WHERE customer_id = 4242;
+SQL</code></pre>
+<pre class="output"><code>CREATE INDEX
+                                                         QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on orders  (cost=4.50..44.21 rows=10 width=12) (actual time=0.041..0.069 rows=11 loops=1)
+   Recheck Cond: (customer_id = 4242)
+   Heap Blocks: exact=11
+   -&gt;  Bitmap Index Scan on orders_customer_idx  (cost=0.00..4.50 rows=10 width=0) (actual time=0.029..0.029 rows=11 loops=1)
+         Index Cond: (customer_id = 4242)
+ Planning Time: 0.311 ms
+ Execution Time: 0.098 ms
+(7 rows)</code></pre>
+<p><code>Heap Blocks: exact=11</code> is the payoff: 11 table pages read instead of about 7,800.</p>
+</li>
+<li>
+<p>Now the leftmost-prefix rule. Replace the single-column index with a composite one on <code>(customer_id, created_at)</code> and ask two questions. <code>EXPLAIN (COSTS OFF)</code> shows just the plan's shape. The first query, "alice's latest five orders", walks the index backwards and needs no sort. The second filters only on <code>created_at</code>, the second column, so the index cannot help and PostgreSQL 17 scans the table.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres -d shop &lt;&lt;'SQL'
+DROP INDEX orders_customer_idx;
+CREATE INDEX orders_cust_created_idx ON orders (customer_id, created_at);
+EXPLAIN (COSTS OFF)
+SELECT id, created_at FROM orders
+WHERE customer_id = 4242 ORDER BY created_at DESC LIMIT 5;
+EXPLAIN (COSTS OFF)
+SELECT id FROM orders WHERE created_at &gt; now() - interval '1 hour';
+SQL</code></pre>
+<pre class="output"><code>DROP INDEX
+CREATE INDEX
+                            QUERY PLAN
+-------------------------------------------------------------------
+ Limit
+   -&gt;  Index Scan Backward using orders_cust_created_idx on orders
+         Index Cond: (customer_id = 4242)
+(3 rows)
+
+                         QUERY PLAN
+------------------------------------------------------------
+ Gather
+   Workers Planned: 2
+   -&gt;  Parallel Seq Scan on orders
+         Filter: (created_at &gt; (now() - '01:00:00'::interval))
+(4 rows)</code></pre>
+</li>
+<li>
+<p>Make the "my orders" query never touch the table. Swap the composite index for a <strong>covering index</strong> that also carries <code>total_cents</code> with <code>INCLUDE</code>. The plan becomes an <strong>Index Only Scan</strong>, and <code>Heap Fetches: 0</code> confirms that no table page was read, thanks to the visibility map that <code>VACUUM</code> built in step 2.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres -d shop &lt;&lt;'SQL'
+DROP INDEX orders_cust_created_idx;
+CREATE INDEX orders_cust_cover_idx ON orders (customer_id, created_at) INCLUDE (total_cents);
+EXPLAIN ANALYZE
+SELECT created_at, total_cents FROM orders
+WHERE customer_id = 4242 ORDER BY created_at DESC LIMIT 5;
+SQL</code></pre>
+<pre class="output"><code>DROP INDEX
+CREATE INDEX
+                                                                  QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.42..1.85 rows=5 width=12) (actual time=0.030..0.035 rows=5 loops=1)
+   -&gt;  Index Only Scan Backward using orders_cust_cover_idx on orders  (cost=0.42..3.28 rows=10 width=12) (actual time=0.029..0.033 rows=5 loops=1)
+         Index Cond: (customer_id = 4242)
+         Heap Fetches: 0
+ Planning Time: 0.162 ms
+ Execution Time: 0.052 ms
+(6 rows)</code></pre>
+</li>
+<li>
+<p>See atomicity. Create a <code>products</code> table with one mug in stock, then try to place an order for two mugs inside a transaction. The order insert succeeds, the stock update breaks <code>CHECK (stock &gt;= 0)</code>, and the whole transaction is rolled back: psql reports <code>ROLLBACK</code> even though you typed <code>COMMIT</code>. The two queries at the end prove that neither change survived.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres -d shop &lt;&lt;'SQL'
+CREATE TABLE products (
+  id    integer PRIMARY KEY,
+  name  text    NOT NULL,
+  stock integer NOT NULL CHECK (stock &gt;= 0)
+);
+INSERT INTO products VALUES (7, 'Blue mug', 1);
+BEGIN;
+INSERT INTO orders (customer_id, status, total_cents, created_at)
+VALUES (1, 'paid', 2400, now()) RETURNING id;
+UPDATE products SET stock = stock - 2 WHERE id = 7;
+COMMIT;
+SELECT count(*) AS orders_after_rollback FROM orders WHERE id &gt; 1000000;
+SELECT stock FROM products WHERE id = 7;
+SQL</code></pre>
+<pre class="output"><code>CREATE TABLE
+INSERT 0 1
+BEGIN
+   id
+---------
+ 1000001
+(1 row)
+
+INSERT 0 1
+ERROR:  new row for relation "products" violates check constraint "products_stock_check"
+DETAIL:  Failing row contains (7, Blue mug, -1).
+ROLLBACK
+ orders_after_rollback
+-----------------------
+                     0
+(1 row)
+
+ stock
+-------
+     1
+(1 row)</code></pre>
+<p>One detail: the identity value 1000001 was handed out and is now gone, because sequences are deliberately not rolled back (so concurrent transactions never wait on each other for IDs). Gaps in IDs are normal and never a sign of lost data.</p>
+</li>
+<li>
+<p>Compare the size of the table with its indexes. Two indexes already take about as much space as the table itself, and every insert must update both.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres -d shop &lt;&lt;'SQL'
+SELECT c.relname, c.relkind, pg_size_pretty(pg_relation_size(c.oid)) AS size
+FROM pg_class c
+WHERE c.relname LIKE 'orders%' AND c.relkind IN ('r', 'i')
+ORDER BY pg_relation_size(c.oid) DESC;
+SQL</code></pre>
+<pre class="output"><code>        relname        | relkind | size
+-----------------------+---------+-------
+ orders                | r       | 61 MB
+ orders_cust_cover_idx | i       | 39 MB
+ orders_pkey           | i       | 21 MB
+(3 rows)</code></pre>
+<p>Optional: open an interactive session to explore. <code>\d orders</code> describes the table and its indexes, <code>\di+</code> lists indexes with sizes, and <code>\q</code> quits.</p>
+<pre class="shell"><code>docker exec -it sd-pg psql -U postgres -d shop</code></pre>
+</li>
+<li>
+<p>Clean up: remove the container together with its data volume (<code>-v</code>), and the network. If another lab's containers are still attached to <code>sdlab</code>, Docker refuses to remove the network; remove it when you finish that lab.</p>
+<pre class="shell"><code>docker rm -f -v sd-pg
+docker network rm sdlab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network for the System Design labs.</td></tr>
+    <tr><td><code>docker run -d --name sd-pg --network sdlab -p 5432:5432 -e POSTGRES_PASSWORD=labpass -e POSTGRES_DB=shop postgres:17</code></td><td>Start PostgreSQL 17 with a <code>shop</code> database.</td></tr>
+    <tr><td><code>docker exec sd-pg pg_isready -h 127.0.0.1 -U postgres</code></td><td>Check whether the server accepts TCP connections yet.</td></tr>
+    <tr><td><code>docker exec -it sd-pg psql -U postgres -d shop</code></td><td>Open an interactive SQL session inside the container.</td></tr>
+    <tr><td><code>docker exec sd-pg psql -U postgres -d shop -c "EXPLAIN ANALYZE SELECT id FROM orders WHERE customer_id = 4242"</code></td><td>Run a query and show the plan the planner chose, with real timings.</td></tr>
+    <tr><td><code>docker exec sd-pg psql -U postgres -d shop -c "CREATE INDEX orders_customer_idx ON orders (customer_id)"</code></td><td>Add a B-tree index on one column.</td></tr>
+    <tr><td><code>docker exec sd-pg psql -U postgres -d shop -c "CREATE INDEX orders_cust_cover_idx ON orders (customer_id, created_at) INCLUDE (total_cents)"</code></td><td>Add a composite covering index for index-only scans.</td></tr>
+    <tr><td><code>docker exec sd-pg psql -U postgres -d shop -c "VACUUM ANALYZE orders"</code></td><td>Clean up old row versions, refresh statistics and the visibility map.</td></tr>
+    <tr><td><code>docker exec sd-pg psql -U postgres -d shop -c "SELECT pg_size_pretty(pg_relation_size('orders'))"</code></td><td>Show the on-disk size of a table or index.</td></tr>
+    <tr><td><code>docker exec sd-pg psql -U postgres -d shop -c "SELECT indexrelname, idx_scan FROM pg_stat_user_indexes"</code></td><td>Count how often each index has been used, to find unused ones.</td></tr>
+    <tr><td><code>docker rm -f -v sd-pg</code></td><td>Stop and remove the container and its anonymous data volume.</td></tr>
+    <tr><td><code>docker network rm sdlab</code></td><td>Remove the lab network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>The shop has an index on orders (customer_id, created_at). Which of these can use it efficiently: WHERE customer_id = 42; WHERE created_at &gt; yesterday; WHERE customer_id = 42 AND created_at &gt; yesterday ORDER BY created_at?</summary>
+  <div><p>The first and the third. Both constrain the leftmost column, and the third adds a range on the second column, which is one contiguous slice of the index already in <code>created_at</code> order, so no sort is needed. <code>WHERE created_at &gt; yesterday</code> alone skips the leading column; matching entries are scattered under every customer, so the planner scans the table (or, in PostgreSQL 18 and MySQL 8.0.13+, may try a skip scan, which only pays off with few distinct customers). It needs its own index on <code>created_at</code>.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The server crashes after INSERT INTO orders for ord_42 but before the UPDATE of the stock and before COMMIT. After restart, what does the database contain, and which ACID property guarantees it?</summary>
+  <div><p>Neither change: no <code>ord_42</code> row and the original stock. The transaction never wrote a commit record to the write-ahead log, so recovery treats it as aborted. That is <strong>atomicity</strong>. If the crash had come after <code>COMMIT</code> returned, both changes would be there: that is <strong>durability</strong>.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A team wants to store event data arriving at 200,000 writes a second, queried only as "the last hour of events for device X". Why might an LSM-based wide-column store suit this better than a B-tree database, and what do they give up?</summary>
+  <div><p>An LSM-tree turns every write into a sequential append to a log and a memtable, flushing large sorted files, so it sustains far higher write rates than a B-tree that updates random pages in place. Partitioning by device and clustering by time makes the one query a single sequential read on one partition. They give up ad hoc queries and joins (every query must be designed up front), pay compaction I/O and possible latency spikes, and usually accept weaker consistency and transactions.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A developer proposes storing product images in a bytea column in PostgreSQL "so everything is in one place". What would you recommend instead, and why?</summary>
+  <div><p>Store the bytes in object storage and only the metadata (key, size, dimensions, checksum, owner) in PostgreSQL. The catalogue's roughly 10 TB of images would bloat backups and replicas, evict useful rows from the database cache and push every download through the database and API. Object storage is far cheaper per gigabyte and designed for eleven nines of durability; presigned URLs let clients upload directly, and a CDN serves downloads from the edge.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Match each shop need to a store: shopping carts; "customers who bought this also bought"; checkout p99 latency every 10 seconds for 90 days; product search that forgives typos and shows brand filters; orders and stock.</summary>
+  <div><p>Carts: a key-value store such as Redis (lookup by customer, fast, can expire). Recommendations: a graph database, or precomputed results in a key-value store. Latency metrics: a time-series database such as Prometheus or TimescaleDB. Product search: a search engine such as OpenSearch, fed from the database. Orders and stock: a relational database such as PostgreSQL, because they need transactions and constraints.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why not simply add an index on every column of the orders table?</summary>
+  <div><p>Each index is another B-tree to update on every insert and on every update that touches its columns, so writes slow down and write amplification grows. Indexes take disk and memory (in the lab, two indexes were already as big as the table), push useful data out of cache, and need maintenance. Many would never be used, or would be useless because of column order, low selectivity or functions in queries. Index the queries you actually run and remove indexes that <code>pg_stat_user_indexes</code> shows are unused.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>When is it reasonable to denormalise, and what must you decide when you do?</summary>
+  <div><p>When a read is much more frequent than the writes that change it and the join or computation is measurably too slow, or when the data must be read across services or machines in one lookup: a cached order count, a product name inside a search document, a daily sales summary. You must decide which copy is the source of truth and how the others are kept in step (same transaction, change data capture or events), and accept that derived copies may be briefly stale.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Every database decides a data model, a query model, a storage engine, a set of guarantees and a way to scale; compare products on those five, not on fashion.</li>
+  <li>Relational databases give you joins, ad hoc SQL, constraints and ACID transactions; start there unless a measured need points elsewhere.</li>
+  <li>ACID: all or nothing, constraints always hold, concurrent transactions are isolated, and committed data survives crashes thanks to the write-ahead log.</li>
+  <li>NoSQL families trade query flexibility and transactions for scale or a better-fitting shape: key-value, document, wide-column, graph, time-series and search each answer one kind of question best.</li>
+  <li>BASE systems stay available and fast by letting copies disagree briefly; consistency is now a per-query setting in many stores.</li>
+  <li>B-trees update pages in place and favour reads; LSM-trees append, flush and compact, and favour writes. Read, write and space amplification cannot all be minimised at once.</li>
+  <li>Indexes turn scans into a few page reads. Respect the leftmost-prefix rule, use covering and partial indexes where they fit, and remember that every index taxes every write.</li>
+  <li>Normalise by default; denormalise measured hot paths with a clear source of truth. Keep analytics in a columnar warehouse, not on the OLTP primary.</li>
+  <li>Put files in object storage, metadata in the database and a CDN in front; presigned URLs keep bytes away from your servers.</li>
+  <li>Polyglot persistence is normal at scale: one source of truth per piece of data, other stores fed from it, and a connection pooler in front of PostgreSQL.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

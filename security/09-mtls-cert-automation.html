@@ -1,0 +1,1007 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mutual TLS and certificate automation | Security | Field Guide</title>
+<meta name="description" content="Mutual TLS and certificate automation explained: the mTLS handshake, client certificates versus bearer tokens, nginx and curl configuration, the certificate lifecycle, ACME and Let's Encrypt, shrinking lifetimes, private CAs with step-ca and Vault, expiry monitoring and SPIFFE workload identity.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="security" data-module="mtls-cert-automation">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">09</p>
+  <h1>Mutual TLS and certificate automation</h1>
+  <p class="plate-lede">Make clients prove who they are with certificates, then stop renewing certificates by hand: ACME, Let's Encrypt, private CAs, short-lived certificates and workload identity.</p>
+</header>
+
+<p class="lede">In <a href="08-tls-https.html">module 08</a> only the server showed a certificate. This module turns it around: the client shows one too, which is how services, devices and partners authenticate without passwords. Then it tackles the problem that follows any team using certificates at scale: thousands of them, each with an expiry date, and lifetimes that shrink every year. The answer is automation, and by the end you will have run your own CA that issues ten-minute certificates.</p>
+
+<p>You should know how a certificate and a chain of trust work (<a href="07-pki-certificates.html">module 07</a>) and how the TLS 1.3 handshake goes (<a href="08-tls-https.html#handshake">module 08</a>).</p>
+
+<h2 id="why-mtls">Mutual TLS: both sides show a passport</h2>
+
+<p>Think of an office building. The public entrance only needs the building to prove it is the right building: a sign, a reception desk. That is ordinary TLS. The staff entrance at the back has a badge reader: you get in only if you hold a badge issued by the company's own security office, and the reader checks that the badge is genuine, not expired and not reported lost. That is <strong>mutual TLS</strong>: the server proves its identity to the client and the client proves its identity to the server, both with certificates.</p>
+
+<dl class="terms">
+  <dt>mTLS</dt>
+  <dd>Mutual TLS: a TLS connection in which the client also presents a certificate and proves it holds the matching private key.</dd>
+  <dt>Client certificate</dt>
+  <dd>An X.509 certificate that identifies a client (a service, a device, a person) and carries the extended key usage <code>clientAuth</code>.</dd>
+  <dt>Client CA</dt>
+  <dd>The CA (certificate authority) whose certificates the server accepts from clients. Usually a private CA, separate from the one that issues server certificates.</dd>
+  <dt>CertificateRequest</dt>
+  <dd>The handshake message in which the server asks the client for a certificate.</dd>
+  <dt>ACME</dt>
+  <dd>Automatic Certificate Management Environment (RFC 8555): the protocol that lets software obtain and renew certificates with no human involved. Used by Let's Encrypt and many other CAs.</dd>
+  <dt>Workload identity</dt>
+  <dd>An identity given to a running piece of software (a pod, a VM, a function) rather than to a person, usually as a short-lived certificate.</dd>
+  <dt>SVID</dt>
+  <dd>SPIFFE Verifiable Identity Document: a short-lived certificate (or JWT) carrying a workload identity such as <code>spiffe://shop.test/ns/prod/sa/billing</code>.</dd>
+</dl>
+
+<h2 id="mtls-handshake">The mTLS handshake</h2>
+
+<p>mTLS is not a separate protocol. It is the TLS 1.3 handshake from module 08 with one extra request from the server and two extra messages from the client. Step through it:</p>
+
+<figure class="anim" data-autoplay data-interval="3800">
+<figcaption class="anim-title">The mutual TLS handshake, and what happens when the client cannot prove itself</figcaption>
+<svg viewBox="0 0 720 420" role="img" aria-labelledby="mtls-title">
+  <title id="mtls-title">A TLS 1.3 handshake in which the billing service presents a client certificate to payments-api, which validates it against its client CA</title>
+  <use href="#i-gear" x="40" y="12" width="44" height="44" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="62" y="74">billing</text>
+  <use href="#i-server" x="636" y="12" width="44" height="44" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="658" y="74">payments-api</text>
+  <path class="k-line k-dash" d="M62 82 V412"/>
+  <path class="k-line k-dash" d="M658 82 V412"/>
+  <rect class="k-box" x="226" y="6" width="268" height="68" rx="8" data-cls="1:k-box;6:s-good;8:s-bad"/>
+  <use href="#i-shield" x="236" y="13" width="22" height="22" class="i-helm"/>
+  <text class="k-t-sm k-t-b" x="264" y="27">server accepts client certs from</text>
+  <text class="k-t-sm k-t-mono" x="264" y="45">CN=Shop Internal CA</text>
+  <text class="k-t-sm k-t-c" x="360" y="65" data-text="1:waiting for a client certificate;6:billing verified, request allowed;8:rejected: alert 116 or 48">waiting for a client certificate</text>
+  <g data-show="1-" data-hl="1">
+    <path class="k-line-helm" d="M66 104 H650" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="96">ClientHello + key share</text>
+    <path class="k-line-helm" d="M654 136 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="128">ServerHello + key share</text>
+  </g>
+  <g data-show="2-">
+    <rect class="s-secret" x="76" y="150" width="568" height="216" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-secret" x="86" y="164">encrypted</text>
+  </g>
+  <g data-show="2-" data-hl="2">
+    <path class="k-line-helm" d="M654 178 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="170">CertificateRequest: acceptable CAs, algorithms</text>
+  </g>
+  <g data-show="3-" data-hl="3">
+    <path class="k-line-helm" d="M654 212 H70" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="204">Certificate + CertificateVerify + Finished</text>
+  </g>
+  <use href="#i-check" x="51" y="218" width="22" height="22" class="i-ok" data-show="3-"/>
+  <g data-show="4-" data-hl="4">
+    <path class="k-line-helm" d="M66 250 H650" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="242">Certificate: CN=billing, from Shop Internal CA</text>
+  </g>
+  <use href="#i-cert" x="86" y="238" width="24" height="24" class="i-helm" data-show="4-" data-pos="4:500,0"/>
+  <g data-show="5-" data-hl="5">
+    <path class="k-line-helm" d="M66 284 H650" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="370" y="276">CertificateVerify: signed with billing's key</text>
+    <use href="#i-signature" x="100" y="272" width="24" height="24" class="i-secret"/>
+  </g>
+  <g data-show="6-" data-hl="6">
+    <path class="k-line-helm" d="M66 318 H650" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="310">Finished (client)</text>
+  </g>
+  <use href="#i-check" x="647" y="323" width="22" height="22" class="i-ok" data-show="6-7"/>
+  <use href="#i-cross" x="647" y="323" width="22" height="22" class="i-bad" data-show="8"/>
+  <g data-show="7" data-hl="7">
+    <path class="k-line-ok k-flow" d="M70 352 H650" marker-end="url(#k-arrow-ok)" marker-start="url(#k-arrow-ok)"/>
+    <text class="k-t k-t-b k-t-ok k-t-c" x="360" y="344">POST /charges, caller = billing</text>
+  </g>
+  <g data-show="8" data-hl="8">
+    <path class="k-line-bad" d="M654 392 H70" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t k-t-b k-t-bad k-t-c" x="360" y="384">alert certificate_required (116) or unknown_ca (48)</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The hellos.</strong> The handshake starts exactly as in <a href="08-tls-https.html#handshake">module 08</a>: ClientHello and ServerHello exchange key shares and both sides derive handshake keys. Nothing so far reveals that this will be a mutual TLS connection.</li>
+  <li><strong>CertificateRequest.</strong> Inside the encrypted part, the server asks for a client certificate. It lists the signature algorithms it accepts and, usually, the names of the CAs it trusts for clients (the <code>certificate_authorities</code> extension). A client holding several certificates uses that list to pick the right one.</li>
+  <li><strong>The server proves itself first.</strong> It sends its Certificate, CertificateVerify and Finished as usual, and the client checks them: chain, dates, name and the rest from module 08. The client only hands over its own identity to a server it has verified.</li>
+  <li><strong>The client's Certificate.</strong> billing sends its certificate chain, for example <code>O=shop, CN=billing</code> issued by Shop Internal CA. In TLS 1.3 this message is encrypted, so an eavesdropper cannot see which client is connecting. In TLS 1.2 client certificates travelled in plaintext.</li>
+  <li><strong>The client's CertificateVerify.</strong> billing signs a hash of the whole handshake so far with its private key. This is the step that matters: a certificate is public and anyone could copy it, but only the holder of the private key can produce this signature. A stolen certificate without its key fails here.</li>
+  <li><strong>The server validates the client.</strong> After the client's Finished, the server checks the client chain against its client CA, the dates, the <code>clientAuth</code> extended key usage and, if configured, revocation. Then it maps the identity in the certificate (the subject, or a URI in the SAN) to a caller it knows.</li>
+  <li><strong>Application data with a known caller.</strong> Every request on this connection now comes from an authenticated <code>billing</code>. The server still has to <em>authorise</em> it, for example "billing may POST /charges but not GET /refunds" (<a href="04-authorization.html">module 04</a>). No password or token crossed the wire.</li>
+  <li><strong>When it fails.</strong> A client that sends no certificate gets the TLS 1.3 alert <code>certificate_required</code> (116); one whose certificate comes from a CA the server does not trust gets <code>unknown_ca</code> (48); a certificate without <code>clientAuth</code> gets <code>unsupported_certificate</code> (43). Because the TLS 1.3 client has already sent its Finished, it often reports "connection established" first and sees the error only on its first read, which confuses many people debugging mTLS.</li>
+</ol>
+</figure>
+
+<div class="callout tip">
+  <strong>mTLS answers "who", not "what"</strong>
+  <p>A verified client certificate tells the server who is calling. It does not say what the caller may do. Keep an explicit allow list (which identities may call which endpoints) in the proxy or the application, and default to deny.</p>
+</div>
+
+<h2 id="where-mtls">Where mTLS is used</h2>
+
+<table>
+  <thead><tr><th>Where</th><th>Who presents the client certificate</th><th>Why mTLS</th></tr></thead>
+  <tbody>
+    <tr><td>Service meshes (Istio, Linkerd)</td><td>A sidecar or node proxy on behalf of each workload</td><td>Every pod-to-pod call is encrypted and authenticated without changing application code. See <a href="#workload-identity">workload identity</a>.</td></tr>
+    <tr><td>Kubernetes itself</td><td>kubelets, controllers, <code>kubectl</code> users, etcd peers</td><td>The API server authenticates components by client certificate (<a href="../modules/18-rbac.html#cert-users">certificate users</a>, <a href="../modules/22-cluster-admin.html#certificates">cluster certificates</a>).</td></tr>
+    <tr><td>Internal APIs and databases</td><td>Services</td><td>No shared passwords to leak. PostgreSQL, MySQL, Kafka, RabbitMQ, Redis and Elasticsearch all support client certificates.</td></tr>
+    <tr><td>Banking and partner APIs</td><td>A partner company's backend</td><td>Open banking standards and payment networks require mTLS, often combined with certificate-bound OAuth tokens.</td></tr>
+    <tr><td>IoT devices</td><td>A device with a key in secure hardware</td><td>Platforms such as AWS IoT Core authenticate each device by its certificate, issued at the factory.</td></tr>
+    <tr><td>Zero-trust access and Wi-Fi</td><td>Company laptops and phones</td><td>Device certificates prove a request comes from a managed device. Enterprise Wi-Fi uses them with EAP-TLS (802.1X).</td></tr>
+    <tr><td>Smart cards</td><td>A person, via a card reader</td><td>Government and military ID cards (PIV, CAC) hold a client certificate whose key never leaves the card.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="mtls-vs-tokens">mTLS compared with bearer tokens</h3>
+
+<p>Most APIs authenticate callers with a <strong>bearer token</strong>: an API key or an OAuth access token sent in the <code>Authorization</code> header (<a href="05-oauth-oidc-jwt.html">module 05</a>). "Bearer" means whoever holds the token can use it, like cash. A client certificate is more like a signature card at the bank: showing a copy of the card achieves nothing, you have to sign in front of the clerk.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="bearer-title bearer-desc">
+  <title id="bearer-title">A copied bearer token is accepted, a copied client certificate is not</title>
+  <desc id="bearer-desc">Left: billing sends a bearer token to an API and is accepted; an attacker who copied the token is accepted too. Right: billing presents a certificate and signs with its private key and is accepted; an attacker with a copy of the certificate but no private key is rejected.</desc>
+  <text class="k-t k-t-b k-t-c" x="180" y="24">Bearer token: whoever holds it</text>
+  <text class="k-t k-t-b k-t-c" x="540" y="24">mTLS: must hold the private key</text>
+  <rect class="k-panel" x="10" y="36" width="340" height="256" rx="10"/>
+  <rect class="k-panel" x="370" y="36" width="340" height="256" rx="10"/>
+  <use href="#i-gear" x="28" y="52" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="46" y="102">billing</text>
+  <path class="k-line-ok" d="M70 70 H280" marker-end="url(#k-arrow-ok)"/>
+  <use href="#i-token" x="160" y="56" width="28" height="28" class="i-helm"/>
+  <use href="#i-server" x="286" y="52" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="304" y="102">API</text>
+  <use href="#i-check" x="324" y="60" width="20" height="20" class="i-ok"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="180" y="124">Authorization: Bearer eyJhbGci...</text>
+  <use href="#i-attacker" x="28" y="150" width="36" height="36" class="i-bad"/>
+  <text class="k-t-sm k-t-c" x="46" y="200">attacker</text>
+  <path class="k-line-bad" d="M70 168 H280" marker-end="url(#k-arrow-bad)"/>
+  <use href="#i-token" x="160" y="154" width="28" height="28" class="i-bad"/>
+  <use href="#i-server" x="286" y="150" width="36" height="36" class="i-helm"/>
+  <use href="#i-check" x="324" y="158" width="20" height="20" class="i-bad"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="180" y="200">copied token: accepted</text>
+  <text class="k-t-sm k-t-c" x="180" y="238">Like cash: anyone with a copy can spend it.</text>
+  <text class="k-t-sm k-t-c" x="180" y="256">Copies leak via logs, proxies, laptops, XSS.</text>
+  <text class="k-t-sm k-t-c" x="180" y="274">Fix: short expiry, or bind it to a key.</text>
+  <use href="#i-gear" x="388" y="52" width="36" height="36" class="i-helm"/>
+  <use href="#i-key" x="412" y="70" width="18" height="18" class="i-secret"/>
+  <text class="k-t-sm k-t-c" x="406" y="102">billing</text>
+  <path class="k-line-ok" d="M436 70 H640" marker-end="url(#k-arrow-ok)"/>
+  <use href="#i-cert" x="510" y="56" width="28" height="28" class="i-helm"/>
+  <use href="#i-server" x="646" y="52" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="664" y="102">API</text>
+  <use href="#i-check" x="684" y="60" width="20" height="20" class="i-ok"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="540" y="124">Certificate + CertificateVerify</text>
+  <use href="#i-attacker" x="388" y="150" width="36" height="36" class="i-bad"/>
+  <text class="k-t-sm k-t-c" x="406" y="200">attacker</text>
+  <path class="k-line-bad" d="M430 168 H640" marker-end="url(#k-arrow-bad)"/>
+  <use href="#i-cert" x="510" y="154" width="28" height="28" class="i-bad"/>
+  <use href="#i-server" x="646" y="150" width="36" height="36" class="i-helm"/>
+  <use href="#i-cross" x="684" y="158" width="20" height="20" class="i-bad"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="552" y="200">copied cert, no private key: rejected</text>
+  <text class="k-t-sm k-t-c" x="540" y="238">The certificate is public: copying it is useless.</text>
+  <text class="k-t-sm k-t-c" x="540" y="256">The private key never leaves billing.</text>
+  <text class="k-t-sm k-t-c" x="540" y="274">Cost: certificates to issue, rotate and revoke.</text>
+</svg>
+<figcaption>A bearer token is a secret that travels with every request. A client certificate is public; the secret (the private key) never leaves the client and is used only to sign the handshake.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th></th><th>Bearer token (API key, OAuth access token)</th><th>mTLS client certificate</th></tr></thead>
+  <tbody>
+    <tr><td>What proves identity</td><td>Having the token string</td><td>Having the private key, proven by a signature in the handshake</td></tr>
+    <tr><td>If it leaks</td><td>Usable by anyone until it expires or is revoked</td><td>The certificate alone is useless; the key would have to leak</td></tr>
+    <tr><td>Checked by</td><td>The application or API gateway, on every request</td><td>The TLS endpoint, once per connection</td></tr>
+    <tr><td>Through proxies</td><td>Passes through untouched</td><td>Ends at the first TLS-terminating proxy, which must forward the identity</td></tr>
+    <tr><td>Operational cost</td><td>Low: issue a string, rotate a string</td><td>Needs a CA, issuance, renewal and distribution of trust</td></tr>
+    <tr><td>Best for</td><td>Users, browser apps, third-party developers</td><td>Service-to-service calls, devices, high-value partner APIs</td></tr>
+  </tbody>
+</table>
+
+<p>You can also combine the two. With <strong>certificate-bound access tokens</strong> (RFC 8705) the authorization server writes a hash of the client certificate into the token (the <code>cnf</code> claim), and the API accepts the token only over an mTLS connection that uses that certificate. <strong>DPoP</strong> (RFC 9449) achieves the same binding at the application layer for clients, such as browsers, that cannot do mTLS.</p>
+
+<h2 id="configure-mtls">Configuring mTLS</h2>
+
+<h3 id="nginx-mtls">On the server: nginx</h3>
+
+<pre class="code" data-lang="nginx"><code>server {
+    listen 443 ssl;
+    http2 on;
+    server_name payments-api.internal;
+
+    ssl_certificate     /etc/nginx/tls/server-fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/server.key;
+
+    # Client certificates must chain to this CA. Its name is also sent in CertificateRequest.
+    ssl_client_certificate /etc/nginx/tls/client-ca.crt;
+    ssl_verify_client on;              # off | on | optional | optional_no_ca
+    ssl_verify_depth 2;                # client leaf + one intermediate
+    # ssl_crl /etc/nginx/tls/client-ca.crl;    # if your CA publishes a CRL
+
+    location / {
+        # Tell the backend who called. Setting these headers here also overwrites
+        # any header of the same name a client tried to smuggle in.
+        proxy_set_header X-Client-Verify $ssl_client_verify;        # SUCCESS, FAILED:reason or NONE
+        proxy_set_header X-Client-DN     $ssl_client_s_dn;          # CN=billing,O=shop
+        proxy_set_header X-Client-Cert   $ssl_client_escaped_cert;  # the PEM, URL-encoded
+        proxy_pass http://payments-backend;
+    }
+}</code></pre>
+
+<table>
+  <thead><tr><th><code>ssl_verify_client</code></th><th>Behaviour</th></tr></thead>
+  <tbody>
+    <tr><td><code>on</code></td><td>A valid client certificate is required. Without one nginx answers <code>400 No required SSL certificate was sent</code>; with an invalid one, <code>400 The SSL certificate error</code>. nginx completes the TLS handshake and refuses at the HTTP level, so you see an HTTP 400, not a TLS alert.</td></tr>
+    <tr><td><code>optional</code></td><td>Asks for a certificate and verifies it if one is sent, but lets clients without one through. The application must then check <code>$ssl_client_verify</code> itself. Useful while migrating clients to mTLS.</td></tr>
+    <tr><td><code>optional_no_ca</code></td><td>Asks for a certificate but does not verify the chain; the application decides, for example by comparing <code>$ssl_client_fingerprint</code> with a registered value.</td></tr>
+  </tbody>
+</table>
+
+<p>The nginx error log tells you why a client was refused, for example <code>client sent no required SSL certificate while reading client request headers</code> or <code>client SSL certificate verify error: (18:self-signed certificate)</code>. For authorisation, a <code>map</code> turns identities into a decision:</p>
+
+<pre class="code" data-lang="nginx"><code>map $ssl_client_s_dn $mtls_allowed {
+    default               0;
+    "CN=billing,O=shop"   1;
+    "CN=checkout,O=shop"  1;
+}
+
+# inside the server or location block:
+if ($mtls_allowed = 0) { return 403; }</code></pre>
+
+<div class="callout warn">
+  <strong>mTLS ends where TLS ends</strong>
+  <p>If a load balancer terminates TLS, the backend never sees the client certificate. Either the load balancer verifies it and forwards the identity in a header (nginx as above, Envoy's <code>x-forwarded-client-cert</code>, cloud load balancers with their own mTLS options), or it passes TCP through untouched so the backend does the handshake. If you forward identity in headers, the backend must accept connections only from that proxy, and the proxy must always overwrite those headers. Otherwise anyone can send <code>X-Client-DN: CN=admin</code>.</p>
+</div>
+
+<p>One TLS 1.3 detail: TLS 1.2 servers could ask for a client certificate halfway through a connection, using renegotiation, only for paths such as <code>/admin</code>. TLS 1.3 removed renegotiation, and its replacement (post-handshake authentication) is forbidden in HTTP/2 and HTTP/3 and not supported by browsers. Decide per host name instead: a common pattern is a separate name such as <code>mtls.api.shop.example</code> for certificate-authenticated clients.</p>
+
+<h3 id="client-side">On the client</h3>
+
+<pre class="shell"><code># curl: present a certificate and its key, and trust the private CA that signed the server
+curl --cert billing.crt --key billing.key --cacert ca.crt https://payments-api.internal/charges
+
+# Bundle certificate, key and CA into one password-protected PKCS#12 file (for Java, Windows, browsers)
+openssl pkcs12 -export -in billing.crt -inkey billing.key -certfile ca.crt -out billing.p12
+
+# curl can use the PKCS#12 file directly
+curl --cert billing.p12:changeit --cert-type P12 --cacert ca.crt https://payments-api.internal/
+
+# openssl: see the CertificateRequest, including the CA names the server accepts
+openssl s_client -connect payments-api.internal:443 -CAfile ca.crt &lt;/dev/null 2&gt;/dev/null \
+  | grep -A2 "Acceptable client certificate CA names"</code></pre>
+
+<pre class="code" data-lang="python"><code>import requests
+
+r = requests.post(
+    "https://payments-api.internal/charges",
+    cert=("billing.crt", "billing.key"),   # client certificate and private key
+    verify="ca.crt",                       # CA that signed the server's certificate
+    json={"amount": 1200},
+)</code></pre>
+
+<p>If the client's certificate was issued by an intermediate CA, put the leaf and the intermediate in the certificate file (leaf first). A missing client intermediate gives the same <code>unable to get local issuer certificate</code> error as on the server side, just in the server's log.</p>
+
+<h3 id="trust-private-ca">Trusting a private CA</h3>
+
+<p>Both sides of mTLS usually rely on a private CA, so its root has to be in every relevant trust store. <a href="07-pki-certificates.html#trust-stores">Module 07</a> explains which program uses which store; these are the commands to add a root:</p>
+
+<table>
+  <thead><tr><th>Where</th><th>Command</th></tr></thead>
+  <tbody>
+    <tr><td>Debian, Ubuntu, Alpine</td><td><code>sudo cp ca.crt /usr/local/share/ca-certificates/shop-ca.crt &amp;&amp; sudo update-ca-certificates</code> (the file must end in <code>.crt</code>)</td></tr>
+    <tr><td>RHEL, Fedora, Amazon Linux</td><td><code>sudo cp ca.crt /etc/pki/ca-trust/source/anchors/ &amp;&amp; sudo update-ca-trust</code></td></tr>
+    <tr><td>macOS</td><td><code>sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.crt</code></td></tr>
+    <tr><td>Windows</td><td><code>certutil -addstore -f Root ca.crt</code> (as administrator)</td></tr>
+    <tr><td>Java</td><td><code>keytool -importcert -cacerts -alias shop-ca -file ca.crt -storepass changeit -noprompt</code></td></tr>
+    <tr><td>Python requests</td><td><code>export REQUESTS_CA_BUNDLE=/path/bundle.pem</code> (replaces the default bundle, so include public roots if you need them)</td></tr>
+    <tr><td>Node.js</td><td><code>export NODE_EXTRA_CA_CERTS=/path/ca.crt</code> (adds to the built-in roots)</td></tr>
+    <tr><td>Container images</td><td>Copy the root in and run <code>update-ca-certificates</code> in the Dockerfile, or mount a bundle and point <code>SSL_CERT_FILE</code> at it</td></tr>
+  </tbody>
+</table>
+
+<h3 id="mtls-errors">mTLS errors and their fixes</h3>
+
+<table>
+  <thead><tr><th>You see</th><th>What it means</th><th>How to fix it</th></tr></thead>
+  <tbody>
+    <tr><td><code>tlsv13 alert certificate required</code> (alert 116)<br>nginx: <code>400 No required SSL certificate was sent</code></td><td>The client sent no certificate: the option is missing, the path is wrong, or the client's certificate is not from a CA in the server's acceptable list, so the client library silently sent nothing.</td><td>Pass <code>--cert</code> and <code>--key</code>; check the CA names the server asks for with <code>openssl s_client</code>.</td></tr>
+    <tr><td><code>tlsv1 alert unknown ca</code> (alert 48)<br>nginx log: <code>client SSL certificate verify error: (20:unable to get local issuer certificate)</code></td><td>The server does not trust the client's issuer, or the client did not send its intermediate.</td><td>Add the client CA to <code>ssl_client_certificate</code>; send leaf plus intermediate from the client.</td></tr>
+    <tr><td><code>ssl/tls alert unsupported certificate</code> (alert 43)<br>Server log: <code>unsuitable certificate purpose</code> (error 26; older OpenSSL says "unsupported")</td><td>The certificate lacks the <code>clientAuth</code> extended key usage, typically because a server certificate is being reused as a client certificate.</td><td>Issue a certificate with <code>extendedKeyUsage = clientAuth</code> from your private CA.</td></tr>
+    <tr><td><code>certificate has expired</code> in the server's log</td><td>The client certificate expired. Client certificates are often forgotten in renewal planning.</td><td>Automate client certificates exactly like server certificates.</td></tr>
+    <tr><td>curl: <code>(58) unable to set private key file</code></td><td>The key file is unreadable, encrypted without a passphrase given, or does not match the certificate.</td><td>Compare public key hashes as shown in <a href="08-tls-https.html#common-errors">module 08</a>.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout danger">
+  <strong>Public CAs no longer issue client certificates</strong>
+  <p>The Chrome Root Program requires publicly trusted TLS hierarchies to be dedicated to server authentication (from June 2026). Let's Encrypt removed the <code>clientAuth</code> usage from its default certificates on 11 February 2026 and ended its separate client profile on 8 July 2026; other public CAs made the same change. If your mTLS setup used public certificates as client certificates, move it to a private CA.</p>
+</div>
+
+<h2 id="lifecycle">The certificate lifecycle</h2>
+
+<p>A certificate is like a food product with a best-before date: it is produced, shipped, used and replaced before it goes off. Every step is a chance for something to go wrong, and the last one, expiry, happens at an exact second whether you are ready or not.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">The certificate lifecycle and its two exits</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="life-title">
+  <title id="life-title">A certificate moves from request to issuance to deployment to renewal, which starts a new request. It can leave the cycle through revocation or expiry.</title>
+  <g data-hl="1">
+    <rect class="k-box" x="24" y="24" width="170" height="56" rx="8"/>
+    <use href="#i-doc" x="36" y="36" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="74" y="49">1. Request</text>
+    <text class="k-t-sm" x="74" y="67">key pair + CSR</text>
+  </g>
+  <g data-hl="2">
+    <rect class="k-box" x="286" y="24" width="170" height="56" rx="8"/>
+    <use href="#i-signature" x="298" y="36" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="336" y="49">2. Issue</text>
+    <text class="k-t-sm" x="336" y="67">CA validates, signs</text>
+  </g>
+  <g data-hl="3">
+    <rect class="k-box" x="286" y="236" width="170" height="56" rx="8"/>
+    <use href="#i-server" x="298" y="248" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="336" y="261">3. Deploy</text>
+    <text class="k-t-sm" x="336" y="279">install + reload</text>
+  </g>
+  <g data-hl="4,7">
+    <rect class="k-box" x="24" y="236" width="170" height="56" rx="8"/>
+    <use href="#i-clock" x="36" y="248" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="74" y="261">4. Renew</text>
+    <text class="k-t-sm" x="74" y="279">at 2/3 of lifetime</text>
+  </g>
+  <path class="k-line-helm" d="M198 52 H280" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M371 84 V230" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M282 264 H200" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M109 232 V86" marker-end="url(#k-arrow-helm)" data-cls="4:k-flow;5:k-dash;7:k-flow"/>
+  <use href="#i-cert" x="216" y="118" width="48" height="48" class="i-helm" data-show="2-" data-cls="2:i-helm;5:i-bad;7:i-ok"/>
+  <text class="k-t k-t-b k-t-c" x="240" y="190" data-text="1:no certificate yet;2:issued: valid 90 days;3:in service, 90 days left;4:day 60 of 90: renew;5:revoked: replace it now;6:expired: clients refuse it;7:automated: renews itself">no certificate yet</text>
+  <text class="k-t-sm k-t-c" x="240" y="208" data-text="1:the private key never leaves the server;2:the CA checked you control the names;3:full chain + key, then a reload;4:new key, new CSR, same names;5:clients stop trusting it (eventually);6:the outage starts at notAfter;7:people only handle the alerts">the private key never leaves the server</text>
+  <path class="k-line-bad k-dash" d="M430 232 L530 100" marker-end="url(#k-arrow-bad)" data-show="5"/>
+  <path class="k-line-bad k-dash" d="M460 256 H516" marker-end="url(#k-arrow-bad)" data-show="6"/>
+  <g data-hl="5">
+    <rect class="s-bad" x="520" y="40" width="180" height="56" rx="8"/>
+    <use href="#i-key" x="532" y="52" width="30" height="30" class="i-bad"/>
+    <text class="k-t k-t-b" x="570" y="65">Revoke</text>
+    <text class="k-t-sm" x="570" y="83">key leaked, misissued</text>
+  </g>
+  <g data-hl="6">
+    <rect class="s-bad" x="520" y="228" width="180" height="56" rx="8"/>
+    <use href="#i-clock" x="532" y="240" width="30" height="30" class="i-bad"/>
+    <text class="k-t k-t-b" x="570" y="253">Expire</text>
+    <text class="k-t-sm" x="570" y="271">nobody renewed it</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Request.</strong> Generate a key pair on the machine that will use it, then a CSR (certificate signing request) containing the public key and the names (<a href="07-pki-certificates.html#csr">module 07</a>). The private key should never travel anywhere, not even to the CA.</li>
+  <li><strong>Issue.</strong> The CA checks that the requester is entitled to those names. A public CA validates control of the domain (<a href="#acme">ACME challenges</a>); a private CA checks a token, a single sign-on login, a cloud instance identity or an existing certificate. Then it signs the certificate and, if public, logs it in Certificate Transparency.</li>
+  <li><strong>Deploy.</strong> Install the certificate with its full chain and the key, then reload every process that uses them: web servers, load balancers, Java keystores, sidecars. A renewed file on disk that no process has reloaded is the classic "we renewed it but the site still shows the old one".</li>
+  <li><strong>Renew.</strong> Well before expiry, at about two thirds of the lifetime, start again from step 1 with a new key. Renewing early leaves time to fix a failed renewal before anyone notices.</li>
+  <li><strong>Revoke (an early exit).</strong> If the key leaks or the certificate was issued wrongly, ask the CA to revoke it. Revocation reaches clients slowly or not at all (<a href="08-tls-https.html#revocation-today">module 08</a>), so also replace the certificate and key immediately.</li>
+  <li><strong>Expire (the unplanned exit).</strong> If nobody renews, every client refuses the certificate from the second shown in <code>notAfter</code>. Nothing degrades gracefully: it works, then it does not.</li>
+  <li><strong>Automate the loop.</strong> With ACME or a private CA's API, software runs steps 1 to 4 on a schedule and people only handle alerts. Short lifetimes make this mandatory and also make revocation matter less.</li>
+</ol>
+</figure>
+
+<h3 id="outages">Expired certificates in the news</h3>
+
+<table>
+  <thead><tr><th>When</th><th>What happened</th></tr></thead>
+  <tbody>
+    <tr><td>2017</td><td>Equifax: the certificate on a traffic-inspection device had expired 19 months earlier, so the device could not inspect encrypted traffic. Attackers took data on about 147 million people over 76 days without being noticed.</td></tr>
+    <tr><td>December 2018</td><td>An expired certificate in Ericsson's mobile network software took down data services for O2 in the UK (around 32 million customers) and SoftBank in Japan for most of a day.</td></tr>
+    <tr><td>February 2020</td><td>Microsoft Teams was down for about three hours because an authentication certificate expired.</td></tr>
+    <tr><td>September 2021</td><td>The DST Root CA X3 root, which old devices used to trust Let's Encrypt certificates, expired. Older macOS and iOS versions, embedded devices and clients built on OpenSSL 1.0.x started failing.</td></tr>
+    <tr><td>April 2023</td><td>Starlink suffered a global outage of several hours, caused by an expired certificate in its ground stations.</td></tr>
+  </tbody>
+</table>
+
+<p>None of these were attacks. Each was a date in a file that nobody was watching. The fix is the same every time: automated renewal, plus monitoring of the live endpoint, not just of the file on disk (<a href="#monitoring">monitoring</a>).</p>
+
+<h2 id="acme">ACME: certificates on autopilot</h2>
+
+<p>Before 2015, getting a certificate meant filling in forms, paying, copying a code into an email and pasting the result into a server. Let's Encrypt replaced all of that with a protocol, <strong>ACME</strong>, standardised as RFC 8555 in 2019 and now supported by most public CAs and by private CAs such as step-ca and Vault. Think of a passport office that works entirely by post: you register a signature specimen once, apply for names, prove you live at each address by putting a code the office gives you in your letterbox, then send the formal application and get the passport back by return.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Getting a certificate with ACME</figcaption>
+<svg viewBox="0 0 720 380" role="img" aria-labelledby="acme-flow-title">
+  <title id="acme-flow-title">An ACME client registers an account, places an order, proves control of the names with an HTTP-01 or DNS-01 challenge, finalizes the order with a CSR and downloads the certificate chain</title>
+  <use href="#i-terminal" x="30" y="14" width="44" height="44" class="i-helm"/>
+  <use href="#i-key" x="70" y="40" width="22" height="22" class="i-secret" data-show="1-"/>
+  <text class="k-t k-t-b k-t-c" x="52" y="76">ACME client</text>
+  <use href="#i-cert" x="646" y="14" width="44" height="44" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="668" y="76">ACME CA</text>
+  <path class="k-line k-dash" d="M52 84 V372"/>
+  <path class="k-line k-dash" d="M668 84 V372"/>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="28">order status</text>
+  <text class="k-t k-t-mono k-t-c" x="360" y="48" data-text="1:no order yet;2:pending;3:pending, challenges ready;4:ready;5:processing;6:valid;7:valid, certificate installed">no order yet</text>
+  <g data-show="1-" data-hl="1">
+    <path class="k-line-helm" d="M56 106 H660" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="98">newAccount: register the account public key</text>
+  </g>
+  <g data-show="2-" data-hl="2">
+    <path class="k-line-helm" d="M56 136 H660" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="128">newOrder: shop.example, www.shop.example</text>
+    <path class="k-line-helm" d="M664 162 H60" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="154">authorizations, each with challenge tokens</text>
+  </g>
+  <g data-show="3-" data-hl="3">
+    <rect class="s-trust" x="200" y="178" width="320" height="42" rx="8"/>
+    <text class="k-t-sm k-t-b" x="212" y="194">HTTP-01: a file served on port 80</text>
+    <text class="k-t-sm k-t-mono" x="212" y="211">/.well-known/acme-challenge/TOKEN</text>
+    <rect class="s-trust" x="200" y="226" width="320" height="42" rx="8"/>
+    <text class="k-t-sm k-t-b" x="212" y="242">DNS-01: a TXT record (needed for wildcards)</text>
+    <text class="k-t-sm k-t-mono" x="212" y="259">_acme-challenge.shop.example TXT</text>
+    <path class="k-line-helm" d="M56 199 H196" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M56 247 H196" marker-end="url(#k-arrow-helm)"/>
+  </g>
+  <g data-show="4-" data-hl="4">
+    <path class="k-line-ok" d="M664 199 H524" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M664 247 H524" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="594" y="219">CA checks from</text>
+    <text class="k-t-sm k-t-c" x="594" y="233">several networks</text>
+  </g>
+  <g data-show="5-" data-hl="5">
+    <path class="k-line-helm" d="M56 300 H660" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="292">finalize: CSR for the certificate's own key</text>
+  </g>
+  <use href="#i-doc" x="80" y="288" width="24" height="24" class="i-helm" data-show="5-" data-pos="5:540,0"/>
+  <g data-show="6-" data-hl="6">
+    <path class="k-line-helm" d="M664 336 H60" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="328">certificate: leaf + intermediate chain</text>
+  </g>
+  <use href="#i-cert" x="616" y="324" width="24" height="24" class="i-helm" data-show="6-" data-pos="6:-540,0"/>
+  <text class="k-t k-t-b k-t-ok k-t-c" x="360" y="366" data-show="7">installed: renew at 2/3 of the lifetime, or when ARI says</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Account.</strong> The client creates an <strong>account key pair</strong>, separate from any certificate key, and registers its public key with <code>newAccount</code>. Every later request is signed with this key (as a JWS, JSON Web Signature) and carries a fresh nonce from the CA, so requests cannot be forged or replayed.</li>
+  <li><strong>Order.</strong> <code>newOrder</code> lists the names wanted. The CA creates an order in state <code>pending</code> and one <strong>authorization</strong> per name, each offering challenges with a random token.</li>
+  <li><strong>Prove control.</strong> For each name the client completes one challenge. It builds a <em>key authorization</em>, the token joined to a hash of the account key. For HTTP-01 it serves that string at <code>/.well-known/acme-challenge/TOKEN</code>; for DNS-01 it publishes its SHA-256 hash in a TXT record at <code>_acme-challenge.shop.example</code>. Then it tells the CA it is ready.</li>
+  <li><strong>Validate.</strong> The CA fetches the file or looks up the record. Public CAs must check from several network locations at once (Multi-Perspective Issuance Corroboration, MPIC, required since 2025), so an attacker who hijacks one network path cannot fool them. When every authorization is valid, the order becomes <code>ready</code>. Because the token is tied to the account key, only this account can use the proof.</li>
+  <li><strong>Finalize.</strong> The client generates the <em>certificate</em> key pair, builds a CSR for the names and posts it to the order's finalize URL. The order moves to <code>processing</code> while the CA signs and, for public certificates, logs to Certificate Transparency.</li>
+  <li><strong>Download.</strong> The order is <code>valid</code> and the client downloads the certificate: a PEM file with the leaf followed by the intermediate. That is the <code>fullchain.pem</code> your server should use.</li>
+  <li><strong>Install and repeat.</strong> The client installs the certificate, reloads the server and removes the challenge record. It renews automatically, usually when about a third of the lifetime is left, or earlier if the CA's <strong>ARI</strong> (ACME Renewal Information, RFC 9773) endpoint suggests a different window, for example before a planned mass revocation.</li>
+</ol>
+</figure>
+
+<h3 id="challenges">Choosing a challenge</h3>
+
+<table>
+  <thead><tr><th>Challenge</th><th>How you prove control</th><th>Wildcards</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td>HTTP-01</td><td>Serve a file at <code>http://NAME/.well-known/acme-challenge/TOKEN</code>. Must start on port 80; redirects to HTTPS are followed.</td><td>No</td><td>A web server reachable from the internet on port 80. The most common choice.</td></tr>
+    <tr><td>DNS-01</td><td>Publish a TXT record at <code>_acme-challenge.NAME</code> through your DNS provider's API.</td><td>Yes, the only option</td><td>Wildcards, servers not reachable from the internet, many servers behind one name. Needs DNS API credentials; scope them to TXT records only, or delegate <code>_acme-challenge</code> with a CNAME to a separate zone.</td></tr>
+    <tr><td>TLS-ALPN-01</td><td>Answer a TLS connection on port 443 that offers ALPN <code>acme-tls/1</code> with a special self-signed certificate (RFC 8737).</td><td>No</td><td>Proxies and load balancers that own port 443 but not port 80 (Caddy and Traefik support it).</td></tr>
+    <tr><td>DNS-PERSIST-01</td><td>One permanent TXT record that authorises a specific ACME account, so no DNS change per renewal.</td><td>Yes</td><td>New: allowed by the CA/Browser Forum since late 2025, still an IETF draft. As of late 2026 Let's Encrypt offers it only on its staging server; check your CA and client.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="lets-encrypt">Let's Encrypt and ACME clients</h2>
+
+<p><strong>Let's Encrypt</strong>, run by the non-profit ISRG, is the largest CA in the world and issues free domain-validated certificates only through ACME. Things to know:</p>
+
+<ul>
+  <li><strong>Profiles.</strong> Clients can ask for a profile. <code>classic</code> is the default and currently issues 90-day certificates. <code>tlsserver</code> issues 45-day certificates, the lifetime that will become the default. <code>shortlived</code>, generally available since January 2026, issues certificates valid for about six days (160 hours) and is required for certificates on IP addresses.</li>
+  <li><strong>No more reminder emails.</strong> Let's Encrypt stopped sending expiry emails on 4 June 2025. Your own monitoring has to catch failed renewals.</li>
+  <li><strong>No more OCSP.</strong> Since August 2025 revocation is published only in CRLs (<a href="08-tls-https.html#revocation-today">module 08</a>).</li>
+  <li><strong>Rate limits.</strong> Among others, 50 new certificates per registered domain per week and 5 identical certificates (exactly the same names) per week, plus limits on failed validations. Renewals signalled through ARI are exempt.</li>
+  <li><strong>Use staging while experimenting.</strong> <code>https://acme-staging-v02.api.letsencrypt.org/directory</code> has far higher limits and issues untrusted test certificates. Production is <code>https://acme-v02.api.letsencrypt.org/directory</code>.</li>
+</ul>
+
+<h3 id="certbot">Certbot</h3>
+
+<p><strong>Certbot</strong>, from the EFF (Electronic Frontier Foundation), is the reference client. It can edit nginx and Apache configuration for you, or just obtain certificates and leave deployment to you. Certificates end up under <code>/etc/letsencrypt/live/NAME/</code> as <code>fullchain.pem</code> and <code>privkey.pem</code>, and a systemd timer or cron job runs <code>certbot renew</code> twice a day; it renews only what is due.</p>
+
+<pre class="shell"><code># Obtain a certificate and configure nginx in one go
+sudo certbot --nginx -d shop.example -d www.shop.example
+
+# Only obtain it, using a running web server's document root for HTTP-01
+sudo certbot certonly --webroot -w /var/www/html -d shop.example
+
+# Wildcard with DNS-01 through a DNS provider plugin (here Cloudflare)
+sudo certbot certonly --dns-cloudflare --dns-cloudflare-credentials /root/.secrets/cloudflare.ini \
+  -d shop.example -d '*.shop.example'
+
+# Ask for the 45-day profile (Certbot 4.0 or later)
+sudo certbot certonly --webroot -w /var/www/html -d shop.example --preferred-profile tlsserver
+
+# Reload nginx after every successful renewal, and test renewal without issuing anything
+sudo certbot renew --deploy-hook "systemctl reload nginx"
+sudo certbot renew --dry-run
+
+# What do I have, and when does it expire?
+sudo certbot certificates</code></pre>
+
+<h3 id="acme-clients">Other ACME clients</h3>
+
+<table>
+  <thead><tr><th>Client</th><th>What it is</th><th>Good fit</th></tr></thead>
+  <tbody>
+    <tr><td>acme.sh</td><td>A single shell script with over 150 DNS provider integrations. Its default CA is ZeroSSL; switch with <code>acme.sh --set-default-ca --server letsencrypt</code>.</td><td>Minimal systems, routers, many DNS providers</td></tr>
+    <tr><td>lego</td><td>A single Go binary and library.</td><td>Scripts, CI, Go programs</td></tr>
+    <tr><td>Caddy</td><td>A web server that obtains and renews certificates for every site it serves, with no configuration.</td><td>New sites where you can choose the web server</td></tr>
+    <tr><td>Traefik</td><td>A reverse proxy with built-in ACME resolvers.</td><td>Docker and Kubernetes edge proxies</td></tr>
+    <tr><td>cert-manager</td><td>A Kubernetes controller that turns <code>Certificate</code> resources into Secrets and renews them.</td><td>Kubernetes (<a href="#cert-manager">below</a>)</td></tr>
+    <tr><td>win-acme</td><td>A Windows client that updates IIS bindings and the Windows certificate store.</td><td>Windows servers</td></tr>
+  </tbody>
+</table>
+
+<h2 id="shrinking-lifetimes">Shrinking lifetimes: the deadline for automation</h2>
+
+<p>In April 2025 the CA/Browser Forum, which writes the rules for public CAs, adopted ballot SC-081v3. It shrinks both the maximum certificate lifetime and how long a CA may reuse an earlier domain validation. <a href="07-pki-certificates.html#lifetimes">Module 07</a> charts the history; this table adds what each step means in practice:</p>
+
+<table>
+  <thead><tr><th>From</th><th>Change</th><th>What it means for you</th></tr></thead>
+  <tbody>
+    <tr><td>15 March 2026</td><td>Public certificates at most 200 days (was 398); validation reuse 200 days</td><td>In force now. Yearly manual renewals are no longer possible.</td></tr>
+    <tr><td>10 February 2027</td><td>Let's Encrypt <code>classic</code> profile: 64-day certificates, validations reused for 10 days</td><td>Most renewals will need a fresh challenge.</td></tr>
+    <tr><td>15 March 2027</td><td>Public certificates at most 100 days; validation reuse 100 days</td><td>Commercial CAs move to quarterly renewals.</td></tr>
+    <tr><td>16 February 2028</td><td>Let's Encrypt <code>classic</code>: 45-day certificates, validations reused for only 7 hours</td><td>Every renewal is a full validation. DNS-01 credentials or HTTP-01 reachability must always work.</td></tr>
+    <tr><td>15 March 2029</td><td>Public certificates at most 47 days; validation reuse 10 days</td><td>Anything renewed by a person will eventually cause an outage.</td></tr>
+  </tbody>
+</table>
+
+<p>These rules cover publicly trusted certificates only. Private CAs set their own lifetimes, and most choose far shorter ones than 47 days.</p>
+
+<h2 id="private-ca">Private CAs</h2>
+
+<p>Public CAs only certify public domain names, and now only for servers. For internal names, mTLS clients, devices, VPNs and workloads you need a <strong>private CA</strong>. <a href="07-pki-certificates.html#private-pki">Module 07</a> covers the design: an offline root, constrained online issuing CAs, short lifetimes and careful distribution of the root. This is the tool landscape:</p>
+
+<table>
+  <thead><tr><th>Tool</th><th>What it is</th><th>Strengths</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>smallstep step-ca</td><td>Open-source CA server (Go, single binary or container)</td><td>ACME, OIDC single sign-on, cloud-identity and Kubernetes provisioners; short-lived certificates; SSH certificates too. Used in the lab below.</td><td>You run and back it up yourself</td></tr>
+    <tr><td>HashiCorp Vault PKI, OpenBao</td><td>A secrets engine that acts as a CA (OpenBao is the open-source fork made after Vault's 2023 licence change)</td><td>API issuance with Vault's authentication and policies; ACME since Vault 1.14; good for apps already using Vault</td><td>Vault itself must be highly available; large CRLs at high volume</td></tr>
+    <tr><td>EJBCA</td><td>Full enterprise PKI (Java)</td><td>Every protocol: ACME, SCEP, EST, CMP; HSM support; audits</td><td>Complex to operate</td></tr>
+    <tr><td>Microsoft AD CS</td><td>Active Directory Certificate Services, a Windows Server role</td><td>Auto-enrolment of Windows machines and users through Group Policy, smart cards, Wi-Fi</td><td>Misconfigured templates are a top attack path: the "Certified Pre-Owned" research (2021) showed ESC1 to ESC8, and more variants since</td></tr>
+    <tr><td>AWS Private CA, Google Cloud CAS</td><td>Managed cloud CAs</td><td>HSM-backed keys, no servers, IAM integration, cert-manager issuers available</td><td>Charged per CA per month plus per certificate</td></tr>
+    <tr><td>cert-manager CA issuer</td><td>Kubernetes controller signing with a CA key stored in a Secret</td><td>Quick start inside a cluster</td><td>The CA key sits in a Secret; better to delegate to one of the CAs above</td></tr>
+  </tbody>
+</table>
+
+<h3 id="short-lived">Short-lived certificates instead of revocation</h3>
+
+<p>Revocation asks every client to check a list that might be stale or unreachable. A different approach: make certificates so short-lived that revocation hardly matters. A one-hour certificate that leaks is useless an hour later, and nobody had to distribute anything.</p>
+
+<table>
+  <thead><tr><th></th><th>Long-lived certificate plus revocation</th><th>Short-lived certificate, no revocation</th></tr></thead>
+  <tbody>
+    <tr><td>Exposure after a key leak</td><td>Until revocation reaches every client, which may be never</td><td>At most the remaining lifetime: hours or days</td></tr>
+    <tr><td>What must stay up</td><td>CRL or OCSP endpoints, for clients that check</td><td>The CA, because certificates are renewed constantly</td></tr>
+    <tr><td>Failure mode</td><td>Stale lists; many clients "soft-fail" and accept anyway</td><td>A CA outage longer than the remaining lifetime becomes an application outage</td></tr>
+    <tr><td>Clocks</td><td>Minor issue</td><td>Matter: CAs backdate <code>notBefore</code> by a minute or so to tolerate skew</td></tr>
+    <tr><td>Typical use</td><td>Public web certificates, legacy systems</td><td>Workloads (1 to 24 hours), service meshes, CI jobs, SSH certificates</td></tr>
+  </tbody>
+</table>
+
+<p>The rule that makes short lifetimes safe is <strong>renew early</strong>. Renewing at two thirds of the lifetime leaves a third as a buffer for CA outages: 8 hours for a 24-hour certificate, about 15 days for a 47-day one.</p>
+
+<h2 id="monitoring">Monitoring expiry and issuance</h2>
+
+<p>Automation fails quietly: an expired DNS API token, a firewall change that blocks port 80, a reload hook that never runs. Monitor what clients actually see, and watch for certificates you did not ask for.</p>
+
+<pre class="shell"><code># Check live endpoints: warn if a certificate expires within 14 days
+for host in github.com example.com; do
+  pem=$(openssl s_client -connect "$host:443" -servername "$host" &lt;/dev/null 2&gt;/dev/null)
+  end=$(printf '%s\n' "$pem" | openssl x509 -noout -enddate | cut -d= -f2)
+  if printf '%s\n' "$pem" | openssl x509 -noout -checkend $((14*24*3600)) &gt;/dev/null; then
+    echo "ok     $host  expires $end"
+  else
+    echo "RENEW  $host  expires $end"
+  fi
+done</code></pre>
+
+<pre class="output"><code>ok     github.com  expires Jan 27 23:59:59 2027 GMT
+ok     example.com  expires Feb 22 23:53:08 2027 GMT</code></pre>
+
+<p>In production, use metrics and alerts instead of scripts:</p>
+
+<ul>
+  <li><strong>Prometheus blackbox exporter</strong> probes HTTPS endpoints and exports <code>probe_ssl_earliest_cert_expiry</code>, the expiry time of the soonest-expiring certificate in the served chain.</li>
+  <li><strong>x509-certificate-exporter</strong> reads certificate files and Kubernetes Secrets and exports <code>x509_cert_not_after</code>, which catches certificates that are not behind an HTTP endpoint, such as client certificates and kubeconfigs.</li>
+  <li><strong>cert-manager</strong> exports <code>certmanager_certificate_expiration_timestamp_seconds</code> and <code>certmanager_certificate_ready_status</code>.</li>
+</ul>
+
+<pre class="yaml" data-file="cert-alerts.yaml"><code>groups:
+  - name: certificates
+    rules:
+      - alert: CertificateExpiringSoon
+        # Less than 14 days left. With 45-day certificates, renewal should happen at about 15 days left,
+        # so this fires only when renewal has failed.
+        expr: probe_ssl_earliest_cert_expiry - time() &lt; 14 * 24 * 3600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} certificate expires in {{ $value | humanizeDuration }}"</code></pre>
+
+<p><strong>Certificate Transparency monitoring</strong> answers a different question: has anyone obtained a certificate for my domain that I did not ask for? Every publicly trusted certificate is logged (<a href="07-pki-certificates.html#certificate-transparency">module 07</a>), so you can search the logs or subscribe to alerts from services such as Cert Spotter, crt.sh or your CDN. Combine it with CAA records that list the only CAs allowed to issue for you (<a href="08-tls-https.html#pinning">module 08</a>).</p>
+
+<pre class="shell"><code># Certificates issued for badssl.com and its subdomains (Cert Spotter API, free for light use)
+curl -s "https://api.certspotter.com/v1/issuances?domain=badssl.com&amp;include_subdomains=true&amp;expand=dns_names&amp;expand=issuer" \
+  | jq -r '.[] | [.not_before[:10], .not_after[:10], .issuer.friendly_name, (.dns_names | join(","))] | @tsv' | sort -u</code></pre>
+
+<pre class="output"><code>2026-09-15  2026-12-14  Let's Encrypt  revoked.badssl.com
+2026-09-29  2026-12-28  Let's Encrypt  *.badssl.com,badssl.com
+2026-11-17  2027-02-15  Let's Encrypt  revoked.badssl.com
+2026-12-01  2027-03-01  Let's Encrypt  *.badssl.com,badssl.com</code></pre>
+
+<p>Two things stand out: the certificates live 90 days, and they are renewed about 30 days before expiry, which is the two-thirds rule in action. crt.sh offers a similar JSON search (<code>https://crt.sh/?q=example.com&amp;output=json</code>) but is often overloaded; retry later if it returns an error.</p>
+
+<h2 id="workload-identity">Workload identity: SPIFFE and SPIRE</h2>
+
+<p>Inside a platform with thousands of short-lived pods, nobody can create CSRs by hand, and the hard question is not "how do I issue a certificate" but "how does a pod prove it is billing, so that it deserves billing's certificate?". Handing every pod a secret to authenticate with just moves the problem. <strong>SPIFFE</strong> (Secure Production Identity Framework For Everyone) is a standard answer, and <strong>SPIRE</strong> is its reference implementation; both are graduated CNCF projects.</p>
+
+<dl class="terms">
+  <dt>SPIFFE ID</dt>
+  <dd>A URI naming a workload: <code>spiffe://TRUST-DOMAIN/PATH</code>, for example <code>spiffe://shop.test/ns/prod/sa/billing</code>.</dd>
+  <dt>X.509-SVID</dt>
+  <dd>A short-lived certificate with the SPIFFE ID as its only URI SAN. Used for mTLS. (There is also a JWT-SVID for cases where a token is needed.)</dd>
+  <dt>Trust bundle</dt>
+  <dd>The CA certificates a workload uses to verify other workloads' SVIDs, delivered and rotated along with its own SVID.</dd>
+  <dt>Workload API</dt>
+  <dd>A local Unix socket on every node where a workload asks "who am I?" and receives its SVID, key and trust bundle, with no secret needed to ask.</dd>
+  <dt>Attestation</dt>
+  <dd>How SPIRE decides who is asking: <em>node attestation</em> proves which machine an agent runs on (for example with the cloud provider's signed instance identity), and <em>workload attestation</em> inspects the calling process (its Kubernetes namespace, service account, image).</dd>
+</dl>
+
+<pre class="diagram">  billing pod                   SPIRE agent (one per node)                SPIRE server
+  -----------                   --------------------------                ------------
+  1. "Who am I?"  ------------&gt;  Workload API on a Unix socket
+                                2. Inspects the caller: process -&gt; pod,
+                                   namespace prod, service account billing
+                                3. Matches a registration entry  &lt;-------  entries, signing CA
+  4. X.509-SVID   &lt;------------  spiffe://shop.test/ns/prod/sa/billing
+     + private key              valid for 1 hour (SPIRE's default),
+     + trust bundle             rotated automatically well before expiry</pre>
+
+<p>The result is the same certificate you will build by hand in the lab: a client certificate with <code>URI:spiffe://shop.test/ns/prod/sa/billing</code> in its SAN. The difference is that it is issued in milliseconds, lives an hour and is never touched by a person. Servers authorise callers by SPIFFE ID rather than by IP address, which keeps working as pods move.</p>
+
+<h3 id="service-mesh-identity">Service meshes</h3>
+
+<p>Service meshes apply the same idea without asking applications to change. <a href="../cncf/service-mesh.html#istio">Istio</a> gives each workload an identity in SPIFFE format (<code>spiffe://cluster.local/ns/NAMESPACE/sa/SERVICE-ACCOUNT</code>) with 24-hour certificates by default, and its proxies perform mTLS on every connection. <a href="../cncf/service-mesh.html#linkerd">Linkerd</a> also derives identity from the service account and issues 24-hour certificates. Both can plug into an external CA such as cert-manager, Vault or SPIRE. See <a href="../cncf/supply-chain.html#spiffe">SPIFFE</a> and <a href="../cncf/supply-chain.html#spire">SPIRE</a> on the CNCF pages for installation.</p>
+
+<h3 id="cert-manager">cert-manager in Kubernetes</h3>
+
+<p><strong>cert-manager</strong> is the standard way to automate certificates inside Kubernetes. You declare a <code>Certificate</code>; cert-manager creates the key, gets it signed by an <code>Issuer</code> (Let's Encrypt via ACME, Vault, step-ca, a cloud CA, or a CA key) and keeps the result in a Secret, renewing at two thirds of the lifetime by default. This internal certificate is valid for both serving and calling, so the same pod can use it for mTLS in both directions:</p>
+
+<pre class="yaml" data-file="payments-api-cert.yaml"><code>apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: payments-api
+  namespace: prod
+spec:
+  secretName: payments-api-tls      # tls.crt, tls.key and ca.crt end up here
+  duration: 24h
+  renewBefore: 8h                   # renew with a third of the lifetime left
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always          # a new key at every renewal
+  dnsNames:
+    - payments-api.prod.svc.cluster.local
+  uris:
+    - spiffe://shop.test/ns/prod/sa/payments-api
+  usages:
+    - server auth
+    - client auth
+  issuerRef:
+    kind: ClusterIssuer
+    name: internal-ca</code></pre>
+
+<p>For public certificates on an Ingress, see <a href="../modules/10-ingress-gateway.html#cert-manager">automatic TLS with cert-manager</a> in the Kubernetes track, and <a href="../cncf/supply-chain.html#cert-manager">cert-manager on the CNCF page</a> for the full project overview.</p>
+
+<section class="lab">
+  <h2 id="lab">Lab: mutual TLS by hand, then a CA that issues ten-minute certificates</h2>
+  <p class="lab-goal">Goal: build a private CA with openssl, issue server and client certificates, and watch mTLS succeed and fail in three different ways. Then run smallstep step-ca in Docker, issue a ten-minute certificate, renew it, and optionally get a certificate from it over ACME with certbot. Part A needs only OpenSSL 3 and curl; part B needs Docker and jq. About 40 minutes.</p>
+  <ol class="steps">
+    <li>
+      <p><strong>Part A.</strong> Make a working directory. On macOS, use OpenSSL 3 as in <a href="08-tls-https.html#lab">module 08's lab</a> (<code>export PATH="$(brew --prefix openssl@3)/bin:$PATH"</code>).</p>
+<pre class="shell"><code>openssl version
+mkdir -p ~/mtls-lab &amp;&amp; cd ~/mtls-lab</code></pre>
+    </li>
+    <li>
+      <p>Create the private CA that will sign both the server's and the client's certificates:</p>
+<pre class="shell"><code>openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout ca.key -out ca.crt -days 30 -subj "/CN=Lab Internal CA" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"</code></pre>
+    </li>
+    <li>
+      <p>Issue the server certificate for <code>localhost</code>, with the <code>serverAuth</code> usage:</p>
+<pre class="shell"><code>openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout server.key -out server.csr -subj "/CN=localhost"
+
+cat &gt; server.ext &lt;&lt;'EOF'
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost, IP:127.0.0.1
+EOF
+
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 7 -extfile server.ext -out server.crt</code></pre>
+    </li>
+    <li>
+      <p>Issue a one-day client certificate for the <code>billing</code> service. Note the <code>clientAuth</code> usage and the SPIFFE ID in the SAN, exactly what SPIRE would issue. Then make a <em>rogue</em> certificate with the same name, self-signed, as an attacker would.</p>
+<pre class="shell"><code>openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout billing.key -out billing.csr -subj "/O=shop/CN=billing"
+
+cat &gt; client.ext &lt;&lt;'EOF'
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth
+subjectAltName = URI:spiffe://shop.test/ns/prod/sa/billing
+EOF
+
+openssl x509 -req -in billing.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -days 1 -extfile client.ext -out billing.crt
+
+# Same name, but signed by nobody the server trusts
+openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout rogue.key -out rogue.crt -days 1 -subj "/O=shop/CN=billing"
+
+openssl verify -CAfile ca.crt server.crt billing.crt
+openssl x509 -in billing.crt -noout -subject -issuer -ext extendedKeyUsage,subjectAltName</code></pre>
+<pre class="output"><code>server.crt: OK
+billing.crt: OK
+subject=O=shop, CN=billing
+issuer=CN=Lab Internal CA
+X509v3 Extended Key Usage:
+    TLS Web Client Authentication
+X509v3 Subject Alternative Name:
+    URI:spiffe://shop.test/ns/prod/sa/billing</code></pre>
+    </li>
+    <li>
+      <p>Open a <strong>second terminal</strong>, go to the same directory and start a TLS server that demands a client certificate. <code>-Verify 1</code> (capital V) requires one; <code>-CAfile</code> says which CA to trust for clients and to name in the CertificateRequest; <code>-verify_return_error</code> makes it abort when verification fails; <code>-www</code> answers with a status page that includes the client's certificate.</p>
+<pre class="shell"><code>cd ~/mtls-lab
+openssl s_server -accept 9443 -cert server.crt -key server.key \
+  -CAfile ca.crt -Verify 1 -verify_return_error -www</code></pre>
+<pre class="output"><code>verify depth is 1, must return a certificate
+Using default temp DH parameters
+ACCEPT</code></pre>
+      <p>Leave it running; its log shows each client's verification.</p>
+    </li>
+    <li>
+      <p>Back in the first terminal, connect as <code>billing</code>, first with openssl, then with curl. The server reports the client certificate it verified:</p>
+<pre class="shell"><code>printf 'GET / HTTP/1.0\r\n\r\n' | openssl s_client -connect localhost:9443 \
+  -CAfile ca.crt -cert billing.crt -key billing.key -quiet 2&gt;/dev/null \
+  | grep -E 'Cipher is|Client certificate|Issuer:|Subject:|URI:'
+
+curl -s --cacert ca.crt --cert billing.crt --key billing.key https://localhost:9443/ | grep -E 'Subject:|URI:'</code></pre>
+<pre class="output"><code>New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Client certificate
+        Issuer: CN=Lab Internal CA
+        Subject: O=shop, CN=billing
+                URI:spiffe://shop.test/ns/prod/sa/billing
+        Subject: O=shop, CN=billing
+                URI:spiffe://shop.test/ns/prod/sa/billing</code></pre>
+    </li>
+    <li>
+      <p>Now fail in three ways: no certificate, the rogue certificate, and a certificate with the wrong usage (the server's own certificate, which has <code>serverAuth</code> only).</p>
+<pre class="shell"><code># 1. No client certificate
+printf 'GET / HTTP/1.0\r\n\r\n' | openssl s_client -connect localhost:9443 -CAfile ca.crt -quiet 2&gt;&amp;1 | grep alert
+
+# 2. Right name, untrusted issuer
+printf 'GET / HTTP/1.0\r\n\r\n' | openssl s_client -connect localhost:9443 -CAfile ca.crt \
+  -cert rogue.crt -key rogue.key -quiet 2&gt;&amp;1 | grep alert
+
+# 3. Trusted issuer, wrong extended key usage
+printf 'GET / HTTP/1.0\r\n\r\n' | openssl s_client -connect localhost:9443 -CAfile ca.crt \
+  -cert server.crt -key server.key -quiet 2&gt;&amp;1 | grep alert</code></pre>
+<pre class="output"><code>...:error:0A00045C:SSL routines:ssl3_read_bytes:tlsv13 alert certificate required:...:SSL alert number 116
+...:error:0A000418:SSL routines:ssl3_read_bytes:tlsv1 alert unknown ca:...:SSL alert number 48
+...:error:0A000413:SSL routines:ssl3_read_bytes:ssl/tls alert unsupported certificate:...:SSL alert number 43</code></pre>
+      <p>The server's terminal shows its side of each failure:</p>
+<pre class="output"><code>...:error:0A0000C7:SSL routines:tls_process_client_certificate:peer did not return a certificate:...
+depth=0 O=shop, CN=billing
+verify error:num=18:self-signed certificate
+...:error:0A000086:SSL routines:tls_process_client_certificate:certificate verify failed:...
+depth=0 CN=localhost
+verify error:num=26:unsuitable certificate purpose
+...:error:0A000086:SSL routines:tls_process_client_certificate:certificate verify failed:...</code></pre>
+      <p>curl reports the same alerts, worded by its TLS library, for example <code>curl: (56) OpenSSL SSL_read: ... tlsv13 alert certificate required</code>. macOS's built-in curl, which uses LibreSSL, prints a less readable <code>reason(1116)</code> for the first case.</p>
+    </li>
+    <li>
+      <p>See why <code>-verify_return_error</code> matters. In the second terminal press <kbd>Ctrl</kbd>+<kbd>C</kbd>, restart the server <em>without</em> that option and repeat the rogue request:</p>
+<pre class="shell"><code># Second terminal: the same server, minus -verify_return_error
+openssl s_server -accept 9443 -cert server.crt -key server.key -CAfile ca.crt -Verify 1 -www
+
+# First terminal: the rogue certificate now gets an answer
+printf 'GET / HTTP/1.0\r\n\r\n' | openssl s_client -connect localhost:9443 -CAfile ca.crt \
+  -cert rogue.crt -key rogue.key -quiet 2&gt;/dev/null | grep -E 'Cipher is|Subject:'</code></pre>
+      <p>The server logs <code>verify error:num=18:self-signed certificate</code> and then serves the page anyway: verification ran, but nothing enforced it. Real servers have the same trap. nginx's <code>ssl_verify_client optional</code> and many application frameworks' "request a client certificate" settings let unverified clients through and expect your code to check the result. Restart the server with <code>-verify_return_error</code> before continuing.</p>
+    </li>
+    <li>
+      <p>Check expiry the way a monitoring script would. <code>-checkend N</code> exits with 1 if the certificate expires within N seconds:</p>
+<pre class="shell"><code>openssl x509 -in billing.crt -noout -enddate
+openssl x509 -in billing.crt -noout -checkend 3600; echo "exit code $?"
+openssl x509 -in billing.crt -noout -checkend 86400; echo "exit code $?"</code></pre>
+<pre class="output"><code>notAfter=Dec 15 16:10:09 2026 GMT
+Certificate will not expire
+exit code 0
+Certificate will expire
+exit code 1</code></pre>
+      <p>Stop the server in the second terminal with <kbd>Ctrl</kbd>+<kbd>C</kbd>. That is mTLS end to end; what is missing is anything that renews these certificates. On to part B.</p>
+    </li>
+    <li>
+      <p><strong>Part B.</strong> Start smallstep <strong>step-ca</strong> in Docker. On first start the container creates a root CA, an intermediate CA, a password-protected provisioner called <code>admin</code> and, because of <code>DOCKER_STEPCA_INIT_ACME</code>, an ACME provisioner called <code>acme</code>. The password file sets both the CA key password and the provisioner password, so you know them; without it, the container prints a random password once in its log.</p>
+<pre class="shell"><code>cd ~/mtls-lab
+docker network create pki-lab
+
+# Lab only: a random password in a file the container's user can read
+openssl rand -base64 24 &gt; step-password.txt
+chmod 644 step-password.txt
+
+docker run -d --name step-ca --network pki-lab --network-alias ca.internal -p 9000:9000 \
+  -v "$PWD/step-password.txt:/run/secrets/password.txt:ro" \
+  -e DOCKER_STEPCA_INIT_NAME="Field Guide Lab" \
+  -e DOCKER_STEPCA_INIT_DNS_NAMES="localhost,ca.internal" \
+  -e DOCKER_STEPCA_INIT_PASSWORD_FILE=/run/secrets/password.txt \
+  -e DOCKER_STEPCA_INIT_ACME=true \
+  smallstep/step-ca:0.30.2
+
+# Wait a few seconds, then look for the line that says it is serving on port 9000
+docker logs step-ca 2&gt;&amp;1 | grep "Serving HTTPS"</code></pre>
+    </li>
+    <li>
+      <p>Copy out the new root certificate and use it to talk to the CA. The ACME directory is the first thing every ACME client reads:</p>
+<pre class="shell"><code>docker cp step-ca:/home/step/certs/root_ca.crt step-root.crt
+openssl x509 -in step-root.crt -noout -subject -dates
+
+curl --cacert step-root.crt https://localhost:9000/health
+curl -s --cacert step-root.crt https://localhost:9000/acme/acme/directory | jq</code></pre>
+<pre class="output"><code>{"status":"ok"}
+{
+  "newNonce": "https://localhost:9000/acme/acme/new-nonce",
+  "newAccount": "https://localhost:9000/acme/acme/new-account",
+  "newOrder": "https://localhost:9000/acme/acme/new-order",
+  "revokeCert": "https://localhost:9000/acme/acme/revoke-cert",
+  "keyChange": "https://localhost:9000/acme/acme/key-change"
+}</code></pre>
+      <p>Output is similar to this; newer versions may add a <code>meta</code> section.</p>
+    </li>
+    <li>
+      <p>Issue a certificate that lives ten minutes. The container includes the <code>step</code> command-line tool, already configured to talk to its own CA. The <code>admin</code> provisioner authenticates with the password file:</p>
+<pre class="shell"><code>docker exec step-ca step ca certificate api.internal api.crt api.key \
+  --provisioner admin --provisioner-password-file /run/secrets/password.txt --not-after 10m
+
+docker exec step-ca step certificate inspect api.crt --short</code></pre>
+<pre class="output"><code>✔ Provisioner: admin (JWK) [kid: ...]
+✔ CA: https://localhost:9000
+✔ Certificate: api.crt
+✔ Private Key: api.key
+
+X.509v3 TLS Certificate (ECDSA P-256) [Serial: 1837...4419]
+  Subject:     api.internal
+  Issuer:      Field Guide Lab Intermediate CA
+  Provisioner: admin [ID: ...]
+  Valid from:  2026-12-14T16:20:31Z
+          to:  2026-12-14T16:30:31Z</code></pre>
+      <p>Exact wording varies between versions. The certificate file holds the leaf followed by the intermediate, so you can verify it with plain openssl by passing the same file as the source of untrusted intermediates:</p>
+<pre class="shell"><code>docker cp step-ca:/home/step/api.crt .
+openssl verify -CAfile step-root.crt -untrusted api.crt api.crt
+openssl x509 -in api.crt -noout -subject -issuer -dates</code></pre>
+    </li>
+    <li>
+      <p>Renew it. step-ca lets a certificate holder renew by authenticating with the current certificate over mTLS, so no password is needed. Inspect again and compare the serial number and dates:</p>
+<pre class="shell"><code>docker exec step-ca step ca renew --force api.crt api.key
+docker exec step-ca step certificate inspect api.crt --short</code></pre>
+      <p>In production, <code>step ca renew --daemon</code> keeps doing this at two thirds of the lifetime and can run a command such as <code>nginx -s reload</code> after each renewal. Wait past the ten minutes and try again: an expired certificate cannot renew itself and you are back to the provisioner. That is why renewal starts early.</p>
+    </li>
+    <li>
+      <p>Optional: get a certificate over ACME with certbot, exactly as you would from Let's Encrypt, but from your own CA. The certbot container joins the lab network as <code>web.internal</code>, answers the HTTP-01 challenge on its own port 80, and trusts the lab root through <code>REQUESTS_CA_BUNDLE</code>:</p>
+<pre class="shell"><code>docker run --rm --network pki-lab --network-alias web.internal \
+  -v "$PWD/step-root.crt:/step-root.crt:ro" -e REQUESTS_CA_BUNDLE=/step-root.crt \
+  -v certbot-etc:/etc/letsencrypt \
+  certbot/certbot:v5.11.0 certonly --standalone \
+  --server https://ca.internal:9000/acme/acme/directory \
+  -d web.internal --register-unsafely-without-email --agree-tos --non-interactive
+
+# Read the issued certificate from the certbot volume
+docker run --rm -v certbot-etc:/etc/letsencrypt:ro alpine:3.20 \
+  cat /etc/letsencrypt/live/web.internal/cert.pem | openssl x509 -noout -issuer -dates -ext subjectAltName</code></pre>
+<pre class="output"><code>Requesting a certificate for web.internal
+
+Successfully received certificate.
+Certificate is saved at: /etc/letsencrypt/live/web.internal/fullchain.pem
+Key is saved at:         /etc/letsencrypt/live/web.internal/privkey.pem</code></pre>
+      <p>Every step of the ACME animation happened: an account, an order, an HTTP-01 challenge fetched by step-ca from <code>web.internal</code>, a CSR and a chain download. The certificate is issued by the lab's intermediate, valid for 24 hours (step-ca's default) and names <code>DNS:web.internal</code>. Run <code>docker logs step-ca</code> to see the CA's side of the conversation.</p>
+    </li>
+    <li>
+      <p>Clean up. <code>-v</code> also removes the anonymous volume that holds the CA's keys.</p>
+<pre class="shell"><code>docker rm -f -v step-ca
+docker network rm pki-lab
+docker volume rm certbot-etc
+cd ~ &amp;&amp; rm -rf ~/mtls-lab</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>openssl s_server -accept 9443 -cert server.crt -key server.key -CAfile ca.crt -Verify 1 -verify_return_error -www</code></td><td>A test TLS server that requires and enforces a client certificate.</td></tr>
+    <tr><td><code>openssl s_client -connect host:443 -cert client.crt -key client.key -CAfile ca.crt</code></td><td>Connect with a client certificate; also shows the CA names the server accepts.</td></tr>
+    <tr><td><code>curl --cert client.crt --key client.key --cacert ca.crt https://host/</code></td><td>Make an HTTPS request with a client certificate.</td></tr>
+    <tr><td><code>curl --cert client.p12:password --cert-type P12 https://host/</code></td><td>Use a PKCS#12 bundle as the client certificate.</td></tr>
+    <tr><td><code>openssl pkcs12 -export -in client.crt -inkey client.key -out client.p12</code></td><td>Bundle a certificate and key for Java, Windows and browsers.</td></tr>
+    <tr><td><code>openssl x509 -in cert.pem -noout -ext extendedKeyUsage,subjectAltName</code></td><td>Check whether a certificate allows client or server use, and its identities.</td></tr>
+    <tr><td><code>openssl x509 -in cert.pem -noout -checkend 604800</code></td><td>Exit code 1 if the certificate expires within 7 days.</td></tr>
+    <tr><td><code>sudo update-ca-certificates</code></td><td>Rebuild the Debian or Ubuntu trust store after adding a root to <code>/usr/local/share/ca-certificates</code>.</td></tr>
+    <tr><td><code>sudo certbot --nginx -d shop.example</code></td><td>Get a Let's Encrypt certificate and configure nginx for it.</td></tr>
+    <tr><td><code>sudo certbot certonly --webroot -w /var/www/html -d shop.example</code></td><td>Get a certificate using HTTP-01 through an existing web root.</td></tr>
+    <tr><td><code>sudo certbot renew --dry-run</code></td><td>Test that renewal would work, without issuing.</td></tr>
+    <tr><td><code>sudo certbot certificates</code></td><td>List certificates managed by Certbot with their expiry dates.</td></tr>
+    <tr><td><code>acme.sh --issue --dns dns_cf -d shop.example -d '*.shop.example'</code></td><td>Get a wildcard certificate with DNS-01 through the Cloudflare API.</td></tr>
+    <tr><td><code>dig +short TXT _acme-challenge.shop.example</code></td><td>See the DNS-01 challenge record a client published.</td></tr>
+    <tr><td><code>step ca certificate api.internal api.crt api.key --not-after 24h</code></td><td>Get a certificate from step-ca.</td></tr>
+    <tr><td><code>step ca renew --daemon api.crt api.key</code></td><td>Keep a step-ca certificate renewed automatically.</td></tr>
+    <tr><td><code>step certificate inspect api.crt --short</code></td><td>Summarise a certificate: subject, issuer, validity.</td></tr>
+    <tr><td><code>kubectl get certificates -A</code></td><td>List cert-manager certificates and whether they are ready.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>An attacker copies billing's client certificate from a log file. Why can they still not call payments-api as billing?</summary>
+  <p>A certificate is public information. In the handshake the client must also send CertificateVerify, a signature over the handshake transcript made with the private key that matches the certificate. Without that key the attacker cannot produce the signature and the handshake fails. Compare a bearer token, which is the secret itself.</p>
+</details>
+
+<details class="quiz">
+  <summary>You need a certificate for <code>*.shop.example</code> from Let's Encrypt. Which ACME challenge must you use, and what does it need?</summary>
+  <p>DNS-01, the only challenge that can validate wildcard names (DNS-PERSIST-01 will be a second option once your CA supports it). The ACME client needs to create TXT records at <code>_acme-challenge.shop.example</code>, so it needs API credentials for your DNS provider, ideally limited to those records or to a delegated zone.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your test server logs "verify error:num=18:self-signed certificate" for a client, yet the client gets a normal response. What is wrong?</summary>
+  <p>The server verifies client certificates but does not enforce the result. With <code>openssl s_server</code> you need <code>-verify_return_error</code>; with nginx, <code>ssl_verify_client on</code> rather than <code>optional</code> or <code>optional_no_ca</code>, unless the application checks <code>$ssl_client_verify</code> itself.</p>
+</details>
+
+<details class="quiz">
+  <summary>Certbot renewed a certificate a week ago, but browsers still report it as expired today. What is the likely cause, and how do you prevent it?</summary>
+  <p>The new certificate is on disk but the server never reloaded it, or it is served by another component such as a load balancer that got no copy. Add a deploy hook (<code>--deploy-hook "systemctl reload nginx"</code>) or equivalent, and monitor the certificate the live endpoint actually serves, not the file.</p>
+</details>
+
+<details class="quiz">
+  <summary>A partner's client certificate from a public CA is rejected with alert 43 and the server logs "unsuitable certificate purpose". Why, and what is the fix?</summary>
+  <p>The certificate does not carry the <code>clientAuth</code> extended key usage. Public CAs now issue server-only certificates (Let's Encrypt removed <code>clientAuth</code> in 2026). Issue client certificates from a private CA that you and the partner agree on.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why do workload identity systems such as SPIRE issue one-hour certificates instead of one-year certificates with revocation?</summary>
+  <p>A leaked one-hour certificate is useless within the hour, with no need for every client to fetch and trust revocation lists, which in practice are often stale or ignored. Automated renewal makes the short lifetime invisible to applications. The trade-off is that the CA must stay available, which is why renewal starts at about half to two thirds of the lifetime.</p>
+</details>
+
+<details class="quiz">
+  <summary>TLS for your API terminates at a load balancer, and the backend authorises callers from an <code>X-Client-DN</code> header. What two things must be true for this to be safe?</summary>
+  <p>The load balancer must always set (overwrite) the header from the certificate it verified, so a client cannot supply its own value, and the backend must accept connections only from the load balancer, for example with a network policy or mTLS between them. Otherwise anyone who reaches the backend directly can claim any identity.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>mTLS adds a CertificateRequest from the server and a Certificate plus CertificateVerify from the client. The signature proves the client holds the private key, so a copied certificate is worthless.</li>
+  <li>Use mTLS for service-to-service calls, devices and high-value partners; use tokens for users and browsers; bind tokens to certificates (RFC 8705) or keys (DPoP) when you want both.</li>
+  <li>Enforce verification (<code>ssl_verify_client on</code>, <code>-verify_return_error</code>), authorise each identity explicitly, and never trust identity headers that a client could set.</li>
+  <li>Public CAs no longer issue client certificates, and public server certificates shrink to 47 days by 2029. Use a private CA for mTLS and ACME for everything public.</li>
+  <li>ACME automates the whole lifecycle: account, order, HTTP-01 or DNS-01 challenge, CSR, chain. Renew at about two thirds of the lifetime, reload what uses the certificate, and monitor the live endpoint.</li>
+  <li>Short-lived certificates (hours for workloads, issued through SPIFFE/SPIRE, a mesh or cert-manager) replace fragile revocation with expiry.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

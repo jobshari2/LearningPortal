@@ -1,0 +1,1205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DNS, CDNs and proxies | System Design | Field Guide</title>
+<meta name="description" content="How a request reaches the shop, explained from zero: round trips and handshakes, HTTP/1.1, HTTP/2 and HTTP/3, DNS resolution, record types and TTLs, GeoDNS and DNS failover, unicast and anycast, CDNs with cache keys, Cache-Control, purging, origin shield and edge compute, and forward and reverse proxies, with a hands-on dig, curl and nginx caching lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="dns-cdn-proxies">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">04</p>
+  <h1>DNS, CDNs and proxies</h1>
+  <p class="plate-lede">Learn how a request finds the shop: the network costs every design pays, how DNS turns names into addresses and steers traffic, how anycast and content delivery networks bring the shop close to its users, and what forward and reverse proxies do on the way.</p>
+</header>
+
+<p class="lede">Before a single line of the shop's code runs, alice's request has already crossed three pieces of infrastructure: DNS turned <code>www.shop.example</code> into an address, a CDN edge server a few kilometres from her answered most of the page, and a reverse proxy accepted the connection that finally reached the shop's servers. These layers decide how fast the shop feels, how much traffic its servers never have to see, and how quickly it can move users away from a failing region. This module teaches each of them from zero, then has you trace DNS with <code>dig</code>, time a request with <code>curl</code> and run nginx as a caching reverse proxy.</p>
+
+<p>It builds on <a href="02-estimation.html">Back-of-the-envelope estimation</a>, which gave you the latency numbers and the shop's traffic, and on <a href="03-scalability-availability.html">Scalability, availability and reliability</a>, which explained why the shop runs many servers in more than one place. Throughout, the examples use the shop: <code>www.shop.example</code> for the web site, <code>api.shop.example</code> for the API, <code>img.shop.example</code> for product images, customers alice and bob, and the shared numbers from this track, such as 10 million daily users and 10 TB of product images.</p>
+
+<h2 id="networking-primer">A networking primer for designers</h2>
+
+<p>Think about phoning a shop. Before you can ask about an order you look up the number, dial, wait for it to ring and for someone to say hello, and maybe confirm who you are. Only then do you ask your question, and the answer takes as long as it takes. If you ring back five minutes later you go through the whole ritual again, unless you stayed on the line. Network connections work the same way: finding the address, setting up the connection and securing it all happen before the first byte of your request, and each step costs at least one trip across the network and back.</p>
+
+<p>You do not need to be a network engineer to design systems, but a handful of facts decide where much of the latency comes from and why the layers in this module exist.</p>
+
+<h3 id="ip-ports">Addresses and ports</h3>
+
+<p>An <strong>IP address</strong> (Internet Protocol address) identifies a network interface on a machine. IPv4 addresses are 32 bits, written as four numbers such as <code>203.0.113.10</code>; IPv6 addresses are 128 bits, written in hexadecimal such as <code>2001:db8::10</code>. A <strong>port</strong> is a 16-bit number (0 to 65535) that identifies one program on that machine: 53 for DNS, 80 for HTTP, 443 for HTTPS. Every connection is identified by its <strong>5-tuple</strong>: the protocol, the source address and port, and the destination address and port.</p>
+
+<p>When alice's browser connects to the shop, it picks a temporary <strong>ephemeral port</strong> as its source port. Linux uses ports 32768 to 60999 by default, about 28,000 of them. That limit rarely matters for a laptop, but it matters for a proxy: one proxy address talking to one backend address and port can hold only about 28,000 connections at once, and a connection closed by the proxy lingers in the <code>TIME_WAIT</code> state for 60 seconds on Linux. A proxy that opens a new connection for every request at 1,000 requests per second therefore holds about 60,000 sockets in <code>TIME_WAIT</code> and runs out of ports. Reusing connections, covered below, avoids this.</p>
+
+<div class="callout">
+  <strong>Addresses used in this module</strong>
+  <p>Examples use the ranges reserved for documentation (<code>192.0.2.0/24</code>, <code>198.51.100.0/24</code> and <code>203.0.113.0/24</code> for IPv4, <code>2001:db8::/32</code> for IPv6) and the reserved top-level domain <code>.example</code>, so nothing here points at a real system. Private ranges such as <code>10.0.0.0/8</code> and <code>192.168.0.0/16</code> are used inside networks and reach the internet through NAT (network address translation).</p>
+</div>
+
+<h3 id="tcp-udp">TCP and UDP</h3>
+
+<p>Two transport protocols carry almost all traffic, and they make opposite trade-offs.</p>
+
+<dl class="terms">
+  <dt>TCP (Transmission Control Protocol)</dt>
+  <dd>A connection between two endpoints that delivers a reliable, ordered stream of bytes. It numbers every byte, retransmits what is lost and slows down when the network is congested. It needs a three-way handshake (SYN, SYN-ACK, ACK) before data flows. HTTP/1.1 and HTTP/2 run on TCP, as do database protocols.</dd>
+  <dt>UDP (User Datagram Protocol)</dt>
+  <dd>Independent messages (datagrams) with no connection, no ordering and no retransmission. There is no handshake, so the first packet can carry useful data. DNS queries, voice and video calls, and QUIC (the transport under HTTP/3) use UDP and handle loss themselves where they need to.</dd>
+</dl>
+
+<h3 id="handshake-cost">What a new connection costs</h3>
+
+<p>The <strong>round-trip time</strong> (RTT) is how long a packet takes to reach the other side and for the reply to come back. Inside one data centre it is well under a millisecond; between Paris and a server in Virginia it is about 80 ms, set by the speed of light in fibre (<a href="02-estimation.html">module 02</a> has the numbers). Every step that needs a reply costs at least one RTT, and the steps before the first byte of a response add up:</p>
+
+<ol>
+  <li><strong>DNS lookup</strong>, if the address is not cached: from about 1 ms (cached nearby) to 100 ms or more.</li>
+  <li><strong>TCP handshake</strong>: one RTT before the client may send data.</li>
+  <li><strong>TLS handshake</strong> (Transport Layer Security, the encryption in HTTPS): one more RTT with TLS 1.3, two with TLS 1.2. The details, including certificates and session resumption, are in <a href="../security/08-tls-https.html">TLS and HTTPS</a>.</li>
+  <li><strong>The request itself</strong>: one RTT plus the server's processing time.</li>
+</ol>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="rtt-title rtt-desc">
+  <title id="rtt-title">Round trips before the first response byte</title>
+  <desc id="rtt-desc">Four timelines at 80 ms per round trip. TLS 1.2 over TCP needs one round trip for TCP, two for TLS and one for the request, 320 ms. TLS 1.3 over TCP needs one of each, 240 ms. HTTP/3 over QUIC sets up transport and TLS together in one round trip, then the request, 160 ms. A reused connection needs only the request's round trip, 80 ms.</desc>
+  <text class="k-t k-t-b" x="20" y="26">Round trips before the first response byte (1 round trip = 80 ms)</text>
+
+  <text class="k-t k-t-b" x="20" y="62">TLS 1.2 over TCP</text>
+  <text class="k-t-sm" x="20" y="78">HTTP/1.1 or HTTP/2</text>
+  <rect class="k-store" x="220" y="44" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="270" y="64">TCP</text>
+  <rect class="s-trust" x="320" y="44" width="200" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="420" y="64">TLS 1.2: 2 round trips</text>
+  <rect class="k-pod" x="520" y="44" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="570" y="64">request</text>
+  <text class="k-t k-t-b" x="630" y="64">320 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="122">TLS 1.3 over TCP</text>
+  <text class="k-t-sm" x="20" y="138">HTTP/1.1 or HTTP/2</text>
+  <rect class="k-store" x="220" y="104" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="270" y="124">TCP</text>
+  <rect class="s-trust" x="320" y="104" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="370" y="124">TLS 1.3</text>
+  <rect class="k-pod" x="420" y="104" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="470" y="124">request</text>
+  <text class="k-t k-t-b" x="530" y="124">240 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="182">HTTP/3 over QUIC</text>
+  <text class="k-t-sm" x="20" y="198">first visit</text>
+  <rect class="k-svc" x="220" y="164" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="270" y="184">QUIC+TLS</text>
+  <rect class="k-pod" x="320" y="164" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="370" y="184">request</text>
+  <text class="k-t k-t-b" x="430" y="184">160 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="242">Reused connection</text>
+  <text class="k-t-sm" x="20" y="258">keep-alive, HTTP/2 or HTTP/3</text>
+  <rect class="k-pod" x="220" y="224" width="100" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="270" y="244">request</text>
+  <text class="k-t k-t-b" x="330" y="244">80 ms</text>
+
+  <path class="k-line" d="M220 272 H620"/>
+  <path class="k-line" d="M220 268 V276 M320 268 V276 M420 268 V276 M520 268 V276 M620 268 V276"/>
+  <text class="k-t-sm k-t-c" x="220" y="290">0</text>
+  <text class="k-t-sm k-t-c" x="320" y="290">80 ms</text>
+  <text class="k-t-sm k-t-c" x="420" y="290">160 ms</text>
+  <text class="k-t-sm k-t-c" x="520" y="290">240 ms</text>
+  <text class="k-t-sm k-t-c" x="620" y="290">320 ms</text>
+</svg>
+<figcaption>For alice in Paris talking to a server in Virginia, a brand-new HTTPS connection costs 240 to 320 ms before the server's answer even starts, however fast the server is, and a DNS lookup can come on top. A reused connection pays only the request's own round trip. Two ways to win: reuse connections, and terminate them closer to the user (which is what a CDN edge does).</figcaption>
+</figure>
+
+<p>There is a second, quieter cost. A new TCP connection does not know how fast the path is, so it starts with a small <strong>congestion window</strong> (10 packets, about 14 KB, on modern systems) and roughly doubles it each round trip while no packets are lost. A fresh connection therefore needs several extra round trips to deliver a 500 KB product image, while a warm, reused connection sends it at full speed.</p>
+
+<h3 id="http-versions">HTTP/1.1, HTTP/2 and HTTP/3</h3>
+
+<p>The three HTTP versions in use today share the same methods, status codes and headers (RFC 9110). What changes is how requests travel over connections.</p>
+
+<dl class="terms">
+  <dt>HTTP/1.1 (RFC 9112)</dt>
+  <dd>Connections are <strong>persistent</strong> by default (keep-alive): after a response, the same TCP connection carries the next request. But a connection carries one request at a time, so a slow response blocks the ones behind it (head-of-line blocking). Browsers work around this by opening up to six connections per host.</dd>
+  <dt>HTTP/2 (RFC 9113)</dt>
+  <dd>One TCP connection carries many concurrent <strong>streams</strong>, so the 80 requests of a product page are multiplexed over a single connection with compressed headers (HPACK). A slow response no longer blocks the others. TCP still delivers bytes in order, though, so one lost packet stalls every stream until it is retransmitted.</dd>
+  <dt>HTTP/3 (RFC 9114) over QUIC (RFC 9000)</dt>
+  <dd>QUIC runs over UDP and builds TLS 1.3 into its own handshake, so a new connection is ready after one round trip, and a returning client can send its first request with the handshake (0-RTT, safe only for requests that can be replayed, such as <code>GET</code>). Streams are independent, so a lost packet delays only its own stream. Connections are identified by an ID rather than the 5-tuple, so a phone moving from Wi-Fi to mobile data keeps its connection.</dd>
+</dl>
+
+<p>Servers advertise HTTP/3 with an <code>Alt-Svc</code> response header or a DNS <code>HTTPS</code> record, and browsers fall back to HTTP/2 when a network blocks UDP port 443. CDNs and reverse proxies usually speak HTTP/2 or HTTP/3 to users and keep pools of HTTP/1.1 or HTTP/2 connections to the servers behind them, so your application does not have to support the newest protocol to benefit from it.</p>
+
+<h3 id="connection-reuse">Why connection reuse matters at scale</h3>
+
+<p>At the shop's peak of about 35,000 requests per second, opening a fresh HTTPS connection for every request would mean 35,000 TLS handshakes per second, each costing public-key cryptography on the server, 160 ms or more of user-visible latency, a slow-starting congestion window and an ephemeral port. Reusing connections removes almost all of that. It happens at every hop of a good design:</p>
+
+<ul>
+  <li><strong>Browser to edge:</strong> HTTP/2 or HTTP/3 puts the whole page on one or two connections, terminated at a CDN edge a few milliseconds away.</li>
+  <li><strong>Edge to origin:</strong> the CDN keeps warm, long-lived connections to the shop's servers, so a cache miss does not pay a transatlantic handshake.</li>
+  <li><strong>Proxy to application:</strong> the reverse proxy keeps a pool of idle keep-alive connections to each backend (nginx's <code>keepalive</code> directive in an <code>upstream</code> block).</li>
+  <li><strong>Application to database:</strong> connection pools, because a PostgreSQL connection is a whole process on the server (<a href="07-databases.html">Databases</a>).</li>
+</ul>
+
+<p>Long-lived connections have one side effect to remember: they are sticky. A client keeps talking to the address it connected to, even after DNS points the name elsewhere, and a layer 4 load balancer chooses a backend once per connection (<a href="05-load-balancing.html">Load balancing</a>). Designs that rely on DNS changes or rebalancing should cap connection lifetime so clients reconnect from time to time.</p>
+
+<h2 id="dns">DNS: turning names into addresses</h2>
+
+<p>Think of an old-fashioned telephone directory together with directory enquiries. You know you want "the shop", not its number. You could look in your own little address book first (a local cache). If it is not there you ring directory enquiries, and the operator does the legwork: they know which regional directory covers the shop's area, look it up there, read you the number, and remember it for a while so the next caller who asks gets an answer straight away. If the shop changes its number, people with an old note keep dialling the old one until their note is too old to trust and they ask again.</p>
+
+<p>The <strong>Domain Name System</strong> (DNS) is that directory for the internet: a distributed, hierarchical database that maps names such as <code>www.shop.example</code> to <strong>records</strong>, most often IP addresses. It exists for three reasons. People and configuration files can use stable names while the addresses behind them change. No single organisation has to hold or serve the whole directory. And because every connection starts with a lookup, DNS is the first and cheapest place to steer traffic: which region, which CDN, which version of the site.</p>
+
+<h3 id="dns-hierarchy">The hierarchy: root, TLD and authoritative servers</h3>
+
+<p>Read a name from right to left. <code>www.shop.example.</code> ends with an invisible dot, the <strong>root</strong>. Below the root are the <strong>top-level domains</strong> (TLDs): generic ones such as <code>.com</code> and <code>.org</code>, country codes such as <code>.uk</code> and <code>.de</code>. Below <code>.example</code> is the domain <code>shop.example</code>, and <code>www</code> is a name inside it. Each level is a <strong>zone</strong> served by its own name servers, and each parent <strong>delegates</strong> a child zone by publishing NS (name server) records that say who answers for it.</p>
+
+<dl class="terms">
+  <dt>Root servers</dt>
+  <dd>Know only who runs each TLD. There are 13 root server names (<code>a.root-servers.net</code> to <code>m.root-servers.net</code>) run by 12 organisations, but each name is served by many machines worldwide using <a href="#anycast">anycast</a>, more than 1,500 instances in total.</dd>
+  <dt>TLD servers</dt>
+  <dd>Run by the registry for each TLD (Verisign for <code>.com</code>, Public Interest Registry for <code>.org</code>). They hold the NS records of every domain registered under the TLD. When you register <code>shop.example</code> through a registrar, the registrar asks the registry to publish your name servers there.</dd>
+  <dt>Authoritative servers</dt>
+  <dd>Hold the actual records of a zone and give the final, authoritative answer. For the shop they are run by a managed DNS provider (Amazon Route 53, Cloudflare DNS, Azure DNS, Google Cloud DNS, NS1) or by the shop itself with software such as BIND, PowerDNS or Knot DNS.</dd>
+</dl>
+
+<h3 id="resolvers">Stub and recursive resolvers</h3>
+
+<p>Clients do not walk this hierarchy themselves. Two kinds of <strong>resolver</strong> do it for them:</p>
+
+<ul>
+  <li>A <strong>stub resolver</strong> is the small client in the operating system (on macOS the <code>mDNSResponder</code> service, on Linux usually <code>systemd-resolved</code> or the C library reading <code>/etc/resolv.conf</code>). It asks one question and expects a complete answer. Browsers and runtimes often keep their own small cache on top.</li>
+  <li>A <strong>recursive resolver</strong> (also called a recursor or caching resolver) does the legwork: it queries the root, the TLD and the authoritative servers in turn, follows the referrals, caches everything, and returns the final answer. Your ISP, your company or your cloud provider runs one, and there are public ones such as Cloudflare's <code>1.1.1.1</code>, Google's <code>8.8.8.8</code> and Quad9's <code>9.9.9.9</code>. Inside a Kubernetes cluster, CoreDNS plays this role for service names (<a href="../modules/09-services.html">Services</a>).</li>
+</ul>
+
+<p>Classic DNS travels unencrypted over UDP port 53 (falling back to TCP for large answers). DNS over TLS (DoT, port 853) and DNS over HTTPS (DoH, port 443) encrypt the hop from the stub to the recursive resolver so the network cannot read or tamper with your lookups. DNSSEC (DNS Security Extensions) is a different thing: it signs the records themselves so a resolver can prove an answer really came from the zone's owner.</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">Resolving www.shop.example from a cold cache</figcaption>
+<svg viewBox="0 0 720 376" role="img" aria-labelledby="resolve-title">
+  <title id="resolve-title">alice's stub resolver asks a recursive resolver, which follows referrals from a root server and the .example TLD server to the shop's authoritative server, caches the answer for its 300 second TTL, and later answers bob from its cache</title>
+
+  <use href="#i-browser" class="i-helm" x="30" y="138" width="48" height="48"/>
+  <text class="k-t-sm k-t-c" x="54" y="204" data-text="1:alice's laptop;6:bob's laptop;7:alice's laptop">alice's laptop</text>
+  <text class="k-t-sm k-t-c" x="54" y="220">stub resolver</text>
+  <text class="k-t-sm k-t-c" x="54" y="236" data-text="1:cache: empty;5:cache: 300 s;6:cache: empty;7:cache: expired">cache: empty</text>
+
+  <path class="k-line-helm" d="M84 162 H246" marker-end="url(#k-arrow-helm)" data-hl="1,5-7"/>
+  <text class="k-t-sm" x="96" y="154">A? www.shop.example</text>
+  <text class="k-t-sm" x="96" y="180" data-show="5-" data-text="5:203.0.113.10, TTL 300;6:203.0.113.10, TTL 240;7:203.0.113.10, TTL 300">203.0.113.10, TTL 300</text>
+
+  <rect class="k-svc" x="250" y="16" width="150" height="292" rx="10" data-hl="6"/>
+  <use href="#i-server" x="307" y="44" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="325" y="104">recursive</text>
+  <text class="k-t k-t-b k-t-c" x="325" y="122">resolver</text>
+  <text class="k-t-sm k-t-c" x="325" y="142">ISP or 1.1.1.1</text>
+  <text class="k-t-sm k-t-b" x="262" y="204">cache</text>
+  <text class="k-t-sm" x="262" y="222" data-show="1-2">empty</text>
+  <text class="k-t-sm" x="262" y="222" data-show="3-">.example NS</text>
+  <text class="k-t-sm" x="262" y="240" data-show="4-">shop.example NS</text>
+  <text class="k-t-sm" x="262" y="258" data-show="5-" data-text="5:www A, TTL 300;6:www A, TTL 240;7:www A, TTL 300">www A, TTL 300</text>
+
+  <path class="k-line" d="M400 48 H536" marker-end="url(#k-arrow)" data-hl="2"/>
+  <text class="k-t-sm" x="408" y="40" data-show="2-5">A? www.shop.example</text>
+  <text class="k-t-sm" x="408" y="66" data-show="2-5">refer to .example</text>
+
+  <path class="k-line" d="M400 162 H536" marker-end="url(#k-arrow)" data-hl="3"/>
+  <text class="k-t-sm" x="408" y="154" data-show="3-5">A? www.shop.example</text>
+  <text class="k-t-sm" x="408" y="180" data-show="3-5">refer to shop.example</text>
+
+  <path class="k-line" d="M400 276 H536" marker-end="url(#k-arrow)" data-hl="4,7"/>
+  <text class="k-t-sm" x="408" y="268" data-show="4-5,7">A? www.shop.example</text>
+  <text class="k-t-sm" x="408" y="294" data-show="4-5,7">203.0.113.10, 300 s</text>
+
+  <rect class="k-store" x="540" y="16" width="165" height="64" rx="8" data-hl="2"/>
+  <use href="#i-globe" x="550" y="33" width="30" height="30"/>
+  <text class="k-t k-t-b" x="588" y="44">root server</text>
+  <text class="k-t-sm" x="588" y="64">13 names, anycast</text>
+
+  <rect class="k-store" x="540" y="130" width="165" height="64" rx="8" data-hl="3"/>
+  <use href="#i-server" x="550" y="147" width="30" height="30"/>
+  <text class="k-t k-t-b" x="588" y="158">TLD server</text>
+  <text class="k-t-sm" x="588" y="178">.example</text>
+
+  <rect class="k-store" x="540" y="244" width="165" height="64" rx="8" data-hl="4,7"/>
+  <use href="#i-doc" x="550" y="261" width="30" height="30"/>
+  <text class="k-t k-t-b" x="588" y="272">authoritative</text>
+  <text class="k-t-sm" x="588" y="292">shop.example zone</text>
+
+  <rect class="k-box" x="20" y="330" width="680" height="34" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="352" data-text="1:alice's laptop has no cached answer, so its stub resolver asks the recursive resolver.;2:The resolver's cache is empty. A root server does not know, but refers it to .example.;3:The .example TLD server refers it to the servers that hold the shop.example zone.;4:shop.example's authoritative server answers: 203.0.113.10, valid for 300 seconds.;5:The resolver caches every answer and replies. A cold lookup: four exchanges, about 100 ms.;6:A minute later bob asks the same resolver: answered from cache in 1 ms, TTL now 240.;7:After 300 s the entry expires. The resolver asks shop.example's servers again, directly.">alice's laptop has no cached answer, so its stub resolver asks the recursive resolver.</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice types <code>www.shop.example</code>. Her browser and operating system have no cached answer, so the <strong>stub resolver</strong> sends one recursive query, "what is the IPv4 address (A record) of <code>www.shop.example</code>?", to the recursive resolver her network gave her, and waits for a complete answer.</li>
+  <li>The recursive resolver's cache is empty (say it has just restarted), so it starts at the top. It ships with the root servers' addresses (the <em>root hints</em>) and asks one of them. The root does not know the answer, but it knows who runs <code>.example</code>: it returns a <strong>referral</strong>, the TLD's NS records plus their addresses (called glue).</li>
+  <li>The resolver asks a <code>.example</code> TLD server. It does not know the answer either, but it holds the delegation for <code>shop.example</code> and refers the resolver to the shop's own name servers.</li>
+  <li>The resolver asks one of the shop's <strong>authoritative</strong> servers, which holds the zone and answers: <code>www.shop.example. 300 IN A 203.0.113.10</code>. The 300 is the record's <strong>TTL</strong> (time to live) in seconds.</li>
+  <li>The resolver caches everything it learned, each item for its own TTL: the referrals usually for a day or two, the answer for 300 seconds. It replies to alice's stub resolver, which caches the answer too, and the browser connects to <code>203.0.113.10</code>. This cold lookup took four exchanges and perhaps 100 ms.</li>
+  <li>A minute later bob, using the same resolver, looks up the same name. The resolver answers from its cache in about a millisecond and hands out the <em>remaining</em> TTL, 240 seconds, so no cache downstream keeps the answer longer than the shop asked for. The root, TLD and authoritative servers never see this query.</li>
+  <li>Five minutes after the first lookup the cached answer expires. The next query sends the resolver back to the shop's authoritative server, but straight there, because the delegations are still cached. A change to the record reaches users only this way, cache by cache, as their copies expire.</li>
+</ol>
+</figure>
+
+<p>Two refinements make real lookups cheaper and more private than the figure suggests. Busy resolvers almost always have the TLD delegations cached, so most cold lookups need one trip to an authoritative server, not three. And modern resolvers use <strong>QNAME minimisation</strong> (RFC 9156): they ask the root only "who serves <code>example</code>?" rather than revealing the full name to every server on the way.</p>
+
+<h3 id="dns-caching">Caching and TTL</h3>
+
+<p>Every record carries a <strong>TTL</strong> chosen by the zone's owner: the number of seconds any cache may keep it. Answers are cached at several levels: in the browser, in the operating system, and above all in the recursive resolver, which is one cache shared by thousands or millions of users. That shared cache is what lets DNS scale. The shop's authoritative servers see roughly one query per resolver, per name, per TTL, not one per user: with a 300-second TTL, even a resolver serving a million of the shop's customers asks for <code>www.shop.example</code> at most 288 times a day.</p>
+
+<p>Read the TTL as a promise about staleness: a cached answer can be up to TTL seconds older than the zone. That is the core trade-off. A long TTL means fewer queries, faster lookups (more of them are cache hits) and less dependence on your DNS provider being up; a short TTL means changes, including emergency failovers, reach users sooner. You will choose values in <a href="#ttl-tradeoffs">Choosing TTLs</a> below.</p>
+
+<h3 id="negative-caching">Negative caching</h3>
+
+<p>"This name does not exist" is cached too. An NXDOMAIN answer (no such name) or a NODATA answer (the name exists, but has no record of the type you asked for) comes with the zone's SOA (start of authority) record, and resolvers cache the negative answer for the smaller of the SOA record's own TTL and the last number in it, the negative-caching TTL (RFC 2308). Many resolvers cap that further.</p>
+
+<p>This bites in automation. Suppose a deploy script polls for <code>eu.api.shop.example</code> before the record has been created. The resolver caches "does not exist", and for the next hour (a common negative TTL) everyone behind that resolver is told the new name does not exist, even after you create it. Create records before anything looks them up, and keep the negative TTL modest (5 to 60 minutes).</p>
+
+<h3 id="record-types">Record types</h3>
+
+<p>DNS holds more than addresses. These are the record types a system designer meets; the examples are written the way <code>dig</code> prints them: name, TTL, class (<code>IN</code>, internet), type and value.</p>
+
+<table>
+  <thead><tr><th>Type</th><th>What it holds</th><th>Example for the shop</th></tr></thead>
+  <tbody>
+    <tr><td><code>A</code></td><td>An IPv4 address.</td><td><code>www.shop.example. 300 IN A 203.0.113.10</code></td></tr>
+    <tr><td><code>AAAA</code></td><td>An IPv6 address.</td><td><code>www.shop.example. 300 IN AAAA 2001:db8::10</code></td></tr>
+    <tr><td><code>CNAME</code></td><td>An alias: "this name is really that name, look that up instead". The client then resolves the target.</td><td><code>img.shop.example. 3600 IN CNAME shop.cdn-provider.example.</code></td></tr>
+    <tr><td><code>ALIAS</code> / <code>ANAME</code></td><td>Not a standard type but a provider feature: CNAME-like behaviour at the zone apex. The provider resolves the target and serves the result as <code>A</code> and <code>AAAA</code> records.</td><td><code>shop.example. ALIAS shop-lb.cloud.example.</code></td></tr>
+    <tr><td><code>MX</code></td><td>Mail servers for the domain, with a preference (lowest is tried first).</td><td><code>shop.example. 3600 IN MX 10 mx1.mail.example.</code></td></tr>
+    <tr><td><code>TXT</code></td><td>Free text. Used for email policies (SPF, DKIM, DMARC) and for proving you control a domain to a certificate authority or a SaaS vendor.</td><td><code>shop.example. 300 IN TXT "v=spf1 include:_spf.mail.example -all"</code></td></tr>
+    <tr><td><code>NS</code></td><td>The name servers that answer for a zone: how a parent delegates to a child.</td><td><code>shop.example. 172800 IN NS ns1.dns-provider.example.</code></td></tr>
+    <tr><td><code>SRV</code></td><td>Where a service runs: priority, weight, port and host. Used by SIP, XMPP, LDAP and Kerberos, and by Kubernetes for named ports.</td><td><code>_api._tcp.shop.example. 300 IN SRV 10 60 8443 api1.shop.example.</code></td></tr>
+    <tr><td><code>CAA</code></td><td>Which certificate authorities may issue TLS certificates for the domain (RFC 8659). Others must refuse.</td><td><code>shop.example. 3600 IN CAA 0 issue "letsencrypt.org"</code></td></tr>
+  </tbody>
+</table>
+
+<p>Three more you will see: <code>SOA</code> (one per zone: the primary server, a serial number, timers and the negative-caching TTL), <code>PTR</code> (reverse lookups from an address back to a name, used by mail servers and logs), and <code>HTTPS</code>/<code>SVCB</code> (RFC 9460), which tells browsers before they connect that a site supports HTTP/3 and which endpoint to use, and is allowed at the apex.</p>
+
+<h3 id="apex-cname">CNAMEs and the zone apex</h3>
+
+<p>The <strong>apex</strong> (or naked domain) is the zone's own name, <code>shop.example</code>. It must carry the zone's <code>SOA</code> and <code>NS</code> records. A <code>CNAME</code> means "this name has no records of its own", so the DNS standard (RFC 1034) forbids a <code>CNAME</code> alongside any other record at the same name. The result: you can point <code>www.shop.example</code> at your CDN with a <code>CNAME</code>, but you cannot do the same for <code>shop.example</code>, even though CDNs and cloud load balancers give you a hostname, not fixed addresses.</p>
+
+<p>There are three ways out. Use your DNS provider's <strong>alias</strong> feature (Route 53 alias records, Cloudflare's CNAME flattening, Azure DNS alias records), which answers apex queries with the target's current addresses. Point the apex at a small service with fixed or anycast addresses whose only job is to redirect to <code>https://www.shop.example/</code>. Or publish an <code>HTTPS</code> record in alias mode at the apex, which newer browsers follow. Most shops do the first or second and treat <code>www</code> as the real site.</p>
+
+<p>Each <code>CNAME</code> in a chain also costs the resolver another lookup with its own TTL, so keep chains short: <code>img.shop.example</code> to the CDN's hostname is fine; three hops through different providers is slow and fragile.</p>
+
+<h2 id="dns-traffic">DNS as a traffic tool</h2>
+
+<p>An authoritative server picks its answer at the moment it is asked, so it can give different answers to different askers, and leave out endpoints that are down. Managed DNS services sell this as <strong>routing policies</strong>, and it is the cheapest way to steer users between regions, providers and versions of the shop. <a href="05-load-balancing.html">Load balancing</a> shows how these policies combine into global server load balancing across regions; this section covers the DNS mechanics they all share.</p>
+
+<h3 id="round-robin-dns">Round-robin DNS</h3>
+
+<p>The simplest policy publishes several <code>A</code> records for one name, and the server (or resolver) rotates their order with each answer. Clients usually try the first address, so load spreads roughly evenly. It is a fine way to spread traffic over a few load balancer addresses, but it is not a load balancer: it knows nothing about health or load, so a dead address stays in the answer until someone removes it, and because one busy resolver caches one ordering for all its users, the split can be lumpy. Most clients do try the next address if a connection fails, which softens the damage.</p>
+
+<h3 id="routing-policies">Weighted, latency-based and geolocation routing</h3>
+
+<dl class="terms">
+  <dt>Weighted</dt>
+  <dd>Answers are chosen in fixed proportions, for example 90% the current region and 10% a new one. Useful for migrations and coarse canary releases.</dd>
+  <dt>Latency-based</dt>
+  <dd>The provider measures latency from networks around the world to each of your regions and answers with the region that is fastest from the asker's network (Route 53 latency records, Azure Traffic Manager's performance routing).</dd>
+  <dt>Geolocation (GeoDNS)</dt>
+  <dd>Answers depend on where the asker is: country, continent or state. Besides speed, this serves rules: keep EU customers' traffic in an EU region, show a country-specific site, honour licensing limits.</dd>
+  <dt>Failover</dt>
+  <dd>A primary answer while its health checks pass, a secondary when they fail (next section).</dd>
+</dl>
+
+<p>All of these share one blind spot: the authoritative server sees the address of the <strong>recursive resolver</strong>, not of the user. If alice in Paris uses a public resolver whose nearest instance is in Frankfurt, GeoDNS sees Frankfurt, which is close enough; if a company routes all its DNS through a resolver in Virginia, its Paris staff are sent to the US region. The EDNS Client Subnet extension (ECS, RFC 7871) lets a resolver pass on a shortened prefix of the user's address (such as a <code>/24</code>) so the answer can be tailored to the user's network, at some cost in privacy and cache efficiency; some public resolvers, including Cloudflare's <code>1.1.1.1</code>, deliberately do not send it. You will see GeoDNS in action in the lab: <code>dyna.wikimedia.org</code> answers with the address of the Wikimedia data centre nearest to your resolver.</p>
+
+<h3 id="dns-failover">Health-checked failover</h3>
+
+<p>For failover, the DNS provider probes each endpoint from several locations, for example an HTTPS request to <code>/healthz</code> every 30 seconds, and treats it as unhealthy after a few failures in a row (Route 53's defaults are a 30-second interval and three failures, with 10 seconds available as a faster option). Unhealthy endpoints drop out of the answers. Add up what that means for the shop's users when the EU region fails, with a 60-second TTL:</p>
+
+<pre class="code" data-lang="Text"><code>detection     3 failed checks x 30 s          = about 90 s
+propagation   cached answers expire            = up to 60 s more
+clients       browsers and apps reconnect      = seconds, or much longer for
+                                                 clients that ignore the TTL
+total         most users moved within about 2.5 minutes, a long tail later</code></pre>
+
+<p>That is good enough for a regional disaster but far too slow to hide a single server failing, which is the load balancer's job. Faster routing-level failover is what <a href="#anycast">anycast</a> offers.</p>
+
+<h3 id="ttl-tradeoffs">Choosing TTLs</h3>
+
+<table>
+  <thead><tr><th>Records</th><th>Typical TTL</th><th>Reasoning</th></tr></thead>
+  <tbody>
+    <tr><td><code>NS</code> and delegations</td><td>1 to 2 days</td><td>Change almost never; the TLD's copy of your <code>NS</code> records often has a 2-day TTL regardless.</td></tr>
+    <tr><td><code>MX</code>, <code>TXT</code>, <code>CAA</code></td><td>1 hour or more</td><td>Change rarely, and nothing breaks within minutes if they lag.</td></tr>
+    <tr><td>A site behind a CDN or anycast address</td><td>5 minutes to 1 hour</td><td>The address itself is stable; failover happens behind it.</td></tr>
+    <tr><td>Records used for failover or GSLB</td><td>30 to 60 seconds</td><td>Failover can never be faster than the TTL.</td></tr>
+    <tr><td>Before a planned move</td><td>Lower to 60 s, wait one old TTL, then change</td><td>Caches still hold the old value for up to the old TTL; raise the TTL again once the move is done.</td></tr>
+  </tbody>
+</table>
+
+<p>Short TTLs are not free. Every expiry turns one user's next request into a full lookup (tens of milliseconds on their critical path), managed DNS bills per million queries, and with nothing cached for long you depend on the DNS provider being reachable at every moment. When a large DDoS attack took down the DNS provider Dyn in October 2016, sites with short TTLs became unreachable for many users within minutes, while long-TTL records kept working from caches. Some resolvers now serve stale answers when authoritative servers are unreachable (RFC 8767), and running two independent DNS providers for the same zone protects against a provider outage.</p>
+
+<h3 id="dns-pitfalls">Common DNS mistakes</h3>
+
+<ul>
+  <li><strong>A <code>CNAME</code> at the apex.</strong> Many providers refuse it; those that allow it break the zone's <code>MX</code> and <code>TXT</code> records. Use an alias record or redirect to <code>www</code>.</li>
+  <li><strong>Long TTLs blocking failover.</strong> Lowering a 24-hour TTL to 60 seconds during an incident does nothing for the caches that already hold the record: they keep it for up to 24 hours. Lower TTLs before you need them.</li>
+  <li><strong>Clients that ignore the TTL.</strong> Programs that resolve a name once at start-up (nginx with a literal host name in <code>proxy_pass</code> does exactly this), connection pools that never reconnect, and runtime caches with their own rules (the JVM's <code>networkaddress.cache.ttl</code> defaults to 30 seconds, or forever when a security manager is installed) all keep using an old address. Recycle connections and configure runtimes to respect the TTL.</li>
+  <li><strong>Forgetting negative caching.</strong> Looking a name up before it exists makes resolvers remember that it does not, for up to the negative TTL.</li>
+  <li><strong>Treating round-robin DNS as load balancing.</strong> It has no health checks and spreads load unevenly.</li>
+  <li><strong>Dangling records.</strong> A <code>CNAME</code> left pointing at a deleted cloud resource, such as a storage bucket or app hostname, can be claimed by someone else, who then serves content on your subdomain (subdomain takeover). Remove records when you remove what they point to.</li>
+</ul>
+
+<h2 id="anycast">Unicast and anycast</h2>
+
+<p>An ordinary phone number rings in one office, wherever you call from. An emergency number such as 112 or 911 is different: everyone in the country dials the same three digits, and the network connects each caller to the nearest control room. If one control room is out of action, calls are routed to the next one, and callers never need to know.</p>
+
+<p>Internet addresses can work either way. With <strong>unicast</strong>, the normal case, an address belongs to one machine in one place. With <strong>anycast</strong>, the same block of addresses is announced from many places at once using BGP (Border Gateway Protocol, the protocol networks use to tell each other which addresses they can reach). Every router forwards packets along the best path it knows, so each user's packets arrive at the "nearest" site, nearest in routing terms (fewest networks and the providers' routing policies), which is usually but not always the closest geographically.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="anycast-title anycast-desc">
+  <title id="anycast-title">Unicast versus anycast for users in Paris, Ohio and Singapore</title>
+  <desc id="anycast-desc">Left: with unicast, the address 203.0.113.10 exists only in Virginia, so users in Paris, Ohio and Singapore all connect there, with round trips of 85, 15 and 230 ms. Right: with anycast, sites in Frankfurt, Virginia and Singapore all announce 198.51.100.1, and internet routing delivers each user to the nearest one, with round trips of 10, 15 and 3 ms.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="342" height="290" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="36">Unicast: one address, one place</text>
+  <use href="#i-user" class="i-helm" x="30" y="56" width="40" height="40"/>
+  <text class="k-t-sm" x="20" y="112">Paris, 85 ms</text>
+  <use href="#i-user" class="i-helm" x="30" y="136" width="40" height="40"/>
+  <text class="k-t-sm" x="20" y="192">Ohio, 15 ms</text>
+  <use href="#i-user" class="i-helm" x="30" y="216" width="40" height="40"/>
+  <text class="k-t-sm" x="20" y="272">Singapore, 230 ms</text>
+  <path class="k-line" d="M72 78 L222 140" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M72 156 L222 155" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M72 236 L222 172" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="226" y="118" width="114" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="283" y="146">Virginia</text>
+  <text class="k-t-sm k-t-c" x="283" y="166">203.0.113.10</text>
+  <text class="k-t-sm k-t-c" x="283" y="182">one site</text>
+  <text class="k-t-sm" x="24" y="290">Far-away users pay the long round trip.</text>
+
+  <rect class="k-panel" x="368" y="10" width="342" height="290" rx="10"/>
+  <text class="k-t k-t-b" x="382" y="36">Anycast: one address, many places</text>
+  <use href="#i-user" class="i-helm" x="384" y="56" width="40" height="40"/>
+  <text class="k-t-sm" x="378" y="112">Paris</text>
+  <use href="#i-user" class="i-helm" x="384" y="136" width="40" height="40"/>
+  <text class="k-t-sm" x="378" y="192">Ohio</text>
+  <use href="#i-user" class="i-helm" x="384" y="216" width="40" height="40"/>
+  <text class="k-t-sm" x="378" y="272">Singapore</text>
+  <path class="k-line-ok" d="M426 76 H556" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M426 156 H556" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M426 236 H556" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm k-t-c" x="491" y="68">10 ms</text>
+  <text class="k-t-sm k-t-c" x="491" y="148">15 ms</text>
+  <text class="k-t-sm k-t-c" x="491" y="228">3 ms</text>
+  <rect class="k-pod" x="560" y="50" width="136" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="628" y="74">Frankfurt</text>
+  <text class="k-t-sm k-t-c" x="628" y="94">198.51.100.1</text>
+  <rect class="k-pod" x="560" y="130" width="136" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="628" y="154">Virginia</text>
+  <text class="k-t-sm k-t-c" x="628" y="174">198.51.100.1</text>
+  <rect class="k-pod" x="560" y="210" width="136" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="628" y="234">Singapore</text>
+  <text class="k-t-sm k-t-c" x="628" y="254">198.51.100.1</text>
+  <text class="k-t-sm" x="382" y="290">All sites announce 198.51.100.0/24 with BGP.</text>
+</svg>
+<figcaption>With unicast, every user crosses the world to one site. With anycast, three sites share one address and the internet's routing delivers each user to a nearby one. If the Frankfurt site fails, it stops announcing the address, and within seconds routers send Paris traffic to the next-best site, with no DNS change and no TTL to wait for.</figcaption>
+</figure>
+
+<h3 id="anycast-uses">Where anycast is used</h3>
+
+<ul>
+  <li><strong>DNS.</strong> The root servers, the big TLDs, public resolvers such as <code>1.1.1.1</code> and <code>8.8.8.8</code>, and managed authoritative DNS services all run on anycast. A DNS query is a single UDP packet and its answer, with no connection state, which is the perfect fit: whichever site receives the packet can answer it. If your network allows it, <code>dig +short CH TXT id.server @1.1.1.1</code> prints the code of the Cloudflare site that answered you, such as <code>"CDG"</code> for Paris.</li>
+  <li><strong>CDNs.</strong> Some CDNs, Cloudflare for example, announce the same addresses from every location, so DNS hands every user the same answer and routing picks the edge. Others, such as Akamai and by default Amazon CloudFront, mostly use GeoDNS: their DNS servers answer with the unicast address of an edge near the user's resolver. Both approaches put users on an edge a few milliseconds away.</li>
+  <li><strong>Global front doors.</strong> Google Cloud's global external Application Load Balancer, AWS Global Accelerator and Azure Front Door give you one or two anycast addresses that accept traffic at the provider's nearest site and carry it over the provider's own network to your region.</li>
+</ul>
+
+<p>Anycast also <strong>absorbs attacks</strong>. A distributed denial-of-service (DDoS) flood aimed at one anycast address is split across every site by the same routing that splits legitimate users, so no single site has to take all of it.</p>
+
+<h3 id="anycast-tradeoffs">GeoDNS or anycast?</h3>
+
+<table>
+  <thead><tr><th></th><th>GeoDNS with unicast addresses</th><th>Anycast</th></tr></thead>
+  <tbody>
+    <tr><td>Who picks the site</td><td>Your DNS provider, per resolver, at lookup time</td><td>Internet routing (BGP), per network path</td></tr>
+    <tr><td>Failover speed</td><td>Health check detection plus TTL: minutes</td><td>Route withdrawal: seconds</td></tr>
+    <tr><td>Control</td><td>Fine: weights, countries, per-region health</td><td>Coarse: you influence routing, you do not dictate it</td></tr>
+    <tr><td>Sees</td><td>The resolver's location (or the ECS prefix)</td><td>The user's actual network path</td></tr>
+    <tr><td>Needs</td><td>A managed DNS service</td><td>Your own address block (at least a <code>/24</code> for IPv4, a <code>/48</code> for IPv6) and BGP, or a provider that has them</td></tr>
+    <tr><td>Best for</td><td>Steering users between your own regions with policies</td><td>DNS, CDNs, global entry points, DDoS absorption</td></tr>
+  </tbody>
+</table>
+
+<p>Two cautions. TCP over anycast works because internet routes are stable for long periods, but if a route changes mid-connection, packets start arriving at a site that has never heard of the connection and it is reset; long downloads and WebSockets occasionally notice. And when one site withdraws, its users land on the neighbours, so every site needs spare capacity for its neighbours' share, the same N+1 thinking as in <a href="03-scalability-availability.html">module 03</a>.</p>
+
+<h2 id="cdn">Content delivery networks</h2>
+
+<p>Imagine the shop ships every parcel from one central depot in Virginia. Customers in Paris and Singapore wait days, and on busy days the depot's loading bays are the bottleneck. So the shop rents <strong>local warehouses</strong> near its customers and stocks them with the items people actually buy. When an order comes in, the local warehouse checks its shelves; if the item is missing it orders one from a regional hub (or the central depot) and keeps a few on the shelf for the next customer. Personalised items, such as an engraved mug, still come from the depot. And when the catalogue changes, the shop either recalls old stock from every warehouse or gives the new edition a new product code.</p>
+
+<p>A <strong>content delivery network</strong> (CDN) is that network of local warehouses for HTTP. It is a large fleet of caching reverse proxies, called <strong>edge servers</strong>, grouped in hundreds of <strong>points of presence</strong> (PoPs) around the world. They sit in front of your <strong>origin</strong>, the servers or storage bucket that hold the real content. DNS or anycast sends each user to a nearby edge; the edge serves a cached copy if it has one and fetches it from the origin if it does not. Akamai, Cloudflare, Fastly, Amazon CloudFront, Azure Front Door and Google Cloud CDN are the best-known providers.</p>
+
+<p>CDNs exist for four reasons, in roughly this order of importance for the shop:</p>
+
+<ul>
+  <li><strong>Latency.</strong> alice's round trip to a Paris edge is about 5 to 10 ms instead of 85 ms to Virginia, and her TCP and TLS handshakes happen there too.</li>
+  <li><strong>Offload.</strong> The origin serves only cache misses. For the shop's 100 TB of images a day, that is the difference between a small origin and dozens of 10 Gbit/s links (the numbers are worked out <a href="#hit-ratio">below</a>).</li>
+  <li><strong>Cost.</strong> Data leaving a cloud provider is billed per gigabyte, and CDN delivery is usually cheaper per gigabyte than serving from your own region, with far fewer gigabytes leaving the origin.</li>
+  <li><strong>Resilience.</strong> The edge absorbs traffic spikes and attacks, and can keep serving cached pages while the origin is struggling or down.</li>
+</ul>
+
+<h3 id="what-cdns-cache">What a CDN can cache</h3>
+
+<table>
+  <thead><tr><th>Content</th><th>Cache at the edge?</th><th>Shop examples</th></tr></thead>
+  <tbody>
+    <tr><td>Static, versioned assets</td><td>Yes, for a year</td><td><code>app.3f9a1c.js</code>, CSS, fonts, product images</td></tr>
+    <tr><td>Large files and media</td><td>Yes, often with special handling for byte ranges</td><td>Product videos, split into segments (see <a href="16-case-studies.html">Classic design problems</a> for video streaming)</td></tr>
+    <tr><td>Public pages, the same for everyone</td><td>Yes, for seconds to minutes</td><td>Home page and product pages for anonymous visitors, the flash-sale landing page</td></tr>
+    <tr><td>Public API responses that tolerate brief staleness</td><td>Yes, briefly</td><td><code>GET /v1/products/42</code>, category listings</td></tr>
+    <tr><td>Personalised or private responses</td><td>No (pass through)</td><td>Cart, account, order history</td></tr>
+    <tr><td>Writes</td><td>No (pass through)</td><td><code>POST /v1/orders</code>, checkout, payment</td></tr>
+  </tbody>
+</table>
+
+<p>Even content that cannot be cached usually still goes through the CDN, because the edge terminates TLS close to the user and forwards the request over a warm connection, which is covered under <a href="#dynamic-acceleration">dynamic content acceleration</a>.</p>
+
+<h3 id="pull-push">Pull and push CDNs</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Pull (origin pull)</h4>
+    <p>You tell the CDN where the origin is. An edge fetches each object the first time someone asks for it there, then caches it: the cache-aside pattern from <a href="06-caching.html">Caching</a>, run by the CDN. Nothing to upload and only requested content is stored, but the first request for each object at each edge is a slow miss, and the origin must be reachable and able to absorb bursts of misses.</p>
+  </div>
+  <div class="panel">
+    <h4>Push</h4>
+    <p>You upload content to the CDN's storage ahead of time, and edges serve it from there. There are no cold misses for known content and the origin is not involved at request time, but you run the uploads, pay to store everything you push, and must delete stale files yourself. It suits large, predictable files such as video libraries, game patches and software downloads.</p>
+  </div>
+</div>
+
+<p>Most modern CDNs are pull CDNs, often with an object storage bucket (Amazon S3, Cloudflare R2, Google Cloud Storage, Azure Blob Storage) as the origin, which blurs the line: the bucket is your push target, the CDN pulls from it. The shop does exactly that for <code>img.shop.example</code> (<a href="07-databases.html">Databases</a> describes the bucket). For a known spike, such as the flash sale, you can also <strong>pre-warm</strong> the cache by requesting the key pages through the CDN before the doors open.</p>
+
+<h3 id="cache-keys">Cache keys</h3>
+
+<p>The <strong>cache key</strong> is what an edge uses to decide whether two requests are for the same object. By default it is roughly the scheme, host, path and full query string, plus any request headers named in the response's <code>Vary</code> header. Getting it right is the biggest lever on your hit ratio, and getting it wrong in one direction is a security incident.</p>
+
+<ul>
+  <li><strong>Too much in the key splits the cache.</strong> <code>/p/42/1.jpg?utm_source=newsletter</code> and <code>/p/42/1.jpg</code> are the same image, but with a default key they are two misses and two copies. Marketing parameters, click IDs and random cache-busters multiply this. Configure the CDN to ignore query parameters that do not change the response, or to keep only a list that does (such as <code>?w=400</code> for an image width). Cookies or <code>Authorization</code> in the key make every user's copy unique, so nothing is shared, and <code>Vary: User-Agent</code> creates thousands of variants of one page.</li>
+  <li><strong>Too little in the key serves the wrong response.</strong> If the origin returns French or English depending on <code>Accept-Language</code>, or prices in euros or dollars depending on a cookie, and that input is not in the key, the first visitor's version is served to everyone. If the response depends on who is logged in and it is cached at all, users see each other's data.</li>
+</ul>
+
+<p>The rule: the key must contain exactly the inputs that change the response. Normalise what you can, such as <code>Accept-Encoding</code> reduced to <code>br</code>, <code>gzip</code> or none, and keep personalised responses out of shared caches entirely.</p>
+
+<h3 id="cache-control">Telling the CDN what to cache: Cache-Control</h3>
+
+<p>The origin tells every cache on the way, browsers and CDNs alike, what it may store and for how long, using the <code>Cache-Control</code> response header defined in HTTP caching (RFC 9111). The APIs track covers the header, <code>ETag</code> validators and conditional requests in depth in <a href="../apis/05-reliability-performance.html">Reliability and performance</a>; these are the directives that matter most when a CDN is involved:</p>
+
+<table>
+  <thead><tr><th>Directive</th><th>Meaning</th><th>Shop use</th></tr></thead>
+  <tbody>
+    <tr><td><code>public</code></td><td>Any cache may store it, including shared caches.</td><td>Images, scripts, public pages</td></tr>
+    <tr><td><code>private</code></td><td>Only the user's own browser may store it; CDNs and proxies must not.</td><td>Account pages</td></tr>
+    <tr><td><code>no-store</code></td><td>Nobody may store it.</td><td>Cart, checkout, payment</td></tr>
+    <tr><td><code>no-cache</code></td><td>May be stored, but must be revalidated with the origin before every use (a cheap <code>304 Not Modified</code> when unchanged).</td><td>HTML that must always be current</td></tr>
+    <tr><td><code>max-age=N</code></td><td>Fresh for N seconds, for every cache.</td><td><code>max-age=31536000</code> (a year) for versioned files</td></tr>
+    <tr><td><code>s-maxage=N</code></td><td>Overrides <code>max-age</code> for shared caches only, so the CDN can keep a copy longer (or shorter) than browsers.</td><td>Product page: browsers 60 s, CDN 300 s</td></tr>
+    <tr><td><code>stale-while-revalidate=N</code></td><td>After expiry, a cache may serve the stale copy for up to N more seconds while it fetches a fresh one in the background (RFC 5861).</td><td>Product pages and catalogue API responses</td></tr>
+    <tr><td><code>stale-if-error=N</code></td><td>If the origin fails, a cache may serve the stale copy for up to N seconds.</td><td>Everything public: a static fallback when the origin is down</td></tr>
+    <tr><td><code>immutable</code></td><td>The content will never change at this URL, so do not revalidate even on reload (RFC 8246).</td><td>Hashed file names</td></tr>
+  </tbody>
+</table>
+
+<p>Put together, the shop's origin sends headers like these:</p>
+
+<pre class="code" data-lang="HTTP"><code># app.3f9a1c.js, product images: the name changes when the content does
+Cache-Control: public, max-age=31536000, immutable
+
+# product page HTML for anonymous visitors
+Cache-Control: public, max-age=60, s-maxage=300, stale-while-revalidate=60, stale-if-error=86400
+
+# GET /v1/cart
+Cache-Control: private, no-store</code></pre>
+
+<p>Two more tools: the <code>CDN-Cache-Control</code> header (RFC 9213) sets rules for CDNs only, leaving <code>Cache-Control</code> for browsers, and every CDN lets you override the origin's headers per path in its configuration. Use overrides sparingly; when the origin's headers are the source of truth, the rules live next to the code that knows the content.</p>
+
+<h3 id="invalidation">Purging versus versioned URLs</h3>
+
+<p>When content changes before its TTL runs out, there are two ways to stop the CDN serving the old copy.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Purge (invalidate)</h4>
+    <p>Ask the CDN, through its API, to drop cached copies: by URL, by path prefix, by <strong>tag</strong> (Fastly's surrogate keys and Akamai's and Cloudflare's cache tags let you purge "everything about product 42" in one call), or everything. Propagation takes from under a second to a few minutes depending on the provider, and some charge per path beyond a free allowance. A purge cannot reach copies already in browsers or in other people's proxies, and purging everything at once sends a stampede of misses to the origin (<a href="06-caching.html">Caching</a> covers stampedes).</p>
+  </div>
+  <div class="panel">
+    <h4>Versioned URLs (cache busting)</h4>
+    <p>Put a version or content hash in the URL: <code>app.3f9a1c.js</code>, <code>/p/42/1.jpg?v=7</code>. New content gets a new URL, which is a guaranteed miss everywhere, browsers included, while the old URL can stay cached for a year with <code>immutable</code>. The page that references the file must change too, so the HTML itself gets a short TTL or a purge. It needs build tooling, and old versions linger harmlessly until evicted.</p>
+  </div>
+</div>
+
+<p>The rule of thumb: <strong>version everything you can</strong> (scripts, styles, images, video segments) and purge only what you cannot version (HTML pages and API resources), preferably by tag, with short TTLs and <code>stale-while-revalidate</code> so a missed purge heals itself within minutes.</p>
+
+<h3 id="origin-shield">Origin shield and tiered caching</h3>
+
+<p>A CDN with 300 PoPs has a problem when a new image becomes popular: every PoP misses once, so the origin is asked 300 times for the same file, and the long tail of rarely viewed products misses at almost every edge. The fix is a second layer of cache. An <strong>origin shield</strong> is one designated PoP, usually close to the origin, that all edges ask on a miss; <strong>tiered caching</strong> generalises it to regional tiers. Amazon CloudFront calls it Origin Shield, Cloudflare Tiered Cache, Fastly shielding and Akamai tiered distribution.</p>
+
+<figure class="anim" data-interval="4200">
+<figcaption class="anim-title">A miss at one edge, filled from the origin through the shield, then hits</figcaption>
+<svg viewBox="0 0 720 350" role="img" aria-labelledby="shield-title">
+  <title id="shield-title">alice's request misses at the Paris edge and at the Frankfurt shield, the shield fetches the image from the origin bucket once, both caches store it, bob then hits at the Paris edge, and a shopper in Madrid misses at the Madrid edge but hits the shield</title>
+
+  <use href="#i-user" class="i-helm" x="24" y="48" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="104" data-text="1:alice;6:bob">alice</text>
+  <text class="k-t-sm k-t-c" x="44" y="118">in Paris</text>
+  <use href="#i-user" class="i-helm" x="24" y="208" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="264">shopper</text>
+  <text class="k-t-sm k-t-c" x="44" y="278">in Madrid</text>
+
+  <path class="k-line-helm" d="M68 68 H126" marker-end="url(#k-arrow-helm)" data-hl="1,5-6"/>
+  <path class="k-line-helm" d="M68 228 H126" marker-end="url(#k-arrow-helm)" data-hl="7"/>
+
+  <rect class="k-svc" x="130" y="40" width="160" height="80" rx="8" data-hl="1,5-6"/>
+  <text class="k-t k-t-b k-t-c" x="210" y="70">Paris edge</text>
+  <text class="k-t-sm k-t-c" x="210" y="94" data-text="1:MISS: not cached;2:waiting for shield;5:stored for 1 day;6:HIT in 10 ms;7:holds a copy">MISS: not cached</text>
+
+  <rect class="k-svc" x="130" y="200" width="160" height="80" rx="8" data-hl="7"/>
+  <text class="k-t k-t-b k-t-c" x="210" y="230">Madrid edge</text>
+  <text class="k-t-sm k-t-c" x="210" y="254" data-text="1:no copy;7:MISS, shield HIT">no copy</text>
+
+  <path class="k-line" d="M290 100 L366 140" marker-end="url(#k-arrow)" data-hl="2,4-5"/>
+  <path class="k-line" d="M290 220 L366 180" marker-end="url(#k-arrow)" data-hl="7"/>
+
+  <rect class="k-svc" x="370" y="120" width="150" height="80" rx="8" data-hl="2,4,7"/>
+  <text class="k-t k-t-b k-t-c" x="445" y="146">origin shield</text>
+  <text class="k-t-sm k-t-c" x="445" y="166">Frankfurt</text>
+  <text class="k-t-sm k-t-c" x="445" y="186" data-text="1:no copy;2:MISS: not cached;4:stored for 1 day;7:HIT">no copy</text>
+
+  <path class="k-line" d="M520 160 H571" marker-end="url(#k-arrow)" data-hl="3-4"/>
+
+  <rect class="k-store" x="575" y="120" width="130" height="80" rx="8" data-hl="3"/>
+  <text class="k-t k-t-b k-t-c" x="640" y="146">origin</text>
+  <text class="k-t-sm k-t-c" x="640" y="166">image bucket</text>
+  <text class="k-t-sm k-t-c" x="640" y="186" data-text="1:requests: 0;3:requests: 1">requests: 0</text>
+
+  <rect class="k-box" x="20" y="300" width="680" height="34" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="322" data-text="1:alice asks for /p/42/1.jpg. DNS sent her to the Paris edge, which has no copy: a MISS.;2:On a miss the edge asks the regional shield in Frankfurt, not the origin. Also a MISS.;3:Only the shield talks to the origin: one GET for the image, across the Atlantic.;4:The origin answers with Cache-Control: public, max-age=86400. The shield keeps a copy.;5:The Paris edge keeps its own copy and replies. alice's first request took about 250 ms.;6:bob, also in Paris, gets a HIT at the edge in about 10 ms. Nothing goes further.;7:Madrid misses at its edge but hits the shield. The origin has still served one request.">alice asks for /p/42/1.jpg. DNS sent her to the Paris edge, which has no copy: a MISS.</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice opens product 42, and the page asks for <code>https://img.shop.example/p/42/1.jpg</code>. DNS (or anycast) sent her to the Paris edge. The edge builds the cache key (host and path, with marketing parameters stripped) and looks it up: nothing there, a <strong>MISS</strong>.</li>
+  <li>Without a shield, every edge that misses would go straight to the origin. Here the Paris edge asks the <strong>origin shield</strong>, a designated cache in Frankfurt that stands between all the European edges and the origin. It has not seen this image either.</li>
+  <li>The shield, and only the shield, fetches from the origin, the shop's image bucket in Virginia. The request travels over a warm, long-lived connection, so it pays the round trip across the Atlantic but no handshakes. If 50 edges missed on this image at the same moment, the shield would <strong>collapse</strong> their requests into this single fetch.</li>
+  <li>The bucket returns the 500 KB image with <code>Cache-Control: public, max-age=86400</code>, one day. (Images are never changed in place at the shop, so a year with <code>immutable</code> would be just as safe.) The shield stores a copy.</li>
+  <li>The shield passes the image to the Paris edge, which stores its own copy and sends it to alice. Her first request took about 250 ms: the price of a cold cache, paid once per edge, not once per shopper.</li>
+  <li>bob, also in Paris, opens the same product. The Paris edge has the image: a <strong>HIT</strong> in about 10 ms. Neither the shield nor the origin sees the request. At a 95% hit ratio, this is what happens to 19 requests out of 20.</li>
+  <li>A shopper in Madrid is sent to the Madrid edge, which has no copy, but the shield does: a miss at the edge and a hit at the shield, about 40 ms. However many edges and shoppers ask for this image, the origin has served it exactly once.</li>
+</ol>
+</figure>
+
+<p>The shield raises the overall hit ratio (especially for the long tail of the catalogue, which each edge sees too rarely to keep, but the shield sees from every edge in a region), cuts origin requests and egress, and gives one place where concurrent misses collapse. It costs an extra hop on edge misses (small, because the shield is on the CDN's own network) and a fee. Put the shield close to the origin, and if your origins span regions, use one shield per region.</p>
+
+<h3 id="hit-ratio">Hit ratio and offload</h3>
+
+<p>The <strong>hit ratio</strong> of a cache is the share of requests it answers itself; the <strong>byte hit ratio</strong> is the same for bytes. <strong>Offload</strong> is the share of all traffic that never reaches the origin, across every tier. The number that matters for the origin is the miss ratio, one minus the hit ratio: at 95% the origin sees 1 request in 20, at 99% it sees 1 in 100. Four points of hit ratio cut origin traffic by a factor of five, which is why CDN tuning is about the last few percent.</p>
+
+<p>The hit ratio rises with longer TTLs, clean cache keys and skewed popularity, and falls with purges, personalisation and a long tail of rarely requested objects. More PoPs make users' round trips shorter but split the traffic, so each edge sees each object less often and misses more; the shield wins that back. To see what is happening, read the CDN's logs and the response headers: <code>Age</code> says how many seconds a response has sat in a shared cache, the standard <code>Cache-Status</code> header (RFC 9211) or vendor headers such as <code>X-Cache</code> and <code>CF-Cache-Status</code> say whether it was a hit.</p>
+
+<p>Here are the shop's product images with the shared numbers from <a href="02-estimation.html">Estimation</a>:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="offload-title offload-desc">
+  <title id="offload-title">The shop's product images served through a CDN, per day</title>
+  <desc id="offload-desc">Shoppers, 10 million daily users with 200 million page views of about 500 KB of images each, receive 100 TB a day from the CDN edges, 28 Gbit/s at peak, with a 95% edge hit ratio. The edges' misses, 5 TB a day or 1.4 Gbit/s at peak, go to the origin shield, which has an 80% hit ratio. The origin bucket, holding 10 TB of images, serves about 1 TB a day, 0.3 Gbit/s at peak. Bars below compare the bytes each tier delivers: 100 TB, 5 TB and 1 TB.</desc>
+  <text class="k-t k-t-b" x="20" y="28">The shop's product images through a CDN, per day</text>
+
+  <rect class="k-box" x="15" y="50" width="145" height="120" rx="8"/>
+  <use href="#i-user" class="i-helm" x="70" y="58" width="34" height="34"/>
+  <text class="k-t k-t-b k-t-c" x="87" y="112">shoppers</text>
+  <text class="k-t-sm k-t-c" x="87" y="130">10 M daily users</text>
+  <text class="k-t-sm k-t-c" x="87" y="146">200 M page views</text>
+  <text class="k-t-sm k-t-c" x="87" y="162">x 500 KB of images</text>
+
+  <path class="k-line" d="M160 110 H191" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="195" y="50" width="160" height="120" rx="8"/>
+  <use href="#i-cloud" x="258" y="58" width="34" height="34"/>
+  <text class="k-t k-t-b k-t-c" x="275" y="112">CDN edges</text>
+  <text class="k-t-sm k-t-c" x="275" y="130">serve 100 TB</text>
+  <text class="k-t-sm k-t-c" x="275" y="146">28 Gbit/s at peak</text>
+  <text class="k-t-sm k-t-c" x="275" y="162">hit ratio 95%</text>
+
+  <path class="k-line" d="M355 110 H386" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="390" y="50" width="145" height="120" rx="8"/>
+  <use href="#i-server" x="445" y="58" width="34" height="34"/>
+  <text class="k-t k-t-b k-t-c" x="462" y="112">origin shield</text>
+  <text class="k-t-sm k-t-c" x="462" y="130">gets 5 TB of misses</text>
+  <text class="k-t-sm k-t-c" x="462" y="146">1.4 Gbit/s at peak</text>
+  <text class="k-t-sm k-t-c" x="462" y="162">hit ratio 80%</text>
+
+  <path class="k-line" d="M535 110 H566" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="570" y="50" width="135" height="120" rx="8"/>
+  <use href="#i-db" x="620" y="58" width="34" height="34"/>
+  <text class="k-t k-t-b k-t-c" x="637" y="112">origin bucket</text>
+  <text class="k-t-sm k-t-c" x="637" y="130">holds 10 TB</text>
+  <text class="k-t-sm k-t-c" x="637" y="146">serves 1 TB</text>
+  <text class="k-t-sm k-t-c" x="637" y="162">0.3 Gbit/s at peak</text>
+
+  <text class="k-t-sm k-t-b" x="20" y="200">Bytes delivered per day by each tier</text>
+  <text class="k-t-sm" x="20" y="225">edges to shoppers</text>
+  <rect class="k-svc" x="150" y="210" width="540" height="22" rx="3"/>
+  <text class="k-t-sm k-t-c" x="420" y="225">100 TB</text>
+  <text class="k-t-sm" x="20" y="257">shield to edges</text>
+  <rect class="k-svc" x="150" y="242" width="27" height="22" rx="3"/>
+  <text class="k-t-sm" x="185" y="257">5 TB: only the edges' misses</text>
+  <text class="k-t-sm" x="20" y="289">origin to shield</text>
+  <rect class="k-store" x="150" y="274" width="6" height="22" rx="2"/>
+  <text class="k-t-sm" x="164" y="289">1 TB: about 1% of what shoppers receive</text>
+</svg>
+<figcaption>10 million daily users view 200 million pages a day with about 500 KB of images each: 100 TB a day, 28 Gbit/s at peak. With a 95% hit ratio at the edges and 80% at the shield, the origin bucket sends about 1 TB a day, roughly 1% of the bytes, while storing the 10 TB catalogue (2 million products, 10 images of 500 KB each) only once. Without the CDN the origin would need about 28 Gbit/s of capacity at peak; with it, about 0.3 Gbit/s.</figcaption>
+</figure>
+
+<h3 id="dynamic-acceleration">Dynamic content acceleration</h3>
+
+<p>Responses that cannot be cached still benefit from the CDN. When alice places an order, her browser's TCP and TLS handshakes complete with the Paris edge, about 10 ms away, instead of with Virginia, 85 ms away. The edge then forwards the request over a <strong>warm, persistent connection</strong> to the origin, often across the CDN's own backbone with tuned TCP and better routes than the public internet. A cold <code>POST /v1/orders</code> sent directly costs about three round trips of 85 ms, around 255 ms before the server's processing; through the edge it costs three short round trips and one long one, around 115 ms. Every major CDN offers this, under names such as dynamic site acceleration or Argo Smart Routing.</p>
+
+<p>The price is trust: to do any of this the edge terminates TLS, so it sees every request in plaintext, including passwords and card numbers. The CDN is now part of your security boundary, and the connection from the edge to the origin must be encrypted and authenticated too (<a href="../security/08-tls-https.html">TLS and HTTPS</a>).</p>
+
+<h3 id="edge-compute">Edge compute</h3>
+
+<p>Most CDNs now run your code on the edge servers, on every request, a few milliseconds from the user: Cloudflare Workers (JavaScript and WebAssembly in V8 isolates), Fastly Compute (WebAssembly), Amazon CloudFront Functions and Lambda@Edge, and Akamai EdgeWorkers.</p>
+
+<ul>
+  <li><strong>Good uses:</strong> redirects and URL rewrites; adding or stripping headers; normalising cache keys; assigning A/B test groups; checking a signed cookie or JWT and rejecting bad requests before they cost the origin anything; resizing images and choosing WebP or AVIF per browser; and serving a waiting room so the flash sale lets shoppers in at a rate the back end can take (<a href="17-capstone-flash-sale.html">Capstone</a>).</li>
+  <li><strong>Limits:</strong> a few milliseconds of CPU and little memory per request, restricted APIs, and data at the edge that is only eventually consistent (edge key-value stores replicate in seconds to minutes). Debugging and observability are harder, logic is split between the edge and the origin, and every vendor's platform is different. Anything that needs strong consistency, such as reserving the last units of stock, belongs next to the database, not at the edge.</li>
+</ul>
+
+<h3 id="cdn-security">DDoS protection and WAF at the edge</h3>
+
+<p>Because the CDN sits in front of everything and has far more capacity than any one origin, spread over hundreds of sites, it is the natural place to absorb attacks. Volumetric floods are spread across PoPs (by anycast or DNS) and dropped at the edge; connection floods hit the edge's TCP stacks, not yours. A <strong>WAF</strong> (web application firewall) at the edge inspects HTTP requests and blocks injection attempts, known bad bots and abusive clients, and applies rate limits, all before the traffic reaches the origin. The Security track covers these defences in <a href="../security/13-network-security.html">Network security</a>.</p>
+
+<div class="callout warn">
+  <strong>Lock the origin's front door</strong>
+  <p>A CDN only protects an origin that attackers cannot reach directly. Origin addresses leak through old DNS records, email headers and certificate logs. Make the origin accept traffic only from the CDN: a firewall allowlist of the CDN's published address ranges, a secret header the CDN adds, authenticated origin pulls with mutual TLS, or a private connection, and never publish the origin's address in DNS.</p>
+</div>
+
+<h3 id="cdn-mistakes">Common CDN mistakes</h3>
+
+<ul>
+  <li><strong>Caching personalised responses.</strong> An account page sent with <code>Cache-Control: public</code>, or cached by a CDN rule that ignores cookies, shows one user's data to the next. Mark such responses <code>private</code> or <code>no-store</code> and have the CDN bypass the cache when a session cookie is present.</li>
+  <li><strong>Cookies on static responses.</strong> Many CDNs will not cache a response that sets a cookie. Serve assets from a cookie-free host such as <code>img.shop.example</code>.</li>
+  <li><strong>Fixed URLs with long TTLs.</strong> <code>style.css</code> with a one-year <code>max-age</code> cannot be updated in browsers. Version the URL instead.</li>
+  <li><strong>Purge everything on every deploy.</strong> The cold cache sends full traffic to the origin at once.</li>
+  <li><strong>A polluted cache key.</strong> Tracking parameters or a <code>Vary</code> on a high-cardinality header split the cache and the hit ratio collapses.</li>
+  <li><strong>No stale fallback.</strong> Without <code>stale-if-error</code> (or the CDN's equivalent setting), an origin outage passes straight through to users even though the edge holds a perfectly good copy.</li>
+  <li><strong>Sizing the origin for the hit ratio.</strong> An origin built for 5% of traffic falls over when a purge, a new cache key or a CDN incident sends it 50%. Know what it can take, and protect it with request collapsing and rate limits.</li>
+</ul>
+
+<h2 id="proxies">Forward and reverse proxies</h2>
+
+<p>A proxy is someone who acts on your behalf, and the question is always: on whose behalf? A company's <strong>post room</strong> works for the employees. Staff hand it their outgoing letters, it sends them under the company's address, it may refuse to send letters to some addresses, and the recipients see the company, not the individual. A hotel's <strong>reception desk</strong> works for the hotel. Visitors never wander the corridors knocking on doors; reception receives every visitor, checks them, answers simple questions itself, and sends the rest to the right department, and visitors never learn which room the department is in.</p>
+
+<p>In networking, a <strong>proxy</strong> is a server that sits between clients and servers and makes requests for one side. A <strong>forward proxy</strong> is the post room: it acts for a group of clients. A <strong>reverse proxy</strong> is the reception desk: it acts for a group of servers.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="proxy-title proxy-desc">
+  <title id="proxy-title">A forward proxy acts for clients, a reverse proxy acts for servers</title>
+  <desc id="proxy-desc">Left: office laptops send all their outbound requests to a forward proxy such as Squid, which forwards them across the internet to any web site; the sites see the proxy's address. Right: shoppers on the internet connect to a reverse proxy such as nginx or Envoy, which terminates TLS, caches, and forwards each request to the web, api or images servers behind it, which stay private.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="342" height="280" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="36">Forward proxy: acts for clients</text>
+  <use href="#i-browser" class="i-helm" x="38" y="80" width="36" height="36"/>
+  <use href="#i-browser" class="i-helm" x="38" y="160" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="56" y="214">office laptops</text>
+  <path class="k-line-helm" d="M76 98 L106 126" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M76 178 L106 154" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-svc" x="110" y="100" width="100" height="80" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="160" y="128">forward</text>
+  <text class="k-t k-t-b k-t-c" x="160" y="146">proxy</text>
+  <text class="k-t-sm k-t-c" x="160" y="166">Squid</text>
+  <path class="k-line" d="M210 140 H236" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="260" y="108">internet</text>
+  <use href="#i-globe" x="240" y="120" width="40" height="40"/>
+  <path class="k-line" d="M282 132 L300 82" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M282 140 H300" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M282 148 L300 198" marker-end="url(#k-arrow)"/>
+  <use href="#i-server" x="302" y="62" width="36" height="36"/>
+  <use href="#i-server" x="302" y="122" width="36" height="36"/>
+  <use href="#i-server" x="302" y="182" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="320" y="234">any site</text>
+  <text class="k-t-sm" x="24" y="258">Clients are set up to use it.</text>
+  <text class="k-t-sm" x="24" y="276">Sites see the proxy's address.</text>
+
+  <rect class="k-panel" x="368" y="10" width="342" height="280" rx="10"/>
+  <text class="k-t k-t-b" x="382" y="36">Reverse proxy: acts for servers</text>
+  <text class="k-t-sm k-t-c" x="404" y="108">internet</text>
+  <use href="#i-globe" class="i-helm" x="384" y="120" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="404" y="176">shoppers</text>
+  <path class="k-line-helm" d="M426 140 H446" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-svc" x="450" y="95" width="110" height="90" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="505" y="122">reverse</text>
+  <text class="k-t k-t-b k-t-c" x="505" y="140">proxy</text>
+  <text class="k-t-sm k-t-c" x="505" y="160">nginx, Envoy</text>
+  <text class="k-t-sm k-t-c" x="505" y="175">TLS, cache</text>
+  <path class="k-line" d="M560 118 L601 82" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M560 140 H601" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M560 162 L601 198" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="605" y="60" width="95" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="652" y="85">web</text>
+  <rect class="k-pod" x="605" y="120" width="95" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="652" y="145">api</text>
+  <rect class="k-pod" x="605" y="180" width="95" height="40" rx="6"/>
+  <text class="k-t k-t-c" x="652" y="205">images</text>
+  <text class="k-t-sm" x="382" y="258">Clients think it is the site.</text>
+  <text class="k-t-sm" x="382" y="276">Servers stay private behind it.</text>
+</svg>
+<figcaption>Same software, opposite loyalties. A forward proxy sits on the clients' side and is chosen by them (or by their company); a reverse proxy sits on the servers' side and is invisible to clients, who believe they are talking to the shop itself.</figcaption>
+</figure>
+
+<h3 id="forward-proxy">Forward proxies</h3>
+
+<p>Clients use a forward proxy because they are told to: through browser or system settings, the <code>HTTP_PROXY</code> and <code>HTTPS_PROXY</code> environment variables most command-line tools honour, or a proxy auto-configuration (PAC) file. A <em>transparent</em> proxy intercepts traffic without any client settings. For HTTPS the client sends <code>CONNECT api.partner.example:443</code> and the proxy opens a plain TCP tunnel, so it sees the host name but not the content, unless the organisation installs its own root certificate on every device to decrypt and inspect traffic.</p>
+
+<p>In system design you meet forward proxies mostly on the way out of your own network:</p>
+
+<ul>
+  <li><strong>Egress control:</strong> the shop's payment service may call only the payment provider, and everything else is refused, which limits what a compromised server can reach or leak.</li>
+  <li><strong>A fixed outbound address:</strong> partners such as <code>acme-logistics</code> allowlist the shop's address; with a forward proxy or NAT gateway, every server leaves through the same one.</li>
+  <li><strong>Filtering and auditing</strong> of what staff and servers fetch, and <strong>caching</strong> of downloads such as package mirrors.</li>
+  <li><strong>Privacy:</strong> VPN services, Tor and iCloud Private Relay hide the user's address from the sites they visit.</li>
+</ul>
+
+<p>Squid is the classic open-source forward proxy; clouds offer NAT gateways and egress firewalls, and Kubernetes service meshes have egress gateways.</p>
+
+<h3 id="reverse-proxy">What a reverse proxy does</h3>
+
+<p>Every request to the shop passes through at least one reverse proxy: the CDN edge is one, the cloud load balancer is one, and there is usually an nginx, HAProxy, Envoy, Caddy or Traefik in front of the application servers. Each does some of these jobs, so the application does not have to:</p>
+
+<dl class="terms">
+  <dt>TLS termination</dt>
+  <dd>Holds the certificates, performs the handshakes and speaks HTTP/2 or HTTP/3 to clients, then talks plain HTTP on a private network or re-encrypts to the backend. Certificates are managed in one place instead of on every server.</dd>
+  <dt>Compression</dt>
+  <dd>Compresses text responses (HTML, CSS, JavaScript, JSON) with gzip or Brotli, often shrinking them by 70 to 90%, once, at the proxy.</dd>
+  <dt>Caching</dt>
+  <dd>Stores cacheable responses, exactly like a CDN edge but next to the origin. Even <strong>micro-caching</strong>, keeping a hot page for one second, turns thousands of identical requests per second into one per second for the application. The lab builds this.</dd>
+  <dt>Routing</dt>
+  <dd>Sends requests to different backends by host name and path: <code>api.shop.example</code> and <code>/v1/</code> to the API servers, <code>/static/</code> to a bucket, everything else to the web servers.</dd>
+  <dt>Request and response buffering</dt>
+  <dd>Reads a slow mobile client's whole upload before handing it to the application, and takes the response from the application at full speed before trickling it out to the client. Application workers are tied up for milliseconds instead of seconds, and slow-client attacks such as slowloris hit the proxy, which handles thousands of idle connections cheaply.</dd>
+  <dt>Rate limiting and access control</dt>
+  <dd>Limits requests per client (nginx's <code>limit_req</code>), caps body sizes, blocks address ranges and adds simple authentication. The algorithms are in <a href="13-resilience-patterns.html">Resilience patterns</a>.</dd>
+  <dt>Connection management</dt>
+  <dd>Accepts tens of thousands of client connections and multiplexes their requests onto a small pool of keep-alive connections to each backend, the reuse you met in the <a href="#connection-reuse">primer</a>.</dd>
+  <dt>Hygiene</dt>
+  <dd>Access logs, request IDs, security headers, timeouts, and hiding the software and addresses of the servers behind it.</dd>
+</dl>
+
+<p>A typical nginx front door for the shop shows several of these at once:</p>
+
+<pre class="code" data-lang="nginx"><code>server {
+    listen 443 ssl;
+    http2 on;
+    server_name www.shop.example api.shop.example;
+    ssl_certificate     /etc/nginx/tls/shop.crt;
+    ssl_certificate_key /etc/nginx/tls/shop.key;
+
+    gzip on;
+    gzip_types application/json text/css application/javascript;
+    client_max_body_size 1m;
+
+    location /v1/ {
+        proxy_pass http://api_pool;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    location / {
+        proxy_pass http://web_pool;
+    }
+}</code></pre>
+
+<h3 id="client-ip">Who is the client? Forwarded headers</h3>
+
+<p>Behind a reverse proxy, the application sees every request coming from the proxy's address. Rate limits, fraud checks, geolocation and audit logs all need the real client address, so proxies pass it along in headers: <code>X-Forwarded-For</code> (a list: the client, then each proxy it passed through), <code>X-Forwarded-Proto</code> (whether the client used HTTPS) and <code>X-Forwarded-Host</code>, or the standard <code>Forwarded</code> header that combines them (RFC 7239). A layer 4 proxy cannot add HTTP headers, so it uses the <strong>PROXY protocol</strong> (from HAProxy), which prepends the original addresses to the TCP stream.</p>
+
+<p>These headers are only as trustworthy as whoever wrote them. A client can send <code>X-Forwarded-For: 127.0.0.1</code> itself, and a naive application will believe it is talking to localhost. Configure the application (or nginx's <code>set_real_ip_from</code> and <code>real_ip_header</code>) with the addresses of your own proxies, and take the right-most address in the list that is not one of them.</p>
+
+<h3 id="proxy-lb-gateway">Reverse proxy, load balancer or API gateway?</h3>
+
+<p>The same software (nginx, HAProxy, Envoy) can play all of these roles, so the useful distinction is the job, not the product:</p>
+
+<table>
+  <thead><tr><th>Component</th><th>Main job</th><th>Typical features</th><th>Taught in</th></tr></thead>
+  <tbody>
+    <tr><td>Reverse proxy</td><td>Stand in front of servers and handle traffic on their behalf</td><td>TLS termination, compression, caching, routing, buffering</td><td>This module</td></tr>
+    <tr><td>Load balancer</td><td>Spread work over a pool of interchangeable instances and survive their failures</td><td>Algorithms, health checks, draining, affinity, layer 4 or 7</td><td><a href="05-load-balancing.html">Load balancing</a></td></tr>
+    <tr><td>API gateway</td><td>Manage APIs as products for many consumers</td><td>Authentication, API keys, quotas, transformation, versioning, developer portal</td><td><a href="../apis/08-api-gateways.html">API gateways</a></td></tr>
+    <tr><td>Service mesh sidecar</td><td>The same proxy features for service-to-service calls</td><td>Mutual TLS, retries, timeouts, telemetry</td><td><a href="11-architecture-styles.html">Architecture styles</a></td></tr>
+    <tr><td>CDN</td><td>A worldwide fleet of reverse proxies at the edge</td><td>Caching near users, DDoS absorption, WAF, edge compute</td><td>This module</td></tr>
+  </tbody>
+</table>
+
+<p>A reverse proxy that forwards to more than one backend and checks their health has become a load balancer; add authentication, API keys and quotas and it has become an API gateway. In a small system one nginx does all three. In the shop, the CDN is the outer reverse proxy, a cloud load balancer spreads traffic over the API servers, and an API gateway in front of the partner API handles <code>acme-logistics</code>'s keys and quotas.</p>
+
+<h2 id="shop-edge">Putting it together: the shop's front door</h2>
+
+<p>Here is the path of alice's request for a product page, with the choices this module has argued for:</p>
+
+<ol>
+  <li><strong>DNS.</strong> <code>www.shop.example</code> is a <code>CNAME</code> to the CDN's hostname with a one-hour TTL; the apex <code>shop.example</code> uses an alias record and redirects to <code>www</code>. The CDN's own DNS (or anycast) puts alice on the Paris edge.</li>
+  <li><strong>CDN edge.</strong> TLS 1.3 and HTTP/3 terminate about 10 ms from alice. Images, scripts and styles have versioned URLs and one-year TTLs, the product page HTML is cached for 300 seconds with <code>stale-while-revalidate</code>, and the cart and checkout pass straight through over warm connections. The WAF and rate limits run here.</li>
+  <li><strong>Origin shield.</strong> Edge misses go to a shield near the origin region, which collapses them.</li>
+  <li><strong>Origin.</strong> For the API, GeoDNS with health checks (60-second TTL) or the CDN's own origin failover chooses between the EU and US regions. In each region a load balancer and reverse proxies terminate the CDN's connections, micro-cache hot responses and pass requests to the API servers (<a href="05-load-balancing.html">Load balancing</a>), which use Redis and PostgreSQL behind them (<a href="06-caching.html">Caching</a>, <a href="07-databases.html">Databases</a>).</li>
+</ol>
+
+<p>Most of the shop's traffic, measured in bytes, never gets past step 2, and the servers that do the real work see a small, steady fraction of what users send.</p>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th><th>Use when</th></tr></thead>
+  <tbody>
+    <tr><td>Short DNS TTL (30 to 60 s)</td><td>Fast failover and changes</td><td>More queries and lookup latency, more dependence on the DNS provider</td><td>Failover and GSLB records</td></tr>
+    <tr><td>Long DNS TTL (hours)</td><td>Fewer lookups, survives DNS outages from caches</td><td>Changes and failover take hours to reach everyone</td><td>NS, MX and other stable records</td></tr>
+    <tr><td>Round-robin DNS</td><td>Trivial spreading over a few addresses</td><td>No health awareness, uneven split</td><td>Several load balancer addresses</td></tr>
+    <tr><td>GeoDNS and latency routing</td><td>Users sent to a nearby region, data residency rules</td><td>Sees the resolver, not the user; failover bounded by the TTL</td><td>Multi-region services</td></tr>
+    <tr><td>Anycast</td><td>One address everywhere, failover in seconds, DDoS absorption</td><td>Needs addresses and BGP, coarse control, rare connection resets</td><td>DNS, CDNs, global entry points</td></tr>
+    <tr><td>Pull CDN</td><td>No upload step, stores only what is requested</td><td>Cold misses, origin must absorb misses</td><td>Web assets, images, public pages</td></tr>
+    <tr><td>Push CDN</td><td>No cold misses, origin not needed at request time</td><td>Upload management, storage for everything pushed</td><td>Large, predictable files and video libraries</td></tr>
+    <tr><td>Purge</td><td>Fix content without changing URLs</td><td>Propagation delay, does not reach browsers, risk of stampedes</td><td>HTML pages and API resources</td></tr>
+    <tr><td>Versioned URLs</td><td>Instant, browser-safe updates and year-long caching</td><td>Build tooling; references must change</td><td>Scripts, styles, images, media segments</td></tr>
+    <tr><td>Origin shield</td><td>Higher hit ratio, far fewer origin requests, request collapsing</td><td>An extra hop on misses, extra cost</td><td>Large catalogues, origins that must be protected</td></tr>
+    <tr><td>Edge compute</td><td>Logic milliseconds from users, bad traffic stopped early</td><td>CPU limits, eventual consistency, vendor lock-in</td><td>Redirects, token checks, A/B tests, waiting rooms</td></tr>
+    <tr><td>Reverse proxy in front of the app</td><td>TLS, compression, caching, buffering and limits in one place</td><td>One more component to run and make highly available</td><td>In front of almost every application</td></tr>
+    <tr><td>HTTP/2 and HTTP/3 at the edge</td><td>Fewer connections, less head-of-line blocking, faster setup with QUIC</td><td>UDP blocked on some networks, more complex stacks</td><td>Every client-facing endpoint</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: trace DNS, time a request and run a caching reverse proxy</h2>
+<p class="lab-goal">Goal: follow a DNS lookup down from the root with <code>dig</code>, watch TTLs count down, split a request's latency into DNS, connect, TLS and first byte with <code>curl</code>, then run nginx 1.27 on port 8080 as a caching reverse proxy in front of a deliberately slow Python origin on the <code>sdlab</code> Docker network. You will see MISS turn into HIT, compare the latencies, watch <code>stale-while-revalidate</code> and request collapsing at work, and "purge" a file by changing its version. You need Docker, <code>dig</code> (built into macOS; <code>dnsutils</code> on Debian and Ubuntu), <code>curl</code> 7.84 or later and <code>jq</code>. It takes about 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create a working folder and the shared Docker network (the second command does nothing if <code>sdlab</code> already exists from another lab).</p>
+<pre class="shell"><code>mkdir -p ~/sd-edge-lab/nginx &amp;&amp; cd ~/sd-edge-lab
+docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab</code></pre>
+</li>
+<li>
+<p>Trace a real lookup the way a recursive resolver does it. <code>+trace</code> makes <code>dig</code> start at the root and follow every referral itself; <code>+nodnssec</code> hides the signature records to keep the output short. Wikipedia is a good subject because its address is chosen by GeoDNS.</p>
+<pre class="shell"><code>dig +trace +nodnssec www.wikipedia.org</code></pre>
+<pre class="output"><code>.			431612	IN	NS	a.root-servers.net.
+.			431612	IN	NS	b.root-servers.net.
+(11 more root servers)
+;; Received 239 bytes from 192.168.1.1#53(192.168.1.1) in 9 ms
+
+org.			172800	IN	NS	v0n0.pir-ns.org.
+org.			172800	IN	NS	v0n1.pir-ns.org.
+(4 more .org servers)
+;; Received 642 bytes from 198.41.0.4#53(a.root-servers.net) in 21 ms
+
+wikipedia.org.		3600	IN	NS	ns0.wikimedia.org.
+wikipedia.org.		3600	IN	NS	ns1.wikimedia.org.
+wikipedia.org.		3600	IN	NS	ns2.wikimedia.org.
+;; Received 140 bytes from 199.19.56.1#53(v0n0.pir-ns.org) in 28 ms
+
+www.wikipedia.org.	86400	IN	CNAME	dyna.wikimedia.org.
+dyna.wikimedia.org.	600	IN	A	185.15.59.224
+;; Received 92 bytes from 208.80.154.238#53(ns0.wikimedia.org) in 17 ms</code></pre>
+<p>Read it as the stepper earlier in this module: your local resolver supplied the root list, a root server referred you to the <code>.org</code> servers, a <code>.org</code> server referred you to Wikimedia's name servers, and <code>ns0.wikimedia.org</code> answered authoritatively with a <code>CNAME</code> (cacheable for a day) and a GeoDNS address (cacheable for 10 minutes). Your addresses and times will differ. Some company and hotel networks block DNS queries to anything but their own resolver; if the trace stops after the first block, run the remaining steps anyway, or try again from another network.</p>
+</li>
+<li>
+<p>Now ask your normal resolver twice, ten seconds apart, and watch the TTLs count down. You are being served from the resolver's cache, and each answer tells you how long it may still be kept.</p>
+<pre class="shell"><code>dig +noall +answer www.wikipedia.org
+sleep 10
+dig +noall +answer www.wikipedia.org</code></pre>
+<pre class="output"><code>www.wikipedia.org.	72214	IN	CNAME	dyna.wikimedia.org.
+dyna.wikimedia.org.	412	IN	A	185.15.59.224
+www.wikipedia.org.	72204	IN	CNAME	dyna.wikimedia.org.
+dyna.wikimedia.org.	402	IN	A	185.15.59.224</code></pre>
+<p>When the <code>A</code> record's TTL reaches zero, the resolver asks Wikimedia again and the count restarts from 600. A colleague on another continent gets a different address for <code>dyna.wikimedia.org</code>: that is GeoDNS.</p>
+</li>
+<li>
+<p>Look at a few other record types, and at a name that does not exist. The <code>SOA</code> record in the authority section of the NXDOMAIN answer is what tells resolvers how long to cache the "no such name" result.</p>
+<pre class="shell"><code>dig +short NS wikipedia.org
+dig +short MX wikipedia.org
+dig +short CAA wikipedia.org
+dig nosuchname.wikipedia.org | grep -E 'status|SOA'</code></pre>
+<pre class="output"><code>ns0.wikimedia.org.
+ns1.wikimedia.org.
+ns2.wikimedia.org.
+10 mx-in1001.wikimedia.org.
+10 mx-in2001.wikimedia.org.
+0 issue "letsencrypt.org"
+0 issue "pki.goog"
+0 iodef "mailto:dns-admin@wikimedia.org"
+;; -&gt;&gt;HEADER&lt;&lt;- opcode: QUERY, status: NXDOMAIN, id: 37165
+wikipedia.org.		900	IN	SOA	ns0.wikimedia.org. hostmaster.wikimedia.org. 2026112518 43200 7200 1209600 3600</code></pre>
+<p>The last field of the <code>SOA</code> (3600) is the zone's negative-caching TTL; the resolver reports 900 seconds, the smaller of that and the <code>SOA</code> record's own TTL, possibly capped further by the resolver. For that long, it will tell anyone who asks that <code>nosuchname.wikipedia.org</code> does not exist.</p>
+</li>
+<li>
+<p>Time a request with <code>curl</code>. The <code>-w</code> timers are cumulative seconds from the start: DNS lookup finished, TCP connected, TLS finished, first byte received, done.</p>
+<pre class="shell"><code>curl -s -o /dev/null -w 'dns %{time_namelookup}  connect %{time_connect}  tls %{time_appconnect}  first byte %{time_starttransfer}  total %{time_total}  http/%{http_version}\n' https://www.wikipedia.org/</code></pre>
+<pre class="output"><code>dns 0.018494  connect 0.087805  tls 0.164746  first byte 0.253229  total 0.438031  http/2</code></pre>
+<p>Subtract neighbours to get each phase: here DNS took 18 ms, the TCP handshake 69 ms (one round trip), TLS 77 ms (one more round trip: TLS 1.3), and the server's answer another 88 ms. Then fetch the same URL twice in one <code>curl</code> command, so the second transfer can reuse the first one's connection:</p>
+<pre class="shell"><code>curl -s -o /dev/null -o /dev/null -w 'new connections %{num_connects}  connect %{time_connect}  tls %{time_appconnect}  first byte %{time_starttransfer}\n' https://www.wikipedia.org/ https://www.wikipedia.org/</code></pre>
+<pre class="output"><code>new connections 1  connect 0.077401  tls 0.158516  first byte 0.253333
+new connections 0  connect 0.000000  tls 0.000000  first byte 0.080129</code></pre>
+<p>The reused connection skips the handshakes, and its first byte arrives after one round trip instead of three: <a href="#handshake-cost">the figure</a> from the primer, measured.</p>
+</li>
+<li>
+<p>Save the origin. It uses only the Python standard library, waits <code>DELAY_MS</code> (500 ms) before every response so that cache hits stand out, logs every request it receives, and sends a different <code>Cache-Control</code> header for each kind of content: images for a day, a versioned stylesheet for a year, product JSON for 10 seconds in shared caches with 30 seconds of <code>stale-while-revalidate</code>, and a private, uncacheable cart.</p>
+<pre class="shell"><code>cat &gt; origin.py &lt;&lt;'EOF'
+import itertools, json, os, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+PORT = int(os.environ.get("PORT", "8081"))
+DELAY = float(os.environ.get("DELAY_MS", "500")) / 1000
+IMAGE = b"\xff\xd8\xff" + bytes(200_000)          # a fake 200 KB JPEG
+counter = itertools.count(1)
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):                   # we print our own log line
+        pass
+
+    def send(self, status, ctype, body, cache):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        n = next(counter)
+        url = urlsplit(self.path)
+        print(f"origin request {n}: {self.path}", flush=True)
+        time.sleep(DELAY)                             # a slow origin
+        now = time.strftime("%H:%M:%S")
+        if url.path.startswith("/images/"):
+            self.send(200, "image/jpeg", IMAGE, "public, max-age=86400")
+        elif url.path == "/static/app.css":
+            v = parse_qs(url.query).get("v", ["1"])[0]
+            css = f"/* app.css version {v}, built {now} */\nbody {{ font-family: sans-serif; }}\n"
+            self.send(200, "text/css", css.encode(), "public, max-age=31536000, immutable")
+        elif url.path.startswith("/products/"):
+            doc = {"id": url.path.rsplit("/", 1)[-1], "price_cents": 2500, "generated_at": now}
+            self.send(200, "application/json", (json.dumps(doc) + "\n").encode(),
+                      "public, max-age=5, s-maxage=10, stale-while-revalidate=30")
+        elif url.path == "/api/cart":
+            doc = {"items": 2, "client": self.headers.get("X-Forwarded-For"), "generated_at": now}
+            self.send(200, "application/json", (json.dumps(doc) + "\n").encode(), "private, no-store")
+        else:
+            self.send(404, "text/plain", b"not found\n", "no-store")
+
+print(f"origin listening on :{PORT}, {DELAY * 1000:.0f} ms per response", flush=True)
+ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+EOF</code></pre>
+</li>
+<li>
+<p>Start the origin on <code>sdlab</code> under the name <code>origin</code>, also published on port 8081 so you can reach it directly, and time a request to it. Every response takes half a second.</p>
+<pre class="shell"><code>docker run -d --name origin --network sdlab -p 8081:8081 -v "$PWD/origin.py:/app/origin.py:ro" python:3.13-slim python /app/origin.py
+sleep 2
+curl -s -o /dev/null -w '%{http_code} in %{time_total} s\n' http://127.0.0.1:8081/images/mug.jpg</code></pre>
+<pre class="output"><code>200 in 0.508711 s</code></pre>
+</li>
+<li>
+<p>Write the nginx configuration. Read it top to bottom: <code>proxy_cache_path</code> creates a cache on disk with a 10 MB shared-memory zone called <code>shop</code> for the keys (about 80,000 of them) and at most 1 GB of responses; the <code>upstream</code> block keeps up to 16 idle keep-alive connections to the origin (which is why the <code>location</code> asks for HTTP/1.1 and clears the <code>Connection</code> header); <code>proxy_cache shop</code> turns caching on; <code>proxy_cache_lock</code> collapses concurrent misses for the same key into one origin request; <code>proxy_cache_background_update</code> lets an expired entry be served while it is refreshed, when the origin allowed that with <code>stale-while-revalidate</code>; <code>proxy_cache_use_stale</code> serves stale entries when the origin fails; and <code>add_header</code> reports what the cache did.</p>
+<pre class="shell"><code>cat &gt; nginx/shop.conf &lt;&lt;'EOF'
+proxy_cache_path /var/cache/nginx/shop levels=1:2 keys_zone=shop:10m max_size=1g inactive=60m use_temp_path=off;
+
+upstream shop_origin {
+    server origin:8081;
+    keepalive 16;
+}
+
+server {
+    listen 8080;
+
+    location / {
+        proxy_pass http://shop_origin;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        proxy_cache shop;
+        proxy_cache_lock on;
+        proxy_cache_background_update on;
+        proxy_cache_use_stale error timeout http_500 http_502 http_503 http_504;
+        add_header X-Cache-Status $upstream_cache_status always;
+    }
+}
+EOF</code></pre>
+<p>No <code>proxy_cache_valid</code> line is needed: nginx follows the origin's <code>Cache-Control</code> header, uses <code>s-maxage</code> over <code>max-age</code> because it is a shared cache, and never stores responses marked <code>private</code> or <code>no-store</code>. The cache key is the default, <code>$scheme$proxy_host$request_uri</code>, so the query string is part of it.</p>
+</li>
+<li>
+<p>Start nginx 1.27 on port 8080. Mounting the folder over <code>/etc/nginx/conf.d</code> replaces the image's default site with yours. The origin must already be running, because nginx resolves <code>origin</code> once, at start-up (the DNS pitfall from earlier in this module). Check the configuration:</p>
+<pre class="shell"><code>docker run -d --name proxy --network sdlab -p 8080:8080 -v "$PWD/nginx:/etc/nginx/conf.d:ro" nginx:1.27
+sleep 1
+docker exec proxy nginx -t</code></pre>
+<pre class="output"><code>nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful</code></pre>
+</li>
+<li>
+<p>Request the same image three times through the proxy. The first request misses and pays the origin's 500 ms; the next two are hits served from nginx's cache in a few milliseconds. Then check the origin's log: it saw the image once.</p>
+<pre class="shell"><code>for i in 1 2 3; do curl -s -o /dev/null -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/images/mug.jpg; done
+docker logs origin</code></pre>
+<pre class="output"><code>MISS in 0.512408 s
+HIT in 0.004127 s
+HIT in 0.003310 s
+origin listening on :8081, 500 ms per response
+origin request 1: /images/mug.jpg
+origin request 2: /images/mug.jpg</code></pre>
+<p>Origin request 1 was your direct request in step 7; request 2 is the proxy's single fill. A hit is over a hundred times faster than the origin, and at a 95% hit ratio the origin would do one twentieth of the work. (<code>%header{...}</code> needs <code>curl</code> 7.84 or later; with an older one, use <code>curl -s -D - -o /dev/null URL | grep -i x-cache</code>.)</p>
+</li>
+<li>
+<p>The cart is private. Request it twice: both are misses that go to the origin, because nginx refuses to store a response marked <code>private, no-store</code>. Notice the <code>client</code> field: the origin sees the proxy's connection, and learns your address only from the <code>X-Forwarded-For</code> header nginx added.</p>
+<pre class="shell"><code>for i in 1 2; do curl -s -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/api/cart; done</code></pre>
+<pre class="output"><code>{"items": 2, "client": "192.168.65.1", "generated_at": "10:15:02"}
+MISS in 0.506118 s
+{"items": 2, "client": "192.168.65.1", "generated_at": "10:15:03"}
+MISS in 0.505327 s</code></pre>
+<p>Your address will differ: it is Docker's gateway, which is how your laptop appears from inside Docker (often <code>192.168.65.1</code> with Docker Desktop and <code>172.x.0.1</code> on Linux).</p>
+</li>
+<li>
+<p>Watch <code>s-maxage</code> and <code>stale-while-revalidate</code>. The product is fresh in the proxy for 10 seconds. After that, the first request gets the stale copy at once (<code>STALE</code>) while nginx refreshes it in the background, and the next request gets the new copy, with a later <code>generated_at</code>.</p>
+<pre class="shell"><code>curl -s -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/products/42
+curl -s -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/products/42
+sleep 11
+curl -s -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/products/42
+sleep 1
+curl -s -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/products/42</code></pre>
+<pre class="output"><code>{"id": "42", "price_cents": 2500, "generated_at": "10:16:01"}
+MISS in 0.508230 s
+{"id": "42", "price_cents": 2500, "generated_at": "10:16:01"}
+HIT in 0.002941 s
+{"id": "42", "price_cents": 2500, "generated_at": "10:16:01"}
+STALE in 0.003512 s
+{"id": "42", "price_cents": 2500, "generated_at": "10:16:13"}
+HIT in 0.002688 s</code></pre>
+<p>No user waited for the origin after the first request. Without <code>stale-while-revalidate</code> in the origin's header, the third request would have been an <code>EXPIRED</code> miss taking 500 ms.</p>
+</li>
+<li>
+<p>See request collapsing. Send five simultaneous requests for an image nobody has asked for yet. One request fetches it while the other four wait for that fill instead of each going to the origin, and the origin's log shows a single request for it. The waiting requests finish at about one second rather than half a second, because nginx re-checks a held cache lock every 500 ms.</p>
+<pre class="shell"><code>seq 5 | xargs -P 5 -I{} curl -s -o /dev/null -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/images/bag.jpg
+docker logs origin 2&gt;&amp;1 | grep -c bag.jpg</code></pre>
+<pre class="output"><code>MISS in 0.511904 s
+HIT in 1.006371 s
+HIT in 1.006920 s
+HIT in 1.007233 s
+HIT in 1.007809 s
+1</code></pre>
+<p>Remove <code>proxy_cache_lock on;</code> and repeat with a new file name, and the count becomes 5: a small stampede. A CDN's shield does the same collapsing across hundreds of edges.</p>
+</li>
+<li>
+<p>"Purge" with a versioned URL. Open-source nginx has no purge command (NGINX Plus and third-party modules add one; on a CDN you would call its purge API), and the stylesheet is cached for a year with <code>immutable</code> anyway. So publish the new version under a new URL. Version 1 is fetched once and then served from cache; version 2 is a guaranteed miss, then a hit; and pages that still reference version 1 keep working.</p>
+<pre class="shell"><code>curl -s -w '%header{x-cache-status}\n' 'http://127.0.0.1:8080/static/app.css?v=1'
+curl -s -w '%header{x-cache-status}\n' 'http://127.0.0.1:8080/static/app.css?v=1'
+curl -s -w '%header{x-cache-status}\n' 'http://127.0.0.1:8080/static/app.css?v=2'
+curl -s -w '%header{x-cache-status}\n' 'http://127.0.0.1:8080/static/app.css?v=2'</code></pre>
+<pre class="output"><code>/* app.css version 1, built 10:17:30 */
+body { font-family: sans-serif; }
+MISS
+/* app.css version 1, built 10:17:30 */
+body { font-family: sans-serif; }
+HIT
+/* app.css version 2, built 10:17:41 */
+body { font-family: sans-serif; }
+MISS
+/* app.css version 2, built 10:17:41 */
+body { font-family: sans-serif; }
+HIT</code></pre>
+</li>
+<li>
+<p>Look inside the cache. Each entry is a file whose header records its cache key: the scheme, the upstream name and the request URI with its query string, so the two stylesheet versions are separate entries. The private cart is not there.</p>
+<pre class="shell"><code>docker exec proxy sh -c 'grep -ah "^KEY:" -r /var/cache/nginx/shop | sort'</code></pre>
+<pre class="output"><code>KEY: httpshop_origin/images/bag.jpg
+KEY: httpshop_origin/images/mug.jpg
+KEY: httpshop_origin/products/42
+KEY: httpshop_origin/static/app.css?v=1
+KEY: httpshop_origin/static/app.css?v=2</code></pre>
+</li>
+<li>
+<p>Clean up: remove both containers and the network, then the folder.</p>
+<pre class="shell"><code>docker rm -f proxy origin
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-edge-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>dig +trace +nodnssec www.wikipedia.org</code></td><td>Resolve a name from the root down, printing every referral.</td></tr>
+    <tr><td><code>dig +noall +answer www.wikipedia.org</code></td><td>Show only the answer records, with their remaining TTLs.</td></tr>
+    <tr><td><code>dig +short MX wikipedia.org</code></td><td>Query one record type and print just the values.</td></tr>
+    <tr><td><code>dig nosuchname.wikipedia.org</code></td><td>See an NXDOMAIN answer and the <code>SOA</code> record that sets its negative-caching TTL.</td></tr>
+    <tr><td><code>dig +short CH TXT id.server @1.1.1.1</code></td><td>Ask an anycast resolver which site answered you.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -w 'dns %{time_namelookup}  connect %{time_connect}  tls %{time_appconnect}  first byte %{time_starttransfer}\n' https://www.wikipedia.org/</code></td><td>Split a request's latency into DNS, TCP, TLS and time to first byte.</td></tr>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network the lab's containers use.</td></tr>
+    <tr><td><code>docker run -d --name origin --network sdlab -p 8081:8081 -v "$PWD/origin.py:/app/origin.py:ro" python:3.13-slim python /app/origin.py</code></td><td>Run the slow Python origin.</td></tr>
+    <tr><td><code>docker run -d --name proxy --network sdlab -p 8080:8080 -v "$PWD/nginx:/etc/nginx/conf.d:ro" nginx:1.27</code></td><td>Run nginx 1.27 with your configuration folder.</td></tr>
+    <tr><td><code>docker exec proxy nginx -t</code></td><td>Check the nginx configuration.</td></tr>
+    <tr><td><code>docker exec proxy nginx -s reload</code></td><td>Reload nginx after editing the configuration, without dropping connections.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -w '%header{x-cache-status} in %{time_total} s\n' http://127.0.0.1:8080/images/mug.jpg</code></td><td>Show whether the proxy's cache hit or missed, and how long the request took.</td></tr>
+    <tr><td><code>docker logs origin</code></td><td>See which requests reached the origin.</td></tr>
+    <tr><td><code>docker exec proxy sh -c 'grep -ah "^KEY:" -r /var/cache/nginx/shop | sort'</code></td><td>List the cache keys stored on disk.</td></tr>
+    <tr><td><code>docker rm -f proxy origin</code></td><td>Stop and remove the lab containers.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>The shop's EU region fails. Its DNS record had a 24-hour TTL, so during the incident you lower it to 60 seconds and point the record at the US region. Why are many users still sent to the dead region hours later, and what should you have done?</summary>
+  <div><p>Resolvers that cached the record before your change keep it for up to the old TTL, 24 hours, and never see the new 60-second value until their copy expires. Lowering a TTL only helps once the old TTL has run out. Records you may need to fail over should carry a short TTL (30 to 60 seconds) all the time, or sit behind an anycast or CDN address so failover happens without a DNS change; for planned moves, lower the TTL at least one old TTL in advance.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>You want <code>shop.example</code> (without <code>www</code>) to point at your CDN, which gives you the hostname <code>shop.cdn-provider.example</code>. Why can you not add a <code>CNAME</code>, and what are your options?</summary>
+  <div><p><code>shop.example</code> is the zone apex, which must hold the <code>SOA</code> and <code>NS</code> records (and usually <code>MX</code> and <code>TXT</code>), and a <code>CNAME</code> may not coexist with any other record at the same name. Use your DNS provider's alias feature (Route 53 alias, Cloudflare CNAME flattening, Azure alias records), which answers with the target's current addresses; or point the apex at a fixed or anycast address that redirects to <code>www.shop.example</code>; or publish an <code>HTTPS</code> record in alias mode for browsers that support it.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The CDN's hit ratio for product images rises from 95% to 99%. By what factor does the traffic reaching the origin change, and why does the last percent matter so much?</summary>
+  <div><p>The origin sees the misses: 5% before and 1% after, so its traffic falls by a factor of five. For the shop's 28 Gbit/s peak of image traffic that is about 1.4 Gbit/s down to about 0.3 Gbit/s. Because origin load is proportional to one minus the hit ratio, each point near the top is worth far more than a point at 60%.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A developer adds the session cookie to the CDN cache key "to be safe". What happens to the hit ratio, and what would have happened if they had left the cookie out but the page showed the logged-in user's name?</summary>
+  <div><p>With a per-user value in the key, every user gets their own copy, nothing is shared and the hit ratio for those pages falls to almost zero, so the origin takes the full load. Leaving the cookie out while the response depends on it is worse: the first user's personalised page is cached and served to everyone else, leaking their data. The right fix is to make shared pages identical for everyone (personal bits loaded separately and marked <code>private</code>) or to keep personalised responses out of the shared cache entirely.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop's stylesheet is served as <code>/static/style.css</code> with <code>Cache-Control: public, max-age=31536000</code>. A bug fix is deployed and the CDN is purged, yet some users still see the bug a week later. Why, and how should assets be served instead?</summary>
+  <div><p>The purge cleared the CDN, but browsers (and any intermediate proxies) that already stored <code>style.css</code> may keep using it for a year without asking. Put a version or content hash in the URL (<code>style.4be21f.css</code>) and reference it from HTML with a short TTL; a fix then gets a new URL that every cache misses, while the old file can stay cached with <code>immutable</code> forever.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why can anycast move users away from a failed site within seconds, while health-checked GeoDNS usually takes minutes? Name one thing anycast cannot do that GeoDNS can.</summary>
+  <div><p>With anycast the failed site withdraws its BGP route and routers redirect packets for the same address to the next-best site; no client or resolver has to learn anything new. GeoDNS must first detect the failure with several health checks, and then every cached answer has to expire (the TTL) before clients look up the new address. GeoDNS, however, gives fine control: exact weights, per-country rules for data residency, or sending one customer to one region, which BGP routing cannot express.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A product page makes 80 requests to <code>www.shop.example</code> from Singapore, about 230 ms from the origin. Roughly what does HTTP/1.1 without a CDN cost in connection setup compared with HTTP/2 through a CDN edge in Singapore?</summary>
+  <div><p>With HTTP/1.1 the browser opens about six connections, each needing a TCP and a TLS 1.3 handshake, about two round trips or 460 ms before the first request, and then the 80 requests queue on six connections, each request costing another 230 ms round trip. With HTTP/2 to a local edge, one connection is set up in about two short round trips (a few milliseconds each), all 80 requests are multiplexed on it, cached ones are answered by the edge, and only misses cross to the origin over the CDN's warm connections.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your application rate-limits by client IP address and sits behind nginx. Every request appears to come from the same address. What went wrong, and what is the safe fix?</summary>
+  <div><p>The application is reading the TCP peer address, which is nginx's. The client's address is in <code>X-Forwarded-For</code>, added by nginx. But the header can also be sent by clients, so trust it only from your own proxies: configure the list of proxy addresses (for example nginx's <code>set_real_ip_from</code> with <code>real_ip_header X-Forwarded-For</code>, or your framework's trusted-proxies setting) and take the right-most address that is not one of them.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Every new HTTPS connection costs round trips before the first byte: one for TCP, one for TLS 1.3 (two for TLS 1.2), then the request. Reuse connections at every hop and terminate them close to users; HTTP/2 multiplexes requests on one connection and HTTP/3 over QUIC sets up in one round trip.</li>
+  <li>DNS is a hierarchy of delegations (root, TLD, authoritative) walked by recursive resolvers on behalf of stub resolvers, and its scale comes from caching: answers live for their TTL in resolvers shared by many users.</li>
+  <li>A TTL is a promise about staleness. Short TTLs give fast changes and failover at the cost of queries and dependence on the DNS provider; lower TTLs before a change, not during it. Negative answers are cached too.</li>
+  <li>Know the record types: <code>A</code>, <code>AAAA</code>, <code>CNAME</code> (never at the apex; use alias records), <code>MX</code>, <code>TXT</code>, <code>NS</code>, <code>SRV</code>, <code>CAA</code>, plus <code>SOA</code> and <code>HTTPS</code>.</li>
+  <li>DNS steers traffic with round-robin, weighted, latency, geolocation and health-checked failover policies, but it sees the resolver rather than the user and fails over only as fast as detection plus the TTL.</li>
+  <li>Anycast announces one address from many sites; routing picks a nearby one, failover takes seconds and attacks are spread out. It powers DNS, many CDNs and global front doors.</li>
+  <li>A CDN is a worldwide fleet of caching reverse proxies. Pull CDNs fill on demand; push CDNs are loaded in advance. The cache key must contain exactly what changes the response, and <code>Cache-Control</code> (<code>s-maxage</code>, <code>stale-while-revalidate</code>, <code>private</code>, <code>immutable</code>) tells it what to keep.</li>
+  <li>Version every asset you can and purge only what you cannot. An origin shield collapses misses from all edges, so the origin serves each object about once; the shop's 100 TB a day of images becomes about 1 TB from the origin.</li>
+  <li>CDNs also accelerate uncacheable traffic, run code at the edge and absorb DDoS attacks with a WAF in front, provided the origin accepts traffic only from the CDN.</li>
+  <li>A forward proxy acts for clients (egress control, a fixed outbound address); a reverse proxy acts for servers (TLS termination, compression, caching, routing, buffering, rate limiting). Add health-checked pools and it is a load balancer; add keys and quotas and it is an API gateway.</li>
+</ul>
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

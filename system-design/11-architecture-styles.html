@@ -1,0 +1,1329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monoliths, microservices and serverless | System Design | Field Guide</title>
+<meta name="description" content="Architecture styles explained: layered and modular monoliths, microservices and their costs, the distributed monolith, Conway's law, bounded contexts, synchronous and asynchronous calls, service discovery, API gateways and backends for frontends, sidecars and service mesh, serverless, hexagonal architecture, the strangler fig migration and cell-based architecture, with a Docker Compose lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="architecture-styles">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">11</p>
+  <h1>Monoliths, microservices and serverless</h1>
+  <p class="plate-lede">Learn how to choose and evolve the shape of a system: when one well-organised deployable beats fifty services, how to draw service boundaries, how services find and call each other, what gateways, meshes and functions add, and how to migrate safely one route at a time.</p>
+</header>
+
+<p class="lede">The earlier modules gave you building blocks: load balancers, caches, databases, queues. This module is about how you cut the shop's code into deployable pieces, because that cut decides how fast teams can ship, how failures spread and how much the network costs you. There is no winning style, only a style that fits your team size, your traffic and how sure you are about your domain today.</p>
+
+<p>It builds on <a href="03-scalability-availability.html">Scalability, availability and reliability</a> (stateless services and redundancy) and <a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a> (asynchronous messaging). The data side of splitting a system, keeping many databases consistent without one big transaction, is the whole of the next module, <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>. Throughout, the example is the shop: <code>www.shop.example</code> for the web, <code>api.shop.example</code> for the API, 10 million daily active users and about 35,000 requests per second at peak.</p>
+
+<h2 id="kitchen-and-food-court">One kitchen or a food court</h2>
+
+<p>Picture two ways to feed a crowd. The first is <strong>one restaurant kitchen</strong>: one team, one menu, one set of fridges, one till. Cooks pass dishes across the counter in a second, the head chef sees everything, and a new dish only needs a word with the person next to you. But the whole kitchen opens and closes together, one blocked drain stops every dish, and once forty cooks share the space they trip over each other.</p>
+
+<p>The second is a <strong>food court</strong>: a pizza stall, a noodle bar and a dessert stand, each with its own staff, its own fridge and its own opening hours, all sharing one till and one seating area. The noodle bar can change its menu without asking anyone, and if the pizza oven breaks the other stalls keep serving. But a customer who wants a meal from three stalls now queues three times, the stalls must agree how the shared till works, and when an order goes missing nobody is quite sure whose fault it was.</p>
+
+<p>Those are the two ends of the spectrum this module covers. The kitchen is a <strong>monolith</strong>; the food court is <strong>microservices</strong>; and <strong>serverless</strong> is a food court where you rent a stall by the minute and the landlord runs the kitchens for you.</p>
+
+<h2 id="monolith">The monolith</h2>
+
+<p>A <strong>monolith</strong> is an application built, tested and deployed as one unit: one codebase, one build artefact (a JAR, a binary, a container image) and usually one database. Many copies of it can run behind a load balancer, so a monolith is not the same as "one server"; the shop's monolith could run on 40 identical instances and still be a monolith, because all 40 run the same code and are released together.</p>
+
+<h3 id="layered">Layered architecture</h3>
+
+<p>Most monoliths are organised in <strong>layers</strong>, each of which may only call the layer below it:</p>
+
+<dl class="terms">
+  <dt>Presentation</dt><dd>HTTP handlers, HTML templates or JSON serialisation. Knows about requests and responses, nothing about stock levels.</dd>
+  <dt>Application (or service) layer</dt><dd>Use cases such as "place order" or "add to cart": it coordinates the domain objects and owns the transaction boundary.</dd>
+  <dt>Domain (business logic)</dt><dd>The rules: an order cannot be paid twice, a discount cannot exceed the price.</dd>
+  <dt>Data access</dt><dd>Repositories or an ORM (object-relational mapper) that turn objects into SQL and back.</dd>
+</dl>
+
+<p>Layers separate technical concerns, which is good, but they cut the code <em>horizontally</em>: a feature such as "gift wrapping" touches every layer, and every team touches every layer. That is why large monoliths drift towards a "big ball of mud" where anything calls anything.</p>
+
+<h3 id="modular-monolith">The modular monolith</h3>
+
+<p>A <strong>modular monolith</strong> keeps the single deployable but cuts the code <em>vertically</em> into modules by business capability: <code>catalog</code>, <code>cart</code>, <code>checkout</code>, <code>orders</code>. Each module has a small public interface, hides its internals and owns its own tables (or its own schema in the shared database), and the build fails when one module reaches into another's internals. Shopify runs one of the largest Ruby on Rails monoliths this way, with a tool called Packwerk that checks the boundaries between packages.</p>
+
+<p>The modular monolith gives you most of the design benefit of services (clear ownership, contained change) without the network. It is also the best starting point for microservices later: a module with a clean interface and its own tables can be lifted out in weeks, while a tangle of shared tables takes years.</p>
+
+<h3 id="monolith-pros-cons">Honest pros and cons</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>What a monolith does well</h4>
+    <ul>
+      <li><strong>Simple to build, test and run.</strong> One repository, one pipeline, one thing to deploy and monitor.</li>
+      <li><strong>Fast calls.</strong> A function call costs nanoseconds; a network call costs a millisecond or more and can fail.</li>
+      <li><strong>Real transactions.</strong> Placing an order, reserving stock and recording the payment can commit or roll back together in one database transaction.</li>
+      <li><strong>Easy refactoring.</strong> Your IDE can rename a method across the whole system; there is no versioned API between teams.</li>
+      <li><strong>Easy debugging.</strong> One stack trace, one log, one process to attach a debugger to.</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h4>Where it hurts</h4>
+    <ul>
+      <li><strong>Coupled releases.</strong> Every change ships with every other change, so one risky feature holds up everyone and deploys slow down as teams grow.</li>
+      <li><strong>Scale as a block.</strong> If search needs 30 CPU cores and accounts needs one, you still scale the whole application.</li>
+      <li><strong>One blast radius.</strong> A memory leak in the PDF invoice code can take down checkout.</li>
+      <li><strong>One technology stack.</strong> Upgrading the framework or the language version is all or nothing.</li>
+      <li><strong>Slow builds and onboarding</strong> once the codebase reaches millions of lines.</li>
+    </ul>
+  </div>
+</div>
+
+<h3 id="stay-monolith">When to stay a monolith</h3>
+
+<p>Stay with a (modular) monolith when the team is small (one or two teams of up to ten people), when the domain is still changing quickly, which is true of most new products, and when you cannot yet afford the platform work that services need. Martin Fowler's advice, "MonolithFirst", is to start with a monolith and split it only once you understand where the boundaries are, because boundaries drawn too early are expensive to move. Real teams have also gone the other way: in 2023 Amazon Prime Video described moving a video-monitoring tool from distributed functions and an orchestration service into a single process, cutting its infrastructure cost by over 90%.</p>
+
+<div class="callout tip">
+  <strong>A monolith can scale a long way</strong>
+  <p>Stateless monolith instances behind a load balancer, a cache and a well-indexed, replicated database comfortably serve tens of thousands of requests per second. The shop's 35,000 requests per second at peak is a scaling problem, not by itself a reason to split the code. Split when <em>teams</em> block each other or when parts of the system have truly different needs.</p>
+</div>
+
+<h2 id="microservices">Microservices</h2>
+
+<p>A <strong>microservice architecture</strong> builds one application as a suite of small services, each running in its own process, each owning its data, talking over the network through well-defined APIs or messages, and each deployable on its own. The term was popularised by James Lewis and Martin Fowler in 2014, describing what companies such as Netflix and Amazon were already doing.</p>
+
+<h3 id="soa-vs-microservices">SOA and microservices</h3>
+
+<p><strong>Service-oriented architecture (SOA)</strong>, popular in the 2000s, also split systems into services, but in a different spirit. SOA services were often large, shared one enterprise-wide data model, used SOAP and WS-* standards, and communicated through an <strong>enterprise service bus (ESB)</strong>: a central, smart piece of middleware that routed, transformed and orchestrated messages, owned by a central team. Microservices keep the idea of services and reject the central bus: "smart endpoints and dumb pipes". Routing logic and business rules live in the services, the network just carries HTTP, gRPC or messages, and each team governs its own service.</p>
+
+<table>
+  <thead><tr><th></th><th>SOA (typical)</th><th>Microservices</th></tr></thead>
+  <tbody>
+    <tr><td>Scope</td><td>Integrating many applications across an enterprise</td><td>Structuring one application</td></tr>
+    <tr><td>Communication</td><td>Enterprise service bus with routing and transformation</td><td>Direct HTTP or gRPC calls, or a plain message broker</td></tr>
+    <tr><td>Data</td><td>Often shared databases and a canonical data model</td><td>Each service owns its data</td></tr>
+    <tr><td>Governance</td><td>Central standards and a central integration team</td><td>Teams own their services end to end</td></tr>
+  </tbody>
+</table>
+
+<h3 id="microservice-traits">What makes a service a microservice</h3>
+
+<dl class="terms">
+  <dt>Independently deployable</dt><dd>The cart team can release cart on Tuesday afternoon without coordinating with anyone. If two services must always be released together, they are one service in disguise.</dd>
+  <dt>Owns its data</dt><dd>Only the inventory service reads and writes the inventory tables. Everyone else asks through its API or listens to its events. This is <em>database per service</em>, covered in depth in <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>.</dd>
+  <dt>Organised around a business capability</dt><dd>"Payments" or "shipping", not "the database layer" or "the validation tier".</dd>
+  <dt>Owned by one team</dt><dd>Amazon's rule of thumb is a "two-pizza team": small enough to feed with two pizzas. The team builds it, runs it and is paged for it ("you build it, you run it").</dd>
+  <dt>Designed for failure</dt><dd>Every call to another service can be slow or fail, so services use timeouts, retries and fallbacks (<a href="13-resilience-patterns.html">Resilience and fault tolerance</a>).</dd>
+  <dt>Automated</dt><dd>Continuous delivery, infrastructure as code and good monitoring are prerequisites, not extras: nobody can release fifty services by hand.</dd>
+</dl>
+
+<p>"Micro" says nothing useful about lines of code. A good service is as big as one team can own and as small as one business capability.</p>
+
+<h3 id="microservice-costs">Benefits and the microservice premium</h3>
+
+<table>
+  <thead><tr><th>What you gain</th><th>What you pay</th></tr></thead>
+  <tbody>
+    <tr><td>Teams release independently, many times a day</td><td>Many pipelines, repositories, dashboards and on-call rotations to run</td></tr>
+    <tr><td>Each service scales on its own (search on 30 cores, accounts on 2)</td><td>Network calls instead of function calls: latency, timeouts, partial failure</td></tr>
+    <tr><td>A failure can be contained in one service</td><td>A failure can also cascade through call chains if you are careless</td></tr>
+    <tr><td>Each team picks the right tool and upgrades on its own schedule</td><td>Many stacks to patch and many skills to hire for</td></tr>
+    <tr><td>Smaller codebases that a new joiner can understand</td><td>Understanding a whole user journey needs distributed tracing (<a href="14-observability-operations.html">Observability, deployment and operations</a>)</td></tr>
+    <tr><td>Clear ownership of data</td><td>No transactions across services: you need sagas, outboxes and eventual consistency</td></tr>
+  </tbody>
+</table>
+
+<p>Fowler calls the fixed cost of the right-hand column the <strong>microservice premium</strong>: a tax you pay before you see any benefit. It is worth paying when many teams would otherwise collide in one codebase, and a waste when three developers split a young product into twelve services.</p>
+
+<h3 id="distributed-monolith">The distributed monolith</h3>
+
+<p>The worst outcome is a <strong>distributed monolith</strong>: services that are deployed separately but cannot change separately. You pay every cost of microservices and get none of the benefits. The signs:</p>
+
+<ul>
+  <li><strong>Lockstep releases.</strong> A change to checkout needs a simultaneous change to cart, orders and payments, and they ship together on "release night".</li>
+  <li><strong>A shared database.</strong> Several services read and write the same tables, so a schema change in one breaks the others.</li>
+  <li><strong>Chatty synchronous chains.</strong> Rendering one page takes 40 calls, and one slow service makes everything slow.</li>
+  <li><strong>Shared libraries with business logic.</strong> Upgrading the common <code>shop-models</code> library forces every service to redeploy.</li>
+</ul>
+
+<h3 id="conways-law">Conway's law and team topologies</h3>
+
+<p>In 1968 Melvin Conway observed that organisations which design systems "are constrained to produce designs which are copies of the communication structures of these organizations". If the shop has a front-end team, a back-end team and a database team, it will tend to build a three-layer system, and every feature will need all three teams. If it has a checkout team and a catalogue team, it will tend to build a checkout service and a catalogue service.</p>
+
+<p>Architecture and team design therefore go together. The <strong>inverse Conway manoeuvre</strong> means shaping the teams first so the architecture you want falls out of them. The book <em>Team Topologies</em> (Skelton and Pais, 2019) names four kinds of team: <strong>stream-aligned</strong> teams that own a slice of the business end to end (checkout), <strong>platform</strong> teams that provide self-service infrastructure so stream-aligned teams do not each reinvent deployment and monitoring, <strong>enabling</strong> teams that coach, and <strong>complicated-subsystem</strong> teams for deep specialisms such as search ranking or fraud models.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="styles-title styles-desc">
+  <title id="styles-title">Monolith, microservices and serverless side by side</title>
+  <desc id="styles-desc">Three panels. The monolith is one process containing catalogue, cart, checkout and accounts modules that share one database and deploy together. Microservices are four separate services, each with its own database, calling each other over the network and deployed independently. Serverless shows three functions triggered by an HTTP request, a message and a timer, with state kept in a managed database and object storage.</desc>
+
+  <rect class="k-panel" x="12" y="12" width="224" height="306" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="36">Monolith</text>
+  <text class="k-t-sm" x="24" y="54">one deployable, one database</text>
+  <rect class="k-pod" x="32" y="66" width="184" height="120" rx="8"/>
+  <text class="k-t-sm k-t-b" x="44" y="84">one process</text>
+  <rect class="k-box" x="44" y="96" width="80" height="34" rx="5"/>
+  <text class="k-t-sm k-t-c" x="84" y="117">catalogue</text>
+  <rect class="k-box" x="132" y="96" width="80" height="34" rx="5"/>
+  <text class="k-t-sm k-t-c" x="172" y="117">cart</text>
+  <rect class="k-box" x="44" y="140" width="80" height="34" rx="5"/>
+  <text class="k-t-sm k-t-c" x="84" y="161">checkout</text>
+  <rect class="k-box" x="132" y="140" width="80" height="34" rx="5"/>
+  <text class="k-t-sm k-t-c" x="172" y="161">accounts</text>
+  <path class="k-line" d="M124 186 V222"/>
+  <use href="#i-db" x="106" y="222" width="36" height="36"/>
+  <text class="k-t-sm k-t-c" x="124" y="274">one shared database</text>
+  <text class="k-t-sm k-t-c" x="124" y="292">in-process function calls</text>
+  <text class="k-t-sm k-t-c" x="124" y="308">deploy all or nothing</text>
+
+  <rect class="k-panel" x="248" y="12" width="224" height="306" rx="10"/>
+  <text class="k-t k-t-b" x="260" y="36">Microservices</text>
+  <text class="k-t-sm" x="260" y="54">independent services, own data</text>
+  <rect class="k-pod" x="262" y="70" width="86" height="30" rx="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="305" y="89">catalogue</text>
+  <rect class="k-pod" x="372" y="70" width="86" height="30" rx="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="415" y="89">cart</text>
+  <rect class="k-pod" x="262" y="160" width="86" height="30" rx="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="305" y="179">checkout</text>
+  <rect class="k-pod" x="372" y="160" width="86" height="30" rx="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="415" y="179">payments</text>
+  <use href="#i-db" x="293" y="104" width="24" height="24"/>
+  <use href="#i-db" x="403" y="104" width="24" height="24"/>
+  <use href="#i-db" x="293" y="194" width="24" height="24"/>
+  <use href="#i-db" x="403" y="194" width="24" height="24"/>
+  <path class="k-line-helm k-dash" d="M348 85 H369" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm k-dash" d="M348 175 H369" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm k-dash" d="M340 100 V157" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm k-dash" d="M382 157 V100" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="360" y="244">a database per service</text>
+  <text class="k-t-sm k-t-c" x="360" y="274">calls cross the network</text>
+  <text class="k-t-sm k-t-c" x="360" y="292">each team owns one or more</text>
+  <text class="k-t-sm k-t-c" x="360" y="308">deploy each one on its own</text>
+
+  <rect class="k-panel" x="484" y="12" width="224" height="306" rx="10"/>
+  <text class="k-t k-t-b" x="496" y="36">Serverless</text>
+  <text class="k-t-sm" x="496" y="54">functions run on events</text>
+  <use href="#i-globe" x="498" y="68" width="28" height="28" class="i-helm"/>
+  <path class="k-line" d="M528 82 H548" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod-new" x="550" y="68" width="146" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="623" y="86">on HTTP: get price</text>
+  <use href="#i-queue" x="498" y="114" width="28" height="28" class="i-helm"/>
+  <path class="k-line" d="M528 128 H548" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod-new" x="550" y="114" width="146" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="623" y="132">on message: email</text>
+  <use href="#i-clock" x="498" y="160" width="28" height="28" class="i-helm"/>
+  <path class="k-line" d="M528 174 H548" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod-new" x="550" y="160" width="146" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="623" y="178">on timer: report</text>
+  <path class="k-line k-dash" d="M590 188 V210"/>
+  <path class="k-line k-dash" d="M650 188 V210"/>
+  <use href="#i-db" x="575" y="210" width="30" height="30"/>
+  <use href="#i-cloud" x="635" y="210" width="30" height="30"/>
+  <text class="k-t-sm k-t-c" x="590" y="256">database</text>
+  <text class="k-t-sm k-t-c" x="650" y="256">storage</text>
+  <text class="k-t-sm k-t-c" x="596" y="292">state in managed services</text>
+  <text class="k-t-sm k-t-c" x="596" y="308">scales to zero, pay per call</text>
+</svg>
+<figcaption>Three ways to cut the same shop. The monolith shares one process and one database. Microservices split along business capabilities, each with its own data, so calls become network calls. Serverless goes further: small functions run only when an event arrives, and all state lives in managed services.</figcaption>
+</figure>
+
+<h2 id="decomposition">Finding service boundaries</h2>
+
+<p>Where you cut matters more than how many pieces you end up with. A good boundary means most changes touch one service; a bad one means every feature needs three teams and a release train. Two tools help you find good boundaries.</p>
+
+<h3 id="business-capabilities">Decompose by business capability</h3>
+
+<p>A <strong>business capability</strong> is something the business does to create value, described in business words: "manage the catalogue", "take payment", "ship parcels". Capabilities are stable; the shop will take payments in ten years even if the payment provider, the code and the database all change. Cutting along capabilities rather than technical layers means a change to "how refunds work" lands in one place.</p>
+
+<h3 id="bounded-contexts">Bounded contexts from Domain-Driven Design</h3>
+
+<p><strong>Domain-Driven Design (DDD)</strong>, from Eric Evans's 2003 book, gives you a sharper tool. Its key observation is that one word means different things in different parts of a business. To the catalogue team a <em>product</em> is a listing with photos, a description and a price. To the warehouse it is a <strong>SKU</strong> (stock-keeping unit) with a shelf location and a count. To shipping it is a parcel with a weight and dimensions. Forcing all three into one shared <code>Product</code> class produces a 90-field monster that every team is afraid to touch.</p>
+
+<p>A <strong>bounded context</strong> is a boundary inside which every term has exactly one meaning, the <strong>ubiquitous language</strong> that developers and domain experts share. Each context has its own model, and contexts translate at their edges. Bounded contexts are excellent candidates for services: one context, one team, one service (or a few). A <strong>context map</strong> draws the contexts and how they relate. DDD names the common relationships:</p>
+
+<dl class="terms">
+  <dt>Customer and supplier</dt><dd>The downstream context (checkout) depends on the upstream one (payments), and the upstream team takes the downstream team's needs into account.</dd>
+  <dt>Conformist</dt><dd>The downstream context simply adopts the upstream model, typically when the upstream is a big external system that will not change for you.</dd>
+  <dt>Anti-corruption layer (ACL)</dt><dd>The downstream context translates the upstream model into its own, so a messy external or legacy model does not leak in. Payments wrapping a card provider's API is the classic case.</dd>
+  <dt>Open host service and published language</dt><dd>The upstream offers a documented API or event format for everyone, rather than custom integrations per consumer.</dd>
+  <dt>Shared kernel</dt><dd>Two contexts share a small piece of model, such as a <code>Money</code> type, and agree to change it together. Keep it tiny.</dd>
+</dl>
+
+<p>DDD also sorts contexts into <strong>subdomains</strong>: the <strong>core</strong> domain is what makes the shop different (search ranking, checkout experience) and deserves the best engineers; <strong>supporting</strong> subdomains are necessary but not special (inventory, shipping); <strong>generic</strong> subdomains are solved problems you should usually buy (payments processing, email delivery, identity).</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 370" role="img" aria-labelledby="ctx-title ctx-desc">
+  <title id="ctx-title">The shop's bounded contexts as a context map</title>
+  <desc id="ctx-desc">Ten bounded contexts and one external system arranged in three rows. Catalogue publishes product changes to search and answers price calls from cart. Cart calls checkout. Checkout calls accounts, payments, inventory and orders. Payments reaches an external card provider through an anti-corruption layer. Orders publishes events to shipping and notifications, and shipping publishes events to notifications. Each box shows what a key word means in that context, such as product equals listing in the catalogue and product equals SKU stock in inventory. Colours mark core, supporting and generic subdomains.</desc>
+
+  <rect class="s-trust" x="20" y="30" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="90" y="54">catalogue</text>
+  <text class="k-t-sm k-t-c" x="90" y="74">product = listing</text>
+  <rect class="s-trust" x="200" y="30" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="270" y="54">search</text>
+  <text class="k-t-sm k-t-c" x="270" y="74">product = document</text>
+  <rect class="k-store" x="380" y="30" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="450" y="54">accounts</text>
+  <text class="k-t-sm k-t-c" x="450" y="74">customer = profile</text>
+
+  <rect class="k-panel" x="560" y="30" width="140" height="60" rx="10"/>
+  <path class="k-line-helm" d="M572 50 H604" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm" x="612" y="54">call (sync)</text>
+  <path class="k-line-ok k-dash" d="M572 72 H604" marker-end="url(#k-arrow-ok)"/>
+  <text class="k-t-sm" x="612" y="76">event (async)</text>
+
+  <rect class="k-box" x="20" y="140" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="90" y="164">cart</text>
+  <text class="k-t-sm k-t-c" x="90" y="184">item = line + qty</text>
+  <rect class="s-trust" x="200" y="140" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="270" y="164">checkout</text>
+  <text class="k-t-sm k-t-c" x="270" y="184">order = draft</text>
+  <rect class="k-store" x="380" y="140" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="450" y="164">payments</text>
+  <text class="k-t-sm k-t-c" x="450" y="184">charge = money</text>
+  <rect class="k-ghost" x="560" y="140" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="630" y="164">card provider</text>
+  <text class="k-t-sm k-t-c" x="630" y="184">external system</text>
+
+  <rect class="k-box" x="20" y="250" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="90" y="274">inventory</text>
+  <text class="k-t-sm k-t-c" x="90" y="294">product = SKU stock</text>
+  <rect class="k-box" x="200" y="250" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="270" y="274">orders</text>
+  <text class="k-t-sm k-t-c" x="270" y="294">order = commitment</text>
+  <rect class="k-box" x="380" y="250" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="450" y="274">shipping</text>
+  <text class="k-t-sm k-t-c" x="450" y="294">order = parcel</text>
+  <rect class="k-store" x="560" y="250" width="140" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="630" y="274">notifications</text>
+  <text class="k-t-sm k-t-c" x="630" y="294">customer = email</text>
+
+  <path class="k-line-ok k-dash" d="M160 60 H197" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-helm" d="M90 137 V90" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M160 170 H197" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M325 140 L392 93" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M340 170 H377" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M520 170 H557" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-b k-t-c" x="540" y="162">ACL</text>
+  <path class="k-line-helm" d="M215 200 L152 248" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M270 200 V247" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-ok k-dash" d="M340 280 H377" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok k-dash" d="M520 280 H557" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok k-dash" d="M270 310 V326 H630 V313" marker-end="url(#k-arrow-ok)"/>
+
+  <rect class="s-trust" x="20" y="344" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="42" y="355">core domain</text>
+  <rect class="k-box" x="150" y="344" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="172" y="355">supporting</text>
+  <rect class="k-store" x="270" y="344" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="292" y="355">generic: often bought, not built</text>
+  <rect class="k-ghost" x="500" y="344" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="522" y="355">outside the shop</text>
+</svg>
+<figcaption>The shop's context map. "Product" and "order" mean different things in different contexts, which is exactly why they are separate. Synchronous calls (blue) are used where an answer is needed right now; events (green, dashed) let downstream contexts such as search, shipping and notifications react without the upstream waiting for them.</figcaption>
+</figure>
+
+<h3 id="wrong-boundaries">Signs a boundary is wrong</h3>
+
+<ul>
+  <li><strong>Chatty calls.</strong> Service A calls B ten times to do one thing, or every request to A needs a synchronous answer from B. The two probably belong together.</li>
+  <li><strong>Shared tables.</strong> Two services write to the same table. Either one of them should own it, or the boundary is in the wrong place.</li>
+  <li><strong>Lockstep deploys.</strong> A and B must always be released together. Check how often in the last quarter a change touched both.</li>
+  <li><strong>Translation everywhere.</strong> Every message between A and B needs mapping in both directions, and the teams argue about what a field means.</li>
+  <li><strong>Anaemic services.</strong> A "service" that only wraps one table with create, read, update and delete operations, with all the rules living in its callers, is a remote database, not a capability.</li>
+</ul>
+
+<p>When in doubt, make services bigger. Merging two services that should have been one is painful; splitting a well-modularised service later is routine.</p>
+
+<h2 id="communication">How services talk</h2>
+
+<p>Once code lives in different processes, every interaction is a message over a network that can be slow, lose messages or deliver them twice. There are two families of interaction, and most systems use both.</p>
+
+<h3 id="sync-calls">Synchronous calls: REST and gRPC</h3>
+
+<p>In a <strong>synchronous</strong> call the caller sends a request and waits for the answer: "what is the price of <code>p_1</code>?" REST over HTTP/1.1 or HTTP/2 with JSON is the default for public and most internal APIs. <strong>gRPC</strong> uses HTTP/2 and Protocol Buffers, a compact binary format with generated clients, and suits internal calls where latency and strict contracts matter; it also carries deadlines with each call. The APIs track covers both in detail (<a href="../apis/02-api-styles.html#grpc">API styles</a>). Synchronous calls are simple to reason about, but they couple the caller to the callee in time: if payments is down, checkout cannot finish its request.</p>
+
+<h3 id="async-events">Asynchronous messages and events</h3>
+
+<p>In an <strong>asynchronous</strong> interaction the sender hands a message to a broker and carries on. A <em>command</em> ("send the order confirmation email") is addressed to one receiver; an <em>event</em> ("<code>OrderPlaced</code>, <code>ord_42</code>") announces a fact to anyone interested. If notifications is down for ten minutes, orders keep being placed and the emails go out when it comes back. The price is eventual consistency, duplicate deliveries and harder debugging. Brokers, delivery guarantees and ordering are covered in <a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a>.</p>
+
+<table>
+  <thead><tr><th></th><th>Synchronous (REST, gRPC)</th><th>Asynchronous (events, queues)</th></tr></thead>
+  <tbody>
+    <tr><td>Coupling in time</td><td>Both sides must be up at once</td><td>Sender and receiver can be up at different times</td></tr>
+    <tr><td>Answer</td><td>Immediate, in the response</td><td>Later, if at all (another event or a callback)</td></tr>
+    <tr><td>Failure</td><td>Caller sees it now and must retry or degrade</td><td>Broker buffers; consumer retries; dead-letter queue for poison messages</td></tr>
+    <tr><td>Consistency</td><td>Read-your-own-write is easy</td><td>Eventual: other services catch up after a delay</td></tr>
+    <tr><td>Good for</td><td>Queries, and commands the user waits for (pay now)</td><td>Side effects others react to (email, search index, analytics, shipping)</td></tr>
+  </tbody>
+</table>
+
+<h3 id="chain-maths">Call chains multiply latency and failure</h3>
+
+<p>Synchronous calls compose badly. When service A calls B, which calls C, which calls D, two things happen:</p>
+
+<ul>
+  <li><strong>Latencies add up.</strong> The user waits for the whole chain, and tail latencies stack: the slowest of many calls is slower than the typical one (<a href="02-estimation.html">Back-of-the-envelope estimation</a> has the latency numbers).</li>
+  <li><strong>Availabilities multiply.</strong> If each of four services in a chain is available 99.9% of the time, the chain is available at most 0.999<sup>4</sup> &#8776; 99.6%: from about 8.8 hours of downtime a year to about 35 hours.</li>
+</ul>
+
+<p>Calling several services <em>in parallel</em> (fan-out) fixes the latency sum, since you wait only for the slowest, but not the multiplication: if the page needs all of them, it still fails when any one fails. The cure is to make the dependencies that are not essential optional, so the page renders without them (<a href="13-resilience-patterns.html">graceful degradation</a>), and to move work that does not need an immediate answer to events.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="chain-title chain-desc">
+  <title id="chain-title">A serial call chain compared with a parallel fan-out</title>
+  <desc id="chain-desc">Top: the web app calls checkout, which calls payments, which calls fraud check, which calls the card network. Each is 99.9 percent available. Latencies of 50, 60, 80 and 110 milliseconds add up to 300 milliseconds, and availabilities multiply to 99.6 percent. Bottom: a mobile backend calls catalogue, reviews and cart in parallel taking 40, 90 and 30 milliseconds. It waits only for the slowest, 90 milliseconds, but still needs all three to be up unless reviews is optional.</desc>
+
+  <text class="k-t k-t-b" x="20" y="28">Serial chain: each call waits for the next</text>
+  <rect class="k-box" x="20" y="44" width="90" height="48" rx="8"/>
+  <use href="#i-browser" x="47" y="50" width="36" height="36" class="i-helm"/>
+  <path class="k-line-helm" d="M110 68 H147" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod" x="150" y="44" width="110" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="205" y="64">checkout</text>
+  <text class="k-t-sm k-t-c" x="205" y="82">99.9%, 50 ms</text>
+  <path class="k-line-helm" d="M260 68 H297" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod" x="300" y="44" width="110" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="355" y="64">payments</text>
+  <text class="k-t-sm k-t-c" x="355" y="82">99.9%, 60 ms</text>
+  <path class="k-line-helm" d="M410 68 H447" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod" x="450" y="44" width="110" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="505" y="64">fraud check</text>
+  <text class="k-t-sm k-t-c" x="505" y="82">99.9%, 80 ms</text>
+  <path class="k-line-helm" d="M560 68 H597" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod" x="600" y="44" width="100" height="48" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="650" y="64">card network</text>
+  <text class="k-t-sm k-t-c" x="650" y="82">99.9%, 110 ms</text>
+  <text class="k-t-sm" x="20" y="120">availability multiplies: 0.999 × 0.999 × 0.999 × 0.999 ≈ 99.6%</text>
+  <text class="k-t-sm k-t-bad" x="430" y="120">latency adds: 50 + 60 + 80 + 110 = 300 ms</text>
+
+  <path class="k-line k-dash" d="M20 142 H700"/>
+
+  <text class="k-t k-t-b" x="20" y="170">Parallel fan-out: API composition</text>
+  <rect class="k-svc" x="20" y="200" width="130" height="56" rx="8"/>
+  <use href="#i-phone" x="30" y="210" width="34" height="34" class="i-helm"/>
+  <text class="k-t k-t-b" x="70" y="226">mobile</text>
+  <text class="k-t-sm" x="70" y="244">backend</text>
+  <path class="k-line-ok" d="M150 216 L257 196" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M150 228 H257" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M150 240 L257 260" marker-end="url(#k-arrow-ok)"/>
+  <rect class="k-pod" x="260" y="180" width="150" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c" x="335" y="200">catalogue, 40 ms</text>
+  <rect class="s-warn" x="260" y="212" width="150" height="32" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="335" y="232">reviews, 90 ms</text>
+  <rect class="k-pod" x="260" y="244" width="150" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c" x="335" y="264">cart, 30 ms</text>
+  <text class="k-t-sm" x="440" y="196">waits for the slowest call: 90 ms</text>
+  <text class="k-t-sm" x="440" y="218">needs all three: 0.999³ ≈ 99.7%</text>
+  <text class="k-t-sm k-t-ok" x="440" y="248">make reviews optional: the page</text>
+  <text class="k-t-sm k-t-ok" x="440" y="266">still renders when reviews fail</text>
+</svg>
+<figcaption>Serial chains add latency and multiply failure. Fanning out in parallel (API composition) cuts latency to the slowest call, but the page is still only as available as everything it truly needs. Treat optional parts, like reviews here, as optional in code.</figcaption>
+</figure>
+
+<h3 id="api-composition">API composition</h3>
+
+<p>Data that used to come from one SQL join now lives in several services. The simplest way to answer a query across them is <strong>API composition</strong>: a composer (a gateway, a backend for frontend, or the service that owns the screen) calls each service in parallel and joins the results in memory. The product page asks catalogue for the listing, reviews for the rating and inventory for "only 3 left", and stitches them together. It is easy to build and always current, but it is only as fast as the slowest call, it multiplies load on every service, and it cannot efficiently answer queries like "all orders over 100.00 shipped to Leeds last week" that need filtering across services. For those you build a read model fed by events (CQRS, in <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>).</p>
+
+<h2 id="service-discovery">Service discovery</h2>
+
+<p>Think of a big office's internal phone directory. You do not memorise which desk the payroll team sits at; you look them up. A good directory updates itself: new starters are added on their first day, leavers are removed, and if a phone has rung unanswered all week, someone checks and takes the entry out. <strong>Service discovery</strong> is that directory for services.</p>
+
+<p>In the monolith days, the database had a fixed hostname in a configuration file. With services that autoscale, restart on new machines and get fresh IP addresses with every deploy, a hard-coded address is wrong within hours. Something has to answer the question "where are the healthy instances of <code>catalog</code> right now?", and keep the answer fresh.</p>
+
+<h3 id="discovery-registry">The registry and health-checked registration</h3>
+
+<p>A <strong>service registry</strong> is a small, highly available database of service names and the network locations of their instances. It must not become a single point of failure, so registries run as clusters that agree through a consensus protocol such as Raft (<a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>). Instances get into the registry in one of two ways:</p>
+
+<ul>
+  <li><strong>Self-registration.</strong> Each instance registers itself on start-up and renews a lease with a heartbeat. If the heartbeats stop, the lease expires and the entry is removed. Netflix's Eureka works this way: by default a client renews every 30 seconds and the server expires an instance after 90 seconds without a renewal.</li>
+  <li><strong>Third-party registration.</strong> A separate registrar watches the platform and registers instances on their behalf. Kubernetes is the best-known example: the control plane records every Pod that passes its readiness probe in an EndpointSlice, with no code in the application.</li>
+</ul>
+
+<p>Either way, being <em>registered</em> is not the same as being <em>healthy</em>. Good registries run <strong>health checks</strong>, an HTTP request to <code>/healthz</code>, a TCP connect or a script, every few seconds, and stop handing out instances that fail them. The gap between an instance dying and the last client noticing is the sum of the check interval, the failure threshold and any caching on the way, so clients still need timeouts and retries for that window.</p>
+
+<figure class="anim" data-autoplay data-interval="3800">
+<figcaption class="anim-title">An instance registers, a client looks it up, the instance dies and is removed</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="disc-title">
+  <title id="disc-title">Service discovery with a health-checked registry and client-side load balancing</title>
+
+  <rect class="k-box" x="20" y="96" width="150" height="96" rx="10" data-hl="4,7"/>
+  <use href="#i-server" x="32" y="106" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="70" y="126">cart</text>
+  <text class="k-t-sm" x="70" y="142">the client</text>
+  <text class="k-t-sm" x="32" y="176" data-text="1:knows: nothing yet;4:knows: A and B;7:knows: A only">knows: nothing yet</text>
+
+  <rect class="k-pod" x="550" y="24" width="150" height="64" rx="10"/>
+  <use href="#i-server" x="560" y="36" width="28" height="28" class="i-ok"/>
+  <text class="k-t k-t-b" x="596" y="52">catalog A</text>
+  <text class="k-t-sm k-t-mono" x="596" y="72">10.0.1.5</text>
+
+  <g data-show="2-">
+    <rect class="k-pod" x="550" y="124" width="150" height="64" rx="10" data-cls="2:k-pod;6:k-pod-bad;7:k-ghost" data-hl="2,6"/>
+    <use href="#i-server" x="560" y="136" width="28" height="28" class="i-ok" data-cls="2:i-ok;6:i-bad;7:i-mute"/>
+    <text class="k-t k-t-b" x="596" y="152">catalog B</text>
+    <text class="k-t-sm k-t-mono" x="596" y="172">10.0.1.6</text>
+    <use href="#i-cross" x="670" y="160" width="22" height="22" class="i-bad" data-show="6-"/>
+  </g>
+
+  <rect class="k-cp" x="250" y="196" width="220" height="96" rx="10" data-hl="2,3,6,7"/>
+  <use href="#i-db" x="262" y="204" width="26" height="26"/>
+  <text class="k-t k-t-b" x="296" y="222">service registry</text>
+  <text class="k-t-sm k-t-mono" x="264" y="252">A 10.0.1.5</text>
+  <text class="k-t-sm k-t-ok" x="396" y="252">passing</text>
+  <g data-show="2-">
+    <text class="k-t-sm k-t-mono" x="264" y="274">B 10.0.1.6</text>
+    <text class="k-t-sm" x="396" y="274" data-text="2:registered;3:passing;6:failing;7:removed" data-cls="2:;3:k-t-ok;6:k-t-bad;7:k-t-bad">registered</text>
+  </g>
+
+  <g data-show="2">
+    <path class="k-line-helm" d="M550 170 L474 216" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-helm" x="498" y="222">register</text>
+  </g>
+
+  <g data-show="3,6">
+    <path class="k-line-ok k-dash" d="M470 206 L546 85" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok k-dash" d="M470 230 L546 184" marker-end="url(#k-arrow-ok)" data-show="3"/>
+    <path class="k-line-bad k-dash" d="M470 230 L546 184" marker-end="url(#k-arrow-bad)" data-show="6"/>
+    <text class="k-t-sm" x="478" y="262" data-text="3:health checks;6:B: 3 checks failed" data-cls="3:;6:k-t-bad">health checks</text>
+  </g>
+
+  <g data-show="4,7">
+    <path class="k-line-helm" d="M170 172 L246 224" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm" x="110" y="250">where is catalog?</text>
+    <text class="k-t-sm k-t-b" x="110" y="268" data-text="4:answer: A and B;7:answer: A only">answer: A and B</text>
+  </g>
+
+  <path class="k-line-ok k-flow" d="M170 116 L546 58" marker-end="url(#k-arrow-ok)" data-show="5-"/>
+  <path class="k-line-ok k-flow" d="M170 140 L546 152" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <path class="k-line-bad k-dash" d="M170 140 L546 152" marker-end="url(#k-arrow-bad)" data-show="6"/>
+  <text class="k-t-sm k-t-c" x="360" y="128" data-show="5-" data-text="5:client-side load balancing;6:calls to B time out;7:every call goes to A" data-cls="5:;6:k-t-bad;7:k-t-ok">client-side load balancing</text>
+</svg>
+<ol class="anim-steps">
+  <li>Instance A of the <code>catalog</code> service is registered under its name with its address, <code>10.0.1.5</code>, and is passing its health checks. The cart service, which needs product prices, does not know about any instance yet.</li>
+  <li>Autoscaling starts instance B. On start-up it <strong>registers</strong> itself: "I am <code>catalog</code> at <code>10.0.1.6:8000</code>". (On Kubernetes the platform does this for it.)</li>
+  <li>The registry <strong>health-checks</strong> both instances every few seconds, for example with <code>GET /healthz</code>. Only instances that pass are handed out to clients.</li>
+  <li>Cart asks the registry "where is <code>catalog</code>?" and gets both addresses. It caches the answer for a short time so it does not ask on every request.</li>
+  <li>Cart spreads its calls across A and B itself. This is <strong>client-side discovery</strong>: the client picks the instance. In server-side discovery a load balancer would do the lookup and the picking instead.</li>
+  <li>Instance B crashes. Its health checks fail, but until the failure threshold is reached and cart's cache expires, some calls still go to B and time out. Short timeouts and a retry on another instance cover this window.</li>
+  <li>After three failed checks the registry marks B critical and removes it. Cart's next lookup returns only A, and every call goes there. When a replacement instance starts, it registers and the cycle begins again.</li>
+</ol>
+</figure>
+
+<h3 id="client-vs-server-side">Client-side and server-side discovery</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Client-side discovery</h4>
+    <p>The client queries the registry and chooses an instance itself, using a library such as Spring Cloud LoadBalancer or gRPC's built-in balancing. No extra hop, and the client can make smart choices (least loaded, same zone). The cost: every language needs a library that speaks to the registry, and a bug in it ships inside every service. Netflix's Eureka with the Ribbon library was the classic setup.</p>
+  </div>
+  <div class="panel">
+    <h4>Server-side discovery</h4>
+    <p>The client calls a stable address, a load balancer or a virtual IP, and that component looks up healthy instances and forwards the request. Clients stay simple and language-neutral; the price is an extra hop and one more thing to keep highly available. AWS load balancers with target groups and Kubernetes Services work this way (<a href="05-load-balancing.html">Load balancing</a>).</p>
+  </div>
+</div>
+
+<h3 id="dns-discovery">DNS-based discovery</h3>
+
+<p>The most widely supported registry interface is plain DNS: every language can resolve a name. Kubernetes gives each Service a name such as <code>catalog.shop.svc.cluster.local</code>; CoreDNS answers with a stable virtual IP, and kube-proxy forwards connections to the ready Pods listed in the Service's EndpointSlices. A <em>headless</em> Service instead returns every ready Pod's IP, leaving the choice to the client (<a href="../modules/09-services.html#dns">Cluster DNS with CoreDNS</a>). Consul offers a DNS interface too (<code>catalog.service.consul</code>), and SRV records can carry ports as well as addresses.</p>
+
+<p>DNS was built for names that rarely change, so watch for caching. Resolvers honour a record's TTL (time to live), but some runtimes and libraries cache answers longer, and many HTTP clients reuse a connection for minutes, so they keep talking to an instance long after DNS has moved on. Keep TTLs short for service records, cap connection lifetimes, and do not rely on DNS alone to spread load across long-lived connections such as gRPC streams. You will see this in the lab: nginx resolves names once, when it loads its configuration.</p>
+
+<h3 id="registries">Consul, Eureka, etcd and friends</h3>
+
+<table>
+  <thead><tr><th>Tool</th><th>How it works</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td>Consul (HashiCorp)</td><td>Agents on each machine register services and run health checks; servers agree through Raft. HTTP API on port 8500, DNS on 8600, plus a key-value store and an optional service mesh.</td><td>Mixed fleets of virtual machines and containers, several data centres</td></tr>
+    <tr><td>Eureka (Netflix)</td><td>Self-registration with heartbeats; clients cache the full registry and keep working if the registry is briefly unreachable, favouring availability over consistency.</td><td>Java and Spring Cloud estates</td></tr>
+    <tr><td>etcd</td><td>A consistent key-value store (Raft). Instances write keys attached to a lease with a TTL; clients watch a prefix for changes.</td><td>The registry inside Kubernetes; custom platforms</td></tr>
+    <tr><td>Apache ZooKeeper</td><td>Instances create ephemeral nodes that vanish when their session ends.</td><td>Older Hadoop and Kafka-era systems</td></tr>
+    <tr><td>Kubernetes Services and DNS</td><td>Third-party registration from readiness probes; EndpointSlices, CoreDNS and kube-proxy.</td><td>Anything running on Kubernetes: you rarely need another registry</td></tr>
+  </tbody>
+</table>
+
+<p>The common mistakes: registering instances before they are ready to serve (use a readiness check, not "the process started"), forgetting to deregister on shutdown (deregister first, then drain in-flight requests), and treating the registry as always right, when clients should still use timeouts and retry on a different instance.</p>
+
+<h2 id="gateway-bff">API gateways and backends for frontends</h2>
+
+<p>A hotel's front desk is one place where guests check in, ask questions and hand over keys, even though housekeeping, the kitchen and the spa each run independently behind it. An <strong>API gateway</strong> is that front desk for your services: a reverse proxy at the edge that gives external clients one entry point and handles the cross-cutting work every request needs: TLS termination, authentication, rate limits, routing by path or host, request logging and sometimes response caching. The APIs track teaches gateways in depth, including their policy pipeline and the products that implement them (<a href="../apis/08-api-gateways.html">API gateways</a>); here the question is where they sit in the architecture.</p>
+
+<p>One gateway for every kind of client tends to grow a "lowest common denominator" API. The web page wants a rich product page with reviews and recommendations; the mobile app on a slow network wants a small payload with one image URL; a partner wants a stable, versioned feed. A <strong>Backend for Frontend (BFF)</strong>, a pattern named by Sam Newman, is a small server-side component dedicated to one kind of client. It calls the underlying services (API composition), shapes the response for its client, and changes at its client's pace. The rule that keeps BFFs healthy: <em>the team that owns the client owns its BFF</em>, and BFFs hold presentation logic only, never business rules such as pricing or stock.</p>
+
+<p><strong>GraphQL federation</strong> is a related idea: each team publishes a GraphQL subgraph for its part of the schema, and a router (Apollo Router, or similar) composes them into one supergraph that clients query as if it were one API (<a href="../apis/02-api-styles.html#graphql">GraphQL</a>).</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="bff-title bff-desc">
+  <title id="bff-title">An edge gateway in front of a web BFF and a mobile BFF</title>
+  <desc id="bff-desc">A browser and a mobile app both reach one API gateway that handles TLS, authentication, rate limits, routing and logging. The gateway forwards web traffic to a web BFF owned by the web team and app traffic to a mobile BFF owned by the app team. The web BFF calls catalogue, reviews, cart and recommendations; the mobile BFF calls catalogue, cart and orders, and returns smaller payloads.</desc>
+
+  <use href="#i-browser" x="30" y="62" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="50" y="120">browser</text>
+  <use href="#i-phone" x="30" y="192" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="50" y="250">mobile app</text>
+  <path class="k-line" d="M72 82 H107" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M72 212 H107" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="110" y="40" width="120" height="220" rx="10"/>
+  <use href="#i-gateway" x="150" y="56" width="40" height="40"/>
+  <text class="k-t k-t-b k-t-c" x="170" y="118">API gateway</text>
+  <text class="k-t-sm k-t-c" x="170" y="140">TLS, auth</text>
+  <text class="k-t-sm k-t-c" x="170" y="156">rate limits</text>
+  <text class="k-t-sm k-t-c" x="170" y="172">routing</text>
+  <text class="k-t-sm k-t-c" x="170" y="188">logging</text>
+  <path class="k-line" d="M230 82 H287" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M230 212 H287" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-pod-new" x="290" y="46" width="160" height="72" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="370" y="72">web BFF</text>
+  <text class="k-t-sm k-t-c" x="370" y="92">rich product page</text>
+  <text class="k-t-sm k-t-c" x="370" y="108">owned by web team</text>
+  <rect class="k-pod-new" x="290" y="176" width="160" height="72" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="370" y="202">mobile BFF</text>
+  <text class="k-t-sm k-t-c" x="370" y="222">small payloads</text>
+  <text class="k-t-sm k-t-c" x="370" y="238">owned by app team</text>
+
+  <path class="k-line-helm" d="M450 58 L547 44" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M450 72 L547 104" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M450 86 L547 164" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M450 100 L547 284" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-ok" d="M450 196 L547 50" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M450 212 L547 170" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M450 228 L547 224" marker-end="url(#k-arrow-ok)"/>
+
+  <rect class="k-pod" x="550" y="24" width="150" height="40" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="625" y="49">catalogue</text>
+  <rect class="k-pod" x="550" y="84" width="150" height="40" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="625" y="109">reviews</text>
+  <rect class="k-pod" x="550" y="144" width="150" height="40" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="625" y="169">cart</text>
+  <rect class="k-pod" x="550" y="204" width="150" height="40" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="625" y="229">orders</text>
+  <rect class="k-pod" x="550" y="264" width="150" height="40" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="625" y="289">recommendations</text>
+</svg>
+<figcaption>One gateway handles what every request needs; each BFF composes and trims data for one kind of client. The web BFF (blue lines) builds a rich product page from four services, while the mobile BFF (green lines) calls three and returns a smaller payload. Business rules stay in the services underneath.</figcaption>
+</figure>
+
+<p>Common mistakes with gateways and BFFs: putting business logic in them (prices computed in the BFF drift from prices computed at checkout), letting one BFF become a shared dumping ground for every client again, and making the gateway a single point of failure. Run several gateway instances behind a load balancer, and keep services unreachable except through it.</p>
+
+<h2 id="service-mesh">Sidecars, ambassadors and the service mesh</h2>
+
+<p>A rally driver concentrates on driving while the co-driver beside them reads the route notes, watches the time and talks on the radio. The driver does not need to know how the radio works. A <strong>sidecar</strong> is that co-driver for a service: a helper process deployed next to each instance, sharing its network and lifecycle, that handles concerns the application should not have to implement itself.</p>
+
+<h3 id="sidecar-pattern">Sidecar, ambassador and adapter</h3>
+
+<p>Brendan Burns and David Oppenheimer described three single-node patterns for containers in 2016, and they map neatly onto Kubernetes Pods, where several containers share one network namespace:</p>
+
+<dl class="terms">
+  <dt>Sidecar</dt><dd>Extends the main container: a log shipper, a proxy that adds TLS, a process that refreshes certificates or configuration files.</dd>
+  <dt>Ambassador</dt><dd>Represents the outside world to the application. The app talks to <code>localhost:6379</code> and the ambassador proxy finds the right Redis shard, retries and handles failover. The app's code stays simple and environment-neutral.</dd>
+  <dt>Adapter</dt><dd>Presents the application to the outside world in a standard form, such as an exporter that turns an app's own status page into Prometheus metrics.</dd>
+</dl>
+
+<h3 id="mesh-planes">Data plane and control plane</h3>
+
+<p>Put a proxy sidecar next to <em>every</em> service, route all service-to-service traffic through those proxies, and manage them centrally, and you have a <strong>service mesh</strong>. It has two halves:</p>
+
+<ul>
+  <li>The <strong>data plane</strong> is the set of proxies that carry the traffic: Envoy in Istio, the Rust-based <code>linkerd2-proxy</code> in Linkerd. Each proxy intercepts its service's inbound and outbound connections, so the application talks plain HTTP to <code>localhost</code> and the proxy does the rest.</li>
+  <li>The <strong>control plane</strong> (Istio's <code>istiod</code>, Linkerd's control plane) does not touch requests. It watches the service registry, turns your policies into proxy configuration and pushes it out (Envoy's xDS APIs), and acts as a certificate authority that issues each workload a short-lived identity certificate.</li>
+</ul>
+
+<p>What you get without changing application code:</p>
+
+<ul>
+  <li><strong>Mutual TLS (mTLS)</strong> between every pair of services: traffic is encrypted, and each side proves its identity with a certificate, usually a SPIFFE ID such as <code>spiffe://cluster.local/ns/shop/sa/checkout</code>. Policies can then say "only checkout may call payments" (<a href="../security/09-mtls-cert-automation.html">mTLS and certificate automation</a>).</li>
+  <li><strong>Traffic management</strong>: timeouts, retries with budgets, circuit breaking and outlier detection, and traffic splitting such as sending 10% of requests to a new version for a canary release.</li>
+  <li><strong>Uniform telemetry</strong>: request rates, error rates and latency histograms for every service pair, and trace headers propagated between hops.</li>
+</ul>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="mesh-title mesh-desc">
+  <title id="mesh-title">A service mesh: sidecar proxies in the data plane, configured by a control plane</title>
+  <desc id="mesh-desc">Two pods, checkout and payments, each contain an application container and a sidecar proxy. The checkout app sends plain HTTP to its local proxy, the two proxies talk to each other over mutual TLS, and the payments proxy hands the request to the payments app. Above them, the control plane sends configuration and certificates to both proxies.</desc>
+
+  <rect class="k-cp" x="200" y="14" width="320" height="66" rx="10"/>
+  <use href="#i-gear" x="214" y="26" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="254" y="42">control plane</text>
+  <text class="k-t-sm" x="254" y="62">config, certificates, discovery</text>
+
+  <path class="k-line-helm k-dash" d="M300 80 L250 176" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm k-dash" d="M420 80 L470 176" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="360" y="112">config and</text>
+  <text class="k-t-sm k-t-c" x="360" y="126">certificates</text>
+
+  <rect class="k-node" x="40" y="140" width="280" height="150" rx="12"/>
+  <text class="k-t k-t-b" x="56" y="164">checkout pod</text>
+  <rect class="k-pod" x="56" y="180" width="110" height="70" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="111" y="210">checkout</text>
+  <text class="k-t-sm k-t-c" x="111" y="230">app code</text>
+  <path class="k-line" d="M166 215 H191" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="194" y="180" width="110" height="70" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="249" y="210">proxy</text>
+  <text class="k-t-sm k-t-c" x="249" y="230">sidecar, Envoy</text>
+  <text class="k-t-sm" x="56" y="276">plain HTTP to localhost</text>
+
+  <path class="k-line-ok k-flow" d="M304 215 H413" marker-end="url(#k-arrow-ok)"/>
+  <use href="#i-lock" x="344" y="201" width="28" height="28" class="i-ok"/>
+  <text class="k-t-sm k-t-b k-t-ok k-t-c" x="358" y="246">mTLS</text>
+
+  <rect class="k-node" x="400" y="140" width="280" height="150" rx="12"/>
+  <text class="k-t k-t-b k-t-e" x="664" y="164">payments pod</text>
+  <rect class="k-svc" x="416" y="180" width="110" height="70" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="471" y="210">proxy</text>
+  <text class="k-t-sm k-t-c" x="471" y="230">sidecar, Envoy</text>
+  <path class="k-line" d="M526 215 H551" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="554" y="180" width="110" height="70" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="609" y="210">payments</text>
+  <text class="k-t-sm k-t-c" x="609" y="230">app code</text>
+  <text class="k-t-sm" x="416" y="276">retries, timeouts, metrics</text>
+</svg>
+<figcaption>The application only ever talks to <code>localhost</code>. The proxies in the data plane encrypt, authenticate, retry and measure every call; the control plane never sees a request, it only configures the proxies and issues their certificates.</figcaption>
+</figure>
+
+<h3 id="mesh-when">When a mesh is worth it</h3>
+
+<p>A mesh costs resources and attention: a proxy per Pod (memory and CPU on every instance), an extra hop on each side of every call (typically well under a millisecond each, more under load), and a complex system to upgrade and debug. Newer designs reduce the per-Pod cost: Istio's <strong>ambient mode</strong>, generally available since Istio 1.24, replaces sidecars with a per-node proxy (<code>ztunnel</code>) for mTLS and layer 4, plus optional per-namespace "waypoint" proxies for layer 7 features. Choose a mesh when you have many services in several languages and need mTLS everywhere, consistent retries and canaries, and per-call metrics without asking every team to add libraries. With five services in one language, a good HTTP client library and a gateway are usually enough. The CNCF section compares Istio, Linkerd and others (<a href="../cncf/service-mesh.html">Service mesh</a>).</p>
+
+<div class="callout warn">
+  <strong>Retries in two places multiply</strong>
+  <p>If the application retries three times and its mesh proxy also retries three times, one failing call becomes nine attempts. Decide on one layer for retries, set a retry budget, and make every retried operation idempotent (<a href="../apis/05-reliability-performance.html#retry-storms">retry storms</a>).</p>
+</div>
+
+<h2 id="serverless">Serverless and functions as a service</h2>
+
+<p>Owning a car means paying for it every day, parked or not, and doing the maintenance yourself; it is ready the moment you open the door. Taking a taxi means paying only per ride and never thinking about the engine, but you wait a few minutes for it to arrive, and if you drive two hours every day, taxis cost far more than the car. <strong>Serverless</strong> computing is the taxi.</p>
+
+<h3 id="faas">What serverless means</h3>
+
+<p>"Serverless" does not mean there are no servers; it means you never provision, patch or size them. It covers two things:</p>
+
+<ul>
+  <li><strong>Functions as a service (FaaS)</strong>: you upload a function, and the platform runs it in response to events. AWS Lambda, Google Cloud Run functions, Azure Functions and Cloudflare Workers are the main examples; Knative and KEDA bring scale-to-zero to Kubernetes (<a href="../cncf/event-driven.html#knative">Knative</a>).</li>
+  <li><strong>Backend as a service (BaaS)</strong>: managed building blocks you call instead of running, such as DynamoDB or Firestore for data, S3 for files, managed queues and identity services.</li>
+</ul>
+
+<p>A function is <strong>triggered by an event</strong>: an HTTP request through an API gateway, a message on a queue, a file uploaded to object storage, a row changed in a database stream, or a timer. The platform starts as many copies as there are concurrent events (an AWS Lambda execution environment handles one event at a time) and, when the events stop, it <strong>scales to zero</strong>: nothing runs and you pay nothing.</p>
+
+<h3 id="serverless-limits">Cold starts, limits and pricing</h3>
+
+<dl class="terms">
+  <dt>Cold start</dt><dd>When no warm instance is free, the platform must create one: fetch your code, start the language runtime and run your initialisation. That adds roughly 100 ms to over a second, depending on the runtime and package size (heavier for the JVM and .NET, near zero for Cloudflare's V8 isolates). Warm instances are reused for later events. Mitigations: keep packages small, do expensive set-up outside the handler so it is reused, and pay for pre-warmed capacity (Lambda <em>provisioned concurrency</em>) or snapshots (Lambda <em>SnapStart</em>) on latency-critical paths.</dd>
+  <dt>Execution limits</dt><dd>Functions are meant to be short. A Lambda invocation runs for at most 15 minutes, with 128 MB to 10,240 MB of memory (CPU scales with memory), a synchronous request or response of at most 6 MB, and a per-region concurrency quota (1,000 by default, raised on request). Other platforms have similar ceilings.</dd>
+  <dt>Pricing</dt><dd>You pay per invocation plus per unit of compute time, measured in GB-seconds (memory multiplied by duration) and billed per millisecond on Lambda. At AWS's long-standing x86 list prices, about 0.20 dollars per million requests and about 0.0000167 dollars per GB-second, check current prices for your region.</dd>
+  <dt>State lives elsewhere</dt><dd>An instance can disappear at any time and the next event may land on a different one, so functions keep no state between calls: everything goes to a database, cache or object store. Watch connections: 2,000 concurrent functions each opening a PostgreSQL connection will exhaust a server whose default <code>max_connections</code> is 100, so put a pooler such as PgBouncer or RDS Proxy in between.</dd>
+</dl>
+
+<p>Run the shop's numbers to see where the taxi wins. Sending order-confirmation emails: 500,000 orders a day, 200 ms each at 256 MB, is 25,000 GB-seconds a day, about 15 dollars a month before any free tier, with nothing running at night. Serving the whole API on functions instead: 1 billion requests a day at 50 ms and 512 MB is 25 million GB-seconds plus 1,000 million requests, about 600 dollars a <em>day</em>, while a few dozen always-on container instances handle the same steady load for a small fraction of that (<a href="02-estimation.html">Back-of-the-envelope estimation</a> shows how to size them).</p>
+
+<table>
+  <thead><tr><th></th><th>Containers (Kubernetes, ECS)</th><th>Functions (Lambda and friends)</th></tr></thead>
+  <tbody>
+    <tr><td>Unit you deploy</td><td>An image running a long-lived server process</td><td>A handler function and its dependencies</td></tr>
+    <tr><td>Scaling</td><td>You configure autoscaling; usually a minimum of one or more instances (<a href="../modules/16-autoscaling.html">autoscaling</a>)</td><td>Automatic per event, including to zero</td></tr>
+    <tr><td>Idle cost</td><td>You pay for running instances</td><td>Nothing</td></tr>
+    <tr><td>Latency</td><td>Steady; no cold starts once running</td><td>Cold starts on scale-out</td></tr>
+    <tr><td>Long jobs and connections</td><td>Unlimited duration, WebSockets, background threads</td><td>Capped duration (15 minutes on Lambda); no work after the response</td></tr>
+    <tr><td>Operations</td><td>You patch images, size nodes and run the platform</td><td>The provider runs almost everything</td></tr>
+    <tr><td>Cost at steady high load</td><td>Usually much lower</td><td>Usually much higher</td></tr>
+    <tr><td>Portability</td><td>High: a container runs anywhere</td><td>Lower: triggers, permissions and limits are provider-specific</td></tr>
+  </tbody>
+</table>
+
+<p><strong>Use functions</strong> for spiky or unpredictable traffic, event-driven glue (make thumbnails when a product image is uploaded, handle a payment provider's webhook, run the nightly report) and low-traffic APIs and prototypes. <strong>Avoid them</strong> for steady high-throughput services, jobs longer than the time limit, paths where a cold start breaks your latency target, and workloads that hold large in-memory state. Serverless containers (AWS Fargate, Google Cloud Run, Azure Container Apps) sit in between: you ship a container image, and the platform runs and scales it, in Cloud Run's case down to zero.</p>
+
+<h2 id="event-driven">Event-driven architecture in brief</h2>
+
+<p>In an <strong>event-driven architecture</strong> services announce facts ("<code>OrderPlaced</code>") and other services react, instead of calling each other with commands. Martin Fowler points out that "event-driven" hides several different patterns, and the difference matters:</p>
+
+<dl class="terms">
+  <dt>Event notification</dt><dd>The event is a small signal: "order <code>ord_42</code> was placed". Consumers that need details call the orders service back. Loose coupling in the event, but the callbacks bring back runtime coupling and load.</dd>
+  <dt>Event-carried state transfer</dt><dd>The event carries the data consumers need (customer, items, address), so each consumer can keep its own local copy and never call back. Consumers keep working when orders is down; the cost is duplicated data that is only eventually consistent.</dd>
+  <dt>Event sourcing and CQRS</dt><dd>Storing the events themselves as the source of truth, and building separate read models from them. Both are taught in <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>, along with sagas, which coordinate multi-step business processes with events.</dd>
+</dl>
+
+<p>Events decouple teams nicely, but the overall flow is no longer visible in any one place: you need event schemas with versioning (AsyncAPI, a schema registry), correlation IDs and distributed tracing to answer "what happened to <code>ord_42</code>?".</p>
+
+<h2 id="hexagonal">Hexagonal architecture: ports and adapters</h2>
+
+<p>A travel adapter lets the same laptop charge in any country: the laptop defines one socket shape, and a different adapter fits each wall. <strong>Hexagonal architecture</strong>, described by Alistair Cockburn in 2005 and also called <strong>ports and adapters</strong>, applies that idea inside one service. The business logic sits in the middle and defines <em>ports</em>, interfaces in its own terms such as "charge a card" or "save an order". <em>Adapters</em> at the edge implement them for real technology: an HTTP controller and a Kafka consumer drive the application; a PostgreSQL repository and a card-provider client are driven by it.</p>
+
+<pre class="code" data-lang="Python"><code>from typing import Protocol
+
+class PaymentPort(Protocol):              # a port: defined by the domain, in domain words
+    def charge(self, order_id: str, amount: str) -&gt; bool: ...
+
+def place_order(order_id: str, amount: str, payments: PaymentPort) -&gt; str:
+    # Business logic knows the port, never the vendor or the protocol.
+    return "CONFIRMED" if payments.charge(order_id, amount) else "CANCELLED"
+
+class CardProviderAdapter:                # an adapter for production (calls the provider's API)
+    def charge(self, order_id, amount):
+        ...
+
+class FakePayments:                       # an adapter for tests: no network needed
+    def charge(self, order_id, amount):
+        return amount != "0.00"
+
+print(place_order("ord_42", "24.00", FakePayments()))</code></pre>
+
+<p>The payoff: you can test the domain without a database or network, swap the card provider by writing one adapter, and keep frameworks at the edge where they belong. Clean architecture and onion architecture are close relatives. The style works equally well inside a monolith's modules and inside each microservice, and an adapter that translates a legacy or external model is exactly the anti-corruption layer from DDD.</p>
+
+<h2 id="migrating">Migrating from a monolith</h2>
+
+<p>The tempting plan is the <strong>big-bang rewrite</strong>: freeze the old system, build the new one beside it for a year, then switch over one weekend. It rarely ends well. The old system keeps changing because the business cannot wait, the new one has to chase a moving target, nothing reaches users until the very end, and the cut-over weekend is the first time the new system meets real traffic. The patterns below replace one big risky step with many small reversible ones.</p>
+
+<h3 id="strangler-fig">The strangler fig pattern</h3>
+
+<p>A strangler fig starts as a seed in the branches of a host tree. It sends roots down around the trunk, grows its own canopy, and decades later stands on its own where the host tree used to be; the host never had to be cut down in one go. Martin Fowler named the migration pattern after it in 2004. You put a routing layer in front of the old system, build new services beside it, move traffic one route at a time, and delete each old piece once its replacement has proved itself.</p>
+
+<figure class="anim" data-interval="3600">
+<figcaption class="anim-title">Strangling the shop's monolith one route at a time</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="strangle-title">
+  <title id="strangle-title">A routing layer moves the catalog, cart and checkout routes from the monolith to new services until the monolith can be retired</title>
+
+  <use href="#i-browser" x="20" y="128" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="40" y="186">shoppers</text>
+  <path class="k-line" d="M62 148 H107" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="110" y="40" width="220" height="220" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="220" y="66">routing layer</text>
+  <text class="k-t-sm k-t-c" x="220" y="84">nginx or API gateway</text>
+  <text class="k-t-sm k-t-b" x="124" y="114">route</text>
+  <text class="k-t-sm k-t-b" x="200" y="114">goes to</text>
+  <text class="k-t-sm k-t-mono" x="124" y="142">/catalog</text>
+  <text class="k-t-sm k-t-b" x="200" y="142" data-text="1:monolith;3:catalog svc" data-cls="1:;3:k-t-helm" data-hl="3">monolith</text>
+  <text class="k-t-sm k-t-mono" x="124" y="176">/cart</text>
+  <text class="k-t-sm k-t-b" x="200" y="176" data-text="1:monolith;5:cart svc" data-cls="1:;5:k-t-helm" data-hl="5">monolith</text>
+  <text class="k-t-sm k-t-mono" x="124" y="210">/checkout</text>
+  <text class="k-t-sm k-t-b" x="200" y="210" data-text="1:monolith;6:checkout svc" data-cls="1:;6:k-t-helm" data-hl="6">monolith</text>
+  <text class="k-t-sm k-t-c" x="220" y="244" data-text="1:one place to move routes;3:a flip is config + reload;7:now the API gateway">one place to move routes</text>
+
+  <path class="k-line-helm" d="M330 100 L397 78" marker-end="url(#k-arrow-helm)" data-show="-6"/>
+  <path class="k-line-helm" d="M330 200 L397 214" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+
+  <rect class="k-box" x="400" y="20" width="300" height="110" rx="10" data-cls="1:k-box;7:k-ghost"/>
+  <text class="k-t k-t-b" x="414" y="44" data-text="1:monolith;7:monolith: retired">monolith</text>
+  <rect class="k-pod" x="414" y="60" width="84" height="50" rx="6" data-cls="1:k-pod;4:k-ghost"/>
+  <text class="k-t-sm k-t-b k-t-c" x="456" y="90" data-text="1:catalog;4:deleted">catalog</text>
+  <rect class="k-pod" x="508" y="60" width="84" height="50" rx="6" data-cls="1:k-pod;5:k-ghost"/>
+  <text class="k-t-sm k-t-b k-t-c" x="550" y="90" data-text="1:cart;5:deleted">cart</text>
+  <rect class="k-pod" x="602" y="60" width="84" height="50" rx="6" data-cls="1:k-pod;6:k-ghost"/>
+  <text class="k-t-sm k-t-b k-t-c" x="644" y="90" data-text="1:checkout;6:deleted">checkout</text>
+
+  <rect class="k-panel" x="400" y="150" width="300" height="110" rx="10"/>
+  <rect class="k-pod-new" x="414" y="168" width="84" height="46" rx="6" data-show="2-" data-hl="2"/>
+  <text class="k-t-sm k-t-b k-t-c" x="456" y="196" data-show="2-">catalog</text>
+  <rect class="k-pod-new" x="508" y="168" width="84" height="46" rx="6" data-show="5-" data-hl="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="550" y="196" data-show="5-">cart</text>
+  <rect class="k-pod-new" x="602" y="168" width="84" height="46" rx="6" data-show="6-" data-hl="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="644" y="196" data-show="6-">checkout</text>
+  <text class="k-t-sm k-t-b" x="414" y="248">new services</text>
+
+  <path class="k-line-ok k-dash" d="M456 110 V165" marker-end="url(#k-arrow-ok)" data-show="2-3"/>
+  <path class="k-line-ok k-dash" d="M550 110 V165" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <path class="k-line-ok k-dash" d="M644 110 V165" marker-end="url(#k-arrow-ok)" data-show="6"/>
+  <text class="k-t-sm k-t-ok" x="462" y="142" data-show="2-3,5-6" data-pos="2:0,0;5:94,0;6:188,0">sync data</text>
+</svg>
+<ol class="anim-steps">
+  <li>Put a routing layer in front of the monolith first, with every route still going to the monolith. Shoppers notice nothing, but you now have one place that decides where each URL goes.</li>
+  <li>Build the new <code>catalog</code> service beside the monolith, honouring the same API contract. Copy the catalogue data into the service's own database and keep it in sync, for example with change data capture (<a href="12-distributed-data-patterns.html">module 12</a>). Test it with real traffic by mirroring requests and comparing answers.</li>
+  <li>Flip <code>/catalog</code> in the router's configuration and reload. Catalogue traffic goes to the new service; cart and checkout still hit the monolith. Rolling back is the same one-line change in reverse.</li>
+  <li>Once the service has run cleanly for a while, <strong>delete</strong> the catalogue code and tables from the monolith. Until you do, two copies must be kept in step, and the migration is not finished.</li>
+  <li>Repeat for the cart: build it, sync its data, flip <code>/cart</code>, then delete the old module. Each move is small, reversible and released on its own schedule.</li>
+  <li>Checkout is the most tangled piece, so it moves last, usually behind an anti-corruption layer that translates between the old and new models while both exist.</li>
+  <li>No routes point at the monolith any more, so it is switched off. The routing layer stays: it has become the API gateway in front of the services.</li>
+</ol>
+</figure>
+
+<p>The hard part is rarely the code; it is the <strong>data</strong>. The new service needs its own copy, and during the overlap both sides may write. Common approaches are to make the new service the owner and have the monolith call it, to copy changes from the monolith's database with change data capture, or, as a short-lived step, to let the service read the monolith's tables through a view. Move reads first, then writes. A <strong>parallel run</strong> (also called shadowing or dark launching) sends copies of real requests to the new service, discards its answers and compares them with the monolith's, so you find differences before any customer does; GitHub's Scientist library is built for this.</p>
+
+<h3 id="anti-corruption-layer">The anti-corruption layer</h3>
+
+<p>When a new service must talk to the monolith, or to any system whose model you do not want to copy, put an <strong>anti-corruption layer (ACL)</strong> between them: a small translation component, part of the new service, that converts the old model into the new one and back. If the monolith stores an order's state as a status code <code>7</code> with a flag column for "gift", the ACL turns that into the new service's <code>OrderStatus.SHIPPED</code> and a proper gift-options object, so the legacy model does not leak into the new code. When the monolith goes away, the ACL goes with it.</p>
+
+<h3 id="branch-by-abstraction">Branch by abstraction</h3>
+
+<p>The strangler fig needs a seam that a router can see, such as a URL. Some functionality lives deep inside the monolith, such as the tax calculation that checkout calls in the middle of placing an order. <strong>Branch by abstraction</strong> creates the seam inside the code, without a long-lived version-control branch:</p>
+
+<ol>
+  <li>Introduce an abstraction (an interface such as <code>TaxCalculator</code>) in front of the existing code, and change every caller to use it.</li>
+  <li>Write a second implementation behind the same interface, one that calls the new tax service.</li>
+  <li>Switch between implementations with a feature flag, for a few customers first, then everyone.</li>
+  <li>Delete the old implementation, and the flag. Keep the interface if it is still useful.</li>
+</ol>
+
+<p>Every step is merged to the main branch and released, so the work never diverges from everyone else's changes. Branch by abstraction and the strangler fig are often used together: branch by abstraction inside the monolith, strangler fig at its edge.</p>
+
+<div class="callout warn">
+  <strong>Common migration mistakes</strong>
+  <p>Splitting the code but keeping one shared database (now you have a distributed monolith); never deleting the old code, so both versions live forever; extracting the easiest modules first even though they bring no benefit while the painful core stays put; and migrating without monitoring good enough to compare old and new error rates and latencies.</p>
+</div>
+
+<h2 id="cells">Cells and shuffle sharding: limiting the blast radius</h2>
+
+<p>A supermarket chain runs hundreds of identical stores. Each has its own tills, shelves and staff and serves its own neighbourhood. If a burst pipe floods one store, that store closes for a day; the chain keeps trading. Nobody runs a supermarket chain as one giant store with a single checkout queue for the whole country.</p>
+
+<h3 id="cell-architecture">Cell-based architecture</h3>
+
+<p>Microservices split a system by <em>function</em>. A <strong>cell-based architecture</strong> splits it again by <em>customer</em>: a <strong>cell</strong> is a complete, independent copy of the stack, every service it needs and its own data stores, serving a fixed subset of customers. A thin <strong>cell router</strong> at the front maps each request's partition key (customer ID, tenant ID, or for a messaging app the workspace) to that customer's cell. Cells do not call each other on the request path.</p>
+
+<p>Why go to this trouble:</p>
+
+<ul>
+  <li><strong>Blast radius.</strong> A bad deploy, a poison request, a runaway noisy customer or a corrupted database affects one cell. With 20 cells, the worst ordinary incident hurts 5% of customers instead of all of them.</li>
+  <li><strong>Safer deployments.</strong> Roll each change out cell by cell, in waves, watching the first cell before touching the rest (<a href="14-observability-operations.html">Observability, deployment and operations</a>).</li>
+  <li><strong>Known limits.</strong> A cell has a maximum size that you have load-tested. You grow by adding cells, not by pushing one system past sizes nobody has ever tried.</li>
+</ul>
+
+<p>The costs: duplicated infrastructure that is never fully used, a cell router that must be simpler and more available than anything behind it, the hard job of moving a customer between cells, and data that is genuinely global. For the shop, carts, orders and payments partition naturally by customer, while the product catalogue is the same for everyone, so it is replicated read-only into every cell. AWS recommends cells for services that need very high availability in its Well-Architected guidance, and Slack moved to cells aligned with availability zones so it can drain a failing zone in minutes.</p>
+
+<h3 id="shuffle-sharding">Shuffle sharding</h3>
+
+<p>Plain sharding has a weakness: if a customer sends requests that crash workers, everyone on the same shard goes down with them. <strong>Shuffle sharding</strong> gives each customer a small, pseudo-random combination of workers from a larger pool instead. With 8 workers and 2 per customer there are 28 different pairs, so a customer whose requests kill its two workers shares <em>both</em> of them with only about 1 in 28 other customers. Everyone else loses at most one of their two workers and, with a retry on the other, does not notice. The numbers grow quickly: AWS's Route 53 DNS service assigns each domain 4 of 2,048 virtual name servers, which gives about 730 billion possible combinations.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="cells-title cells-desc">
+  <title id="cells-title">Cells and shuffle sharding</title>
+  <desc id="cells-desc">Left: a cell router maps each customer to one of three cells, each a full copy of web, API and database. A bad deploy in cell 2 affects only its customers, a third of the total. Right: eight workers, and each customer is assigned two of them. A noisy customer X crashes workers 2 and 5. Alice shares worker 2 with X but still has worker 7; Bob uses workers 4 and 6 and is unaffected.</desc>
+
+  <text class="k-t k-t-b" x="20" y="22">Cell-based architecture</text>
+  <rect class="k-svc" x="20" y="36" width="320" height="40" rx="8"/>
+  <text class="k-t-sm k-t-c" x="180" y="61">cell router: customer ID → cell</text>
+  <path class="k-line" d="M70 76 V101" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M180 76 V101" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M290 76 V101" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-node" x="20" y="104" width="100" height="176" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="70" y="122">cell 1</text>
+  <rect class="k-pod" x="32" y="132" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="70" y="151">web</text>
+  <rect class="k-pod" x="32" y="168" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="70" y="187">API</text>
+  <rect class="k-store" x="32" y="204" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="70" y="223">database</text>
+  <text class="k-t-sm k-t-c" x="70" y="254">alice, dan</text>
+  <text class="k-t-sm k-t-c" x="70" y="270">healthy</text>
+
+  <rect class="k-node" x="130" y="104" width="100" height="176" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="180" y="122">cell 2</text>
+  <rect class="k-pod-bad" x="142" y="132" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="180" y="151">web</text>
+  <rect class="k-pod-bad" x="142" y="168" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="180" y="187">API</text>
+  <rect class="k-store" x="142" y="204" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="180" y="223">database</text>
+  <text class="k-t-sm k-t-c" x="180" y="254">bob, eve</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="180" y="270">bad deploy</text>
+
+  <rect class="k-node" x="240" y="104" width="100" height="176" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="290" y="122">cell 3</text>
+  <rect class="k-pod" x="252" y="132" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="290" y="151">web</text>
+  <rect class="k-pod" x="252" y="168" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="290" y="187">API</text>
+  <rect class="k-store" x="252" y="204" width="76" height="28" rx="5"/>
+  <text class="k-t-sm k-t-c" x="290" y="223">database</text>
+  <text class="k-t-sm k-t-c" x="290" y="254">carol, fay</text>
+  <text class="k-t-sm k-t-c" x="290" y="270">healthy</text>
+  <text class="k-t-sm" x="20" y="302">a bad deploy in cell 2 hits 1/3 of customers</text>
+
+  <text class="k-t k-t-b" x="380" y="22">Shuffle sharding</text>
+  <use href="#i-user" x="430" y="36" width="30" height="30" class="i-bad"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="445" y="82">noisy X</text>
+  <use href="#i-user" x="540" y="36" width="30" height="30" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="555" y="82">alice</text>
+  <use href="#i-user" x="640" y="36" width="30" height="30" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="655" y="82">bob</text>
+
+  <path class="k-line-bad" d="M445 90 L436 137"/>
+  <path class="k-line-bad" d="M445 90 L556 137"/>
+  <path class="k-line-bad k-dash" d="M555 90 L436 137"/>
+  <path class="k-line-ok" d="M555 90 L636 137"/>
+  <path class="k-line-ok" d="M655 90 L516 137"/>
+  <path class="k-line-ok" d="M655 90 L596 137"/>
+
+  <rect class="k-pod" x="380" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-c" x="396" y="160">1</text>
+  <rect class="k-pod-bad" x="420" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="436" y="160">2</text>
+  <rect class="k-pod" x="460" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-c" x="476" y="160">3</text>
+  <rect class="k-pod" x="500" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-c" x="516" y="160">4</text>
+  <rect class="k-pod-bad" x="540" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="556" y="160">5</text>
+  <rect class="k-pod" x="580" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-c" x="596" y="160">6</text>
+  <rect class="k-pod" x="620" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-c" x="636" y="160">7</text>
+  <rect class="k-pod" x="660" y="140" width="32" height="32" rx="4"/>
+  <text class="k-t-sm k-t-c" x="676" y="160">8</text>
+
+  <text class="k-t-sm" x="380" y="200">8 workers, 2 per customer: 28 possible pairs</text>
+  <text class="k-t-sm k-t-bad" x="380" y="220">X's poison requests crash workers 2 and 5</text>
+  <text class="k-t-sm" x="380" y="240">alice shares worker 2, but still has 7</text>
+  <text class="k-t-sm" x="380" y="260">bob shares nothing with X: unaffected</text>
+  <text class="k-t-sm k-t-ok" x="380" y="290">only about 1 in 28 customers shares both</text>
+</svg>
+<figcaption>Cells (left) contain a failure to the customers placed in one cell. Shuffle sharding (right) goes further inside a shared pool: each customer gets its own small combination of workers, so a poison customer can take down only its own combination, and almost everyone else keeps at least one healthy worker.</figcaption>
+</figure>
+
+<p>Common mistakes: a cell router with business logic or its own heavy dependencies (it becomes the new single point of failure), cells that quietly call a shared service on the request path (the blast radius is back), and no tested process for moving a large customer to a new cell before it outgrows the old one.</p>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Style or pattern</th><th>Best when</th><th>Main benefit</th><th>Main cost</th></tr></thead>
+  <tbody>
+    <tr><td>Monolith</td><td>One or two teams, a young product, a domain still being discovered</td><td>Simple to build, test, run and debug; real transactions</td><td>Coupled releases and one blast radius as teams and code grow</td></tr>
+    <tr><td>Modular monolith</td><td>Several teams, boundaries becoming clear, little appetite for platform work</td><td>Clear ownership without network calls; easy to split later</td><td>Needs discipline and tooling to keep modules from tangling</td></tr>
+    <tr><td>Microservices</td><td>Many teams that must release independently; parts with very different scaling needs</td><td>Independent deploys, scaling and technology choices</td><td>The microservice premium: networking, observability, data consistency, platform</td></tr>
+    <tr><td>Serverless functions</td><td>Spiky, event-driven or low-volume work; glue between managed services</td><td>No servers to run, scale to zero, pay per use</td><td>Cold starts, time limits, high cost at steady load, provider lock-in</td></tr>
+    <tr><td>API gateway and BFF</td><td>External clients of different kinds</td><td>One edge for cross-cutting concerns; client-shaped APIs</td><td>Another hop to run; business logic creeping in</td></tr>
+    <tr><td>Service mesh</td><td>Many services and languages; mTLS and uniform traffic policy needed</td><td>Security, retries and telemetry without code changes</td><td>Resource overhead, an extra hop, operational complexity</td></tr>
+    <tr><td>Strangler fig</td><td>Replacing a system that must keep running</td><td>Small, reversible steps that deliver value early</td><td>A long overlap with two systems and data to sync</td></tr>
+    <tr><td>Cells and shuffle sharding</td><td>Very high availability targets, multi-tenant systems</td><td>Failures and bad deploys reach a fraction of customers</td><td>Duplicated capacity, a critical router, hard customer moves</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: strangle a monolith with nginx and Docker Compose</h2>
+<p class="lab-goal">Goal: run a small "monolith" that serves <code>/catalog</code> and <code>/cart</code> behind an nginx routing layer, move <code>/catalog</code> to a new catalog service with one configuration change and a reload, prove which backend answered each request, then scale the new service to three replicas and watch Docker's DNS and nginx share the load. You need Docker with Compose v2, <code>curl</code> 7.84 or later and <code>jq</code>; the services run in <code>python:3.13-slim</code> containers, so no Python is needed on your laptop. It takes about 20 minutes.</p>
+<ol class="steps">
+<li>
+<p>Check that Compose v2 is available, create the lab folder, and create the shared <code>sdlab</code> network if it does not exist yet.</p>
+<pre class="shell"><code>docker compose version
+mkdir -p ~/sd-architecture-lab/nginx &amp;&amp; cd ~/sd-architecture-lab
+docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab</code></pre>
+<pre class="output"><code>Docker Compose version v2.31.0</code></pre>
+</li>
+<li>
+<p>Write the monolith: one standard-library Python process that serves the catalogue and the carts from the same in-memory data. Every response carries an <code>X-Served-By</code> header with the service name and the container's hostname, so you can always tell who answered.</p>
+<pre class="shell"><code>cat &gt; monolith.py &lt;&lt;'EOF'
+import json, os, socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+NAME = "monolith@" + socket.gethostname()
+PORT = int(os.environ.get("PORT", "8000"))
+
+# One process, one data store: the catalogue and the cart share everything.
+PRODUCTS = {
+    "p_1": {"id": "p_1", "name": "Coffee mug", "price": "12.00"},
+    "p_2": {"id": "p_2", "name": "Tea towel", "price": "6.50"},
+}
+CARTS = {"alice": [{"product": "p_1", "qty": 2}], "bob": []}
+
+class Monolith(BaseHTTPRequestHandler):
+    def reply(self, status, obj):
+        body = json.dumps(obj).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Served-By", NAME)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+        if parts == ["healthz"]:
+            return self.reply(200, {"status": "ok"})
+        if parts == ["catalog"]:
+            return self.reply(200, {"products": list(PRODUCTS.values())})
+        if len(parts) == 2 and parts[0] == "catalog" and parts[1] in PRODUCTS:
+            return self.reply(200, PRODUCTS[parts[1]])
+        if len(parts) == 2 and parts[0] == "cart" and parts[1] in CARTS:
+            # An in-process function call joins cart lines with product prices.
+            lines = [dict(item, price=PRODUCTS[item["product"]]["price"]) for item in CARTS[parts[1]]]
+            total = sum(float(l["price"]) * l["qty"] for l in lines)
+            return self.reply(200, {"customer": parts[1], "lines": lines, "total": "%.2f" % total})
+        self.reply(404, {"error": "no route " + self.path})
+
+    def log_message(self, fmt, *args):
+        print(NAME, fmt % args, flush=True)
+
+print(NAME, "listening on port", PORT, flush=True)
+ThreadingHTTPServer(("0.0.0.0", PORT), Monolith).serve_forever()
+EOF</code></pre>
+</li>
+<li>
+<p>Write the new catalog service. It owns its own copy of the product data and honours exactly the same paths and JSON as the monolith, because callers must not notice the move. Only its <code>X-Served-By</code> header differs.</p>
+<pre class="shell"><code>cat &gt; catalog.py &lt;&lt;'EOF'
+import json, os, socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+NAME = "catalog@" + socket.gethostname()
+PORT = int(os.environ.get("PORT", "8000"))
+
+# The new service owns its own copy of the product data, migrated from the monolith.
+PRODUCTS = {
+    "p_1": {"id": "p_1", "name": "Coffee mug", "price": "12.00"},
+    "p_2": {"id": "p_2", "name": "Tea towel", "price": "6.50"},
+}
+
+class Catalog(BaseHTTPRequestHandler):
+    def reply(self, status, obj):
+        body = json.dumps(obj).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Served-By", NAME)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+        if parts == ["healthz"]:
+            return self.reply(200, {"status": "ok"})
+        # Same paths and the same JSON as the monolith: callers must not notice the move.
+        if parts == ["catalog"]:
+            return self.reply(200, {"products": list(PRODUCTS.values())})
+        if len(parts) == 2 and parts[0] == "catalog" and parts[1] in PRODUCTS:
+            return self.reply(200, PRODUCTS[parts[1]])
+        self.reply(404, {"error": "no route " + self.path})
+
+    def log_message(self, fmt, *args):
+        print(NAME, fmt % args, flush=True)
+
+print(NAME, "listening on port", PORT, flush=True)
+ThreadingHTTPServer(("0.0.0.0", PORT), Catalog).serve_forever()
+EOF</code></pre>
+</li>
+<li>
+<p>Write the routing layer's configuration. Every route goes to the monolith for now; services are addressed by their Compose service name, which Docker's built-in DNS resolves on the <code>sdlab</code> network. nginx adds an <code>X-Upstream</code> header with the address of the instance that answered.</p>
+<pre class="shell"><code>cat &gt; nginx/default.conf &lt;&lt;'EOF'
+# The strangler fig's routing table: every route starts at the monolith.
+server {
+    listen 80;
+
+    # Show which backend address answered each request.
+    add_header X-Upstream $upstream_addr always;
+
+    location /catalog {
+        proxy_pass http://monolith:8000;
+    }
+
+    location /cart {
+        proxy_pass http://monolith:8000;
+    }
+
+    location / {
+        proxy_pass http://monolith:8000;
+    }
+}
+EOF</code></pre>
+</li>
+<li>
+<p>Describe the three services in a Compose file and start them. The router publishes port 8080 on your laptop's loopback address only; the two Python services are reachable only inside <code>sdlab</code>. The nginx configuration folder is mounted, not copied, so you can change it without rebuilding anything.</p>
+<pre class="shell"><code>cat &gt; compose.yaml &lt;&lt;'EOF'
+name: sd-architecture-lab
+
+services:
+  monolith:
+    image: python:3.13-slim
+    command: ["python", "-u", "/app/monolith.py"]
+    volumes:
+      - .:/app:ro
+  catalog:
+    image: python:3.13-slim
+    command: ["python", "-u", "/app/catalog.py"]
+    volumes:
+      - .:/app:ro
+  router:
+    image: nginx:1.27
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./nginx:/etc/nginx/conf.d:ro
+    depends_on:
+      - monolith
+      - catalog
+
+networks:
+  default:
+    name: sdlab
+    external: true
+EOF
+docker compose up -d
+sleep 2
+docker compose ps --format '{{.Service}}: {{.State}}'</code></pre>
+<pre class="output"><code>catalog: running
+monolith: running
+router: running</code></pre>
+</li>
+<li>
+<p>Call both routes through the router on port 8080 and look only at the status line and the two headers that say who answered. Both routes are served by the monolith.</p>
+<pre class="shell"><code>curl -si localhost:8080/catalog | grep -iE '^(HTTP|X-Served-By|X-Upstream)'
+curl -si localhost:8080/cart/alice | grep -iE '^(HTTP|X-Served-By|X-Upstream)'
+curl -s localhost:8080/cart/alice | jq -c .</code></pre>
+<pre class="output"><code>HTTP/1.1 200 OK
+X-Served-By: monolith@5e1c0a9b2f47
+X-Upstream: 172.18.0.2:8000
+HTTP/1.1 200 OK
+X-Served-By: monolith@5e1c0a9b2f47
+X-Upstream: 172.18.0.2:8000
+{"customer":"alice","lines":[{"product":"p_1","qty":2,"price":"12.00"}],"total":"24.00"}</code></pre>
+<p>Your container IDs and addresses will differ. The cart's total comes from an in-process join between cart lines and product prices: no network call, no partial failure.</p>
+</li>
+<li>
+<p>Strangle the catalogue. Rewrite the configuration so <code>/catalog</code> goes to the new service, test the configuration, and tell the running nginx to reload it. A reload starts new worker processes with the new configuration and lets the old ones finish their requests, so nothing is dropped.</p>
+<pre class="shell"><code>cat &gt; nginx/default.conf &lt;&lt;'EOF'
+# The strangler fig's routing table: /catalog has moved to the new service.
+server {
+    listen 80;
+
+    # Show which backend address answered each request.
+    add_header X-Upstream $upstream_addr always;
+
+    location /catalog {
+        proxy_pass http://catalog:8000;
+    }
+
+    location /cart {
+        proxy_pass http://monolith:8000;
+    }
+
+    location / {
+        proxy_pass http://monolith:8000;
+    }
+}
+EOF
+docker compose exec router nginx -t
+docker compose exec router nginx -s reload</code></pre>
+<pre class="output"><code>nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+2026/12/16 10:21:07 [notice] 38#38: signal process started</code></pre>
+</li>
+<li>
+<p>Call both routes again. The catalogue now comes from the new service at a different address, with an identical body; the cart still comes from the monolith. Rolling back would be the same edit in reverse and another reload.</p>
+<pre class="shell"><code>curl -si localhost:8080/catalog | grep -iE '^(HTTP|X-Served-By|X-Upstream)'
+curl -si localhost:8080/cart/alice | grep -iE '^(HTTP|X-Served-By|X-Upstream)'
+curl -s localhost:8080/catalog | jq -c .</code></pre>
+<pre class="output"><code>HTTP/1.1 200 OK
+X-Served-By: catalog@a3f9c1d27e10
+X-Upstream: 172.18.0.3:8000
+HTTP/1.1 200 OK
+X-Served-By: monolith@5e1c0a9b2f47
+X-Upstream: 172.18.0.2:8000
+{"products":[{"id":"p_1","name":"Coffee mug","price":"12.00"},{"id":"p_2","name":"Tea towel","price":"6.50"}]}</code></pre>
+</li>
+<li>
+<p>Look at service discovery through Docker's DNS. From inside the monolith's container, resolve the name <code>catalog</code>: one address. Then scale the catalog service to three replicas and resolve it again: Docker's embedded DNS server now returns all three.</p>
+<pre class="shell"><code>docker compose exec monolith python -c "import socket; print(socket.gethostbyname_ex('catalog')[2])"
+docker compose up -d --scale catalog=3
+docker compose exec monolith python -c "import socket; print(socket.gethostbyname_ex('catalog')[2])"</code></pre>
+<pre class="output"><code>['172.18.0.3']
+['172.18.0.3', '172.18.0.5', '172.18.0.6']</code></pre>
+</li>
+<li>
+<p>Send six requests through the router and print who answered each one (curl's <code>%header{}</code> variable needs curl 7.84 or later). Every request still goes to the first replica: nginx resolved <code>catalog</code> when it loaded its configuration and has not looked again.</p>
+<pre class="shell"><code>for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w '%header{x-served-by} via %header{x-upstream}\n' localhost:8080/catalog; done</code></pre>
+<pre class="output"><code>catalog@a3f9c1d27e10 via 172.18.0.3:8000
+catalog@a3f9c1d27e10 via 172.18.0.3:8000
+catalog@a3f9c1d27e10 via 172.18.0.3:8000
+catalog@a3f9c1d27e10 via 172.18.0.3:8000
+catalog@a3f9c1d27e10 via 172.18.0.3:8000
+catalog@a3f9c1d27e10 via 172.18.0.3:8000</code></pre>
+</li>
+<li>
+<p>Reload nginx so it resolves the name again, and repeat. When a name resolves to several addresses, nginx balances across all of them in round-robin order, so the three replicas take turns. Each nginx worker process keeps its own position in the rotation, so your order may differ slightly.</p>
+<pre class="shell"><code>docker compose exec router nginx -s reload
+for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w '%header{x-served-by} via %header{x-upstream}\n' localhost:8080/catalog; done</code></pre>
+<pre class="output"><code>catalog@a3f9c1d27e10 via 172.18.0.3:8000
+catalog@7b2e4f9a0c35 via 172.18.0.5:8000
+catalog@c81d5e3b6f42 via 172.18.0.6:8000
+catalog@a3f9c1d27e10 via 172.18.0.3:8000
+catalog@7b2e4f9a0c35 via 172.18.0.5:8000
+catalog@c81d5e3b6f42 via 172.18.0.6:8000</code></pre>
+<p>This is the DNS caching trap from <a href="#dns-discovery">DNS-based discovery</a>, in miniature. Production setups avoid it with a resolver that re-resolves on a timer (nginx's <code>resolver 127.0.0.11 valid=10s;</code> with a variable in <code>proxy_pass</code>, or the <code>resolve</code> option on <code>upstream</code> servers in nginx 1.27.3 and later), with a proxy fed by a registry, or, on Kubernetes, with a Service whose virtual IP never changes (<a href="../modules/09-services.html#how-clusterip-works">how a ClusterIP works</a>).</p>
+</li>
+<li>
+<p>Clean up: remove the containers, the shared network (skip that line if another lab is still using <code>sdlab</code>) and the lab folder.</p>
+<pre class="shell"><code>cd ~/sd-architecture-lab &amp;&amp; docker compose down
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-architecture-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network the track's lab containers use.</td></tr>
+    <tr><td><code>docker compose up -d</code></td><td>Create and start every service in <code>compose.yaml</code> in the background.</td></tr>
+    <tr><td><code>docker compose ps --format '{{.Service}}: {{.State}}'</code></td><td>List the project's containers and whether they are running.</td></tr>
+    <tr><td><code>curl -si localhost:8080/catalog | grep -iE '^(HTTP|X-Served-By|X-Upstream)'</code></td><td>Show the status and the headers that say which backend answered.</td></tr>
+    <tr><td><code>docker compose exec router nginx -t</code></td><td>Check the nginx configuration before applying it.</td></tr>
+    <tr><td><code>docker compose exec router nginx -s reload</code></td><td>Apply a new configuration without dropping requests; names are resolved again.</td></tr>
+    <tr><td><code>docker compose up -d --scale catalog=3</code></td><td>Run three replicas of one service.</td></tr>
+    <tr><td><code>docker compose exec monolith python -c "import socket; print(socket.gethostbyname_ex('catalog')[2])"</code></td><td>Ask Docker's DNS for every address behind a service name.</td></tr>
+    <tr><td><code>curl -s -o /dev/null -w '%header{x-served-by}\n' localhost:8080/catalog</code></td><td>Print only one response header (curl 7.84 or later).</td></tr>
+    <tr><td><code>docker compose logs monolith</code></td><td>Show one service's log, for example to see which requests still reach the monolith.</td></tr>
+    <tr><td><code>docker compose down</code></td><td>Stop and remove the project's containers (an external network is kept).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A team of four is starting a new shop product and plans eight microservices from day one. What would you advise, and why?</summary>
+  <div><p>Start with a modular monolith. With one small team there are no teams to decouple, so the microservice premium (pipelines, network failures, distributed data, tracing) buys nothing yet, and boundaries drawn before the domain is understood are expensive to move. Keep modules with clear interfaces and their own tables, and extract a service later when a team or a scaling need justifies it.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The checkout and orders services always have to be released together and both write to the same orders table. What is this called, and how do you fix it?</summary>
+  <div><p>A distributed monolith: separate deployables that cannot change separately. Either merge them into one service, or give the orders table a single owner and make the other service use that owner's API or events. Lockstep releases and shared tables are both signs that the boundary is in the wrong place.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A page request passes synchronously through five services, each 99.95% available and each adding 40 ms. Roughly what availability and latency should you expect, and what would you change?</summary>
+  <div><p>Availability is at most 0.9995<sup>5</sup>, about 99.75% (around 22 hours of downtime a year), and latency is at least 5 &times; 40 = 200 ms before any tail effects. Call independent services in parallel, make non-essential ones optional so the page degrades instead of failing, cache what you can, and move work that needs no immediate answer to asynchronous events.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>In the lab, why did nginx keep sending every request to one catalog replica after you scaled to three, and what are two ways to avoid that in production?</summary>
+  <div><p>nginx resolved the name <code>catalog</code> once, when it loaded its configuration, and kept that single address until the reload. Avoid it with a resolver that re-resolves on a schedule (a <code>resolver</code> directive with a variable in <code>proxy_pass</code>, or <code>resolve</code> on upstream servers in nginx 1.27.3 and later), with a proxy fed directly by a service registry, or with a stable virtual IP such as a Kubernetes Service that tracks healthy Pods for you.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Someone proposes running the shop's product-price API, which serves a steady 10,000 requests per second all day, on functions as a service. What are the concerns?</summary>
+  <div><p>Steady high load is where functions are most expensive, since you pay per request and per GB-second with no idle time to save; always-on containers are usually far cheaper. Cold starts add latency on scale-out, thousands of concurrent instances can exhaust database connections, and limits and triggers are provider-specific. Functions suit the spiky, event-driven parts, such as resizing uploaded product images.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The mobile BFF has started calculating discounts because the mobile team needed a new promotion quickly. Why is that a problem?</summary>
+  <div><p>Discounts are business rules, and now they live in a presentation component. The web BFF and checkout compute prices their own way, so the app can show a price that checkout will not honour. BFFs should compose and shape data only; the promotion belongs in the pricing or checkout service, where every channel uses it.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>What is the difference between the strangler fig pattern and branch by abstraction, and when would you use each?</summary>
+  <div><p>The strangler fig intercepts traffic at the edge of the old system, usually by URL in a router or gateway, and moves one route at a time to new services. Branch by abstraction creates a seam inside the code, an interface with old and new implementations switched by a flag, for functionality that no router can see, such as a tax calculation called in the middle of checkout. Large migrations often use both.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why must a cell router be simpler and more available than the cells behind it?</summary>
+  <div><p>Every request passes through it, so it is the one component whose failure still affects every customer; cells only limit the blast radius of what sits behind the router. Keep it to a fast lookup from partition key to cell, with the mapping held in a highly available store and cached, no business logic, and no heavy dependencies.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Architecture style follows team structure (Conway's law). Start with a modular monolith; split when teams block each other or parts need truly different scaling.</li>
+  <li>Microservices are independently deployable, own their data and map to business capabilities. Anything less is a distributed monolith with all the costs and none of the benefits.</li>
+  <li>Draw boundaries around bounded contexts, where each word has one meaning. Chatty calls, shared tables and lockstep deploys mean a boundary is wrong.</li>
+  <li>Synchronous chains add latency and multiply failure; use parallel calls, optional dependencies and events for anything that does not need an immediate answer.</li>
+  <li>Service discovery needs health-checked registration and clients that cope with stale answers: short TTLs, timeouts and retries on another instance.</li>
+  <li>A gateway handles the edge's cross-cutting concerns, BFFs shape data per client, and a service mesh moves mTLS, retries and telemetry into proxies. None of them should hold business rules.</li>
+  <li>Serverless functions are excellent for spiky, event-driven glue and expensive for steady high load; keep state in managed services and plan for cold starts.</li>
+  <li>Migrate with the strangler fig and branch by abstraction: small, reversible steps, and delete the old code when each step is proven.</li>
+  <li>Cells and shuffle sharding limit the blast radius of failures and bad deploys to a fraction of customers, at the cost of duplicated capacity and a critical router.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

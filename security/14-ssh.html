@@ -1,0 +1,1141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSH and secure remote access | Security | Field Guide</title>
+<meta name="description" content="SSH explained with animated diagrams: the connection and key exchange, host keys and trust on first use, user keys and ssh-agent, agent forwarding versus ProxyJump, SSH certificates, tunnels, server hardening, FIDO2 keys and Git signing, with a Docker lab that builds an SSH certificate authority.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="security" data-module="ssh">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">14</p>
+  <h1>SSH and secure remote access</h1>
+  <p class="plate-lede">Log in to servers safely: understand what happens when you type <code>ssh</code>, verify host keys, manage keys and agents, replace scattered <code>authorized_keys</code> files with SSH certificates, tunnel traffic and harden the server.</p>
+</header>
+
+<p class="lede">SSH is the front door to almost every Linux server, network device, Git host and cloud VM. It is also one of the most attacked services on the internet: any server with port 22 open sees password guesses within minutes. Used well, SSH is extremely strong. Used carelessly (password logins, unchecked host keys, keys that never expire, agent forwarding everywhere) it quietly becomes the easiest way in.</p>
+
+<h2 id="what-ssh-replaced">What SSH replaced, and what it gives you</h2>
+
+<p>Imagine managing a server by shouting commands, and your password, across a crowded room. That was remote administration in the early 1990s. <strong>Telnet</strong> (port 23), <strong>rlogin</strong> and <strong>rsh</strong> (the "r-commands", ports 513 and 514) and FTP sent everything in plain text, so anyone on the same network could read passwords off the wire. The r-commands were worse still: they trusted a connection simply because it came from an IP address listed in a <code>.rhosts</code> file, and IP addresses are easy to fake.</p>
+
+<p>In 1995 Tatu Ylönen, a researcher at Helsinki University of Technology, wrote the first <strong>Secure Shell</strong> after a password-sniffing attack on his university's network. The protocol you use today is <strong>SSH-2</strong>, standardised in RFCs 4251 to 4254 (2006). Almost everyone runs <strong>OpenSSH</strong>, maintained by the OpenBSD project since 1999; the commands in this module are written for OpenSSH 9 and 10. Check yours with <code>ssh -V</code>.</p>
+
+<table>
+  <thead><tr><th>SSH gives you</th><th>How</th><th>Replaces</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Confidentiality</strong>: nobody on the path can read the session</td><td>Session keys from a fresh key exchange, AEAD ciphers (authenticated encryption) such as ChaCha20-Poly1305 and AES-GCM</td><td>Plain-text telnet, rsh, FTP</td></tr>
+    <tr><td><strong>Integrity</strong>: nobody can change bytes undetected</td><td>Every packet carries an authentication tag</td><td>Nothing</td></tr>
+    <tr><td><strong>Server authentication</strong>: you reach the real server</td><td>The server signs the key exchange with its <em>host key</em>; your client checks it against <code>known_hosts</code></td><td>Trusting an IP address</td></tr>
+    <tr><td><strong>User authentication</strong></td><td>Public keys, SSH certificates, hardware keys; passwords and one-time codes if you allow them</td><td><code>.rhosts</code>, plain-text passwords</td></tr>
+    <tr><td><strong>Channels</strong>: many streams in one connection</td><td>Interactive shell, single commands, file transfer (SFTP, <code>scp</code>), port forwarding, agent forwarding</td><td>Separate insecure protocols</td></tr>
+  </tbody>
+</table>
+
+<p>The vocabulary you will meet in the rest of this module:</p>
+
+<dl class="terms">
+  <dt>Host key</dt>
+  <dd>The server's own key pair, usually <code>/etc/ssh/ssh_host_ed25519_key</code>. It proves the server's identity, the way a certificate does for a website.</dd>
+  <dt>User key</dt>
+  <dd>Your key pair, for example <code>~/.ssh/id_ed25519</code> (private, keep secret) and <code>~/.ssh/id_ed25519.pub</code> (public, safe to share).</dd>
+  <dt><code>known_hosts</code></dt>
+  <dd>Your client's list of servers it has met and the host key each one showed. It answers "is this the same server as last time?"</dd>
+  <dt><code>authorized_keys</code></dt>
+  <dd>A file in a user's home directory on the server listing the public keys allowed to log in as that user.</dd>
+  <dt>Fingerprint</dt>
+  <dd>A short hash of a public key, such as <code>SHA256:hNmUHmEJ...</code>, used by humans to compare keys.</dd>
+  <dt>Agent</dt>
+  <dd><code>ssh-agent</code>, a small background program that holds your decrypted private keys in memory and signs on request, so you type your passphrase once.</dd>
+  <dt>Bastion (jump host)</dt>
+  <dd>The one hardened server you are allowed to SSH into from outside, which then gives access to private machines behind it.</dd>
+  <dt>SSH certificate</dt>
+  <dd>A public key signed by an SSH certificate authority (CA) together with a name, allowed user names and an expiry time.</dd>
+</dl>
+
+<h2 id="connection">What happens when you type ssh</h2>
+
+<p>Think of meeting a courier at a door with a peephole. First you agree on a private language that only the two of you can understand (key exchange). Then the courier holds an ID card up to the peephole (host key). Only then do you prove who <em>you</em> are, without ever handing over your actual key (a signature). Step through the real thing:</p>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">An SSH connection, step by step</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="ssh-conn-title">
+  <title id="ssh-conn-title">An SSH client and server connect, exchange keys, verify the host key, authenticate the user and open channels</title>
+  <g data-hl="1,5">
+    <rect class="k-box" x="20" y="40" width="170" height="190" rx="10"/>
+    <use href="#i-terminal" x="34" y="52" width="40" height="40" class="i-helm"/>
+    <text class="k-t k-t-b" x="82" y="70">Your laptop</text>
+    <text class="k-t-sm" x="82" y="87">ssh client</text>
+  </g>
+  <g data-hl="2,4">
+    <rect class="k-box" x="530" y="40" width="170" height="190" rx="10"/>
+    <use href="#i-server" x="544" y="52" width="40" height="40"/>
+    <text class="k-t k-t-b" x="592" y="70">Server</text>
+    <text class="k-t-sm" x="592" y="87">sshd on port 22</text>
+  </g>
+  <path class="k-line" d="M190 140 H530" data-cls="1:k-line;3:k-line-ok"/>
+  <circle class="k-dot" r="5">
+    <animateMotion dur="3s" repeatCount="indefinite" path="M190 140 H530 H190"/>
+  </circle>
+  <use href="#i-lock" x="342" y="122" width="36" height="36" class="i-ok" data-show="3-" data-hl="3"/>
+  <text class="k-t-sm k-t-c" x="360" y="116" data-text="1:TCP connection to port 22;2:SSH-2.0-OpenSSH_10.6, both directions;3:KEXINIT, then ML-KEM + X25519 key shares;4:host key + signature of the exchange hash;5:public key + signature over the session ID;6:channels multiplexed inside one connection">TCP connection to port 22</text>
+
+  <g data-show="3-" data-hl="3">
+    <use href="#i-key" x="34" y="110" width="24" height="24" class="i-secret"/>
+    <text class="k-t-sm" x="66" y="127">session keys</text>
+    <use href="#i-key" x="544" y="110" width="24" height="24" class="i-secret"/>
+    <text class="k-t-sm" x="576" y="127">session keys</text>
+  </g>
+  <g data-show="4-">
+    <use href="#i-doc" x="34" y="146" width="24" height="24" data-hl="4"/>
+    <text class="k-t-sm" x="66" y="163">known_hosts</text>
+    <use href="#i-check" x="150" y="148" width="20" height="20" class="i-ok"/>
+    <use href="#i-key" x="544" y="146" width="24" height="24" class="i-secret" data-hl="4"/>
+    <text class="k-t-sm" x="576" y="163">host key</text>
+  </g>
+  <g data-show="5-">
+    <use href="#i-key" x="34" y="182" width="24" height="24" class="i-secret" data-hl="5"/>
+    <text class="k-t-sm k-t-mono" x="66" y="199">id_ed25519</text>
+    <use href="#i-doc" x="544" y="182" width="24" height="24" class="i-ok" data-hl="5"/>
+    <text class="k-t-sm" x="576" y="199">authorized_keys</text>
+    <use href="#i-check" x="672" y="184" width="18" height="18" class="i-ok"/>
+  </g>
+  <path class="k-line-helm k-dash" d="M530 176 C 450 216, 270 216, 190 176" marker-end="url(#k-arrow-helm)" data-show="4"/>
+  <path class="k-line-helm k-dash" d="M190 176 C 270 216, 450 216, 530 176" marker-end="url(#k-arrow-helm)" data-show="5"/>
+  <g data-show="6">
+    <rect class="k-ctr" x="214" y="176" width="140" height="26" rx="13"/>
+    <text class="k-t-sm k-t-c" x="284" y="193">channel 0: shell</text>
+    <rect class="k-ctr" x="366" y="176" width="140" height="26" rx="13"/>
+    <text class="k-t-sm k-t-c" x="436" y="193">channel 1: -L 5432</text>
+  </g>
+  <text class="k-t k-t-b" x="20" y="262" data-text="1:1. Connect;2:2. Agree on the protocol;3:3. Agree on secret session keys;4:4. Is this the right server?;5:5. Is this the right user?;6:6. Do the work">1. Connect</text>
+  <text class="k-t-sm k-t-ok k-t-e" x="700" y="262" data-show="3-">from here on, everything is encrypted</text>
+</svg>
+<ol class="anim-steps">
+  <li>You type <code>ssh alice@server</code>. Your client opens an ordinary TCP connection to port 22. Nothing is encrypted yet, and nothing secret has been sent.</li>
+  <li>Both sides send a one-line banner such as <code>SSH-2.0-OpenSSH_10.6</code>, so each knows the other speaks SSH protocol version 2 and which software it runs.</li>
+  <li><strong>Key exchange.</strong> Each side lists the algorithms it supports and they pick the first match. OpenSSH 10 prefers <code>mlkem768x25519-sha256</code>, a post-quantum hybrid. Both sides combine their shares into the same secret and derive session keys that never crossed the wire. From now on every packet is encrypted and integrity-protected.</li>
+  <li><strong>The server proves who it is.</strong> It signs a hash of the whole exchange with its private host key. Your client checks the signature and looks the host key up in <code>~/.ssh/known_hosts</code>. Unknown key: you are asked. Different key: the connection is refused.</li>
+  <li><strong>You prove who you are.</strong> Your client signs data that includes the unique session ID with your private key. The server checks the signature against the public keys in <code>~/.ssh/authorized_keys</code>. The private key never leaves your laptop, and the signature is useless in any other session.</li>
+  <li>Inside the one encrypted connection SSH opens <strong>channels</strong>: one for your shell, others for port forwards, file transfers or a forwarded agent.</li>
+</ol>
+</figure>
+
+<p>You can watch every one of these steps with <code>-v</code> (verbose). Filtering the output to the interesting lines gives a compact trace of the walkthrough above:</p>
+
+<pre class="shell"><code># Connect verbosely, run "exit" straight away, keep only the milestones
+ssh -v web-1.example.com exit 2&gt;&amp;1 | grep -E "Remote protocol|kex: algorithm|kex: client|Server host key|known and matches|Offering|accepts key|Authenticated"</code></pre>
+
+<pre class="output"><code>debug1: Remote protocol version 2.0, remote software version OpenSSH_10.6
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: client-&gt;server cipher: chacha20-poly1305@openssh.com MAC: &lt;implicit&gt; compression: none
+debug1: Server host key: ssh-ed25519 SHA256:hNmUHmEJRZ9FPhb6JetWfIECZvPnlDb08c25xc9MVF8
+debug1: Host 'web-1.example.com' is known and matches the ED25519 host key.
+debug1: Offering public key: /home/alice/.ssh/id_ed25519 ED25519 SHA256:DjWDUwPxF2WK7NRBZ3AmVsTuJQf6kGTpTvnY8jOPK/k
+debug1: Server accepts key: /home/alice/.ssh/id_ed25519 ED25519 SHA256:DjWDUwPxF2WK7NRBZ3AmVsTuJQf6kGTpTvnY8jOPK/k
+Authenticated to web-1.example.com ([203.0.113.10]:22) using "publickey".</code></pre>
+
+<p><code>MAC: &lt;implicit&gt;</code> means the cipher is an AEAD cipher that authenticates every packet itself, so no separate MAC (message authentication code) is needed. Add <code>-vv</code> or <code>-vvv</code> for even more detail when debugging a failed login.</p>
+
+<div class="callout">
+  <strong>Post-quantum key exchange is already the default</strong>
+  <p>An attacker can record encrypted SSH traffic today and keep it until a large quantum computer can break the classic key exchange: "store now, decrypt later". OpenSSH 9.0 (2022) made the hybrid <code>sntrup761x25519-sha512</code> its default against this. OpenSSH 10.0 (April 2025) switched the default to <code>mlkem768x25519-sha256</code>, which combines ML-KEM (the NIST standard FIPS 203) with classic X25519, so the connection stays safe as long as either one holds. Since OpenSSH 10.1 the client warns when a connection falls back to a key exchange that is not post-quantum. <a href="02-cryptography.html">Module 02</a> explains key exchange; <a href="08-tls-https.html">module 08</a> shows the same ideas in TLS.</p>
+</div>
+
+<h3 id="algorithms">Algorithms in a current OpenSSH</h3>
+
+<p>The defaults of a recent OpenSSH are good, so the main job is to keep both ends up to date and to retire old keys. Some vendor builds change the preference order (macOS, for example, puts <code>ecdh-sha2-nistp256</code> first through <code>/etc/ssh/crypto.conf</code>); <code>ssh -G host</code> shows what your client will actually offer.</p>
+
+<table>
+  <thead><tr><th>Purpose</th><th>Use</th><th>Avoid, and why</th></tr></thead>
+  <tbody>
+    <tr><td>Key exchange</td><td><code>mlkem768x25519-sha256</code>, <code>sntrup761x25519-sha512</code>, <code>curve25519-sha256</code></td><td><code>diffie-hellman-group1-sha1</code> and other SHA-1 or 1024-bit groups: too weak today</td></tr>
+    <tr><td>Host and user keys</td><td>Ed25519 (<code>ssh-ed25519</code>), hardware-backed <code>sk-ssh-ed25519</code>; RSA of 3072 bits or more where Ed25519 is not supported</td><td>DSA (disabled in 9.8, removed in 10.0); RSA signatures with SHA-1 (<code>ssh-rsa</code>, disabled by default since 8.8 in 2021)</td></tr>
+    <tr><td>Ciphers</td><td><code>chacha20-poly1305@openssh.com</code>, <code>aes128-gcm@openssh.com</code>, <code>aes256-gcm@openssh.com</code></td><td>CBC modes, <code>arcfour</code>, <code>3des-cbc</code></td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># What does my client support, and what will it offer to this host?
+ssh -Q kex
+ssh -G web-1.example.com | grep -E "^(kexalgorithms|ciphers|hostkeyalgorithms) "</code></pre>
+
+<div class="callout warn">
+  <strong>Patch sshd like you mean it</strong>
+  <p>SSH's design is sound, but implementations have bugs. <strong>regreSSHion</strong> (CVE-2024-6387) let an unauthenticated attacker run code as root on glibc-based Linux servers running OpenSSH 8.5p1 to 9.7p1; it was fixed in 9.8p1 (July 2024). The <strong>Terrapin</strong> attack (CVE-2023-48795) could strip messages from the start of a session; OpenSSH 9.6 added "strict key exchange", which only works when <em>both</em> sides are updated.</p>
+</div>
+
+<h2 id="host-keys">Host keys and trust on first use</h2>
+
+<p>The first time you visit a new office, the receptionist shows you a staff badge and you remember the photo. On the next visit you compare the face with your memory. SSH does exactly this: the first time you connect, it shows you the server's host key fingerprint and asks whether to trust it. If you say yes, it saves the key in <code>~/.ssh/known_hosts</code> and compares on every later visit. This model is called <strong>TOFU</strong>, trust on first use.</p>
+
+<pre class="output"><code>The authenticity of host 'web-1.example.com (203.0.113.10)' can't be established.
+ED25519 key fingerprint is SHA256:hNmUHmEJRZ9FPhb6JetWfIECZvPnlDb08c25xc9MVF8.
+This key is not known by any other names.
+Are you sure you want to continue connecting (yes/no/[fingerprint])?</code></pre>
+
+<p>The weak spot is obvious: on that first visit, you have nothing to compare against. Most people type <code>yes</code> without looking, which is exactly the moment an attacker in the middle would choose. Do better by getting the real fingerprint through a separate, trusted channel and comparing:</p>
+
+<ul>
+  <li>Ask the server itself through a channel you already trust: the cloud provider's serial console, the VM's boot log (cloud-init prints host key fingerprints there), or the person who built it.</li>
+  <li>Paste the fingerprint at the prompt instead of typing <code>yes</code>: OpenSSH compares it for you.</li>
+  <li>Best of all, let a host certificate answer the question automatically (see <a href="#certificates">SSH certificates</a>).</li>
+</ul>
+
+<pre class="shell"><code># On the server (or its console): print the fingerprint of the host key
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+
+# From your laptop: fetch a server's public host key WITHOUT logging in
+ssh-keyscan -t ed25519 web-1.example.com
+
+# Fingerprint whatever ssh-keyscan returned
+ssh-keyscan -t ed25519 web-1.example.com 2&gt;/dev/null | ssh-keygen -lf -
+
+# Older documentation shows MD5 fingerprints like 43:51:43:a1:...; print one to compare
+ssh-keygen -E md5 -lf /etc/ssh/ssh_host_ed25519_key.pub</code></pre>
+
+<pre class="output"><code>256 SHA256:hNmUHmEJRZ9FPhb6JetWfIECZvPnlDb08c25xc9MVF8 root@web-1 (ED25519)</code></pre>
+
+<div class="callout warn">
+  <strong>ssh-keyscan does not verify anything</strong>
+  <p><code>ssh-keyscan</code> just asks the network "what key do you have?" If an attacker is in the path, it happily records the attacker's key. It is only as trustworthy as the network you run it from, so use it from a trusted network or compare its output with a fingerprint you obtained another way.</p>
+</div>
+
+<p>A fingerprint is a SHA-256 hash of the public key, encoded in Base64. Because it is a hash, changing even one character of the key produces a completely different fingerprint. Try it below: input B starts as the same key line with its first letter changed. Edit either one and watch how much of the SHA-256 digest changes. (<code>ssh-keygen</code> hashes the decoded key bytes and prints the result in Base64 rather than hex, so the values will not match a real fingerprint, but the effect is the same.) Always compare the whole fingerprint, not just the first few characters: attackers can generate keys whose fingerprints start the same way.</p>
+
+<div class="play" data-play="hash" data-value="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIoMUBZ52ZXuUP0gNtfuoe0yY+RsuVyyBCDZ9pwBc55n"></div>
+
+<h3 id="host-key-changed">"REMOTE HOST IDENTIFICATION HAS CHANGED"</h3>
+
+<p>This is the warning everyone has seen and too many people have learned to ignore:</p>
+
+<pre class="output"><code>@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+It is also possible that a host key has just been changed.
+The fingerprint for the ED25519 key sent by the remote host is
+SHA256:Qx7rT2mVb9cW1kZ8yN4pL0sD3fH6jA5gE2uI7oR0bZc.
+Please contact your system administrator.
+Add correct host key in /home/alice/.ssh/known_hosts to get rid of this message.
+Offending ED25519 key in /home/alice/.ssh/known_hosts:4
+Host key for web-1.example.com has changed and you have requested strict checking.
+Host key verification failed.</code></pre>
+
+<p>It means exactly what it says: the server presented a <em>different</em> host key from the one saved on line 4 of your <code>known_hosts</code>. OpenSSH stops before sending anything about you. The picture shows why that matters:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 256" role="img" aria-labelledby="ssh-mitm-title ssh-mitm-desc">
+  <title id="ssh-mitm-title">A man-in-the-middle presents the wrong host key</title>
+  <desc id="ssh-mitm-desc">You connect to what you think is the server, but an attacker on the network intercepts the connection and relays it to the real server. The attacker shows its own host key, whose fingerprint does not match the one stored in known_hosts, so OpenSSH refuses to continue and prints the host identification warning.</desc>
+  <use href="#i-user" x="30" y="50" width="44" height="44" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="52" y="112">you</text>
+  <use href="#i-doc" x="36" y="136" width="32" height="32"/>
+  <text class="k-t-sm k-t-b" x="74" y="150">known_hosts</text>
+  <text class="k-t-sm k-t-mono k-t-ok" x="74" y="166">SHA256:hNmU...MVF8</text>
+
+  <path class="k-line-bad" d="M78 72 H334" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="206" y="64">your connection</text>
+  <use href="#i-attacker" x="338" y="40" width="44" height="44" class="i-bad"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="360" y="100">attacker on the network</text>
+  <use href="#i-key" x="345" y="110" width="30" height="30" class="i-bad"/>
+  <text class="k-t-sm k-t-bad k-t-c" x="360" y="156">attacker's host key</text>
+  <text class="k-t-sm k-t-mono k-t-bad k-t-c" x="360" y="174">SHA256:Qx7r...0bZc</text>
+  <path class="k-line-bad k-dash" d="M386 72 H636" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c" x="511" y="64">relayed to the real server</text>
+
+  <use href="#i-server" x="640" y="50" width="44" height="44"/>
+  <text class="k-t k-t-b k-t-c" x="662" y="112">real server</text>
+  <use href="#i-key" x="647" y="124" width="30" height="30" class="i-ok"/>
+  <text class="k-t-sm k-t-c" x="662" y="170">real host key</text>
+  <text class="k-t-sm k-t-mono k-t-ok k-t-e" x="704" y="188">SHA256:hNmU...MVF8</text>
+
+  <path class="k-line-bad k-dash" d="M198 170 H296"/>
+  <text class="k-t-sm k-t-c k-t-bad" x="247" y="150">fingerprints differ</text>
+  <use href="#i-cross" x="235" y="158" width="24" height="24" class="i-bad"/>
+
+  <rect class="s-bad" x="130" y="200" width="460" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c k-t-mono k-t-bad" x="360" y="227">WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!</text>
+</svg>
+<figcaption>The attacker can relay your traffic to the real server, but cannot show the real server's host key signature, because only the real server holds that private key. The key it does show has a different fingerprint from the one in <code>known_hosts</code>, so the connection stops before your password or signature is ever sent.</figcaption>
+</figure>
+
+<p>Most of the time the cause is innocent: the server was rebuilt or reinstalled and generated new host keys, a cloud IP address was released and handed to a different VM, or a DNS name now points at another machine behind a load balancer. But you cannot tell innocent from malicious by looking at the warning, so treat it as a question to answer, not an obstacle to delete:</p>
+
+<ol class="steps">
+  <li>Find out whether a change was expected (a rebuild, a migration, a new IP).</li>
+  <li>Get the new fingerprint through a trusted channel and compare it with the one in the warning.</li>
+  <li>Only then remove the old entry and reconnect.</li>
+</ol>
+
+<pre class="shell"><code># Remove every stored key for this host (keeps a backup in known_hosts.old)
+ssh-keygen -R web-1.example.com
+
+# Does known_hosts already contain a key for this host? (works with hashed entries)
+ssh-keygen -F web-1.example.com</code></pre>
+
+<div class="callout danger">
+  <strong>Never switch host key checking off in scripts</strong>
+  <p><code>-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null</code> is copied into countless CI pipelines and silently accepts any server, including an attacker's. For automation, ship a pre-populated <code>known_hosts</code> file from a trusted source, use <code>StrictHostKeyChecking=accept-new</code> only where you accept the first-contact risk, or (best) use host certificates.</p>
+</div>
+
+<h2 id="user-keys">User keys: proving who you are</h2>
+
+<p>A public key works like a signature specimen you leave at the bank. The server keeps the specimen (your public key in <code>authorized_keys</code>); whenever you log in it hands you a fresh challenge, and only the matching private key can produce a valid signature over it. The server never needs a copy of anything secret, and a stolen <code>authorized_keys</code> file lets nobody in.</p>
+
+<pre class="shell"><code># Create a key pair. Ed25519 is the default since OpenSSH 9.5; -C sets a comment
+ssh-keygen -t ed25519 -C "alice@laptop-2026"
+
+# Only if a very old system cannot do Ed25519: a 4096-bit RSA key
+ssh-keygen -t rsa -b 4096 -C "alice@laptop-2026-rsa"
+
+# Copy the public key to a server's authorized_keys (asks for your password once)
+ssh-copy-id -i ~/.ssh/id_ed25519.pub alice@web-1.example.com
+
+# Change or add a passphrase on an existing key
+ssh-keygen -p -f ~/.ssh/id_ed25519
+
+# Rebuild a lost .pub file from the private key
+ssh-keygen -y -f ~/.ssh/id_ed25519 &gt; ~/.ssh/id_ed25519.pub</code></pre>
+
+<p>The <strong>passphrase</strong> encrypts the private key file on disk with a deliberately slow key derivation function, so a stolen laptop backup or a leaked dotfiles repository does not immediately give away your servers. Always set one for keys a human uses. Files and folders also need tight permissions, or <code>sshd</code> (with its default <code>StrictModes yes</code>) refuses to use them:</p>
+
+<table>
+  <thead><tr><th>Path</th><th>Mode</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><code>~/.ssh/</code></td><td><code>700</code></td><td>Only you can list or add files</td></tr>
+    <tr><td><code>~/.ssh/id_ed25519</code></td><td><code>600</code></td><td>Private key: only you can read it; ssh refuses keys that others can read</td></tr>
+    <tr><td><code>~/.ssh/id_ed25519.pub</code></td><td><code>644</code></td><td>Public, safe to share</td></tr>
+    <tr><td><code>~/.ssh/authorized_keys</code> (server)</td><td><code>600</code></td><td>Nobody else may add a key to your account</td></tr>
+  </tbody>
+</table>
+
+<h3 id="ssh-agent">ssh-agent: type the passphrase once</h3>
+
+<p>A passphrase on every connection gets old fast. <code>ssh-agent</code> is a small background process that holds decrypted keys in memory and signs challenges on request. Programs talk to it through a socket named in <code>SSH_AUTH_SOCK</code>; the agent never hands the key itself to anyone. Desktop sessions on macOS and most Linux desktops start one for you.</p>
+
+<pre class="shell"><code># Start an agent in this shell if there is none (prints the variables it sets)
+eval "$(ssh-agent -s)"
+
+# Load a key for 8 hours only; you type the passphrase once
+ssh-add -t 8h ~/.ssh/id_ed25519
+
+# Ask for confirmation every time the key is used (needs an ssh-askpass program)
+ssh-add -c ~/.ssh/id_ed25519
+
+# What is loaded right now?
+ssh-add -l
+
+# Remove all keys from the agent, for example before lending your laptop
+ssh-add -D</code></pre>
+
+<p>On macOS, <code>ssh-add --apple-use-keychain ~/.ssh/id_ed25519</code> stores the passphrase in the login keychain. Since OpenSSH 10.1 the agent's socket lives under <code>~/.ssh/agent</code> rather than <code>/tmp</code>, which keeps it away from other users on shared machines.</p>
+
+<h3 id="authorized-keys-options">Restricting keys in authorized_keys</h3>
+
+<p>Each line in <code>authorized_keys</code> can start with options that limit what the key may do. This is how you give a backup robot or a deploy script a key that can do one job and nothing else.</p>
+
+<pre class="code" data-lang="authorized_keys"><code># A normal interactive key, accepted only from the office network
+from="198.51.100.0/24" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDjW...alice alice@laptop-2026
+
+# A backup robot: no shell, no forwarding, can only run the backup script, expires end of 2027
+restrict,from="10.20.0.15",command="/usr/local/bin/backup-receive",expiry-time="20271231" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK2p...backup backup@nas
+
+# restrict switches everything off; add back only what is needed (here a terminal)
+restrict,pty ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHq9...ops ops@jumpbox</code></pre>
+
+<dl class="terms">
+  <dt><code>restrict</code></dt>
+  <dd>Disables port, agent and X11 forwarding, terminal allocation and <code>~/.ssh/rc</code> in one word, including any feature added to OpenSSH later. Start from it and add back what you need.</dd>
+  <dt><code>from="..."</code></dt>
+  <dd>The key works only from these addresses or host name patterns. A stolen key is useless from anywhere else.</dd>
+  <dt><code>command="..."</code></dt>
+  <dd>A forced command: whatever the client asks to run, this runs instead. The requested command is available to it in <code>SSH_ORIGINAL_COMMAND</code> if you want to allow a small set of choices.</dd>
+  <dt><code>expiry-time="YYYYMMDD"</code></dt>
+  <dd>The key stops working after this date. A small step towards the expiring credentials that certificates give you properly.</dd>
+</dl>
+
+<h2 id="bastions">Bastions, ProxyJump and agent forwarding</h2>
+
+<p>Servers should not all face the internet. A common design exposes one hardened <strong>bastion</strong> (or jump host) and keeps everything else on a private network that only the bastion can reach. <a href="13-network-security.html">Module 13</a> covers this kind of segmentation. The question is how to get from your laptop, through the bastion, to <code>app-1</code> without putting your private key on the bastion. There are two ways, and one of them is dangerous:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Agent forwarding versus ProxyJump</figcaption>
+<svg viewBox="0 0 720 286" role="img" aria-labelledby="ssh-jump-title">
+  <title id="ssh-jump-title">Agent forwarding lets the bastion use your agent; ProxyJump only relays encrypted bytes</title>
+  <g data-hl="1">
+    <rect class="k-box" x="20" y="60" width="150" height="110" rx="10"/>
+    <use href="#i-terminal" x="34" y="72" width="36" height="36" class="i-helm"/>
+    <text class="k-t k-t-b" x="80" y="92">Laptop</text>
+    <text class="k-t-sm" x="80" y="108">ssh client</text>
+    <use href="#i-key" x="34" y="124" width="28" height="28" class="i-secret" data-hl="2"/>
+    <text class="k-t-sm" x="70" y="143">ssh-agent</text>
+  </g>
+  <rect class="k-box" x="285" y="60" width="150" height="110" rx="10" data-cls="1:k-box;3:s-bad;4:k-box"/>
+  <use href="#i-server" x="299" y="72" width="36" height="36"/>
+  <text class="k-t k-t-b" x="345" y="92">Bastion</text>
+  <text class="k-t-sm" x="345" y="108">jump host</text>
+  <g data-show="2-3">
+    <use href="#i-key" x="299" y="124" width="28" height="28" class="i-secret"/>
+    <text class="k-t-sm" x="335" y="143">forwarded agent</text>
+  </g>
+  <g data-show="4-">
+    <use href="#i-lock" x="299" y="124" width="28" height="28" class="i-ok"/>
+    <text class="k-t-sm" x="335" y="143">just relays</text>
+  </g>
+  <rect class="k-box" x="550" y="60" width="150" height="110" rx="10"/>
+  <use href="#i-server" x="564" y="72" width="36" height="36"/>
+  <text class="k-t k-t-b" x="610" y="92">app-1</text>
+  <text class="k-t-sm" x="610" y="108">internal</text>
+  <g data-show="2-">
+    <use href="#i-check" x="564" y="124" width="28" height="28" class="i-ok"/>
+    <text class="k-t-sm" x="600" y="143">logged in</text>
+  </g>
+
+  <g data-show="2-">
+    <path class="k-line-helm" d="M170 100 H283" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="227" y="92">SSH</text>
+  </g>
+  <g data-show="2-3">
+    <path class="k-line-helm" d="M435 100 H548" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="492" y="92">SSH</text>
+  </g>
+  <g data-show="4-">
+    <path class="k-line" d="M435 100 H548" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-c" x="492" y="92">TCP</text>
+  </g>
+
+  <g data-show="2-3">
+    <path class="k-line-secret k-dash" d="M345 172 C 345 210, 95 210, 95 174" marker-end="url(#k-arrow-secret)"/>
+    <text class="k-t-sm k-t-secret k-t-c" x="220" y="222">signature requests go back to your agent</text>
+  </g>
+  <g data-show="3,5">
+    <use href="#i-attacker" x="392" y="180" width="36" height="36" class="i-bad"/>
+    <text class="k-t-sm k-t-bad k-t-c" x="410" y="234" data-text="3:root on the bastion;5:sees only ciphertext">root on the bastion</text>
+  </g>
+  <g data-show="3">
+    <path class="k-line-bad" d="M430 198 H518" marker-end="url(#k-arrow-bad)"/>
+    <rect class="s-bad" x="520" y="186" width="180" height="48" rx="8"/>
+    <text class="k-t-sm k-t-bad k-t-c" x="610" y="214">any server your key opens</text>
+  </g>
+  <text class="s-cipher" x="440" y="204" data-show="5">9f3a e1c0 77b4 c2d9</text>
+
+  <g data-show="4-">
+    <path class="k-line-ok" d="M95 58 C 95 12, 625 12, 625 56" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-ok k-t-c" x="360" y="44">one SSH session, end to end, through the bastion</text>
+  </g>
+  <text class="k-t k-t-b" x="20" y="272" data-text="1:Goal: reach app-1, which only the bastion can see;2:ssh -A bastion, then ssh app-1 from there;3:Anyone with root on the bastion can use your agent;4:ssh -J bastion app-1;5:The bastion relays bytes it cannot read">Goal: reach app-1, which only the bastion can see</text>
+</svg>
+<ol class="anim-steps">
+  <li>You need <code>app-1</code>, which sits on a private network. Only the bastion is reachable from the internet. Your private key is loaded in <code>ssh-agent</code> on your laptop.</li>
+  <li><strong>Agent forwarding</strong> (<code>ssh -A bastion</code>, then <code>ssh app-1</code> on the bastion). The bastion has no key, so it passes every signature request back through a socket to your laptop's agent.</li>
+  <li><strong>The risk.</strong> While you are connected, anyone with root on the bastion can use that socket and log in as you to every server your key opens. They never see the key, and they do not need to.</li>
+  <li><strong>ProxyJump</strong> (<code>ssh -J bastion app-1</code>). Your laptop asks the bastion only to open a TCP connection to <code>app-1</code> port 22, then runs a second SSH session through it, end to end. The host key check and your authentication to <code>app-1</code> both happen on your laptop.</li>
+  <li>The bastion relays encrypted bytes it cannot read and holds nothing it could reuse. Use ProxyJump by default.</li>
+</ol>
+</figure>
+
+<pre class="shell"><code># One hop through a bastion
+ssh -J alice@bastion.example.com alice@app-1.internal
+
+# Two hops: chain jump hosts with commas
+ssh -J bastion.example.com,jump2.internal app-1.internal
+
+# Copy a file through the bastion too (scp and sftp accept -J)
+scp -J bastion.example.com ./release.tar.gz app-1.internal:/tmp/</code></pre>
+
+<div class="callout warn">
+  <strong>If you really must forward an agent</strong>
+  <p>Forward it only to hosts you trust as much as your laptop, never with <code>ForwardAgent yes</code> under <code>Host *</code>. Load keys with <code>ssh-add -c</code> so every use pops up a confirmation, or use destination constraints (<code>ssh-add -h bastion.example.com -h "bastion.example.com&gt;app-1.internal" ~/.ssh/id_ed25519</code>, OpenSSH 8.9 and later) so the forwarded key works only on the hops you name. On servers, <code>AllowAgentForwarding no</code> in <code>sshd_config</code> turns the feature off.</p>
+</div>
+
+<h2 id="certificates">SSH certificates</h2>
+
+<p>Picture a hotel. Instead of cutting a metal key for every guest and every door, the front desk programs a key card: it says which rooms you may open and when it stops working. Every door trusts the front desk, not individual cards. When you check out, nobody visits the doors; your card just stops working.</p>
+
+<p>Plain SSH keys are the metal keys. Every server keeps an <code>authorized_keys</code> list per account, so 50 engineers and 400 servers means thousands of entries to add, audit and, critically, remove when someone leaves. Keys never expire, and nobody can easily say who can reach what. <strong>SSH certificates</strong> are the key cards. An SSH certificate authority (CA) signs a user's public key together with:</p>
+
+<dl class="terms">
+  <dt>Key ID</dt>
+  <dd>A label for logs and audits, such as <code>alice@example.com</code>. It shows up in the server's log line for every login.</dd>
+  <dt>Principals</dt>
+  <dd>The account names this certificate may log in as (for user certificates) or the host names it is valid for (for host certificates).</dd>
+  <dt>Validity window</dt>
+  <dd>From when to when the certificate works, for example eight hours from now. Short lifetimes make revocation almost unnecessary.</dd>
+  <dt>Serial number, critical options and extensions</dt>
+  <dd>A number for revocation lists, and restrictions such as <code>force-command</code>, <code>source-address</code> or which kinds of forwarding are permitted.</dd>
+</dl>
+
+<figure class="anim">
+<figcaption class="anim-title">Logging in with an SSH user certificate</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="ssh-cert-title">
+  <title id="ssh-cert-title">An SSH CA signs Alice's key with principals and an expiry; the server trusts the CA instead of individual keys</title>
+  <g data-hl="1,3">
+    <rect class="s-trust" x="250" y="14" width="220" height="70" rx="10"/>
+    <use href="#i-cert" x="262" y="31" width="36" height="36" class="i-helm"/>
+    <text class="k-t k-t-b" x="308" y="46">SSH user CA</text>
+    <text class="k-t-sm" x="308" y="64">private key in a vault</text>
+  </g>
+  <g data-hl="2,4">
+    <rect class="k-box" x="20" y="130" width="170" height="120" rx="10"/>
+    <use href="#i-user" x="34" y="142" width="40" height="40" class="i-helm"/>
+    <text class="k-t k-t-b" x="84" y="164">Alice</text>
+    <text class="k-t-sm" x="84" y="180">laptop</text>
+    <use href="#i-key" x="34" y="206" width="26" height="26" class="i-secret"/>
+    <text class="k-t-sm" x="66" y="223">private key</text>
+  </g>
+  <g data-hl="5">
+    <rect class="k-box" x="530" y="130" width="170" height="120" rx="10"/>
+    <use href="#i-server" x="544" y="142" width="40" height="40"/>
+    <text class="k-t k-t-b" x="594" y="164">app-1</text>
+    <text class="k-t-sm" x="594" y="180">sshd</text>
+    <use href="#i-cert" x="544" y="206" width="26" height="26" class="i-helm" data-hl="1"/>
+    <text class="k-t-sm" x="576" y="223">trusts the CA</text>
+  </g>
+  <use href="#i-check" x="660" y="142" width="28" height="28" class="i-ok" data-show="5"/>
+  <use href="#i-cross" x="660" y="142" width="28" height="28" class="i-bad" data-show="6"/>
+
+  <g data-show="2" data-pos="1:0,0;2:150,-110">
+    <use href="#i-key" x="150" y="206" width="28" height="28" class="i-ok"/>
+    <text class="k-t-sm k-t-ok" x="184" y="224">public key</text>
+  </g>
+
+  <g data-show="3-" data-pos="1:0,0;3:-255,-40;4:255,-40">
+    <rect class="s-trust" x="295" y="96" width="130" height="64" rx="8" data-cls="1:s-trust;6:s-bad"/>
+    <text class="k-t-sm k-t-b k-t-c" x="360" y="114">certificate</text>
+    <text class="k-t-sm k-t-c" x="360" y="130">principals: alice</text>
+    <text class="k-t-sm k-t-c" x="360" y="146" data-text="1:valid for 8 hours;6:expired" data-cls="1:;6:k-t-bad">valid for 8 hours</text>
+  </g>
+
+  <path class="k-line-helm" d="M190 190 H528" marker-end="url(#k-arrow-helm)" data-show="4-5"/>
+  <path class="k-line-bad k-dash" d="M190 190 H528" marker-end="url(#k-arrow-bad)" data-show="6"/>
+  <text class="k-t-sm k-t-c" x="360" y="182" data-show="4">certificate + signature</text>
+  <g data-show="5">
+    <text class="k-t-sm k-t-ok k-t-c" x="360" y="214">signed by the trusted CA</text>
+    <text class="k-t-sm k-t-ok k-t-c" x="360" y="230">login name alice is a principal</text>
+    <text class="k-t-sm k-t-ok k-t-c" x="360" y="246">inside the validity window</text>
+  </g>
+  <g data-show="6">
+    <text class="k-t-sm k-t-bad k-t-c" x="360" y="214">next day: certificate expired, login refused</text>
+    <text class="k-t-sm k-t-c" x="360" y="230">nothing to remove from any server</text>
+  </g>
+  <text class="k-t-sm k-t-mono" x="20" y="276" data-show="3-">ssh-keygen -s user_ca -I alice -n alice -V +8h</text>
+  <text class="k-t-sm k-t-mono k-t-e" x="700" y="276">TrustedUserCAKeys /etc/ssh/user_ca.pub</text>
+</svg>
+<ol class="anim-steps">
+  <li>Each server is configured once with <code>TrustedUserCAKeys</code>: one line that says "accept user keys signed by this CA". The CA's private key lives in a vault or hardware security module, never on a laptop.</li>
+  <li>Alice proves who she is to the signing service, usually through single sign-on with multi-factor authentication, and sends her <strong>public</strong> key. Only the public half ever travels.</li>
+  <li>The CA signs her public key together with a key ID, the principal <code>alice</code> and a validity window of eight hours. The result, <code>id_ed25519-cert.pub</code>, is her certificate. It is not secret.</li>
+  <li>Alice connects. Her client offers the certificate and signs the server's challenge with her private key, exactly as with a plain key.</li>
+  <li>The server checks three things: the CA's signature, that the login name is one of the principals, and that now is inside the validity window. No <code>authorized_keys</code> entry for Alice exists anywhere.</li>
+  <li>The next day the certificate has expired and the same login is refused. Nobody had to remove a key from hundreds of servers. Host certificates work the same way in the other direction and replace trust on first use.</li>
+</ol>
+</figure>
+
+<p>If this reminds you of website certificates, it should: same idea, a trusted authority vouching for a public key. SSH certificates are a much simpler format than X.509, though: no chains, no revocation servers, no name constraints, just one CA key that a server or client trusts directly. <a href="07-pki-certificates.html">Module 07</a> covers the general idea of certificates and PKI.</p>
+
+<h3 id="user-certificates">Signing user certificates</h3>
+
+<pre class="shell"><code># 1. Create the user CA (once). Protect user_ca like a root password: in a vault, HSM or KMS
+ssh-keygen -t ed25519 -f user_ca -C "example.com user CA"
+
+# 2. Sign Alice's public key: ID for logs, principals she may log in as, 8-hour validity, serial 1042
+ssh-keygen -s user_ca -I alice@example.com -n alice,deploy -V +8h -z 1042 alice_id_ed25519.pub
+
+# 3. A tightly scoped certificate for a CI job: one command, one network, no forwarding
+ssh-keygen -s user_ca -I ci-deploy-run-4812 -n deploy -V +15m \
+  -O clear -O force-command="/usr/local/bin/deploy" -O source-address=10.20.0.0/16 ci_key.pub
+
+# 4. Inspect any certificate
+ssh-keygen -L -f alice_id_ed25519-cert.pub</code></pre>
+
+<p>The client picks up <code>id_ed25519-cert.pub</code> automatically when it sits next to <code>id_ed25519</code>. On the server, add the CA and, optionally, a mapping from accounts to the principals allowed to use them:</p>
+
+<pre class="code" data-lang="sshd_config"><code># /etc/ssh/sshd_config.d/20-user-ca.conf
+TrustedUserCAKeys /etc/ssh/user_ca.pub
+
+# Optional: which certificate principals may log in to each account (%u = account name).
+# Without this line the certificate must list the account name itself as a principal.
+AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+
+# Optional: a key revocation list (KRL) for emergencies
+RevokedKeys /etc/ssh/revoked_keys</code></pre>
+
+<pre class="shell"><code># Emergency: revoke one certificate by serial number before it expires
+echo "serial: 1042" &gt; revoke.txt
+ssh-keygen -k -f /etc/ssh/revoked_keys -s user_ca.pub revoke.txt</code></pre>
+
+<h3 id="host-certificates">Host certificates: no more trust on first use</h3>
+
+<p>The same CA trick fixes the first-connection problem. A <em>host</em> CA signs each server's host key with its host names as principals, and clients trust the CA once, through a <code>@cert-authority</code> line in <code>known_hosts</code>. New servers are trusted the moment they come up; no prompt, no warning after a rebuild.</p>
+
+<pre class="shell"><code># On the CA machine: sign a server's host key (-h makes it a host certificate)
+ssh-keygen -s host_ca -I web-1 -h -n web-1.example.com,10.0.1.15 -V +52w ssh_host_ed25519_key.pub
+
+# On the server: present it (then reload sshd)
+echo "HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub" | sudo tee /etc/ssh/sshd_config.d/30-host-cert.conf
+
+# On every client: trust the host CA for a whole domain
+echo "@cert-authority *.example.com $(cat host_ca.pub)" &gt;&gt; ~/.ssh/known_hosts</code></pre>
+
+<table>
+  <thead><tr><th>Task</th><th>Plain keys and known_hosts</th><th>SSH certificates</th></tr></thead>
+  <tbody>
+    <tr><td>Give a new engineer access</td><td>Add their key to every relevant server</td><td>Let them request a certificate; servers are unchanged</td></tr>
+    <tr><td>Remove a leaver</td><td>Find and delete their key everywhere (and hope you found them all)</td><td>Stop issuing; existing certificates expire within hours</td></tr>
+    <tr><td>Limit what a credential can do</td><td>Per-line options in each <code>authorized_keys</code></td><td>Principals, <code>force-command</code>, <code>source-address</code> signed into the certificate</td></tr>
+    <tr><td>Audit who logged in</td><td>Log shows a key fingerprint you must map to a person</td><td>Log shows the key ID, such as <code>alice@example.com</code>, and the serial</td></tr>
+    <tr><td>Trust a new server</td><td>Trust on first use, or distribute fingerprints</td><td>Automatic, through <code>@cert-authority</code></td></tr>
+  </tbody>
+</table>
+
+<p>Running a CA by hand is fine for a lab. In production, use a service that authenticates the user through single sign-on and issues short-lived certificates: HashiCorp Vault's SSH secrets engine, Smallstep <code>step-ca</code>, Teleport, or your cloud provider's equivalent. Keep the CA key in the vault or an HSM; whoever holds it can log in anywhere. <a href="12-secrets-management.html">Module 12</a> covers vaults.</p>
+
+<h2 id="port-forwarding">Tunnels: port forwarding</h2>
+
+<p>Port forwarding turns an SSH connection into a private pneumatic tube: you drop TCP traffic in at one end and it pops out at the other, encrypted in between. It is wonderfully useful for reaching a database on a private network, and for the same reason it can carry traffic straight past a firewall, which is why servers should only allow it where it is needed.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 322" role="img" aria-labelledby="ssh-fwd-title ssh-fwd-desc">
+  <title id="ssh-fwd-title">Local, remote and dynamic port forwarding</title>
+  <desc id="ssh-fwd-desc">Three rows. Local forwarding maps localhost port 5432 on your laptop through the bastion to db.internal port 5432. Remote forwarding makes port 8080 on demo-host lead back through the tunnel to port 3000 on your laptop. Dynamic forwarding turns the bastion into a SOCKS proxy that can reach any destination per request.</desc>
+  <text class="k-t k-t-b" x="20" y="16">Local forward (-L)</text>
+  <text class="k-t-sm k-t-mono" x="230" y="16">ssh -L 5432:db.internal:5432 bastion</text>
+  <rect class="k-box" x="20" y="26" width="160" height="70" rx="8"/>
+  <use href="#i-terminal" x="30" y="38" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="66" y="56">your laptop</text>
+  <text class="k-t-sm k-t-mono" x="66" y="76">localhost:5432</text>
+  <path class="k-line-ok" d="M180 61 H278" marker-end="url(#k-arrow-ok)"/>
+  <use href="#i-lock" x="219" y="51" width="20" height="20" class="i-ok"/>
+  <text class="k-t-sm k-t-ok k-t-c" x="229" y="89">encrypted</text>
+  <rect class="k-box" x="280" y="26" width="160" height="70" rx="8"/>
+  <use href="#i-server" x="290" y="38" width="28" height="28"/>
+  <text class="k-t k-t-b" x="326" y="56">bastion</text>
+  <text class="k-t-sm" x="326" y="76">sshd</text>
+  <path class="k-line" d="M440 61 H538" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="489" y="53">plain TCP</text>
+  <rect class="k-box" x="540" y="26" width="160" height="70" rx="8"/>
+  <use href="#i-db" x="550" y="38" width="28" height="28"/>
+  <text class="k-t k-t-b" x="586" y="56">db.internal</text>
+  <text class="k-t-sm k-t-mono" x="586" y="76">:5432</text>
+
+  <text class="k-t k-t-b" x="20" y="124">Remote forward (-R)</text>
+  <text class="k-t-sm k-t-mono" x="230" y="124">ssh -R 8080:localhost:3000 demo-host</text>
+  <rect class="k-box" x="20" y="134" width="160" height="70" rx="8"/>
+  <use href="#i-terminal" x="30" y="146" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="66" y="164">your laptop</text>
+  <text class="k-t-sm k-t-mono" x="66" y="184">localhost:3000</text>
+  <path class="k-line-ok" d="M278 169 H182" marker-end="url(#k-arrow-ok)"/>
+  <use href="#i-lock" x="219" y="159" width="20" height="20" class="i-ok"/>
+  <text class="k-t-sm k-t-ok k-t-c" x="229" y="197">encrypted</text>
+  <rect class="k-box" x="280" y="134" width="160" height="70" rx="8"/>
+  <use href="#i-server" x="290" y="146" width="28" height="28"/>
+  <text class="k-t k-t-b" x="326" y="164">demo-host</text>
+  <text class="k-t-sm k-t-mono" x="326" y="184">listens :8080</text>
+  <path class="k-line" d="M538 169 H442" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="489" y="161">plain TCP</text>
+  <rect class="k-box" x="540" y="134" width="160" height="70" rx="8"/>
+  <use href="#i-user" x="550" y="146" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="586" y="164">teammate</text>
+  <text class="k-t-sm" x="586" y="184">opens :8080</text>
+
+  <text class="k-t k-t-b" x="20" y="232">Dynamic SOCKS proxy (-D)</text>
+  <text class="k-t-sm k-t-mono" x="230" y="232">ssh -D 1080 bastion</text>
+  <rect class="k-box" x="20" y="242" width="160" height="70" rx="8"/>
+  <use href="#i-browser" x="30" y="254" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="66" y="272">browser</text>
+  <text class="k-t-sm k-t-mono" x="66" y="292">SOCKS :1080</text>
+  <path class="k-line-ok" d="M180 277 H278" marker-end="url(#k-arrow-ok)"/>
+  <use href="#i-lock" x="219" y="267" width="20" height="20" class="i-ok"/>
+  <text class="k-t-sm k-t-ok k-t-c" x="229" y="305">encrypted</text>
+  <rect class="k-box" x="280" y="242" width="160" height="70" rx="8"/>
+  <use href="#i-server" x="290" y="254" width="28" height="28"/>
+  <text class="k-t k-t-b" x="326" y="272">bastion</text>
+  <text class="k-t-sm" x="326" y="292">sshd</text>
+  <path class="k-line" d="M440 277 H538" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="489" y="269">plain TCP</text>
+  <rect class="k-box" x="540" y="242" width="160" height="70" rx="8"/>
+  <use href="#i-globe" x="550" y="254" width="28" height="28"/>
+  <text class="k-t k-t-b" x="586" y="272">anywhere</text>
+  <text class="k-t-sm" x="586" y="292">per request</text>
+</svg>
+<figcaption>Only the stretch between your laptop and the SSH server is encrypted by SSH; from the SSH server onwards the traffic is ordinary TCP. <code>-L</code> brings a remote service to your laptop, <code>-R</code> exposes a laptop service on the remote side, and <code>-D</code> lets an application pick a destination per connection through SOCKS.</figcaption>
+</figure>
+
+<pre class="shell"><code># -L: psql on your laptop reaches the private database; -N means "no remote command"
+ssh -N -L 5432:db.internal:5432 bastion.example.com
+psql "host=localhost port=5432 user=app dbname=shop"
+
+# -R: let a teammate on demo-host try the app running on your laptop's port 3000
+ssh -N -R 8080:localhost:3000 demo-host.example.com
+
+# -D: a SOCKS5 proxy on localhost:1080; point a browser or curl at it
+ssh -N -D 1080 bastion.example.com
+curl --socks5-hostname localhost:1080 http://intranet.internal/
+
+# Fail fast instead of half-working if a forward cannot be set up
+ssh -N -o ExitOnForwardFailure=yes -L 5432:db.internal:5432 bastion.example.com</code></pre>
+
+<p>By default forwarded ports listen on <code>localhost</code> only. <code>GatewayPorts yes</code> on the server (for <code>-R</code>) or <code>-g</code> on the client (for <code>-L</code>) opens them to the whole network, which is rarely what you want. On the server, <code>AllowTcpForwarding no</code> switches forwarding off, and <code>PermitOpen</code> and <code>PermitListen</code> limit it to named destinations. Kubernetes has its own equivalent, <code>kubectl port-forward</code>, which tunnels through the API server instead; see <a href="../modules/09-services.html#port-forward-svc">reaching a Service from your laptop</a>.</p>
+
+<h2 id="ssh-config">Your ~/.ssh/config</h2>
+
+<p>Typing <code>-J</code>, <code>-i</code> and <code>-p</code> every time is error-prone. The client configuration file turns them into named shortcuts and is also where you set safe defaults. The client uses the <strong>first</strong> value it finds for each option, so put specific hosts first and the catch-all <code>Host *</code> last.</p>
+
+<pre class="code" data-lang="ssh_config"><code># ~/.ssh/config
+Host bastion
+    HostName bastion.example.com
+    User alice
+    IdentityFile ~/.ssh/id_ed25519
+
+# Every internal host goes through the bastion automatically
+Host *.internal
+    User alice
+    ProxyJump bastion
+    IdentityFile ~/.ssh/id_ed25519
+
+# A short alias that also brings the database port to your laptop
+Host shop-db
+    HostName db.internal
+    LocalForward 5432 localhost:5432
+    ProxyJump bastion
+
+# Safe defaults for everything else (keep this block last)
+Host *
+    IdentitiesOnly yes            # offer only the key named for the host, not every key in the agent
+    ForwardAgent no
+    HashKnownHosts yes            # store host names in known_hosts as hashes
+    AddKeysToAgent yes            # load a key into the agent the first time you use it
+    ServerAliveInterval 60        # notice dead connections instead of hanging
+    ControlMaster auto            # reuse one connection for many sessions
+    ControlPath ~/.ssh/cm-%C
+    ControlPersist 10m
+    IgnoreUnknown UseKeychain
+    UseKeychain yes               # macOS only: remember passphrases in the keychain</code></pre>
+
+<pre class="shell"><code># Show the final settings ssh will use for a host, after all matching blocks
+ssh -G app-1.internal | grep -E "^(user|hostname|proxyjump|identityfile|forwardagent) "
+
+# Then just
+ssh app-1.internal</code></pre>
+
+<div class="callout tip">
+  <strong>Connection sharing has a cost</strong>
+  <p><code>ControlMaster</code> makes repeated connections instant, but while the master connection is open anyone who can use its socket as your user (for example malware on your laptop) can open new sessions without authenticating. Keep <code>ControlPersist</code> short and the socket in <code>~/.ssh</code>.</p>
+</div>
+
+<h2 id="hardening">Hardening the server</h2>
+
+<p>A server on the internet sees a steady stream of automated login attempts. If passwords are switched off, those attempts cannot succeed, and the rest of the hardening is about shrinking what a stolen key or a careless account could do. Modern distributions read drop-in files from <code>/etc/ssh/sshd_config.d/</code>, included at the <em>top</em> of <code>sshd_config</code>:</p>
+
+<pre class="code" data-lang="sshd_config"><code># /etc/ssh/sshd_config.d/10-hardening.conf
+# Authentication: keys or certificates only
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+AuthenticationMethods publickey
+PermitRootLogin no
+
+# Who may log in at all (check that YOUR account is in this group before reloading)
+AllowGroups ssh-users
+
+# Slow down guessing and idle connections
+MaxAuthTries 3
+LoginGraceTime 20
+MaxStartups 10:30:60
+ClientAliveInterval 300
+ClientAliveCountMax 2
+
+# Features most servers do not need
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+PermitTunnel no
+
+# Log the key fingerprint or certificate ID of every login
+LogLevel VERBOSE
+
+# Optional: restrict algorithms (current defaults are already good; old clients may fail)
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com</code></pre>
+
+<table>
+  <thead><tr><th>Setting</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>PasswordAuthentication no</code>, <code>KbdInteractiveAuthentication no</code></td><td>No passwords, so password guessing and phished passwords stop mattering. Both lines are needed: keyboard-interactive is the other way a password prompt can appear.</td></tr>
+    <tr><td><code>PermitRootLogin no</code></td><td>Log in as yourself and use <code>sudo</code>, so the log shows who did what. <code>prohibit-password</code> allows root with keys only, for automation that needs it.</td></tr>
+    <tr><td><code>AllowUsers</code> / <code>AllowGroups</code></td><td>Only listed users or group members may log in, even if other accounts have keys. If you use both, a user must match both.</td></tr>
+    <tr><td><code>MaxAuthTries 3</code></td><td>Disconnect after three failed attempts in one connection (default 6).</td></tr>
+    <tr><td><code>LoginGraceTime 20</code></td><td>Seconds allowed to complete login (default 120).</td></tr>
+    <tr><td><code>MaxStartups 10:30:60</code></td><td>Start randomly dropping unauthenticated connections beyond 10, drop all beyond 60.</td></tr>
+    <tr><td><code>AuthenticationMethods publickey,keyboard-interactive</code></td><td>(Alternative) require a key <em>and</em> a one-time code through PAM, for two factors.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <strong>sshd keeps the first value it reads</strong>
+  <p>For most settings, sshd uses the <em>first</em> value it finds and ignores later ones. That is why the <code>Include</code> line sits at the top of <code>sshd_config</code>, and why adding <code>PasswordAuthentication no</code> at the bottom of the file often does nothing: a drop-in such as <code>50-cloud-init.conf</code> may already have set it to <code>yes</code>. Never trust the file; ask sshd what it will actually do with <code>sshd -T</code>.</p>
+</div>
+
+<pre class="shell"><code># Check the configuration for errors before restarting (prints nothing when fine)
+sudo sshd -t
+
+# The effective configuration, after includes and defaults (-i: OpenSSH 10.4+ prints mixed case)
+sudo sshd -T | grep -iE "^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin|maxauthtries|allowgroups) "
+
+# Apply it. Keep your current session open and test from a second terminal before logging out
+sudo systemctl reload ssh      # the service is called sshd on Fedora, RHEL and Arch</code></pre>
+
+<p>On recent Ubuntu releases sshd is socket-activated by systemd, so changing <code>Port</code> or <code>ListenAddress</code> also needs <code>sudo systemctl daemon-reload</code> and a restart of <code>ssh.socket</code>.</p>
+
+<h3 id="fail2ban">Rate limiting: PerSourcePenalties and fail2ban</h3>
+
+<p>Since OpenSSH 9.8, sshd has <code>PerSourcePenalties</code> built in and on by default: an address that keeps failing to authenticate, or that makes sshd crash, is refused new connections for a while. <strong>fail2ban</strong> does the same at the firewall: it watches the logs and adds a temporary block rule for addresses that fail repeatedly. With passwords switched off, neither changes whether an attacker can get in; they reduce log noise and wasted resources.</p>
+
+<pre class="code" data-lang="ini"><code># /etc/fail2ban/jail.local
+[sshd]
+enabled  = true
+backend  = systemd
+maxretry = 5
+findtime = 10m
+bantime  = 1h</code></pre>
+
+<pre class="shell"><code>sudo apt install fail2ban               # or: sudo dnf install fail2ban
+sudo systemctl enable --now fail2ban
+sudo fail2ban-client status sshd        # currently banned addresses</code></pre>
+
+<p>Moving SSH to a different port cuts log noise too, but it is not a security control: scanners find it within hours. Firewall rules that allow port 22 only from your VPN or bastion (<a href="13-network-security.html">module 13</a>) are a real control.</p>
+
+<h2 id="hardware-keys">Hardware-backed keys (FIDO2)</h2>
+
+<p>A normal private key is a file, and files can be copied by malware without you noticing. A <strong>FIDO2</strong> security key (YubiKey, SoloKey, Google Titan and others; FIDO stands for Fast IDentity Online) keeps the real private key inside the device, where it cannot be extracted. Every signature needs you to touch the key, and optionally to enter its PIN. It is the same hardware that powers passkeys, covered in <a href="03-authentication.html">module 03</a>.</p>
+
+<pre class="shell"><code># A key bound to a FIDO2 device. -O resident stores it on the device, -O verify-required asks for the PIN
+ssh-keygen -t ed25519-sk -O resident -O verify-required -O application=ssh:work -C "alice yubikey"
+
+# On a new laptop: recreate the key handle files from the device's resident keys
+ssh-keygen -K</code></pre>
+
+<p>The <code>id_ed25519_sk</code> file on disk is only a handle; it is useless without the device. Older devices without Ed25519 support can use <code>-t ecdsa-sk</code>. On the server, <code>PubkeyAuthOptions verify-required</code> insists on the PIN, and touch is required by default. The OpenSSH bundled with macOS has no built-in FIDO support (it fails with <code>No FIDO SecurityKeyProvider specified</code>); install OpenSSH from Homebrew (<code>brew install openssh</code>) to use security keys there.</p>
+
+<h2 id="git-signing">Signing Git commits with SSH keys</h2>
+
+<p>Anyone can set <code>user.email</code> to your address and push a commit "by you". Signing commits proves which key made them. Since Git 2.34 you can sign with the SSH key you already have instead of setting up GPG:</p>
+
+<pre class="shell"><code># Sign with an SSH key instead of GPG
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global commit.gpgsign true
+git config --global tag.gpgsign true
+
+# Tell Git whose keys you trust when VERIFYING signatures
+echo "alice@example.com $(cat ~/.ssh/id_ed25519.pub)" &gt;&gt; ~/.ssh/allowed_signers
+git config --global gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers
+
+# Make a commit and check its signature
+git commit --allow-empty -m "Signed commit test"
+git log --show-signature -1</code></pre>
+
+<pre class="output"><code>commit 6c1f0e9d2b7a4c38e5f19a0b3d7e2c4a8f6b1d93
+Good "git" signature for alice@example.com with ED25519 key SHA256:DjWDUwPxF2WK7NRBZ3AmVsTuJQf6kGTpTvnY8jOPK/k
+Author: Alice &lt;alice@example.com&gt;</code></pre>
+
+<p>Upload the same public key to GitHub or GitLab as a <em>signing</em> key and they mark your commits as Verified; branch protection can then require signed commits. Under the hood Git calls <code>ssh-keygen -Y sign</code> and <code>ssh-keygen -Y verify</code>, which you can also use to sign any file. Signed commits are one link in the software supply chain covered in <a href="15-cloud-supply-chain.html">module 15</a>.</p>
+
+<h2 id="alternatives">Modern alternatives to open SSH ports</h2>
+
+<p>The safest SSH port is one that is not open to the internet at all. A growing set of tools keeps the SSH experience but moves authentication to your identity provider, issues short-lived credentials and records sessions. This is the zero trust idea from <a href="13-network-security.html">module 13</a> applied to server access.</p>
+
+<table>
+  <thead><tr><th>Tool</th><th>How it works</th><th>Good fit</th></tr></thead>
+  <tbody>
+    <tr><td><strong>AWS Systems Manager Session Manager</strong></td><td>An agent on the instance makes an outbound connection to AWS. You start a shell with your IAM identity; no inbound port, no SSH keys, sessions can be logged to CloudWatch or S3.</td><td>EC2 fleets</td></tr>
+    <tr><td><strong>Google Cloud IAP, Azure Bastion</strong></td><td>The cloud's identity-aware proxy or managed bastion brokers the connection after checking your cloud identity.</td><td>Google Cloud and Azure VMs</td></tr>
+    <tr><td><strong>Teleport</strong></td><td>An access proxy that signs you in with single sign-on, issues short-lived SSH certificates, and records sessions; also covers Kubernetes, databases and web apps.</td><td>Mixed fleets, audit requirements</td></tr>
+    <tr><td><strong>Tailscale SSH</strong></td><td>Machines join a private WireGuard mesh; SSH is authenticated by the mesh identity and its access rules, with an optional "check" mode that asks for a recent re-login.</td><td>Small teams, home labs, developer machines</td></tr>
+    <tr><td><strong>HashiCorp Boundary</strong></td><td>Identity-based access to hosts and services; brokers or injects credentials from Vault so users never see them.</td><td>Organisations already using Vault</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># AWS: a shell on an instance with no SSH port open (needs the Session Manager plugin)
+aws ssm start-session --target i-0123456789abcdef0
+
+# Google Cloud: SSH through Identity-Aware Proxy instead of a public IP
+gcloud compute ssh web-1 --zone europe-west1-b --tunnel-through-iap
+
+# Teleport: sign in with SSO, then SSH with a short-lived certificate
+tsh login --proxy=teleport.example.com
+tsh ssh alice@web-1
+
+# Tailscale: enable Tailscale SSH on a server that is in your tailnet
+sudo tailscale set --ssh</code></pre>
+
+<section class="lab">
+  <h2 id="lab">Lab: an SSH server, key login and your own SSH certificate authority</h2>
+  <p class="lab-goal">Goal: run OpenSSH in a container, verify its host key properly, log in with a key, switch passwords off, then build an SSH CA and log in with a one-hour certificate. Needs Docker (Docker Desktop, Rancher Desktop, OrbStack or Docker Engine) and the OpenSSH client on macOS or Linux. About 30 minutes. Everything runs on your laptop; the server listens on 127.0.0.1 only.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a working folder with three small files. First the <code>Dockerfile</code> for the server: Alpine Linux with OpenSSH, freshly generated host keys and a user <code>alice</code> with a lab password.</p>
+<pre class="shell"><code>mkdir ssh-lab &amp;&amp; cd ssh-lab</code></pre>
+<pre class="code" data-lang="Dockerfile"><code>FROM alpine:3.25
+RUN apk add --no-cache openssh-server \
+ &amp;&amp; ssh-keygen -A \
+ &amp;&amp; adduser -D -s /bin/sh alice \
+ &amp;&amp; echo 'alice:lab-only-password' | chpasswd \
+ &amp;&amp; mkdir -p /etc/ssh/sshd_config.d
+COPY sshd_config /etc/ssh/sshd_config
+EXPOSE 22
+CMD ["/usr/sbin/sshd", "-D", "-e"]</code></pre>
+      <p>Then <code>sshd_config</code>. It starts deliberately weak (passwords allowed) so you can watch yourself fix it. Note the <code>Include</code> at the top:</p>
+<pre class="code" data-lang="sshd_config"><code># Drop-in files are read first; for most settings sshd keeps the FIRST value it reads
+Include /etc/ssh/sshd_config.d/*.conf
+
+HostKey /etc/ssh/ssh_host_ed25519_key
+AuthorizedKeysFile .ssh/authorized_keys
+PermitRootLogin no
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+LogLevel VERBOSE
+Subsystem sftp internal-sftp</code></pre>
+      <p>And a client <code>ssh_config</code> just for the lab, so nothing touches your real <code>~/.ssh</code>. You will always connect with <code>ssh -F ./ssh_config sshlab</code>.</p>
+<pre class="code" data-lang="ssh_config"><code>Host sshlab
+    HostName 127.0.0.1
+    Port 2222
+    User alice
+    IdentityFile ./alice_ed25519
+    IdentitiesOnly yes
+    UserKnownHostsFile ./known_hosts</code></pre>
+    </li>
+    <li>
+      <p>Build and start the server, then read its host key fingerprint through <code>docker exec</code>. That is your trusted side channel, like a cloud console:</p>
+<pre class="shell"><code>docker build -t sshlab:1 .
+# Publish port 22 as 2222 on 127.0.0.1 only, never on all interfaces
+docker run -d --name sshlab -p 127.0.0.1:2222:22 sshlab:1
+docker logs sshlab
+# The fingerprint you will compare against in step 4
+docker exec sshlab ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code></pre>
+<pre class="output"><code>Server listening on 0.0.0.0 port 22.
+Server listening on :: port 22.
+256 SHA256:hNmUHmEJRZ9FPhb6JetWfIECZvPnlDb08c25xc9MVF8 root@3f2a9c1b7d4e (ED25519)</code></pre>
+    </li>
+    <li>
+      <p>Create Alice's key pair in the lab folder:</p>
+<pre class="shell"><code># Lab key with an empty passphrase (-N ''). For real keys, leave -N off and choose a passphrase
+ssh-keygen -t ed25519 -f ./alice_ed25519 -N '' -C "alice@lab"
+ls -l alice_ed25519*</code></pre>
+    </li>
+    <li>
+      <p>Connect for the first time with the password and install the public key in one go. When asked, compare the fingerprint with the one from step 2 before typing <code>yes</code>, then enter <code>lab-only-password</code>. (<code>ssh-copy-id</code> does the same job on a normal server.)</p>
+<pre class="shell"><code>ssh -F ./ssh_config sshlab 'umask 077 &amp;&amp; mkdir -p .ssh &amp;&amp; cat &gt;&gt; .ssh/authorized_keys' &lt; alice_ed25519.pub</code></pre>
+<pre class="output"><code>The authenticity of host '[127.0.0.1]:2222 ([127.0.0.1]:2222)' can't be established.
+ED25519 key fingerprint is SHA256:hNmUHmEJRZ9FPhb6JetWfIECZvPnlDb08c25xc9MVF8.
+This key is not known by any other names.
+Are you sure you want to continue connecting (yes/no/[fingerprint])? yes
+Warning: Permanently added '[127.0.0.1]:2222' (ED25519) to the list of known hosts.
+alice@127.0.0.1's password:</code></pre>
+    </li>
+    <li>
+      <p>Log in again. There should be no password prompt this time, and the server log records which key was used:</p>
+<pre class="shell"><code>ssh -F ./ssh_config sshlab 'echo "hello from $(hostname) as $(whoami)"'
+docker logs sshlab 2&gt;&amp;1 | grep Accepted</code></pre>
+<pre class="output"><code>hello from 3f2a9c1b7d4e as alice
+Accepted password for alice from 172.17.0.1 port 51870 ssh2
+Accepted publickey for alice from 172.17.0.1 port 51874 ssh2: ED25519 SHA256:DjWDUwPxF2WK7NRBZ3AmVsTuJQf6kGTpTvnY8jOPK/k</code></pre>
+      <p>The source address is Docker's gateway and will differ on your machine.</p>
+    </li>
+    <li>
+      <p>Switch passwords off and harden the server with a drop-in file. Create <code>hardening.conf</code> next to the others:</p>
+<pre class="code" data-lang="sshd_config"><code>PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PermitRootLogin no
+AllowUsers alice
+MaxAuthTries 3
+LoginGraceTime 20
+AllowAgentForwarding no
+X11Forwarding no</code></pre>
+<pre class="shell"><code># Copy it in, test the config, restart, and ask sshd what it will really do
+docker cp hardening.conf sshlab:/etc/ssh/sshd_config.d/10-hardening.conf
+docker exec sshlab sshd -t
+docker restart sshlab
+docker exec sshlab sshd -T | grep -iE "^(passwordauthentication|permitrootlogin|maxauthtries|logingracetime|allowusers) "
+
+# Prove that passwords are refused now: turn key login off on the client side and try
+ssh -F ./ssh_config -o PubkeyAuthentication=no sshlab</code></pre>
+<pre class="output"><code>LoginGraceTime 20
+MaxAuthTries 3
+PermitRootLogin no
+PasswordAuthentication no
+AllowUsers alice
+alice@127.0.0.1: Permission denied (publickey).</code></pre>
+      <p>The base <code>sshd_config</code> still says <code>PasswordAuthentication yes</code>, yet the drop-in wins because it is read first. That is the "first value wins" rule at work. (OpenSSH 10.4 and later print the names in mixed case as shown; older versions print them in lower case, which is why the <code>grep</code> uses <code>-i</code>.)</p>
+    </li>
+    <li>
+      <p>Now become a certificate authority. Create the CA key pair, tell the server to trust it, and delete Alice's <code>authorized_keys</code> so the plain key no longer works:</p>
+<pre class="shell"><code># The CA is just another key pair. In real life user_ca lives in a vault or HSM
+ssh-keygen -t ed25519 -f ./user_ca -N '' -C "lab user CA"
+
+# Give the server the CA's PUBLIC key and point sshd at it
+docker cp ./user_ca.pub sshlab:/etc/ssh/user_ca.pub
+printf 'TrustedUserCAKeys /etc/ssh/user_ca.pub\n' &gt; user-ca.conf
+docker cp ./user-ca.conf sshlab:/etc/ssh/sshd_config.d/20-user-ca.conf
+
+# Remove the plain key so only a certificate can get in, then apply
+docker exec sshlab rm /home/alice/.ssh/authorized_keys
+docker exec sshlab sshd -t
+docker restart sshlab</code></pre>
+    </li>
+    <li>
+      <p>Sign Alice's public key: key ID <code>alice@example.com</code>, principal <code>alice</code>, valid for one hour. Inspect the certificate, then log in with it:</p>
+<pre class="shell"><code>ssh-keygen -s ./user_ca -I alice@example.com -n alice -V +1h ./alice_ed25519.pub
+ssh-keygen -L -f ./alice_ed25519-cert.pub</code></pre>
+<pre class="output"><code>Signed user key ./alice_ed25519-cert.pub: id "alice@example.com" serial 0 for alice valid from 2026-12-14T21:03:00 to 2026-12-14T22:04:48
+./alice_ed25519-cert.pub:
+        Type: ssh-ed25519-cert-v01@openssh.com user certificate
+        Public key: ED25519-CERT SHA256:DjWDUwPxF2WK7NRBZ3AmVsTuJQf6kGTpTvnY8jOPK/k
+        Signing CA: ED25519 SHA256:PrpcT/LW1DV+2fwHMgS8sn7vQ7CzkpMoey3IxssygBk (using ssh-ed25519)
+        Key ID: "alice@example.com"
+        Serial: 0
+        Valid: from 2026-12-14T21:03:00 to 2026-12-14T22:04:48
+        Principals:
+                alice
+        Critical Options: (none)
+        Extensions:
+                permit-X11-forwarding
+                permit-agent-forwarding
+                permit-port-forwarding
+                permit-pty
+                permit-user-rc</code></pre>
+<pre class="shell"><code># ssh finds alice_ed25519-cert.pub next to the private key automatically
+ssh -F ./ssh_config sshlab 'echo certificate login works'
+docker logs sshlab 2&gt;&amp;1 | grep -i certificate | tail -n 2</code></pre>
+<pre class="output"><code>certificate login works
+Accepted certificate ID "alice@example.com" (serial 0) signed by ED25519 CA SHA256:PrpcT/LW1DV+2fwHMgS8sn7vQ7CzkpMoey3IxssygBk via /etc/ssh/user_ca.pub
+Accepted publickey for alice from 172.17.0.1 port 51902 ssh2: ED25519-CERT SHA256:DjWDUwPxF2WK7NRBZ3AmVsTuJQf6kGTpTvnY8jOPK/k ID alice@example.com (serial 0) CA ED25519 SHA256:PrpcT/LW1DV+2fwHMgS8sn7vQ7CzkpMoey3IxssygBk</code></pre>
+      <p>Notice that the server log names the person (<code>alice@example.com</code>), not just a fingerprint. Validity starts a minute or so in the past so that small clock differences do not break logins.</p>
+    </li>
+    <li>
+      <p>Break it on purpose. Re-sign the key for the wrong principal and watch the login fail, then sign it correctly again:</p>
+<pre class="shell"><code>ssh-keygen -s ./user_ca -I alice@example.com -n bob -V +1h ./alice_ed25519.pub
+ssh -F ./ssh_config sshlab true
+
+# Put things right again
+ssh-keygen -s ./user_ca -I alice@example.com -n alice -V +1h ./alice_ed25519.pub
+ssh -F ./ssh_config sshlab 'echo back in'</code></pre>
+<pre class="output"><code>alice@127.0.0.1: Permission denied (publickey).
+back in</code></pre>
+      <p>An expired certificate fails the same way; you can create one with <code>-V -2h:-1h</code> (valid from two hours ago until one hour ago). If connections start closing immediately after several failures, that is <code>PerSourcePenalties</code> protecting the server: wait a minute or run <code>docker restart sshlab</code>.</p>
+    </li>
+    <li>
+      <p>Stretch goal: remove trust on first use with a host certificate. Sign the server's host key with a separate host CA and replace your <code>known_hosts</code> with a single <code>@cert-authority</code> line:</p>
+<pre class="shell"><code>ssh-keygen -t ed25519 -f ./host_ca -N '' -C "lab host CA"
+docker cp sshlab:/etc/ssh/ssh_host_ed25519_key.pub ./server_host_key.pub
+ssh-keygen -s ./host_ca -I sshlab-host -h -n 127.0.0.1,localhost -V +52w ./server_host_key.pub
+docker cp ./server_host_key-cert.pub sshlab:/etc/ssh/ssh_host_ed25519_key-cert.pub
+printf 'HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub\n' &gt; host-cert.conf
+docker cp ./host-cert.conf sshlab:/etc/ssh/sshd_config.d/30-host-cert.conf
+docker exec sshlab sshd -t
+docker restart sshlab
+
+# Trust the host CA instead of individual host keys, and insist on it
+echo "@cert-authority 127.0.0.1,localhost $(cat host_ca.pub)" &gt; known_hosts
+ssh -F ./ssh_config -o StrictHostKeyChecking=yes -v sshlab true 2&gt;&amp;1 | grep -E "host certificate|matches"</code></pre>
+<pre class="output"><code>debug1: Server host certificate: ssh-ed25519-cert-v01@openssh.com SHA256:hNmUHmEJRZ9FPhb6JetWfIECZvPnlDb08c25xc9MVF8, serial 0 ID "sshlab-host" CA ssh-ed25519 SHA256:F77WFn5/r1FoWAh9qV7dVKmZlycYgDIEK2hKQGEC9vA valid from 2026-12-14T21:16:00 to 2027-12-13T21:17:32
+debug1: Host '127.0.0.1' is known and matches the ED25519-CERT host certificate.</code></pre>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>docker rm -f sshlab
+docker image rm sshlab:1
+cd .. &amp;&amp; rm -rf ssh-lab</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>ssh-keygen -t ed25519 -C "alice@laptop"</code></td><td>Create an Ed25519 key pair with a comment.</td></tr>
+    <tr><td><code>ssh-keygen -lf ~/.ssh/id_ed25519.pub</code></td><td>Show the SHA-256 fingerprint of a key.</td></tr>
+    <tr><td><code>ssh-keyscan -t ed25519 web-1.example.com</code></td><td>Fetch a server's public host key (verifies nothing by itself).</td></tr>
+    <tr><td><code>ssh-keygen -R web-1.example.com</code></td><td>Remove a host's entries from <code>known_hosts</code>.</td></tr>
+    <tr><td><code>ssh-copy-id -i ~/.ssh/id_ed25519.pub alice@web-1</code></td><td>Append your public key to the server's <code>authorized_keys</code>.</td></tr>
+    <tr><td><code>ssh-add -t 8h ~/.ssh/id_ed25519</code></td><td>Load a key into the agent for eight hours.</td></tr>
+    <tr><td><code>ssh-add -l</code></td><td>List keys loaded in the agent.</td></tr>
+    <tr><td><code>ssh -J bastion app-1.internal</code></td><td>Reach a private host through a bastion without agent forwarding.</td></tr>
+    <tr><td><code>ssh -N -L 5432:db.internal:5432 bastion</code></td><td>Local forward: a remote service on a local port.</td></tr>
+    <tr><td><code>ssh -N -R 8080:localhost:3000 demo-host</code></td><td>Remote forward: a local service on a remote port.</td></tr>
+    <tr><td><code>ssh -N -D 1080 bastion</code></td><td>Dynamic forward: a SOCKS proxy through the server.</td></tr>
+    <tr><td><code>ssh -v host exit</code></td><td>Show the handshake, key exchange and authentication steps.</td></tr>
+    <tr><td><code>ssh -G host</code></td><td>Print the effective client configuration for a host.</td></tr>
+    <tr><td><code>ssh -Q kex</code></td><td>List supported key exchange algorithms.</td></tr>
+    <tr><td><code>ssh-keygen -s user_ca -I alice@example.com -n alice -V +8h id_ed25519.pub</code></td><td>Sign a user key: certificate with key ID, principal and validity.</td></tr>
+    <tr><td><code>ssh-keygen -s host_ca -I web-1 -h -n web-1.example.com -V +52w ssh_host_ed25519_key.pub</code></td><td>Sign a host key: host certificate.</td></tr>
+    <tr><td><code>ssh-keygen -L -f id_ed25519-cert.pub</code></td><td>Show the contents of a certificate.</td></tr>
+    <tr><td><code>ssh-keygen -k -f revoked_keys -s user_ca.pub revoke.txt</code></td><td>Build a key revocation list.</td></tr>
+    <tr><td><code>sudo sshd -t</code></td><td>Test the server configuration for errors.</td></tr>
+    <tr><td><code>sudo sshd -T</code></td><td>Print the effective server configuration.</td></tr>
+    <tr><td><code>ssh-keygen -t ed25519-sk -O resident -O verify-required</code></td><td>Create a key bound to a FIDO2 security key.</td></tr>
+    <tr><td><code>git config --global gpg.format ssh</code></td><td>Sign Git commits with an SSH key.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A colleague rebuilt web-1 this morning and now you get "REMOTE HOST IDENTIFICATION HAS CHANGED". What do you do?</summary>
+  <p>Confirm the change is expected, then get the new host key fingerprint through a trusted channel (the colleague, the cloud console or the boot log) and compare it with the one in the warning. Only if they match, run <code>ssh-keygen -R web-1</code> and reconnect. Deleting the line without checking would accept an attacker just as happily as the rebuilt server.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why is <code>ssh -J bastion app-1</code> safer than <code>ssh -A bastion</code> followed by <code>ssh app-1</code>?</summary>
+  <p>With agent forwarding, the bastion can ask your agent for signatures, so anyone with root on the bastion can log in as you anywhere your key works while you are connected. With ProxyJump the bastion only relays an encrypted TCP stream; the SSH session to <code>app-1</code>, including host key checking and your authentication, runs end to end from your laptop.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your team issues SSH certificates valid for eight hours. An engineer leaves the company at 17:00. What must you change on the servers?</summary>
+  <p>Nothing. Disable their account at the identity provider so they cannot get new certificates; the last one stops working within eight hours. For an emergency (a stolen laptop with a valid certificate) add its serial number or key ID to a key revocation list referenced by <code>RevokedKeys</code>.</p>
+</details>
+
+<details class="quiz">
+  <summary>You added <code>PasswordAuthentication no</code> at the end of <code>/etc/ssh/sshd_config</code> on an Ubuntu VM, restarted sshd, and passwords still work. Why?</summary>
+  <p>sshd keeps the first value it reads for most settings, and the drop-in directory is included at the top of the file. A file such as <code>/etc/ssh/sshd_config.d/50-cloud-init.conf</code> already set <code>PasswordAuthentication yes</code>, so your later line was ignored. Put your setting in an earlier drop-in (for example <code>10-hardening.conf</code>) and confirm with <code>sudo sshd -T | grep -i passwordauthentication</code>.</p>
+</details>
+
+<details class="quiz">
+  <summary>What does the line <code>restrict,command="/usr/local/bin/backup-receive" ssh-ed25519 AAAA...</code> in authorized_keys achieve?</summary>
+  <p>Whoever holds that key can only run the backup script: <code>restrict</code> disables terminal allocation and every kind of forwarding, and the forced command replaces whatever command the client asks for. A stolen backup key cannot open a shell or tunnel into the network.</p>
+</details>
+
+<details class="quiz">
+  <summary>What exactly does a key passphrase protect, and what changes when you load the key into ssh-agent?</summary>
+  <p>The passphrase encrypts the private key file on disk, so a copied file is not immediately usable. Once loaded into the agent, the decrypted key sits in memory and the agent will sign for any program that can reach its socket, which is why you limit the lifetime with <code>ssh-add -t</code>, consider <code>ssh-add -c</code>, and avoid forwarding the agent to machines you do not trust.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>SSH gives you encryption, integrity, server authentication and user authentication; current OpenSSH already uses post-quantum hybrid key exchange by default, so keep both ends patched.</li>
+  <li>The host key check is what stops a man in the middle. Verify fingerprints through a trusted channel and treat "REMOTE HOST IDENTIFICATION HAS CHANGED" as a question, never as an obstacle.</li>
+  <li>Use Ed25519 or FIDO2-backed keys with a passphrase, load them into an agent with a time limit, and restrict automation keys with <code>restrict</code>, <code>command=</code> and <code>from=</code>.</li>
+  <li>Prefer <code>ProxyJump</code> to agent forwarding; a forwarded agent lends your identity to whoever controls the remote host.</li>
+  <li>SSH certificates replace scattered <code>authorized_keys</code> and trust on first use with short-lived, auditable credentials signed by a CA you guard closely.</li>
+  <li>Harden sshd with keys only, no root login, an allow list and verbose logging, then check what sshd will really do with <code>sshd -T</code>. Better still, keep port 22 off the internet altogether.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

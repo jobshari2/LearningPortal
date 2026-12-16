@@ -1,0 +1,1497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Resilience and fault tolerance | System Design | Field Guide</title>
+<meta name="description" content="Resilience and fault tolerance explained: failure modes and cascading failures, timeouts and retry amplification, circuit breakers, bulkheads, token bucket, leaky bucket and sliding window rate limiting with Redis, load shedding, graceful degradation, RPO and RTO, backups, disaster recovery strategies and chaos engineering, with a Toxiproxy lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="resilience-patterns">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">13</p>
+  <h1>Resilience and fault tolerance</h1>
+  <p class="plate-lede">Learn how systems survive slow dependencies, traffic spikes and lost data centres: timeouts and retries that do not backfire, circuit breakers, bulkheads, rate limiters, load shedding, graceful degradation, disaster recovery and chaos experiments.</p>
+</header>
+
+<p class="lede">Every large system is partly broken all the time: a disk is failing somewhere, a deploy is half finished, a dependency is having a slow afternoon. Resilience is the craft of keeping those failures small and boring, so that one sluggish payment provider costs the shop a few delayed checkouts instead of the whole site. This module teaches the patterns that contain failure, the ones that keep load within capacity, and the plans that bring you back after a real disaster.</p>
+
+<p>It builds on <a href="03-scalability-availability.html">Scalability, availability and reliability</a>, which introduced redundancy and failover, and on the APIs track's <a href="../apis/05-reliability-performance.html">Reliable and fast APIs</a>, which teaches timeouts, retries and idempotency keys from the client's side. Here you look at the whole shop at once: <code>www.shop.example</code>, <code>api.shop.example</code>, the checkout, catalog and payment services behind them, and customers alice and bob placing orders like <code>ord_42</code>.</p>
+
+<h2 id="failure-is-normal">Failure is the normal case</h2>
+
+<p>Three everyday safety devices give this module its vocabulary, and it helps to have them in mind before any code:</p>
+
+<ul>
+  <li><strong>The circuit breaker in your house.</strong> When a faulty kettle draws too much current, the breaker trips and cuts that one circuit before the wiring overheats. You reset it once the fault is gone. In software, a circuit breaker stops calling a dependency that keeps failing.</li>
+  <li><strong>A ship's bulkheads.</strong> A hull is divided into watertight compartments, so a hole floods one compartment instead of sinking the ship. In software, a bulkhead gives each dependency its own limited pool of threads or connections.</li>
+  <li><strong>A club's bouncer.</strong> The bouncer counts people in, keeps any one group from taking over, and stops letting anyone in when the room is full, because a packed room is worse for everyone inside. In software, that is rate limiting and load shedding.</li>
+</ul>
+
+<p>The rest of the module adds a fourth idea: insurance. Some failures, such as a deleted database or a lost region, cannot be contained in the moment; you recover from them with backups and a disaster recovery plan you have practised.</p>
+
+<h3 id="failure-modes">How components fail</h3>
+
+<p>Distributed systems research classifies failures by what an observer sees. The classes matter because each needs a different defence, and the later ones are much harder to detect:</p>
+
+<dl class="terms">
+  <dt>Crash failure</dt>
+  <dd>The component stops and stays stopped: a process is killed, a machine loses power. If others can reliably tell that it stopped, this is called <strong>fail-stop</strong>, the easiest failure to handle: you route around it.</dd>
+  <dt>Omission failure</dt>
+  <dd>The component drops some messages: a full queue discards requests, a network link loses packets, a server never sends a reply. The caller just hears nothing.</dd>
+  <dt>Timing failure (performance failure)</dt>
+  <dd>The answer is correct but arrives too late (or, rarely, too early). A garbage-collection pause, a saturated disk or a provider having a bad day causes it. Slowness is the most common failure in practice and the most dangerous, because a slow component holds resources that a dead one would have released.</dd>
+  <dt>Byzantine failure</dt>
+  <dd>The component behaves arbitrarily: it sends wrong or conflicting answers, from corrupted memory, a bug or an attacker. Ordinary business systems rarely defend against it in full (that needs Byzantine fault tolerant protocols, as in some blockchains); they use checksums, validation and authentication to turn it into a detectable failure.</dd>
+</dl>
+
+<h3 id="partial-failure">Partial failure and gray failure</h3>
+
+<p>On one computer, a program either works or crashes. In a distributed system, some parts can fail while the rest keep running: a <strong>partial failure</strong>. One of three payment service replicas is down, one availability zone has packet loss, one database shard is slow. Partial failure is what makes distributed systems hard: the caller often cannot tell whether a request failed, succeeded slowly, or succeeded and the reply was lost.</p>
+
+<p>Worse is <strong>gray failure</strong>, a term from a 2017 Microsoft Research paper: a component looks healthy to its monitoring but is failing for its users. The health check on <code>/healthz</code> answers in 2 ms while real requests that touch a degraded disk take 8 seconds; a network card drops 2 percent of large packets but none of the small health probes. The observers disagree, so nothing fails over. The defence is to judge health the way users experience it: measure real request latency and error rates (module <a href="14-observability-operations.html">Observability, deployment and operations</a>), and let callers eject a peer that is slow for them even when its own health check passes.</p>
+
+<h3 id="cascading-failure">Anatomy of a cascading failure</h3>
+
+<p>A <strong>cascading failure</strong> is one that spreads: a problem in one component overloads or blocks others, which then fail and overload others in turn. Most large outages are cascades, and they nearly always start with slowness, not a crash. Step through the shop's worst afternoon. Each application server runs a single pool of 100 worker threads shared by every kind of request, and the arithmetic uses <a href="02-estimation.html">Little's law</a>: the number of requests in progress equals the arrival rate times the time each one spends in the system.</p>
+
+<figure class="anim" data-autoplay data-interval="4800">
+<figcaption class="anim-title">How one slow dependency takes down the whole shop</figcaption>
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="cascade-title">
+  <title id="cascade-title">The payment provider slows down, checkout requests hold every thread in a shared pool, product pages fail too, retries add load and the load balancer removes every server</title>
+
+  <use href="#i-browser" x="30" y="48" width="36" height="36" class="i-helm" data-cls="1:i-helm;4:i-bad"/>
+  <text class="k-t k-t-b k-t-c" x="48" y="102">browsing</text>
+  <text class="k-t-sm k-t-c" x="48" y="118">600 views/s</text>
+  <use href="#i-phone" x="30" y="166" width="36" height="36" class="i-helm" data-cls="1:i-helm;3:i-bad"/>
+  <text class="k-t k-t-b k-t-c" x="48" y="220">paying</text>
+  <text class="k-t-sm k-t-c" x="48" y="236">20 checkouts/s</text>
+
+  <path class="k-line-ok" d="M92 66 H170" marker-end="url(#k-arrow-ok)" data-show="1-3"/>
+  <path class="k-line-bad" d="M92 66 H170" marker-end="url(#k-arrow-bad)" data-show="4-"/>
+  <circle class="k-dot" r="4" data-show="1-3"><animateMotion dur="1.4s" repeatCount="indefinite" path="M92 66 H166"/></circle>
+  <path class="k-line-helm" d="M92 184 H170" marker-end="url(#k-arrow-helm)" data-show="1-2"/>
+  <path class="k-line-bad" d="M92 184 H170" marker-end="url(#k-arrow-bad)" data-show="3-"/>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="131" y="56" data-show="5-">&#215;3 retries</text>
+  <text class="k-t-sm k-t-b k-t-bad k-t-c" x="131" y="174" data-show="5-">&#215;3 retries</text>
+
+  <rect class="k-node" x="175" y="24" width="290" height="236" rx="10"/>
+  <text class="k-t k-t-b" x="190" y="46">app server (1 of 3)</text>
+  <text class="k-t-sm" x="190" y="64">one shared pool of 100 threads</text>
+  <rect class="k-pod" x="190" y="76" width="20" height="20" rx="3" data-cls="1:k-pod;3:k-pod-bad"/>
+  <rect class="k-pod" x="216" y="76" width="20" height="20" rx="3" data-cls="1:k-pod;3:k-pod-bad"/>
+  <rect class="k-pod" x="242" y="76" width="20" height="20" rx="3" data-cls="1:k-pod;3:k-pod-bad"/>
+  <rect class="k-pod" x="268" y="76" width="20" height="20" rx="3" data-cls="1:k-pod;3:k-pod-bad"/>
+  <rect class="k-pod" x="294" y="76" width="20" height="20" rx="3" data-cls="1:k-pod;3:k-pod-bad"/>
+  <rect class="k-pod" x="320" y="76" width="20" height="20" rx="3" data-cls="1:k-pod;3:k-pod-bad"/>
+  <rect class="k-pod-new" x="346" y="76" width="20" height="20" rx="3" data-cls="1:k-pod-new;2:k-pod-bad"/>
+  <rect class="k-ghost" x="372" y="76" width="20" height="20" rx="3" data-cls="1:k-ghost;2:k-pod-bad"/>
+  <rect class="k-ghost" x="398" y="76" width="20" height="20" rx="3" data-cls="1:k-ghost;2:k-pod-bad"/>
+  <rect class="k-ghost" x="424" y="76" width="20" height="20" rx="3" data-cls="1:k-ghost;2:k-pod-bad"/>
+  <rect class="k-ghost" x="190" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;2:k-pod-bad"/>
+  <rect class="k-ghost" x="216" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;2:k-pod-bad"/>
+  <rect class="k-ghost" x="242" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;2:k-pod-bad"/>
+  <rect class="k-ghost" x="268" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;2:k-pod-bad"/>
+  <rect class="k-ghost" x="294" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;3:k-pod-bad"/>
+  <rect class="k-ghost" x="320" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;3:k-pod-bad"/>
+  <rect class="k-ghost" x="346" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;3:k-pod-bad"/>
+  <rect class="k-ghost" x="372" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;3:k-pod-bad"/>
+  <rect class="k-ghost" x="398" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;3:k-pod-bad"/>
+  <rect class="k-ghost" x="424" y="102" width="20" height="20" rx="3" data-cls="1:k-ghost;3:k-pod-bad"/>
+  <rect class="k-pod" x="190" y="131" width="10" height="10" rx="2"/>
+  <text class="k-t-sm" x="206" y="140">product page</text>
+  <rect class="k-pod-new" x="300" y="131" width="10" height="10" rx="2"/>
+  <text class="k-t-sm" x="316" y="140">checkout</text>
+  <rect class="k-pod-bad" x="190" y="149" width="10" height="10" rx="2"/>
+  <text class="k-t-sm" x="206" y="158">stuck on payments</text>
+  <rect class="k-ghost" x="330" y="149" width="10" height="10" rx="2"/>
+  <text class="k-t-sm" x="346" y="158">idle</text>
+  <text class="k-t-sm" x="190" y="188" data-text="1:queue: empty;3:queue: grows by 600 a second;6:queue: full, requests dropped" data-cls="1:;3:k-t-bad">queue: empty</text>
+  <text class="k-t-sm" x="190" y="208" data-text="1:product page p99: 80 ms;3:product page p99: 5 s and rising;4:product pages: 504 timeouts" data-cls="1:;3:k-t-bad">product page p99: 80 ms</text>
+  <text class="k-t-sm" x="190" y="228" data-text="1:health check: passing;6:health check: timing out" data-cls="1:;6:k-t-bad">health check: passing</text>
+  <text class="k-t-sm" x="190" y="248" data-text="1:load balancer: 3 of 3 servers in;6:load balancer: 0 of 3 servers in" data-cls="1:;6:k-t-bad">load balancer: 3 of 3 servers in</text>
+
+  <path class="k-line" d="M465 66 H514" marker-end="url(#k-arrow)"/>
+  <path class="k-line-helm" d="M465 184 H514" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <path class="k-line-bad" d="M465 184 H514" marker-end="url(#k-arrow-bad)" data-show="2-"/>
+  <use href="#i-clock" x="478" y="172" width="24" height="24" class="i-bad" data-show="2-"/>
+  <use href="#i-db" x="520" y="48" width="36" height="36"/>
+  <text class="k-t k-t-b" x="564" y="62">catalog DB</text>
+  <text class="k-t-sm" x="564" y="80">5 ms a query</text>
+  <use href="#i-globe" x="520" y="166" width="36" height="36" class="i-ink" data-cls="1:i-ink;2:i-bad"/>
+  <text class="k-t k-t-b" x="564" y="180">payment provider</text>
+  <text class="k-t-sm" x="564" y="198" data-text="1:300 ms a call;2:5 s a call, no timeout" data-cls="1:;2:k-t-bad">300 ms a call</text>
+  <text class="k-t-sm k-t-bad" x="564" y="216" data-show="5-">and 3 times the calls</text>
+
+  <rect class="k-box" x="20" y="282" width="680" height="44" rx="8"/>
+  <text class="k-t-sm k-t-c" x="360" y="308" data-text="1:Normal: 30 + 6 = 36 of 100 threads busy (Little's law: busy = arrival rate × time).;2:Payments now take 5 s. Checkout alone needs 20/s × 5 s = 100 threads, and nothing stops it.;3:Pool exhausted: every thread waits on payments. New requests queue for a free thread.;4:Product pages never call payments, yet they fail: they share the exhausted pool.;5:Clients and the gateway retry the timeouts: 3 times the load on a server that is already full.;6:Health checks time out, the balancer pulls servers, and the survivors fail under their load.;7:Every link has a defence: timeout, circuit breaker, bulkhead, retry budget, load shedding.">Normal: 30 + 6 = 36 of 100 threads busy (Little's law: busy = arrival rate × time).</text>
+</svg>
+<ol class="anim-steps">
+  <li>A normal afternoon. Each app server shares one pool of 100 worker threads between all requests. By Little's law, 600 product views a second at 50 ms keep 30 threads busy, and 20 checkouts a second at 300 ms keep 6 busy. Two thirds of the pool is idle.</li>
+  <li>The payment provider has a bad deploy and calls now take 5 seconds. Checkouts still arrive at 20 a second but each one now holds its thread for 5 s, so checkout alone wants 20 &#215; 5 = 100 threads. The HTTP client has no timeout, so nothing stops a thread from waiting.</li>
+  <li>Within seconds the pool is exhausted: every thread is parked, waiting on payments. Nothing on this server has crashed. It is just waiting, and new requests of every kind queue for a free thread.</li>
+  <li>Product pages fail too. They never call the payment provider, but they need a thread from the same pool, so they queue until the gateway gives up with <code>504 Gateway Timeout</code>. A slow dependency used by 3 percent of requests has taken down 100 percent of the shop.</li>
+  <li>Retries make it worse. Browsers, the mobile app and the API gateway retry the timed-out requests, and the checkout code retries the payment call, so the server and the struggling provider now see several times the normal load exactly when they have the least to spare.</li>
+  <li>Health checks queue behind the stuck work and time out, so the load balancer takes the server out of rotation. Its traffic moves to the other two servers, which are stuck the same way and drop out too. This is the cascade: each failure pushes load onto the next component until nothing is left.</li>
+  <li>Every link in this chain has a standard defence: a <strong>timeout</strong> on the payment call, a <strong>circuit breaker</strong> that stops calling a failing provider, a <strong>bulkhead</strong> so payments cannot take every thread, a <strong>retry budget</strong>, and <strong>load shedding</strong> at the door. The rest of the module builds each one, and the <a href="#bulkheads">bulkhead figure</a> replays this story with them in place.</li>
+</ol>
+</figure>
+
+<p>Notice what did <em>not</em> happen: nothing crashed. A crashed provider would have refused connections instantly and the shop would have shown "payments unavailable" on the checkout page. Slowness is worse than death, because a slow dependency silently converts your capacity into waiting. That is why the first defence, below, is to never wait without a limit.</p>
+
+<h2 id="timeouts-retries">Timeouts and retries, in brief</h2>
+
+<p>The APIs track teaches these two patterns in depth, with code and a lab: <a href="../apis/05-reliability-performance.html">Reliable and fast APIs</a>. This section summarises what you need for system design and adds the part that only shows up when you look at many services at once: how retries multiply as they cross layers.</p>
+
+<h3 id="timeouts">Timeouts and deadlines</h3>
+
+<p>A <strong>timeout</strong> bounds how long a caller waits. Every network call needs one, because many client libraries default to waiting forever (Python's <code>urllib</code> and <code>requests</code> do). Set a short <strong>connect timeout</strong> (a second or two) and a <strong>read timeout</strong> based on the dependency's measured p99 latency plus a margin, not on a round number someone picked years ago. In the cascade above, a 1 second timeout on the payment call would have capped checkout at 20 &#215; 1 = 20 threads instead of 100.</p>
+
+<p>Across a chain of services, timeouts must shrink as you go deeper, so that nobody keeps working on a request whose caller has already given up. The clean way is a <strong>deadline</strong>: the edge sets an absolute time by which the whole operation must finish and every hop passes the remaining budget downstream. gRPC propagates deadlines for you; over HTTP you pass the budget in a header your services agree on. A service that receives a request whose deadline has already passed should drop it without doing any work.</p>
+
+<h3 id="retries">Retries, backoff and jitter</h3>
+
+<p>Many failures are transient, so trying again often works. Retry only what is safe (idempotent requests, or writes carrying an <a href="../apis/05-reliability-performance.html#idempotency-keys">idempotency key</a>) and only errors that can succeed next time (timeouts, <code>503</code>, <code>429</code> after its <code>Retry-After</code>; never <code>400</code> or <code>404</code>). Wait longer before each attempt with <strong>exponential backoff</strong>, and add <strong>jitter</strong>, a random component, so that thousands of clients that failed together do not retry together. A <strong>retry budget</strong> caps retries at a fraction of normal traffic, for example 10 percent, so that during an outage retries cannot double the load. The animated retry storm in <a href="../apis/05-reliability-performance.html#retry-storms">Reliable and fast APIs</a> shows each of these in turn.</p>
+
+<p>For latency rather than errors there is a related trick: a <strong>hedged request</strong> sends a second copy of a slow read to another replica after, say, the p95 latency has passed, and uses whichever answer arrives first. It trims the tail at the cost of a few percent more load, and it is only safe for idempotent reads.</p>
+
+<h3 id="retry-amplification">Retry amplification across layers</h3>
+
+<p>Retries are usually configured per service, by different teams, in different libraries. Each choice looks reasonable on its own: "three attempts" is a common default. Stack three such layers and the bottom of the stack sees the product of all of them.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="amp-title amp-desc">
+  <title id="amp-title">Retries multiply across layers</title>
+  <desc id="amp-desc">A phone app, the API gateway and the checkout service each try a failing call up to three times. One tap becomes 3 calls to the gateway, 9 to checkout and 27 to the payment provider.</desc>
+
+  <rect class="k-box" x="20" y="30" width="140" height="64" rx="8"/>
+  <use href="#i-phone" x="30" y="44" width="32" height="32" class="i-helm"/>
+  <text class="k-t k-t-b" x="70" y="58">phone app</text>
+  <text class="k-t-sm" x="70" y="76">3 tries</text>
+  <rect class="k-box" x="200" y="30" width="140" height="64" rx="8"/>
+  <use href="#i-gateway" x="210" y="44" width="32" height="32"/>
+  <text class="k-t k-t-b" x="250" y="58">API gateway</text>
+  <text class="k-t-sm" x="250" y="76">3 tries each</text>
+  <rect class="k-box" x="380" y="30" width="140" height="64" rx="8"/>
+  <use href="#i-server" x="390" y="44" width="32" height="32"/>
+  <text class="k-t k-t-b" x="430" y="58">checkout</text>
+  <text class="k-t-sm" x="430" y="76">3 tries each</text>
+  <rect class="s-bad" x="560" y="30" width="140" height="64" rx="8"/>
+  <use href="#i-globe" x="570" y="44" width="32" height="32" class="i-bad"/>
+  <text class="k-t k-t-b" x="610" y="58">payments</text>
+  <text class="k-t-sm k-t-bad" x="610" y="76">already slow</text>
+  <path class="k-line" d="M160 62 H196" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M340 62 H376" marker-end="url(#k-arrow)"/>
+  <path class="k-line-bad" d="M520 62 H556" marker-end="url(#k-arrow-bad)"/>
+
+  <circle class="k-dot-helm" cx="90" cy="140" r="5"/>
+  <circle class="k-dot-helm" cx="256" cy="140" r="5"/>
+  <circle class="k-dot-helm" cx="270" cy="140" r="5"/>
+  <circle class="k-dot-helm" cx="284" cy="140" r="5"/>
+  <circle class="k-dot-helm" cx="436" cy="126" r="5"/>
+  <circle class="k-dot-helm" cx="450" cy="126" r="5"/>
+  <circle class="k-dot-helm" cx="464" cy="126" r="5"/>
+  <circle class="k-dot-helm" cx="436" cy="140" r="5"/>
+  <circle class="k-dot-helm" cx="450" cy="140" r="5"/>
+  <circle class="k-dot-helm" cx="464" cy="140" r="5"/>
+  <circle class="k-dot-helm" cx="436" cy="154" r="5"/>
+  <circle class="k-dot-helm" cx="450" cy="154" r="5"/>
+  <circle class="k-dot-helm" cx="464" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="574" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="588" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="602" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="616" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="630" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="644" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="658" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="672" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="686" cy="126" r="5"/>
+  <circle class="k-dot-bad" cx="574" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="588" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="602" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="616" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="630" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="644" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="658" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="672" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="686" cy="140" r="5"/>
+  <circle class="k-dot-bad" cx="574" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="588" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="602" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="616" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="630" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="644" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="658" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="672" cy="154" r="5"/>
+  <circle class="k-dot-bad" cx="686" cy="154" r="5"/>
+  <text class="k-t k-t-b k-t-c" x="180" y="145">&#215;3</text>
+  <text class="k-t k-t-b k-t-c" x="360" y="145">&#215;3</text>
+  <text class="k-t k-t-b k-t-bad k-t-c" x="540" y="145">&#215;3</text>
+  <text class="k-t k-t-b k-t-c" x="90" y="186">1 tap</text>
+  <text class="k-t k-t-b k-t-c" x="270" y="186">3 calls</text>
+  <text class="k-t k-t-b k-t-c" x="450" y="186">9 calls</text>
+  <text class="k-t k-t-b k-t-bad k-t-c" x="630" y="186">27 calls</text>
+
+  <rect class="k-box" x="20" y="208" width="680" height="68" rx="8"/>
+  <text class="k-t-sm" x="36" y="234">One tap becomes 3 &#215; 3 &#215; 3 = 27 calls to a provider that is already struggling. A fourth layer makes it 81.</text>
+  <text class="k-t-sm k-t-b" x="36" y="258">Fix: retry at one layer only, cap retries with a budget, and pass back "overloaded, do not retry".</text>
+</svg>
+<figcaption>Attempts multiply: with <em>a</em> attempts at each of <em>n</em> layers, the bottom layer sees up to <em>a</em><sup><em>n</em></sup> calls per user action. The amplification arrives exactly when the dependency is weakest, which turns a slowdown into an outage.</figcaption>
+</figure>
+
+<p>Three rules keep amplification under control:</p>
+
+<ol>
+  <li><strong>Retry at one layer.</strong> Pick it deliberately and make every other layer fail fast. Google's SRE book recommends retrying only in the layer immediately above the one that is rejecting; public APIs often leave retries to the outermost client instead, as the APIs track describes. Either choice works, as long as it is one.</li>
+  <li><strong>Signal "do not retry".</strong> When a service sheds load or its own retries are exhausted, it should return an error that tells callers not to retry (a <code>503</code> with a long <code>Retry-After</code>, or an agreed error code), so upper layers do not multiply the problem.</li>
+  <li><strong>Budget retries per client and per server.</strong> A client that sees more than, say, 10 percent of its calls being retries stops retrying until the ratio drops. Envoy's retry budgets, gRPC's retry throttling and Finagle's <code>RetryBudget</code> all work this way.</li>
+</ol>
+
+<h2 id="circuit-breaker">Circuit breakers</h2>
+
+<p>The breaker in your fuse box does not fix the faulty kettle. It protects everything else on the circuit, and it makes the fault obvious: one dark kitchen instead of a smouldering wall. A software <strong>circuit breaker</strong> does the same for a remote dependency. It wraps the calls, watches their outcomes, and when too many fail it <em>trips</em>: further calls fail immediately, without touching the network, until the dependency has had time to recover.</p>
+
+<p>Why not just rely on timeouts? Because a timeout still costs you the full timeout on every call. With a 1 second timeout and a dead provider, each checkout still holds a thread for a second and still adds load to a provider that is trying to restart. A breaker turns a slow failure into a fast one, saves your threads, gives the dependency breathing room, and gives you a clear place to plug in a fallback. Michael Nygard popularised the pattern in <em>Release It!</em> (2007), and Netflix's Hystrix library (now in maintenance) brought it to a generation of microservices.</p>
+
+<h3 id="breaker-states">Closed, open and half-open</h3>
+
+<p>A breaker is a small state machine with three states. Step through one protecting the shop's payment calls, configured to trip when at least half of the last 10 calls failed.</p>
+
+<figure class="anim" data-interval="4200">
+<figcaption class="anim-title">A circuit breaker trips, rests, probes and closes again</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="cb-title">
+  <title id="cb-title">The breaker between checkout and payments moves from closed to open when half the recent calls fail, waits, lets probe calls through in half-open, reopens when a probe fails and closes when all probes succeed</title>
+
+  <rect class="k-box" x="20" y="24" width="150" height="60" rx="8"/>
+  <use href="#i-server" x="30" y="38" width="32" height="32"/>
+  <text class="k-t k-t-b" x="70" y="52">checkout</text>
+  <text class="k-t-sm" x="70" y="70">calls payments</text>
+  <path class="k-line" d="M170 54 H266" marker-end="url(#k-arrow)"/>
+
+  <rect class="s-good" x="270" y="24" width="180" height="60" rx="8" data-cls="1:s-good;3:s-bad;5:s-warn;6:s-bad;7:s-good"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="50" data-text="1:breaker: CLOSED;3:breaker: OPEN;5:breaker: HALF-OPEN;6:breaker: OPEN;7:breaker: CLOSED">breaker: CLOSED</text>
+  <text class="k-t-sm k-t-c" x="360" y="70" data-text="1:every call passes through;2:calls pass, many fail;3:tripped: stops calling;4:fails fast, uses fallback;5:3 probe calls let through;6:probe failed: open again;7:calls pass through again">every call passes through</text>
+
+  <path class="k-line-ok" d="M450 54 H546" marker-end="url(#k-arrow-ok)" data-show="1,7"/>
+  <path class="k-line-bad" d="M450 54 H546" marker-end="url(#k-arrow-bad)" data-show="2-3"/>
+  <path class="k-line k-dash" d="M450 54 H546" data-show="4,6"/>
+  <use href="#i-cross" x="486" y="42" width="24" height="24" class="i-mute" data-show="4,6"/>
+  <path class="k-line-helm" d="M450 54 H546" marker-end="url(#k-arrow-helm)" data-show="5"/>
+  <text class="k-t-sm k-t-c" x="498" y="80" data-text="1:all calls;4:no calls;5:3 probes;6:no calls;7:all calls">all calls</text>
+
+  <rect class="k-box" x="550" y="24" width="150" height="60" rx="8"/>
+  <use href="#i-globe" x="560" y="38" width="32" height="32" class="i-ok" data-cls="1:i-ok;2:i-bad;7:i-ok"/>
+  <text class="k-t k-t-b" x="600" y="52">payments</text>
+  <text class="k-t-sm" x="600" y="70" data-text="1:healthy;2:failing;4:resting;5:being probed;6:still failing;7:recovered">healthy</text>
+
+  <rect class="s-good" x="40" y="136" width="150" height="44" rx="22" data-hl="1-2,7"/>
+  <text class="k-t k-t-b k-t-c" x="115" y="163">CLOSED</text>
+  <rect class="s-bad" x="285" y="136" width="150" height="44" rx="22" data-hl="3-4,6"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="163">OPEN</text>
+  <rect class="s-warn" x="530" y="136" width="150" height="44" rx="22" data-hl="5"/>
+  <text class="k-t k-t-b k-t-c" x="605" y="163">HALF-OPEN</text>
+  <g data-hl="3">
+    <path class="k-line" d="M190 158 H281" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-c" x="237" y="150">&#8805; 50% failed</text>
+  </g>
+  <g data-hl="5">
+    <path class="k-line" d="M435 150 H526" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-c" x="480" y="144">after 30 s</text>
+  </g>
+  <g data-hl="6">
+    <path class="k-line-bad" d="M530 170 H439" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t-sm k-t-c" x="484" y="194">a probe fails</text>
+  </g>
+  <g data-hl="7">
+    <path class="k-line-ok" d="M605 180 V210 H115 V184" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="360" y="226">all probes succeed</text>
+  </g>
+
+  <text class="k-t-sm k-t-b" x="40" y="254">last 10 calls (minimum 10)</text>
+  <rect class="k-pod" x="40" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;4:k-ghost"/>
+  <rect class="k-pod" x="68" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;4:k-ghost"/>
+  <rect class="k-pod" x="96" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;4:k-ghost"/>
+  <rect class="k-pod" x="124" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;4:k-ghost"/>
+  <rect class="k-pod" x="152" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;4:k-ghost"/>
+  <rect class="k-pod" x="180" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;3:k-pod-bad;4:k-ghost"/>
+  <rect class="k-pod" x="208" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;3:k-pod-bad;4:k-ghost"/>
+  <rect class="k-pod" x="236" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;2:k-pod-bad;4:k-ghost"/>
+  <rect class="k-pod" x="264" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;2:k-pod-bad;4:k-ghost"/>
+  <rect class="k-pod" x="292" y="264" width="22" height="22" rx="3" data-cls="1:k-pod;2:k-pod-bad;4:k-ghost"/>
+  <text class="k-t k-t-b" x="340" y="258" data-text="1:failure rate 0%;2:failure rate 30%;3:failure rate 50%;4:waiting 30 s;5:probes: 3 allowed;6:probe 1 failed;7:probes: 3 of 3 passed">failure rate 0%</text>
+  <text class="k-t-sm" x="340" y="280" data-text="1:10 calls recorded, none failed;2:below the 50% threshold: stay closed;3:at the threshold with 10 calls: trip;4:payments gets no traffic and can recover;5:other calls still fail fast;6:back to OPEN for another 30 s;7:back to CLOSED with an empty window">10 calls recorded, none failed</text>
+  <text class="k-t-sm k-t-b" x="340" y="300" data-text="1:;4:checkout shows 'payment pending';5:;7:"></text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Closed</strong> is the normal state: every call goes through, and the breaker records each outcome in a sliding window of the last 10 calls. None failed.</li>
+  <li>The provider starts failing. 3 of the last 10 calls failed (timeouts count as failures), a 30 percent failure rate. That is below the 50 percent threshold, so the breaker stays closed and calls keep going through.</li>
+  <li>Half of the last 10 calls have now failed. The window holds at least the <strong>minimum number of calls</strong> (10), so the rate is trusted, and it has reached the threshold: the breaker <strong>trips to open</strong>.</li>
+  <li><strong>Open</strong>: calls fail immediately, in microseconds, without touching the network. Checkout uses its fallback, saving the order as "payment pending" to charge later, and the provider gets no traffic from you while it recovers. A timer runs for the <strong>open duration</strong>, here 30 seconds.</li>
+  <li>When the timer expires the breaker goes <strong>half-open</strong> and lets a small, fixed number of <strong>probe calls</strong> through (here 3). Every other call still fails fast, so a provider that is still sick is not flooded.</li>
+  <li>A probe fails: the provider is not ready. The breaker goes straight back to open for another 30 seconds. Some libraries lengthen the wait each time (exponential backoff for the breaker itself).</li>
+  <li>Thirty seconds later the next probes all succeed, so the breaker <strong>closes</strong> with an empty window and traffic flows normally. The whole outage cost the shop some delayed payments, not its product pages.</li>
+</ol>
+</figure>
+
+<h3 id="breaker-settings">The settings that matter</h3>
+
+<p>Every breaker library exposes roughly the same knobs. The table uses Resilience4j's names (the standard Java library) and its defaults, which are deliberately conservative; the right values come from your own traffic.</p>
+
+<table>
+  <thead><tr><th>Setting</th><th>What it controls</th><th>Resilience4j default</th><th>How to choose</th></tr></thead>
+  <tbody>
+    <tr><td><code>failureRateThreshold</code></td><td>Share of failed calls in the window that trips the breaker</td><td>50%</td><td>Well above the normal error rate, so ordinary noise never trips it</td></tr>
+    <tr><td><code>slowCallDurationThreshold</code>, <code>slowCallRateThreshold</code></td><td>Calls slower than the duration count as "slow"; this share of slow calls also trips it</td><td>60 s and 100%</td><td>Set the duration near the dependency's timeout, so slowness trips the breaker before it exhausts threads</td></tr>
+    <tr><td><code>slidingWindowType</code>, <code>slidingWindowSize</code></td><td>The window is the last N calls (count-based) or the last N seconds (time-based)</td><td>count-based, 100 calls</td><td>Time-based (10 to 60 s) for busy services; count-based for quiet ones</td></tr>
+    <tr><td><code>minimumNumberOfCalls</code></td><td>Calls needed before the failure rate is trusted</td><td>100</td><td>High enough that 1 failure out of 2 calls cannot trip it</td></tr>
+    <tr><td><code>waitDurationInOpenState</code></td><td>The open duration before probing</td><td>60 s</td><td>Seconds to tens of seconds: about how long the dependency takes to recover</td></tr>
+    <tr><td><code>permittedNumberOfCallsInHalfOpenState</code></td><td>How many probe calls half-open lets through</td><td>10</td><td>A handful: enough to judge, too few to hurt</td></tr>
+    <tr><td><code>recordExceptions</code>, <code>ignoreExceptions</code></td><td>Which errors count as failures</td><td>every exception</td><td>Count timeouts, connection errors and <code>5xx</code>; ignore <code>4xx</code>, which are the caller's fault</td></tr>
+  </tbody>
+</table>
+
+<p>Polly, the .NET equivalent, uses a time-based window by default: it breaks when at least 10 percent of calls fail (<code>FailureRatio</code> 0.1) over a 30 second sampling duration with at least 100 calls, and stays open for 5 seconds. Whatever the library, decide up front what an open breaker returns: a cached value, a sensible default, a queued write or a fast, honest error. That is <a href="#graceful-degradation">graceful degradation</a>, covered below.</p>
+
+<h3 id="breaker-tools">Breakers in libraries and in proxies</h3>
+
+<p>You can put a breaker in two places, and large systems often use both:</p>
+
+<ul>
+  <li><strong>In the client library</strong>: Resilience4j (Java), Polly (.NET), <code>gobreaker</code> (Go), <code>opossum</code> (Node.js), <code>pybreaker</code> (Python). It knows which operation failed and can pick a fallback per call, such as hiding recommendations but keeping the cart.</li>
+  <li><strong>In a proxy or service mesh</strong>: Envoy, and meshes built on it such as Istio, apply policy without code changes. Two Envoy features are relevant, and their names are confusing. <strong>Outlier detection</strong> is the per-host breaker: after 5 consecutive <code>5xx</code> responses (the default), Envoy ejects that one instance from the load-balancing pool for 30 seconds, longer each time it is ejected again, and never more than 10 percent of hosts by default. What Envoy calls <strong>circuit breakers</strong> are really <a href="#bulkheads">bulkheads</a>: caps on connections, pending requests, active requests and concurrent retries to a cluster (1,024, 1,024, 1,024 and 3 by default), beyond which Envoy fails new requests fast.</li>
+</ul>
+
+<pre class="yaml" data-file="envoy-payments-cluster.yaml"><code># Part of an Envoy cluster definition for the payment provider
+name: payments
+connect_timeout: 1s
+circuit_breakers:                 # really a bulkhead: concurrency caps for this cluster
+  thresholds:
+    - max_connections: 100
+      max_pending_requests: 50
+      max_requests: 100
+      max_retries: 3
+outlier_detection:                # a per-host circuit breaker
+  consecutive_5xx: 5
+  interval: 10s
+  base_ejection_time: 30s
+  max_ejection_percent: 50</code></pre>
+
+<p>In Kubernetes, Istio exposes the same two features in a <code>DestinationRule</code> (<code>connectionPool</code> and <code>outlierDetection</code>); see the <a href="../cncf/service-mesh.html">service mesh projects</a> and <a href="../cncf/networking.html#envoy">Envoy</a>.</p>
+
+<h3 id="breaker-mistakes">Common mistakes with breakers</h3>
+
+<ul>
+  <li><strong>One breaker for everything.</strong> A single breaker around "the payments client" trips for every endpoint when only refunds are broken. Scope breakers per dependency and, when endpoints fail independently, per operation.</li>
+  <li><strong>Counting the caller's mistakes.</strong> A burst of <code>400 Bad Request</code> from a buggy client release should not trip the breaker for everyone. Count only failures that mean the dependency is unhealthy.</li>
+  <li><strong>A tiny minimum.</strong> Without a minimum number of calls, a quiet service trips on its first failure. With too large a minimum, a service handling 20 calls a minute never trips at all; use a time-based window sized to its traffic.</li>
+  <li><strong>Breakers that nobody sees.</strong> An open breaker is an incident in progress. Export the state as a metric and alert on it, or the fallback quietly hides an outage for days.</li>
+  <li><strong>A fallback that calls the same thing.</strong> "If the primary database fails, read from the replica" helps only when they fail independently. A fallback that is slower or heavier than the primary can make an overload worse.</li>
+</ul>
+
+<h2 id="bulkheads">Bulkheads</h2>
+
+<p>A ship's bulkheads do not prevent holes; they decide how much of the ship a hole can flood. A software <strong>bulkhead</strong> gives each dependency, or each class of work, its own limited share of a resource that would otherwise be shared: threads, connections, memory, queue slots, even whole servers. When one dependency misbehaves, it can exhaust only its own share.</p>
+
+<p>In the cascade at the start of the module, product pages failed because they shared a thread pool with checkout. Here is the same server and the same slow provider, with bulkheads, a timeout and a breaker in place.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="bh-title bh-desc">
+  <title id="bh-title">The cascading failure contained by bulkheads</title>
+  <desc id="bh-desc">The app server has three separate thread pools: 60 threads for product pages, 30 for checkout and 10 for recommendations. The payment provider is slow, so the checkout pool is full and its breaker is open, but product pages and recommendations keep working.</desc>
+
+  <use href="#i-browser" x="30" y="70" width="36" height="36" class="i-ok"/>
+  <text class="k-t k-t-b k-t-c" x="48" y="124">browsing</text>
+  <text class="k-t-sm k-t-ok k-t-c" x="48" y="140">pages load</text>
+  <use href="#i-phone" x="30" y="166" width="36" height="36" class="i-warn"/>
+  <text class="k-t k-t-b k-t-c" x="48" y="220">paying</text>
+  <text class="k-t-sm k-t-c" x="48" y="236">fast fallback</text>
+  <path class="k-line-ok" d="M92 90 H171" marker-end="url(#k-arrow-ok)"/>
+  <circle class="k-dot" r="4"><animateMotion dur="1.4s" repeatCount="indefinite" path="M92 90 H167"/></circle>
+  <path class="k-line-helm" d="M92 176 H171" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-node" x="175" y="20" width="300" height="284" rx="10"/>
+  <text class="k-t k-t-b" x="190" y="42">app server with bulkheads</text>
+
+  <rect class="k-box" x="190" y="54" width="270" height="74" rx="6"/>
+  <text class="k-t-sm k-t-b" x="202" y="72">product pages: 60 threads</text>
+  <rect class="k-pod" x="202" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-pod" x="222" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-pod" x="242" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-pod" x="262" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-pod" x="282" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-pod" x="302" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-ghost" x="322" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-ghost" x="342" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-ghost" x="362" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-ghost" x="382" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-ghost" x="402" y="82" width="16" height="16" rx="3"/>
+  <rect class="k-ghost" x="422" y="82" width="16" height="16" rx="3"/>
+  <text class="k-t-sm k-t-ok" x="202" y="118">30 of 60 busy: unaffected</text>
+
+  <rect class="s-bad" x="190" y="138" width="270" height="74" rx="6"/>
+  <text class="k-t-sm k-t-b" x="202" y="156">checkout: 30 threads, 1 s timeout</text>
+  <rect class="k-pod-bad" x="202" y="166" width="16" height="16" rx="3"/>
+  <rect class="k-pod-bad" x="222" y="166" width="16" height="16" rx="3"/>
+  <rect class="k-pod-bad" x="242" y="166" width="16" height="16" rx="3"/>
+  <rect class="k-pod-bad" x="262" y="166" width="16" height="16" rx="3"/>
+  <rect class="k-pod-bad" x="282" y="166" width="16" height="16" rx="3"/>
+  <rect class="k-pod-bad" x="302" y="166" width="16" height="16" rx="3"/>
+  <text class="k-t-sm k-t-b k-t-bad" x="330" y="179">breaker OPEN</text>
+  <text class="k-t-sm k-t-bad" x="202" y="202">full: new checkouts fail fast</text>
+
+  <rect class="k-box" x="190" y="222" width="270" height="70" rx="6"/>
+  <text class="k-t-sm k-t-b" x="202" y="240">recommendations: 10 threads</text>
+  <rect class="k-pod" x="202" y="250" width="16" height="16" rx="3"/>
+  <rect class="k-ghost" x="222" y="250" width="16" height="16" rx="3"/>
+  <text class="k-t-sm k-t-ok" x="202" y="284">5 of 10 busy: unaffected</text>
+
+  <path class="k-line-ok" d="M460 90 H516" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-bad k-dash" d="M460 176 H516" marker-end="url(#k-arrow-bad)"/>
+  <path class="k-line-ok" d="M460 258 H516" marker-end="url(#k-arrow-ok)"/>
+  <use href="#i-db" x="520" y="72" width="36" height="36" class="i-ok"/>
+  <text class="k-t k-t-b" x="564" y="86">catalog DB</text>
+  <text class="k-t-sm k-t-ok" x="564" y="104">healthy</text>
+  <use href="#i-globe" x="520" y="158" width="36" height="36" class="i-bad"/>
+  <text class="k-t k-t-b" x="564" y="172">payment provider</text>
+  <text class="k-t-sm k-t-bad" x="564" y="190">5 s a call</text>
+  <use href="#i-server" x="520" y="240" width="36" height="36" class="i-ok"/>
+  <text class="k-t k-t-b" x="564" y="254">recs service</text>
+  <text class="k-t-sm k-t-ok" x="564" y="272">healthy</text>
+</svg>
+<figcaption>The same slow provider as in the cascade. Payments can now exhaust only checkout's 30 threads; the 1 second timeout and the open breaker make new checkouts fail fast with a "payment pending" fallback, while product pages and recommendations never notice. Each square is 5 threads.</figcaption>
+</figure>
+
+<p>Bulkheads come in several sizes:</p>
+
+<ul>
+  <li><strong>Thread-pool bulkhead.</strong> Calls to each dependency run on that dependency's own pool, as in the figure. Strong isolation, but threads cost memory and context switches.</li>
+  <li><strong>Semaphore bulkhead.</strong> A counter caps how many calls to a dependency can be in flight on the shared threads; extra calls fail at once. Cheaper, and the usual choice in asynchronous code. Envoy's per-cluster limits work this way.</li>
+  <li><strong>Connection-pool bulkhead.</strong> A separate, bounded database or HTTP connection pool per dependency, so a slow reporting query cannot hold every database connection that checkout needs.</li>
+  <li><strong>Deployment bulkhead.</strong> Separate instances, clusters or <a href="11-architecture-styles.html">cells</a> for separate workloads: run the admin back office and the bulk export jobs on their own servers, so a runaway export cannot slow the storefront.</li>
+</ul>
+
+<h3 id="bulkhead-sizing">Sizing a bulkhead</h3>
+
+<p>Little's law sizes a pool: concurrent calls = rate &#215; latency. Checkout makes 20 payment calls a second per server and the provider's p99 is 300 ms, so 6 threads are busy at p99; a pool of 30 leaves room for spikes and for latency up to five times normal. Combined with a 1 second timeout, the worst case is 20 &#215; 1 = 20 threads, so the pool never fills unless traffic also doubles. Too small and you reject healthy calls during normal bursts; too large and the bulkhead protects nothing. Measure, then set the size from the numbers, and export pool usage and rejections as metrics.</p>
+
+<h3 id="tenant-isolation">Per-tenant isolation and shuffle sharding</h3>
+
+<p>Bulkheads also separate <em>customers</em>. In a multi-tenant system, one tenant's bulk import should not slow every other tenant: the <strong>noisy neighbour</strong> problem. Give each tenant, or each tier, its own quotas and queues, and send the largest tenants to dedicated capacity. <strong>Shuffle sharding</strong> goes further: each tenant is assigned a small random combination of servers (say 2 of 8), so two tenants rarely share all their servers. With 8 servers there are 28 possible pairs, so a tenant whose traffic poisons its own 2 servers fully affects only the few tenants that share the exact same pair; everyone else still has at least one healthy server. AWS uses shuffle sharding in Route 53, and the Kubernetes API server's API Priority and Fairness feature uses it to keep one noisy client from starving the rest.</p>
+
+<h2 id="rate-limiting">Rate limiting</h2>
+
+<p>Back to the club. The bouncer has two jobs that are easy to confuse. One is fairness: a group of forty cannot all walk in at once and fill the room, so each group comes in at a steady pace. The other is capacity: when the room is full, nobody gets in, however polite. The first job is <strong>rate limiting</strong>, this section; the second is <strong>load shedding</strong>, the next.</p>
+
+<p>A <strong>rate limiter</strong> caps how many requests one <em>caller</em> (a user, an API key, an IP address, a tenant) may make in a period. It exists for four reasons: to stop one client from using capacity that everyone shares, to protect expensive operations, to keep costs predictable (a runaway script calling a paid map API can cost real money), and to blunt abuse such as credential stuffing and scraping (the Security track covers that side in <a href="../security/11-api-security.html">API security</a>). Over the limit, an HTTP API answers <code>429 Too Many Requests</code>.</p>
+
+<p>Every limiter is an algorithm for counting. There are five classic ones, and they differ in how they treat bursts, how much they remember per caller and how accurate they are. Each description below uses the same limit: 5 requests per second.</p>
+
+<h3 id="token-bucket">Token bucket</h3>
+
+<p>Picture a bucket that holds at most <strong>B</strong> tokens and a tap that drips <strong>r</strong> tokens into it per second; extra tokens overflow and are lost. Each request must take one token. If the bucket has one, the request goes through; if it is empty, the request is rejected (or waits). A client that has been quiet finds a full bucket and can send a <strong>burst</strong> of B requests at once; after that it is held to the refill rate r. Over any period of <em>t</em> seconds it can send at most B + r&#183;t requests.</p>
+
+<p>You never need a timer to add tokens. Store two numbers per caller, the token count and the time of the last update, and on each request add <code>(now - last) &#215; r</code> tokens, capped at B. The token bucket is the most common algorithm for APIs because a short burst (a page loading ten resources at once) is normal behaviour: AWS API Gateway, Stripe and Envoy's local rate limit filter all use it, and the lab builds one.</p>
+
+<h3 id="leaky-bucket">Leaky bucket</h3>
+
+<p>Now picture a bucket with a small hole in the bottom. Requests pour in at any rate and wait inside; they leak out to your service at a fixed rate. When the bucket is full, new arrivals spill over and are rejected. A <strong>leaky bucket</strong> used this way is a bounded queue drained at a constant rate, and its strength is the output: the backend sees a perfectly smooth stream, whatever the clients do. The price is latency, since bursts wait in line, and a full queue still rejects.</p>
+
+<p>The name is also used for a second variant, the <em>leaky bucket as a meter</em>, which rejects instead of queueing and is mathematically the same as a token bucket. nginx's <code>limit_req</code> is a leaky bucket: its <code>burst</code> parameter sets the queue size, and <code>nodelay</code> serves queued requests at once while still counting them against the rate.</p>
+
+<h3 id="fixed-window">Fixed window counter</h3>
+
+<p>Keep one counter per caller per clock window (for example per calendar second or per minute), increment it on each request, and reject once it reaches the limit. When the clock rolls into the next window, start a new counter. It is the simplest limiter there is: one integer per caller, one atomic increment per request.</p>
+
+<p>Its flaw is the boundary. A client can send the full limit at the very end of one window and the full limit again at the very start of the next, so up to <strong>twice the limit</strong> passes within one window's length. For daily or monthly quotas that hardly matters; for protecting a fragile backend per second, it can.</p>
+
+<h3 id="sliding-window-log">Sliding window log</h3>
+
+<p>Keep a log of the timestamps of each caller's accepted requests. For each new request, drop timestamps older than one window, count what is left, and accept only if the count is below the limit. The window slides with every request, so no span of one window ever holds more than the limit: it is exact. The cost is memory: one timestamp per request in the window, per caller, which is fine for 10 requests a minute and expensive for 10,000.</p>
+
+<h3 id="sliding-window-counter">Sliding window counter</h3>
+
+<p>A clever approximation of the log that needs only two counters per caller: the count for the current fixed window and the count for the previous one. It assumes the previous window's requests were spread evenly, and estimates the number in the last full window as</p>
+
+<pre class="code" data-lang="Text"><code>estimate = previous_count &#215; (1 - elapsed_fraction_of_current_window) + current_count</code></pre>
+
+<p>Ten percent into the current second, 90 percent of the previous second is still inside the sliding window, so it contributes 90 percent of its count. Accept the request if the estimate is below the limit. Cloudflare uses this algorithm for its rate limiting and has reported that, on a large sample of real traffic, it wrongly allowed or blocked only about 0.003 percent of requests.</p>
+
+<h3 id="rate-limit-walkthrough">The same traffic through all five</h3>
+
+<p>Step through twelve requests from one client, labelled A to L, arriving over two seconds with a burst around the one second mark. Every limiter allows 5 requests per second. The bottom row shows the number each limiter checks when the request arrives.</p>
+
+<figure class="anim" data-interval="5200">
+<figcaption class="anim-title">Five rate limiters, one burst of traffic</figcaption>
+<svg viewBox="0 0 720 312" role="img" aria-labelledby="rl5-title">
+  <title id="rl5-title">Twelve requests pass through a fixed window, a sliding window log, a sliding window counter, a token bucket and a leaky bucket, each limiting to 5 requests per second, with different requests allowed, delayed or rejected</title>
+
+  <text class="k-t-sm k-t-b" x="20" y="56">request</text>
+  <text class="k-t-sm k-t-b" x="20" y="84">arrives at (s)</text>
+  <text class="k-t-sm k-t-b" x="20" y="106">limiter sees</text>
+  <g data-show="2,4">
+    <path class="k-line-helm k-dash" d="M414 28 V114"/>
+    <text class="k-t-sm k-t-b k-t-helm k-t-c" x="414" y="20">new window at 1.00 s</text>
+  </g>
+  <rect class="k-box" x="133" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="150" y="56">A</text>
+  <text class="k-t-sm k-t-c" x="150" y="84">0.10</text>
+  <text class="k-t-sm k-t-b k-t-c" x="150" y="106" data-text="1:;2:0;3:0;4:0;5:5;6:0"></text>
+  <rect class="k-box" x="181" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="198" y="56">B</text>
+  <text class="k-t-sm k-t-c" x="198" y="84">0.30</text>
+  <text class="k-t-sm k-t-b k-t-c" x="198" y="106" data-text="1:;2:1;3:1;4:1;5:5;6:0"></text>
+  <rect class="k-box" x="229" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="246" y="56">C</text>
+  <text class="k-t-sm k-t-c" x="246" y="84">0.80</text>
+  <text class="k-t-sm k-t-b k-t-c" x="246" y="106" data-text="1:;2:2;3:2;4:2;5:5;6:0"></text>
+  <rect class="k-box" x="277" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod;6:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="294" y="56">D</text>
+  <text class="k-t-sm k-t-c" x="294" y="84">0.85</text>
+  <text class="k-t-sm k-t-b k-t-c" x="294" y="106" data-text="1:;2:3;3:3;4:3;5:4.25;6:0"></text>
+  <rect class="k-box" x="325" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod;6:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="342" y="56">E</text>
+  <text class="k-t-sm k-t-c" x="342" y="84">0.90</text>
+  <text class="k-t-sm k-t-b k-t-c" x="342" y="106" data-text="1:;2:4;3:4;4:4;5:3.5;6:1"></text>
+  <rect class="k-box" x="373" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod-bad;5:k-pod;6:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="390" y="56">F</text>
+  <text class="k-t-sm k-t-c" x="390" y="84">0.95</text>
+  <text class="k-t-sm k-t-b k-t-c" x="390" y="106" data-text="1:;2:5;3:5;4:5;5:2.75;6:2"></text>
+  <rect class="k-box" x="421" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod;3:k-pod-bad;4:k-pod;6:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="438" y="56">G</text>
+  <text class="k-t-sm k-t-c" x="438" y="84">1.05</text>
+  <text class="k-t-sm k-t-b k-t-c" x="438" y="106" data-text="1:;2:0;3:5;4:4.75;5:2.25;6:2"></text>
+  <rect class="k-box" x="469" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod;4:k-pod-bad;5:k-pod;6:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="486" y="56">H</text>
+  <text class="k-t-sm k-t-c" x="486" y="84">1.15</text>
+  <text class="k-t-sm k-t-b k-t-c" x="486" y="106" data-text="1:;2:1;3:4;4:5.25;5:1.75;6:3"></text>
+  <rect class="k-box" x="517" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod;3:k-pod-bad;4:k-pod;6:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="534" y="56">I</text>
+  <text class="k-t-sm k-t-c" x="534" y="84">1.22</text>
+  <text class="k-t-sm k-t-b k-t-c" x="534" y="106" data-text="1:;2:2;3:5;4:4.9;5:1.1;6:2"></text>
+  <rect class="k-box" x="565" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod;3:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="582" y="56">J</text>
+  <text class="k-t-sm k-t-c" x="582" y="84">1.25</text>
+  <text class="k-t-sm k-t-b k-t-c" x="582" y="106" data-text="1:;2:3;3:5;4:5.75;5:0.25;6:3"></text>
+  <rect class="k-box" x="613" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod;6:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="630" y="56">K</text>
+  <text class="k-t-sm k-t-c" x="630" y="84">1.55</text>
+  <text class="k-t-sm k-t-b k-t-c" x="630" y="106" data-text="1:;2:4;3:4;4:4.25;5:1.75;6:2"></text>
+  <rect class="k-box" x="661" y="36" width="34" height="30" rx="4" data-cls="1:k-box;2:k-pod-bad;3:k-pod;6:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="678" y="56">L</text>
+  <text class="k-t-sm k-t-c" x="678" y="84">1.88</text>
+  <text class="k-t-sm k-t-b k-t-c" x="678" y="106" data-text="1:;2:5;3:3;4:3.6;5:2.4;6:1"></text>
+  <g data-show="2">
+    <path class="k-line-bad" d="M181 116 V122 H599 V116"/>
+    <text class="k-t-sm k-t-b k-t-bad k-t-c" x="390" y="136">B to J: 8 requests allowed in under one second</text>
+  </g>
+
+  <rect class="k-box" x="20" y="148" width="680" height="150" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="174" data-text="1:The traffic: 12 requests in 2 seconds;2:Fixed window counter;3:Sliding window log;4:Sliding window counter;5:Token bucket;6:Leaky bucket (a queue)">The traffic: 12 requests in 2 seconds</text>
+  <text class="k-t-sm" x="36" y="198" data-text="1:Every limiter in this walkthrough allows 5 requests per second.;2:One counter per clock second, reset at 1.00 s. Allow while it is below 5.;3:Keep the time of each allowed request. Allow if fewer than 5 in the last 1 s.;4:Estimate = previous second × share still in view + this second so far.;5:Holds up to 5 tokens, refilled at 5 per second. Each request spends one.;6:Requests wait in a queue of 3 and leave at a steady 5 per second.">Every limiter in this walkthrough allows 5 requests per second.</text>
+  <text class="k-t-sm" x="36" y="218" data-text="1:Eight of them, C to J, arrive within 0.45 s around the 1 s mark.;2:Limiter sees: the counter before this request.;3:Limiter sees: allowed requests in the second before this one.;4:At G: 5 × 0.95 + 0 = 4.75, so allowed. At H: 5 × 0.85 + 1 = 5.25.;5:Limiter sees: tokens in the bucket when the request arrives.;6:Limiter sees: requests already waiting when this one arrives.">Eight of them, C to J, arrive within 0.45 s around the 1 s mark.</text>
+  <text class="k-t-sm k-t-b" x="36" y="246" data-text="1:;2:Allowed 10, rejected F and L.;3:Allowed 8, rejected F, G, I and J.;4:Allowed 9, rejected F, H and J.;5:Allowed 11, rejected only J (0.25 tokens left).;6:Served 10, 7 of them late (up to 0.58 s). H and J found it full."></text>
+  <text class="k-t-sm" x="36" y="268" data-text="1:;2:But B to J got in within one second: up to double the limit at the edge.;3:Exact: no 1 s span ever holds more than 5. Costs a timestamp per request.;4:Close to the exact log, with two numbers per client instead of a list.;5:A full bucket lets a burst through by design, then holds the average rate.;6:Perfectly smooth output for the backend, paid for in waiting time."></text>
+  <rect class="k-pod" x="540" y="166" width="14" height="14" rx="3"/>
+  <text class="k-t-sm" x="562" y="177">allowed</text>
+  <rect class="k-pod-new" x="540" y="190" width="14" height="14" rx="3"/>
+  <text class="k-t-sm" x="562" y="201">queued, then served</text>
+  <rect class="k-pod-bad" x="540" y="214" width="14" height="14" rx="3"/>
+  <text class="k-t-sm" x="562" y="225">rejected (429)</text>
+</svg>
+<ol class="anim-steps">
+  <li>The traffic: requests A to L from one client over two seconds. A and B are spread out, then eight requests (C to J) arrive within less than half a second around the 1 second mark, and K and L trickle in afterwards. The limit is 5 per second throughout.</li>
+  <li><strong>Fixed window counter.</strong> The first window (0 to 1 s) allows A to E and rejects F, the sixth. At 1.00 s the counter resets, so G to K are allowed and L is rejected. Count what happened between 0.30 s and 1.25 s, though: B to J, eight requests in less than a second, all allowed. That is the boundary burst.</li>
+  <li><strong>Sliding window log.</strong> Each request looks back exactly one second. G at 1.05 s still sees A to E (all after 0.05 s), so it is rejected; H at 1.15 s no longer sees A, so it is allowed. The result is exact: no one-second span contains more than 5 allowed requests.</li>
+  <li><strong>Sliding window counter.</strong> The previous second allowed 5. At G, 95 percent of that second is still in view, so the estimate is 5 &#215; 0.95 + 0 = 4.75, just under the limit: allowed. At H it is 5 &#215; 0.85 + 1 = 5.25: rejected. It allows 9, one more than the exact log, using two counters instead of a list.</li>
+  <li><strong>Token bucket</strong> holding 5 tokens and refilling 5 per second. The bucket is full after the quiet start, so the burst drains it: by I only 1.1 tokens are left, and J finds 0.25 and is rejected. Then refills let K and L through. It allows the most, because absorbing bursts is its purpose.</li>
+  <li><strong>Leaky bucket</strong> as a queue of 3, draining one request every 0.2 s. Nothing is allowed early: D to L wait their turn and leave exactly 0.2 s apart, and H and J are rejected because the queue was full when they arrived. The backend sees a perfectly even stream; the clients see up to 0.58 s of extra latency.</li>
+</ol>
+</figure>
+
+<h3 id="rate-limit-compare">Choosing an algorithm</h3>
+
+<table>
+  <thead><tr><th>Algorithm</th><th>Bursts</th><th>Memory per caller</th><th>Accuracy</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td>Token bucket</td><td>Allows bursts up to the bucket size, then the average rate</td><td>2 numbers</td><td>Exact for its definition</td><td>Public APIs, gateways (AWS API Gateway, Envoy, Stripe)</td></tr>
+    <tr><td>Leaky bucket (queue)</td><td>Absorbs bursts by delaying them; output is perfectly smooth</td><td>A queue of up to N requests</td><td>Exact; adds latency</td><td>Protecting a fragile backend, traffic shaping, nginx <code>limit_req</code></td></tr>
+    <tr><td>Fixed window counter</td><td>Up to twice the limit across a window boundary</td><td>1 counter</td><td>Coarse</td><td>Quotas per day or month, simple per-minute limits</td></tr>
+    <tr><td>Sliding window log</td><td>None beyond the limit</td><td>1 timestamp per request in the window</td><td>Exact</td><td>Low limits where precision matters, such as login attempts</td></tr>
+    <tr><td>Sliding window counter</td><td>Smoothed; small estimation error</td><td>2 counters</td><td>Very close</td><td>High-volume limits at the edge (Cloudflare)</td></tr>
+  </tbody>
+</table>
+
+<p>Change the algorithm, the bucket size and the rate below and send bursts of traffic through the limiter yourself. Try a token bucket with capacity 10 and rate 5, send a burst of 20, and compare it with a fixed window at the same rate.</p>
+
+<div class="play" data-play="ratelimit" data-algo="token" data-capacity="10" data-rate="5"></div>
+
+<h3 id="distributed-rate-limiting">Distributed rate limiting with Redis</h3>
+
+<p>The shop's API runs on dozens of servers behind a load balancer. If each server keeps its own counters, a limit of 100 requests a minute per caller is really 100 &#215; the number of servers, and it changes every time the fleet scales. There are three ways out:</p>
+
+<ul>
+  <li><strong>A shared store.</strong> All servers count in one place, usually Redis, with an atomic operation per request. Accurate, at the cost of one network round trip (well under a millisecond in the same zone) and a dependency that can fail.</li>
+  <li><strong>Local limits divided by the fleet size.</strong> Each of 20 servers allows 5 a minute per caller. No extra hop, but only accurate when the load balancer spreads each caller evenly, and it needs updating as the fleet scales.</li>
+  <li><strong>Hybrid.</strong> Servers count locally and synchronise with the shared store every few hundred milliseconds. Slightly over-admits, much cheaper at very high volume. Envoy pairs a local token bucket on every proxy with an optional global rate limit service backed by Redis.</li>
+</ul>
+
+<p>The fixed window is two Redis commands per request: <code>INCR</code> a key named after the caller and the current window, and give the key an expiry so old windows disappear. Run them together, so a crash between them cannot leave a key that never expires. Since Redis 7.0, <code>EXPIRE ... NX</code> sets the expiry only if the key has none yet:</p>
+
+<pre class="code" data-lang="Redis"><code>MULTI
+INCR rl:alice:2026-12-16T10:41
+EXPIRE rl:alice:2026-12-16T10:41 60 NX
+EXEC</code></pre>
+
+<p>The reply to <code>INCR</code> is the number of requests in this minute so far: allow the request while it is at most the limit.</p>
+
+<p>A token bucket needs read, compute and write as one step, or two servers can both read "1 token left" and both spend it. Redis runs a Lua script atomically: no other command runs while it does. This script keeps each bucket in a hash and uses the Redis server's clock, so the application servers' clocks do not need to agree:</p>
+
+<pre class="code" data-lang="Lua"><code>-- Token bucket. KEYS[1]: the bucket key. ARGV[1]: capacity. ARGV[2]: tokens added per second.
+local capacity = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) + tonumber(clock[2]) / 1000000
+local saved = redis.call('HMGET', KEYS[1], 'tokens', 'at')
+local tokens = tonumber(saved[1]) or capacity
+local at = tonumber(saved[2]) or now
+tokens = math.min(capacity, tokens + (now - at) * rate)
+local allowed = 0
+if tokens &gt;= 1 then
+  tokens = tokens - 1
+  allowed = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'at', now)
+redis.call('EXPIRE', KEYS[1], math.ceil(capacity / rate) + 1)
+return {allowed, math.floor(tokens)}</code></pre>
+
+<p>Load it once with <code>SCRIPT LOAD</code> and call it with <code>EVALSHA</code>, or register it as a Redis 7 function; the lab runs it with <code>redis-cli --eval</code>. A sliding window log maps to a sorted set: <code>ZADD</code> the request time, <code>ZREMRANGEBYSCORE</code> everything older than the window, <code>ZCARD</code> to count, all in one script or transaction.</p>
+
+<p>Two design decisions remain. First, <strong>what happens when Redis is down?</strong> Failing closed (reject everything) turns a limiter outage into a full outage; most systems <strong>fail open</strong> to a generous local limit and alert. Second, <strong>hot keys</strong>: one very busy caller's counter lands on one Redis shard. Spread it with the hybrid approach above, or see <a href="06-caching.html">Caching</a> for hot-key techniques.</p>
+
+<h3 id="where-to-limit">Where to enforce limits</h3>
+
+<p>Limits work best in layers, each with the information it has:</p>
+
+<table>
+  <thead><tr><th>Layer</th><th>Limits by</th><th>Good at</th><th>Examples</th></tr></thead>
+  <tbody>
+    <tr><td>Edge: CDN or WAF (web application firewall)</td><td>IP address, country, path</td><td>Floods and scrapers, before they cost you anything</td><td>Cloudflare rate limiting rules, AWS WAF rate-based rules</td></tr>
+    <tr><td>API gateway</td><td>API key, OAuth client, user, plan</td><td>Fair use per customer, paid tiers, consistent <code>429</code> responses</td><td>Kong, Envoy, nginx, AWS API Gateway (<a href="../apis/08-api-gateways.html">API gateways and API management</a>)</td></tr>
+    <tr><td>Service</td><td>Tenant, operation, cost</td><td>Expensive operations (search, exports), business rules such as "3 password resets an hour"</td><td>Code with a shared Redis limiter</td></tr>
+    <tr><td>Client</td><td>Its own sending rate</td><td>Staying under a partner's published limit; adaptive throttling when the server is rejecting</td><td>SDK token buckets, honouring <code>Retry-After</code></td></tr>
+  </tbody>
+</table>
+
+<p>Two more choices shape the result. <strong>What to count</strong>: requests are the default, but a search or an export costs far more than a product lookup, so some APIs count cost units, and some limit <strong>concurrency</strong> (requests in flight) rather than rate, which adapts automatically when requests get slower. <strong>Who to count</strong>: per IP address catches anonymous abuse but lumps an office or a mobile carrier together; per key or per user is fairer once callers are authenticated.</p>
+
+<h3 id="rate-limit-responses">Telling clients they hit the limit</h3>
+
+<p>Over the limit, answer <code>429 Too Many Requests</code> (RFC 6585) with a <code>Retry-After</code> header saying how many seconds to wait, and a problem-details body naming the limit. Many APIs also send the remaining allowance on every response, using the long-standing <code>X-RateLimit-Limit</code> and <code>X-RateLimit-Remaining</code> convention or the IETF's <code>RateLimit</code> and <code>RateLimit-Policy</code> headers, which are still an Internet-Draft. The APIs track covers the headers and what well-behaved clients do with them: <a href="../apis/05-reliability-performance.html#limit-responses">Telling clients about limits</a>. One trap to know: nginx's <code>limit_req</code> rejects with <code>503</code> by default, which clients and dashboards read as "the server is broken"; set <code>limit_req_status 429;</code>.</p>
+
+<pre class="code" data-lang="nginx"><code># 10 requests a second per client IP, a queue of 20 for bursts, served without delay
+limit_req_zone $binary_remote_addr zone=perip:10m rate=10r/s;
+server {
+    location /v1/ {
+        limit_req zone=perip burst=20 nodelay;
+        limit_req_status 429;
+        proxy_pass http://shop_api;
+    }
+}</code></pre>
+
+<h2 id="load-shedding">Load shedding and admission control</h2>
+
+<p>When the club is full, the bouncer stops letting anyone in, even regulars who have not been in all night. That feels unfair at the door, but the alternative is a room so packed that nobody inside can reach the bar. A server is the same. Past its capacity, accepting more work does not mean serving more: requests queue, every request slows down, clients time out and retry, and the server spends its effort on requests whose callers have already gone. Useful output, called <strong>goodput</strong>, collapses even though the server is busier than ever.</p>
+
+<p><strong>Load shedding</strong> deliberately rejects some work, early and cheaply, so that the work you accept finishes on time. A server at 130 percent of capacity that rejects the extra 30 percent with an immediate <code>503</code> serves the rest at normal latency; one that accepts everything serves everyone badly, and often ends up serving no one.</p>
+
+<h3 id="admission-control">Admission control: deciding at the door</h3>
+
+<p><strong>Admission control</strong> is the decision, made as a request arrives, whether to take it on. The cheapest and most robust signal is <strong>concurrency</strong>: cap the number of requests in progress (in-flight) and reject beyond it, as the lab does. Other signals are queue length, the time requests are spending in the queue, CPU utilisation, and latency compared with normal. <strong>Adaptive concurrency limits</strong> find the cap automatically by watching latency, in the spirit of TCP congestion control: Netflix's <code>concurrency-limits</code> library and Envoy's adaptive concurrency filter work this way.</p>
+
+<p>Rejection must be cheap. If deciding to reject costs as much as serving, shedding cannot help; check admission before parsing large bodies, authenticating or touching a database.</p>
+
+<h3 id="shed-by-priority">Drop the least important work first</h3>
+
+<p>Not all requests are equal. Give every request a <strong>criticality</strong> and shed from the bottom. Google's SRE book describes four levels, from <code>CRITICAL_PLUS</code> down to <code>SHEDDABLE</code>, carried with each request so every service along the way can shed consistently. For the shop:</p>
+
+<ol>
+  <li>Checkout and payment confirmation (shed last: this is revenue).</li>
+  <li>Cart and product pages for signed-in shoppers.</li>
+  <li>Anonymous browsing and search.</li>
+  <li>Recommendations, reviews, "recently viewed".</li>
+  <li>Analytics beacons, prefetching, batch jobs (shed first: nobody waits for them).</li>
+</ol>
+
+<p>Also drop work that is already pointless: a request whose deadline has passed, or whose client has disconnected, should not be processed at all.</p>
+
+<h3 id="queue-discipline">Queues under overload: CoDel and LIFO</h3>
+
+<p>A queue in front of a server absorbs short bursts, which is good, but a queue that never empties only adds delay: every request waits, then times out at the client anyway. Facebook's "Fail at Scale" paper (2015) described two fixes that many systems now use:</p>
+
+<ul>
+  <li><strong>Controlled delay</strong>, adapted from the CoDel network queueing algorithm. If the queue has not been empty at any point in the last N milliseconds (it is standing, not absorbing a burst), requests that have waited longer than M milliseconds are dropped. Facebook reported 5 ms for M and 100 ms for N working well. Short bursts pass untouched; standing queues are drained fast.</li>
+  <li><strong>Adaptive LIFO</strong> (last in, first out). Normally serve in arrival order, but when a queue builds, serve the <em>newest</em> requests first. The oldest requests are the ones most likely to have been abandoned by their clients; the newest still have someone waiting.</li>
+</ul>
+
+<h3 id="back-pressure">Back-pressure and bounded queues</h3>
+
+<p><strong>Back-pressure</strong> means a component that is full tells its producers to slow down instead of silently accepting more. Every queue in a system should be <strong>bounded</strong>: an unbounded queue in front of a slow consumer is just a slow way to run out of memory, and it hides the overload until it is too late. When a bounded queue is full, the producer must block, shed, or slow down, and that decision travels upstream until it reaches a place that can reject cheaply, usually the edge. TCP flow control is back-pressure at the network level; message brokers expose it through consumer prefetch limits and producer quotas (<a href="10-messaging-streaming.html">Queues, pub/sub and event streaming</a>).</p>
+
+<h3 id="limit-vs-shed">Rate limiting versus load shedding</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Rate limiting</h4>
+    <p>Protects <strong>fairness</strong>. Triggered by one caller's own rate, whatever the server's health. Answers <code>429 Too Many Requests</code>: "you, slow down". Works even when the server is idle, and is usually published as part of the API contract.</p>
+  </div>
+  <div class="panel">
+    <h4>Load shedding</h4>
+    <p>Protects <strong>the server</strong>. Triggered by the server's own load, whoever is calling. Answers <code>503 Service Unavailable</code> with <code>Retry-After</code>: "we are overloaded, try later". Rejects well-behaved callers too, so it sheds by priority.</p>
+  </div>
+</div>
+
+<p>You need both. A rate limiter cannot prevent overload when ten thousand callers each stay within their limit during a flash sale; a load shedder cannot stop one abusive client from crowding out everyone else.</p>
+
+<h2 id="graceful-degradation">Graceful degradation and fallbacks</h2>
+
+<p>When a restaurant runs out of an ingredient, it crosses a dish off the menu; it does not lock the doors. <strong>Graceful degradation</strong> means deciding in advance which features are essential and what every other feature does when its dependency fails, so that a partial failure produces a slightly smaller product instead of an error page.</p>
+
+<p>Start by listing the features on each page and tagging them. On the shop's product page, the name, price, image and "add to cart" are essential; stock level, delivery estimate, reviews and recommendations are not. Then choose a fallback for each non-essential one:</p>
+
+<table>
+  <thead><tr><th>Fallback</th><th>Shop example</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>Serve stale data</td><td>Show the product from cache when the catalog database is down (HTTP <code>stale-if-error</code>, or keep serving expired cache entries; see <a href="06-caching.html">Caching</a>)</td><td>Re-check price and stock at checkout; never charge a stale price</td></tr>
+    <tr><td>Default value</td><td>"Delivery in 3 to 5 days" when the delivery estimator times out</td><td>Defaults that make promises you cannot keep</td></tr>
+    <tr><td>Hide the feature</td><td>Drop "Customers also bought" when recommendations fail</td><td>Layout jumps; make the slot collapse cleanly</td></tr>
+    <tr><td>Queue the work for later</td><td>Accept the order as "payment pending" and charge when the provider recovers</td><td>Reconciliation, and telling alice if the charge later fails</td></tr>
+    <tr><td>Static fallback</td><td>The CDN serves a cached home page or a "we will be right back" page if the origin is down (<a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>)</td><td>Only for total outages; keep it current</td></tr>
+    <tr><td>Read-only mode</td><td>Browsing works, carts and accounts are frozen during a database failover</td><td>Say so on the page, rather than failing writes one by one</td></tr>
+  </tbody>
+</table>
+
+<h3 id="kill-switches">Kill switches and feature flags</h3>
+
+<p>A <strong>kill switch</strong> is a runtime flag that turns a feature off instantly, without a deploy. Before a flash sale the shop can switch off recommendations and "recently viewed" to give the catalog database headroom, and during an incident the on-call engineer can disable a misbehaving feature in seconds. Kill switches are feature flags used for operations; the flag systems themselves, OpenFeature and progressive delivery are covered in <a href="14-observability-operations.html">Observability, deployment and operations</a>. Make the switch's default safe if the flag service is unreachable, and practise flipping it.</p>
+
+<h3 id="degradation-mistakes">Common mistakes with fallbacks</h3>
+
+<ul>
+  <li><strong>The untested fallback.</strong> Fallback code runs only during incidents, so it is the least tested code you own. Exercise it on purpose, in tests and in chaos experiments.</li>
+  <li><strong>The expensive fallback.</strong> "On cache failure, read from the database" sends the whole cache's load to a database sized for a few percent of it: a self-inflicted outage.</li>
+  <li><strong>The silent fallback.</strong> If nobody can see that the shop has been serving default delivery dates for three days, degradation has become a bug. Count fallbacks as a metric.</li>
+  <li><strong>Degrading the essentials.</strong> Never fall back on correctness for money or stock: a stale price is fine to <em>display</em>, not to <em>charge</em>.</li>
+</ul>
+
+<h2 id="health-checks">Health checks that help, not hurt</h2>
+
+<p>Load balancers and orchestrators decide where to send traffic, and whether to restart something, from health checks. Badly designed checks turn small problems into outages. Keep three kinds apart:</p>
+
+<dl class="terms">
+  <dt>Liveness ("is this process stuck?")</dt>
+  <dd>Fails only if restarting the process would help: a deadlock, a corrupted internal state. It must not check dependencies. If liveness checks the database, a 30 second database blip restarts every replica at once, and they all come back cold.</dd>
+  <dt>Readiness ("should I receive traffic right now?")</dt>
+  <dd>Fails while starting up, warming caches, shutting down, or overloaded. Load balancers stop sending new requests until it passes again; nothing is restarted.</dd>
+  <dt>Dependency (deep) check ("can I reach everything I need?")</dt>
+  <dd>Useful on a dashboard and for diagnosis. Dangerous as a readiness check for a dependency shared by every instance: when that dependency fails, every instance fails readiness together, and the balancer has nowhere to send traffic, so even the features that did not need it go down.</dd>
+</dl>
+
+<p>Balancers protect against the last trap by <strong>failing open</strong>: Envoy's panic threshold (50 percent by default) ignores health status and spreads traffic across all hosts when too few look healthy, and most cloud load balancers route to every target when all of them fail their checks. Keep checks cheap, give them their own small thread budget so they do not queue behind real work, and remember gray failure: a passing check is not proof that users are being served. Kubernetes' liveness, readiness and startup probes put these ideas into practice (<a href="../modules/17-health-lifecycle.html">Health checks and Pod lifecycle</a>); load balancer health checking is covered in <a href="05-load-balancing.html">Load balancing</a>.</p>
+
+<h2 id="redundancy">Redundancy and failover across zones and regions</h2>
+
+<p><a href="03-scalability-availability.html">Scalability, availability and reliability</a> covers redundancy, single points of failure and failover in general. Resilience planning asks a narrower question: when a whole site fails, what keeps running, and how quickly does traffic move?</p>
+
+<h3 id="multi-az">Multiple availability zones</h3>
+
+<p>Cloud regions are divided into <strong>availability zones</strong> (AZs): one or more data centres with independent power, cooling and networking, a few kilometres apart and connected by links with round trips of a millisecond or two. That is close enough for synchronous database replication, so running the shop across three AZs protects against a data centre failure with no data loss and an automatic failover measured in seconds to a minute.</p>
+
+<p>Plan capacity for the loss of a zone before it happens. With three zones each running at 60 percent of its capacity, losing one pushes the other two to 90 percent; at 70 percent each, they would need 105 percent. AWS calls designs that keep working through a failure without having to launch or reconfigure anything <strong>static stability</strong>: pre-provisioned headroom in every zone, rather than autoscaling during the crisis when every other customer is autoscaling too.</p>
+
+<h3 id="multi-region">Multiple regions</h3>
+
+<p>Regions are hundreds or thousands of kilometres apart, with round trips of tens to hundreds of milliseconds, so replication between them is usually <strong>asynchronous</strong>: a region failure loses the last few seconds of writes that had not been copied yet (<a href="08-replication-sharding.html">Replication and sharding</a>). Multi-region setups are either <strong>active-passive</strong> (one region serves, another stands by) or <strong>active-active</strong> (every region serves its share). Traffic moves with DNS changes, which are limited by TTLs and resolvers that cache longer than they should, or with anycast and global load balancing, which react faster (<a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>, <a href="05-load-balancing.html">Load balancing</a>).</p>
+
+<p>The hard part of failover is not moving traffic, it is avoiding <strong>split brain</strong>: both regions believing they are the primary and accepting conflicting writes. Use a consensus system or fencing tokens to decide who is primary (<a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>), and consider keeping a human decision in the loop for region-level failover, since an automated failover that flaps back and forth can do more damage than the original outage.</p>
+
+<h2 id="disaster-recovery">Disaster recovery</h2>
+
+<p>Everything so far keeps the shop running through failures it can absorb. Some it cannot: an engineer runs a migration against the wrong database, ransomware encrypts a file server, a region loses power for a day, a bug corrupts orders for a week before anyone notices. <strong>Disaster recovery</strong> (DR) is the plan for getting the data and the service back after such an event. Think of home insurance and where you keep the family photos: you hope never to need either, and you find out how good they are only on the worst day.</p>
+
+<h3 id="rpo-rto">RPO and RTO</h3>
+
+<p>Two numbers define what "recovered" means, and the business, not the engineers, should set them per system:</p>
+
+<dl class="terms">
+  <dt>RPO (recovery point objective)</dt>
+  <dd>The maximum amount of recent data you can afford to lose, measured as time before the disaster. With nightly backups and nothing else, the RPO is up to 24 hours: everything written since the last backup is gone. An RPO of zero means no committed write may ever be lost, which requires synchronous replication to a second site.</dd>
+  <dt>RTO (recovery time objective)</dt>
+  <dd>The maximum time from the disaster until the service is usable again. It includes noticing the problem, deciding to fail over, restoring or promoting the data, starting the servers and moving the traffic.</dd>
+</dl>
+
+<p>Different data deserves different targets. Losing a minute of orders means charging customers for goods you have no record of; losing a day of product-view analytics is an inconvenience. The shop sets its orders database at <strong>RPO 1 minute, RTO 15 minutes</strong>, and its analytics warehouse at RPO 24 hours, RTO 3 days. The four classic strategies below differ in exactly these two numbers, and in cost.</p>
+
+<figure class="anim" data-interval="4500">
+<figcaption class="anim-title">Disaster recovery strategies against the shop's orders targets</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="dr-title">
+  <title id="dr-title">A disaster in the middle of a timeline, with data lost to its left (RPO) and downtime to its right (RTO). Backup and restore, pilot light, warm standby and active-active are compared with a target of RPO 1 minute and RTO 15 minutes</title>
+
+  <use href="#i-bolt" x="346" y="4" width="28" height="28" class="i-bad"/>
+  <text class="k-t-sm k-t-b k-t-c" x="255" y="22">&#8592; data lost (RPO)</text>
+  <text class="k-t-sm k-t-b k-t-c" x="465" y="22">downtime (RTO) &#8594;</text>
+  <path class="k-line-bad" d="M360 36 V252"/>
+  <path class="k-line-helm k-dash" d="M290 48 V252"/>
+  <text class="k-t-sm k-t-helm k-t-c" x="290" y="42">RPO target 1 min</text>
+  <path class="k-line-helm k-dash" d="M473 48 V252"/>
+  <text class="k-t-sm k-t-helm k-t-c" x="473" y="42">RTO target 15 min</text>
+  <text class="k-t-sm k-t-b k-t-c" x="650" y="42" data-show="2-">cost</text>
+
+  <g data-show="1">
+    <path class="k-line-helm" d="M354 96 H296" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-b k-t-helm k-t-c" x="325" y="88">RPO</text>
+    <path class="k-line-helm" d="M366 96 H467" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-b k-t-helm k-t-c" x="416" y="88">RTO</text>
+    <text class="k-t-sm k-t-c" x="220" y="130">how much recent data</text>
+    <text class="k-t-sm k-t-c" x="220" y="146">you can afford to lose</text>
+    <text class="k-t-sm k-t-c" x="416" y="130">how long the shop</text>
+    <text class="k-t-sm k-t-c" x="416" y="146">can be down</text>
+  </g>
+
+  <g data-show="2-">
+    <text class="k-t-sm k-t-b" x="20" y="76">Backup and restore</text>
+    <text class="k-t-sm" x="20" y="90">restore from backups</text>
+    <rect class="s-bad" x="160" y="64" width="200" height="24"/>
+    <text class="k-t-sm k-t-c" x="225" y="80">up to 24 h</text>
+    <rect class="s-bad" x="360" y="64" width="185" height="24"/>
+    <text class="k-t-sm k-t-c" x="412" y="80">hours to a day</text>
+    <text class="k-t k-t-b k-t-c" x="650" y="81">$</text>
+  </g>
+  <g data-show="3-">
+    <text class="k-t-sm k-t-b" x="20" y="124">Pilot light</text>
+    <text class="k-t-sm" x="20" y="138">data live, servers off</text>
+    <text class="k-t-sm k-t-e" x="284" y="128">seconds to minutes</text>
+    <rect class="s-good" x="300" y="112" width="60" height="24"/>
+    <rect class="s-bad" x="360" y="112" width="125" height="24"/>
+    <text class="k-t-sm k-t-c" x="416" y="128">tens of minutes</text>
+    <text class="k-t k-t-b k-t-c" x="650" y="129">$$</text>
+  </g>
+  <rect class="k-ghost" x="12" y="154" width="696" height="38" rx="6" data-show="6" data-hl="6"/>
+  <g data-show="4-">
+    <text class="k-t-sm k-t-b" x="20" y="172">Warm standby</text>
+    <text class="k-t-sm" x="20" y="186">small copy running</text>
+    <text class="k-t-sm k-t-e" x="284" y="176">seconds</text>
+    <rect class="s-good" x="330" y="160" width="30" height="24"/>
+    <rect class="s-good" x="360" y="160" width="95" height="24"/>
+    <text class="k-t-sm k-t-c" x="408" y="176">minutes</text>
+    <text class="k-t k-t-b k-t-c" x="650" y="177">$$$</text>
+  </g>
+  <g data-show="5-">
+    <text class="k-t-sm k-t-b" x="20" y="220">Active-active</text>
+    <text class="k-t-sm" x="20" y="234">all regions serve</text>
+    <text class="k-t-sm k-t-e" x="284" y="224">near zero</text>
+    <rect class="s-good" x="352" y="208" width="8" height="24"/>
+    <rect class="s-good" x="360" y="208" width="12" height="24"/>
+    <text class="k-t-sm" x="380" y="224">seconds</text>
+    <text class="k-t k-t-b k-t-c" x="650" y="225">$$$$</text>
+  </g>
+
+  <path class="k-line" d="M160 252 H560"/>
+  <path class="k-line" d="M160 248 V256 M225 248 V256 M290 248 V256 M430 248 V256 M495 248 V256 M560 248 V256"/>
+  <text class="k-t-sm k-t-c" x="160" y="268">1 day</text>
+  <text class="k-t-sm k-t-c" x="225" y="268">1 h</text>
+  <text class="k-t-sm k-t-c" x="290" y="268">1 min</text>
+  <text class="k-t-sm k-t-c" x="360" y="268">0</text>
+  <text class="k-t-sm k-t-c" x="430" y="268">1 min</text>
+  <text class="k-t-sm k-t-c" x="495" y="268">1 h</text>
+  <text class="k-t-sm k-t-c" x="560" y="268">1 day</text>
+  <text class="k-t-sm k-t-c" x="360" y="290">log scale: each tick is about 60 times the one nearer the disaster</text>
+</svg>
+<ol class="anim-steps">
+  <li>The lightning bolt is the disaster. Everything to its left is data written before it: the <strong>RPO</strong> is how far back your newest safe copy may be. Everything to its right is time: the <strong>RTO</strong> is how long until shoppers are served again. The dashed lines are the targets for the shop's orders: lose at most 1 minute of data, be back within 15 minutes.</li>
+  <li><strong>Backup and restore.</strong> Back up to another region; on disaster, build the environment from infrastructure as code and restore the latest backup. Cheapest by far, but with nightly backups you can lose up to a day of data, and restoring terabytes takes hours. Red bars miss the target.</li>
+  <li><strong>Pilot light.</strong> The data is replicated continuously to the recovery region, so little is lost, but the application servers are off (like the small flame that lights a gas boiler). On disaster you start and scale them, which takes tens of minutes: the RPO meets the target, the RTO does not.</li>
+  <li><strong>Warm standby.</strong> A complete but scaled-down copy of the shop runs in the recovery region all the time, with live replicated data. On disaster you scale it up and move the traffic: minutes. Both targets are met.</li>
+  <li><strong>Multi-site active-active.</strong> Every region serves real traffic at full capacity. When one fails, the others absorb its share within seconds, plus DNS or anycast convergence. With asynchronous replication a few seconds of writes can still be lost; with synchronous writes, none. The most expensive and the most complex to build.</li>
+  <li>Choose the cheapest strategy that meets both targets. For orders that is <strong>warm standby</strong>; the analytics warehouse, with its 24 hour RPO, is fine with backup and restore. Mixing strategies by data class is normal and saves a lot of money.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Strategy</th><th>What runs in the recovery site</th><th>Typical RPO</th><th>Typical RTO</th><th>Cost</th></tr></thead>
+  <tbody>
+    <tr><td>Backup and restore</td><td>Nothing; backups are stored there</td><td>Hours (time since the last backup); minutes with continuous log shipping</td><td>Hours to a day</td><td>Lowest: storage only</td></tr>
+    <tr><td>Pilot light</td><td>Replicated data and core infrastructure; application servers off or minimal</td><td>Seconds to minutes</td><td>Tens of minutes</td><td>Low: databases plus a little compute</td></tr>
+    <tr><td>Warm standby</td><td>A scaled-down but working copy of the whole system</td><td>Seconds</td><td>Minutes</td><td>Medium: a second, smaller environment</td></tr>
+    <tr><td>Multi-site active-active</td><td>Full capacity, serving users all the time</td><td>Near zero (zero with synchronous writes)</td><td>Near zero</td><td>Highest: twice the capacity, plus the engineering to run it</td></tr>
+  </tbody>
+</table>
+
+<h3 id="backups">Backups that actually restore</h3>
+
+<p>Replication is not a backup. A replica faithfully copies a <code>DROP TABLE</code>, a buggy migration or ransomware's encryption within milliseconds. A backup is a copy from a point in time that later mistakes cannot reach. The vocabulary:</p>
+
+<dl class="terms">
+  <dt>Full backup</dt>
+  <dd>A complete copy of the data. Simple to restore, slow and large to take.</dd>
+  <dt>Incremental backup</dt>
+  <dd>Only what changed since the previous backup of any kind. Small and fast to take; a restore needs the last full backup plus every incremental since. PostgreSQL 17 added native incremental backups: <code>pg_basebackup --incremental</code>, with <code>pg_combinebackup</code> to rebuild a full copy (it requires <code>summarize_wal = on</code>).</dd>
+  <dt>Differential backup</dt>
+  <dd>Everything that changed since the last <em>full</em> backup. Grows over the week; a restore needs only the full backup and the latest differential.</dd>
+  <dt>Point-in-time recovery (PITR)</dt>
+  <dd>A base backup plus a continuous archive of the database's change log: PostgreSQL's write-ahead log (WAL), MySQL's binary log. You can restore to any moment, such as 14:31:59, one second before the bad migration, and the RPO shrinks to how often log segments are shipped off the server.</dd>
+  <dt>Snapshot</dt>
+  <dd>A storage-level copy of a disk at an instant, fast and cheap with copy-on-write. Crash-consistent only, unless the database is told to prepare for it; and a snapshot in the same account and region as the disk shares its fate.</dd>
+</dl>
+
+<p>The <strong>3-2-1 rule</strong> is the classic minimum: keep <strong>3</strong> copies of the data, on <strong>2</strong> different kinds of storage, with <strong>1</strong> copy off-site. Ransomware has added a modern extension, sometimes written 3-2-1-1-0: one copy <strong>immutable or offline</strong> (for example object storage with a retention lock that even an administrator cannot shorten), and <strong>zero</strong> errors when the backups are verified. Encrypt backups and keep the keys somewhere the attacker who steals the backups cannot reach (<a href="../security/12-secrets-management.html">Secrets management and encryption at rest</a>).</p>
+
+<div class="callout warn">
+  <strong>A backup you have never restored is a hope, not a backup</strong>
+  <p>Backups fail silently: the job ran but wrote an empty file, the encryption key was rotated away, the restore takes 30 hours instead of 3. Restore automatically and regularly into a scratch environment, check the data (row counts, checksums, a few known orders such as <code>ord_42</code>), and record how long it took. That measured time, not the vendor's brochure, is your RTO for backup and restore.</p>
+</div>
+
+<h3 id="dr-plans">DR plans, drills and failback</h3>
+
+<p>A DR plan is a runbook, written before it is needed: who can declare a disaster, how to fail over each system and in what order (data stores before the services that depend on them), how to tell customers, and how to <strong>fail back</strong> once the original site returns, which is often harder than failing over because the old primary's data has diverged. Then practise. A <strong>DR drill</strong> runs the plan for real, failing over a production system or a faithful copy of it on a scheduled day. Teams that drill measure their real RTO and discover the missing permission, the expired certificate and the hard-coded region name while it is still cheap.</p>
+
+<h2 id="chaos-engineering">Chaos engineering</h2>
+
+<p>Fire drills exist because you do not want to learn the evacuation route during a fire. <strong>Chaos engineering</strong> is fire drills for distributed systems: deliberately injecting failures, carefully and in a controlled way, to find weaknesses before they find you. Netflix made the idea famous with Chaos Monkey (2011), which randomly terminated production instances during working hours so that every team had to build services that tolerated it.</p>
+
+<h3 id="chaos-principles">The principles</h3>
+
+<p>The Principles of Chaos Engineering (<code>principlesofchaos.org</code>) describe an experiment, not random breakage:</p>
+
+<ol>
+  <li><strong>Define the steady state</strong> as a measurable output that reflects user experience: "checkout success rate above 99.5 percent and p99 latency below 800 ms", not "CPU looks fine".</li>
+  <li><strong>Form a hypothesis</strong> that the steady state will hold during the experiment: "if the payment provider gains 2 seconds of latency, the breaker opens within 10 seconds, orders are saved as payment pending and the product page p99 does not change".</li>
+  <li><strong>Vary real-world events</strong>: instance and zone loss, latency, packet loss, a dependency returning errors, a full disk, clock skew, a spike of traffic.</li>
+  <li><strong>Run in production</strong> eventually, because staging never has production's traffic, data or configuration; start in staging while you build confidence.</li>
+  <li><strong>Minimise the blast radius</strong>: start with one instance or 1 percent of traffic, define abort conditions in advance, and have a stop button that works.</li>
+  <li><strong>Automate</strong> experiments so they run continuously and catch regressions, not once a year.</li>
+</ol>
+
+<table>
+  <thead><tr><th>Part of the experiment</th><th>The shop's first experiment</th></tr></thead>
+  <tbody>
+    <tr><td>Steady state</td><td>Checkout success above 99.5%, product page p99 below 300 ms</td></tr>
+    <tr><td>Hypothesis</td><td>With 2 s of extra latency on payments, the breaker opens, checkouts degrade to "payment pending", product pages are unaffected</td></tr>
+    <tr><td>Injection</td><td>Toxiproxy latency toxic on the payments connection of one checkout instance</td></tr>
+    <tr><td>Blast radius</td><td>One instance of six, during office hours, with the on-call engineer watching</td></tr>
+    <tr><td>Abort if</td><td>Checkout success on the other instances drops below 99%, or product page p99 exceeds 500 ms</td></tr>
+    <tr><td>Result and actions</td><td>Recorded, with tickets for whatever did not behave as predicted</td></tr>
+  </tbody>
+</table>
+
+<h3 id="game-days">Game days</h3>
+
+<p>A <strong>game day</strong> is a scheduled exercise in which a team rehearses a failure scenario together: "the primary database in zone A is lost", "the payment provider is down for an hour", "Redis is flushed". A facilitator injects the failure, the on-call engineers respond using the real dashboards, alerts and runbooks, and observers note what was slow or confusing. Game days test people and processes as much as software, and they are the natural place to rehearse the disaster recovery plan above. Write up the findings the way you would after a real incident: blameless, with owners for each fix (<a href="14-observability-operations.html">Observability, deployment and operations</a> covers postmortems).</p>
+
+<h3 id="chaos-tools">Tools for injecting failure</h3>
+
+<ul>
+  <li><strong>Toxiproxy</strong> (Shopify): a TCP proxy you put between a service and its dependency, controlled by an HTTP API, that adds latency, cuts bandwidth, drops or resets connections. Ideal in tests and CI, and the tool the lab uses.</li>
+  <li><strong>Chaos Mesh</strong> and <strong>LitmusChaos</strong>: CNCF projects that run experiments in Kubernetes from custom resources: kill Pods, partition networks, stress CPU, skew clocks, with schedules and automatic checks (<a href="../cncf/observability.html#chaos-mesh">Chaos Mesh</a>, <a href="../cncf/observability.html#litmus">Litmus</a>).</li>
+  <li><strong>Cloud fault injection services</strong>: AWS Fault Injection Service and Azure Chaos Studio inject faults into managed resources, such as stopping instances or failing over a database, with stop conditions tied to alarms.</li>
+  <li><strong>Linux <code>tc</code> with <code>netem</code></strong>: the kernel's own network emulator, which adds delay, loss and reordering to an interface; most of the tools above use it underneath.</li>
+  <li><strong>Gremlin</strong> and similar commercial platforms package all of this with safety controls and reporting.</li>
+</ul>
+
+<div class="callout tip">
+  <strong>Chaos engineering comes after the basics</strong>
+  <p>Injecting failure into a system without timeouts, dashboards or alerts only confirms what you already know. Get observability and the patterns in this module in place first; then use chaos experiments to prove they work and to keep them working.</p>
+</div>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Pattern</th><th>Protects against</th><th>Costs and risks</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td>Timeouts and deadlines</td><td>Waiting forever on a slow dependency</td><td>Too short: false failures. Too long: threads held</td><td>On every network call, always</td></tr>
+    <tr><td>Retries with backoff and jitter</td><td>Transient faults</td><td>Load amplification across layers; duplicates unless idempotent</td><td>Idempotent operations, at one layer, within a budget</td></tr>
+    <tr><td>Circuit breaker</td><td>Repeated slow failures; hammering a sick dependency</td><td>Tuning; may reject healthy calls; needs a fallback</td><td>Remote dependencies that can fail independently</td></tr>
+    <tr><td>Bulkhead</td><td>One dependency or tenant exhausting shared resources</td><td>Idle capacity in each pool; more limits to size</td><td>Mixed workloads sharing a process, a pool or a cluster</td></tr>
+    <tr><td>Rate limiting</td><td>One caller hogging capacity; abuse; runaway costs</td><td>Shared state, false rejections, another dependency (Redis)</td><td>Public and multi-tenant APIs, expensive operations</td></tr>
+    <tr><td>Load shedding</td><td>Overload from total traffic</td><td>Some requests rejected, even polite ones</td><td>Any service that traffic can push past capacity</td></tr>
+    <tr><td>Graceful degradation</td><td>Losing a non-essential dependency</td><td>Fallback code paths that must be tested</td><td>Pages and APIs that combine essential and optional parts</td></tr>
+    <tr><td>Multi-AZ and multi-region</td><td>Losing a data centre or a region</td><td>Cost, replication lag, split brain risk</td><td>Availability targets beyond what one site can give</td></tr>
+    <tr><td>Backups and DR</td><td>Data loss, corruption, ransomware, region loss</td><td>Storage, drills and engineering time</td><td>Backups always; the DR strategy per RPO and RTO</td></tr>
+    <tr><td>Chaos engineering</td><td>Unknown weaknesses</td><td>Can cause the incident it looks for, if not contained</td><td>Once observability and the basic patterns are in place</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: break the payment provider, then protect the shop</h2>
+<p class="lab-goal">Goal: put Toxiproxy between a small payments service and its client, inject latency with its HTTP API, and watch a client with a timeout, jittered retries and a circuit breaker open, half-open and close. Then put a token-bucket rate limiter and a concurrency limit in front of a tiny shop API, hit them with bursts from <code>curl</code>, and share a limit across servers with a Lua script in Redis. You need Docker, Python 3.10 or later, <code>curl</code> and <code>jq</code>; it takes about 40 minutes and uses ports 8081 to 8083, 8474 and 6379.</p>
+<ol class="steps">
+<li>
+<p>Create a folder for the lab and the shared Docker network (the command creates <code>sdlab</code> only if it does not exist yet).</p>
+<pre class="shell"><code>mkdir -p ~/sd-resilience-lab
+cd ~/sd-resilience-lab
+docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab</code></pre>
+</li>
+<li>
+<p>Write the payment provider: a standard-library Python service that charges an order in about 50 ms and remembers each <code>Idempotency-Key</code>, so a retried charge is never charged twice. Run it in a container on <code>sdlab</code> so Toxiproxy can reach it by name, and charge <code>ord_42</code> directly to check it works.</p>
+<pre class="shell"><code>cat &gt; payments.py &lt;&lt;'EOF'
+import json, os, threading, time, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8081"))
+seen = {}                      # Idempotency-Key -&gt; payment, so a retried charge is not charged twice
+lock = threading.Lock()
+
+class Payments(BaseHTTPRequestHandler):
+    def reply(self, status, obj):
+        body = json.dumps(obj).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            return self.reply(200, {"status": "ok"})
+        self.reply(404, {"error": "no such route"})
+
+    def do_POST(self):
+        order = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        key = self.headers.get("Idempotency-Key", "")
+        time.sleep(0.05)       # the card network answers in about 50 ms on a good day
+        with lock:
+            payment = seen.get(key) or {"id": "pay_" + uuid.uuid4().hex[:6], "order": order.get("order"), "status": "captured"}
+            if key:
+                seen[key] = payment
+        self.reply(201, payment)
+
+    def log_message(self, fmt, *args):
+        print(time.strftime("%H:%M:%S"), fmt % args, flush=True)
+
+print("payments listening on port", PORT, flush=True)
+ThreadingHTTPServer(("0.0.0.0", PORT), Payments).serve_forever()
+EOF
+docker run -d --name payments --network sdlab -p 127.0.0.1:8081:8081 -v "$PWD":/lab:ro python:3.13-slim python -u /lab/payments.py
+sleep 3
+curl -s -X POST localhost:8081/v1/charges -d '{"order": "ord_42"}'</code></pre>
+<pre class="output"><code>{"id": "pay_3fa1c2", "order": "ord_42", "status": "captured"}</code></pre>
+</li>
+<li>
+<p>Start Toxiproxy on the same network. Its API listens on 8474; create a proxy named <code>payments</code> that listens on port 8082 and forwards to <code>payments:8081</code>. Then charge through the proxy: it adds no delay yet.</p>
+<pre class="shell"><code>docker run -d --name toxiproxy --network sdlab -p 127.0.0.1:8474:8474 -p 127.0.0.1:8082:8082 ghcr.io/shopify/toxiproxy:2.11.0
+sleep 2
+curl -s -X POST localhost:8474/proxies -d '{"name": "payments", "listen": "0.0.0.0:8082", "upstream": "payments:8081"}' | jq '{name, upstream, enabled}'
+curl -s -o /dev/null -w '%{http_code} in %{time_total}s\n' -X POST localhost:8082/v1/charges -d '{"order": "ord_42"}'</code></pre>
+<pre class="output"><code>{
+  "name": "payments",
+  "upstream": "payments:8081",
+  "enabled": true
+}
+201 in 0.062871s</code></pre>
+</li>
+<li>
+<p>Make the provider slow. A <strong>latency toxic</strong> delays the data coming back (<code>downstream</code>) by 2,000 ms. Time a charge with no limit, then with a 1 second limit as a careful client would set: <code>000</code> means <code>curl</code> gave up before any response arrived. Remove the toxic and confirm the proxy has none left.</p>
+<pre class="shell"><code>curl -s -X POST localhost:8474/proxies/payments/toxics -d '{"name": "slow", "type": "latency", "stream": "downstream", "attributes": {"latency": 2000}}' | jq '{name, type, stream, attributes}'
+curl -s -o /dev/null -w '%{http_code} in %{time_total}s\n' -X POST localhost:8082/v1/charges -d '{"order": "ord_42"}'
+curl -s -o /dev/null --max-time 1 -w '%{http_code} in %{time_total}s\n' -X POST localhost:8082/v1/charges -d '{"order": "ord_42"}'
+curl -s -X DELETE localhost:8474/proxies/payments/toxics/slow
+curl -s localhost:8474/proxies | jq '.payments.toxics'</code></pre>
+<pre class="output"><code>{
+  "name": "slow",
+  "type": "latency",
+  "stream": "downstream",
+  "attributes": {
+    "latency": 2000,
+    "jitter": 0
+  }
+}
+201 in 2.066403s
+000 in 1.004113s
+[]</code></pre>
+</li>
+<li>
+<p>Write the resilient client. <code>charge()</code> gives each call a 1 second timeout, retries up to three attempts with full jitter and the same idempotency key, and asks a small <code>CircuitBreaker</code> before every attempt. The breaker trips when half of its last 6 calls failed (with at least 4 recorded), stays open for 3 seconds, then lets 2 probe calls through. The script runs a chaos experiment on itself: steady for 3 seconds, then it adds the same latency toxic through Toxiproxy's API, removes it at 11 seconds, and keeps charging orders every half second until 18 seconds.</p>
+<pre class="shell"><code>cat &gt; experiment.py &lt;&lt;'EOF'
+import json, random, time, urllib.error, urllib.request, uuid
+
+PAYMENTS = "http://127.0.0.1:8082/v1/charges"   # the payment provider, through Toxiproxy
+TOXICS = "http://127.0.0.1:8474/proxies/payments/toxics"
+START = time.monotonic()
+
+def log(message):
+    print("%5.1fs  %s" % (time.monotonic() - START, message), flush=True)
+
+class CircuitBreaker:
+    """Count-based breaker: trips when the last `window` calls hold at least `min_calls`
+    results and at least `threshold` of them failed."""
+    def __init__(self, window=6, min_calls=4, threshold=0.5, open_seconds=3.0, probes=2):
+        self.window, self.min_calls, self.threshold = window, min_calls, threshold
+        self.open_seconds, self.probes = open_seconds, probes
+        self.state, self.outcomes, self.opened_at, self.probe_ok = "closed", [], 0.0, 0
+
+    def move(self, state):
+        log("breaker %s -&gt; %s" % (self.state.upper(), state.upper()))
+        self.state = state
+
+    def allow(self):
+        """May we call the dependency now?"""
+        if self.state == "open" and time.monotonic() - self.opened_at &gt;= self.open_seconds:
+            self.move("half-open")      # cool-down over: let a few probe calls through
+            self.probe_ok = 0
+        return self.state != "open"
+
+    def record(self, ok):
+        if self.state == "half-open":
+            if not ok:
+                return self.trip()      # one failed probe: open again for another cool-down
+            self.probe_ok += 1
+            if self.probe_ok &gt;= self.probes:
+                self.outcomes = []
+                self.move("closed")
+            return
+        self.outcomes = (self.outcomes + [ok])[-self.window:]
+        failed = self.outcomes.count(False)
+        if len(self.outcomes) &gt;= self.min_calls and failed / len(self.outcomes) &gt;= self.threshold:
+            self.trip()
+
+    def trip(self):
+        self.opened_at = time.monotonic()
+        self.move("open")
+
+def charge(breaker, order, attempts=3, base=0.2, cap=1.0, timeout=1.0):
+    """Charge an order with a timeout, retries with full jitter and a circuit breaker."""
+    key = str(uuid.uuid4())             # the same key on every attempt makes retries safe
+    body = json.dumps({"order": order, "amount": "25.00"}).encode()
+    started = time.monotonic()
+    took = lambda: "%d ms" % ((time.monotonic() - started) * 1000)
+    for attempt in range(1, attempts + 1):
+        if not breaker.allow():
+            return "breaker open, failed fast in %s: saved as 'payment pending'" % took()
+        request = urllib.request.Request(PAYMENTS, data=body, method="POST", headers={
+            "Content-Type": "application/json", "Idempotency-Key": key})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as reply:
+                payment = json.load(reply)
+            breaker.record(True)
+            return "paid %s in %s" % (payment["id"], took())
+        except urllib.error.HTTPError as err:
+            if err.code &lt; 500:          # our own mistake, not the provider failing
+                breaker.record(True)
+                return "rejected with HTTP %d" % err.code
+            breaker.record(False)
+            reason = "got HTTP %d" % err.code
+        except OSError as err:          # timeout, refused or reset connection
+            breaker.record(False)
+            reason = "timed out" if "timed out" in str(err) else type(err).__name__
+        if attempt == attempts:
+            return "failed after %d attempts in %s: saved as 'payment pending'" % (attempts, took())
+        if breaker.state == "open":
+            return "breaker opened, gave up in %s: saved as 'payment pending'" % took()
+        wait = random.uniform(0, min(cap, base * 2 ** attempt))   # full jitter
+        log("%s: attempt %d %s, retrying in %.2f s" % (order, attempt, reason, wait))
+        time.sleep(wait)
+
+def toxic(add):
+    """Add or remove 2 s of latency with Toxiproxy's HTTP API, like the curl commands."""
+    if add:
+        spec = {"name": "slow", "type": "latency", "stream": "downstream", "attributes": {"latency": 2000}}
+        request = urllib.request.Request(TOXICS, data=json.dumps(spec).encode(), method="POST",
+                                         headers={"Content-Type": "application/json"})
+    else:
+        request = urllib.request.Request(TOXICS + "/slow", method="DELETE")
+    urllib.request.urlopen(request, timeout=5).close()
+    log("chaos: %s 2 s of latency on payments" % ("added" if add else "removed"))
+
+breaker, number, phase = CircuitBreaker(), 40, "steady"
+while time.monotonic() - START &lt; 18:
+    elapsed = time.monotonic() - START
+    if phase == "steady" and elapsed &gt;= 3:
+        toxic(True)
+        phase = "chaos"
+    elif phase == "chaos" and elapsed &gt;= 11:
+        toxic(False)
+        phase = "recovery"
+    number += 1
+    log("ord_%d: %s" % (number, charge(breaker, "ord_%d" % number)))
+    time.sleep(0.5)
+EOF</code></pre>
+</li>
+<li>
+<p>Run the experiment and read the log from top to bottom. Your payment IDs, jitter and exact timings will differ; the sequence will not.</p>
+<pre class="shell"><code>python3 experiment.py</code></pre>
+<pre class="output"><code>  0.1s  ord_41: paid pay_a84fdc in 65 ms
+  0.6s  ord_42: paid pay_3b4684 in 53 ms
+  1.2s  ord_43: paid pay_9238ac in 55 ms
+  1.7s  ord_44: paid pay_04e3e0 in 59 ms
+  2.3s  ord_45: paid pay_0e2cf6 in 53 ms
+  2.9s  ord_46: paid pay_d209f7 in 57 ms
+  3.4s  chaos: added 2 s of latency on payments
+  4.4s  ord_47: attempt 1 timed out, retrying in 0.10 s
+  5.5s  ord_47: attempt 2 timed out, retrying in 0.06 s
+  6.5s  breaker CLOSED -&gt; OPEN
+  6.5s  ord_47: failed after 3 attempts in 3163 ms: saved as 'payment pending'
+  7.0s  ord_48: breaker open, failed fast in 0 ms: saved as 'payment pending'
+  7.5s  ord_49: breaker open, failed fast in 0 ms: saved as 'payment pending'
+  8.1s  ord_50: breaker open, failed fast in 0 ms: saved as 'payment pending'
+  8.6s  ord_51: breaker open, failed fast in 0 ms: saved as 'payment pending'
+  9.1s  ord_52: breaker open, failed fast in 0 ms: saved as 'payment pending'
+  9.6s  breaker OPEN -&gt; HALF-OPEN
+ 10.6s  breaker HALF-OPEN -&gt; OPEN
+ 10.6s  ord_53: breaker opened, gave up in 1002 ms: saved as 'payment pending'
+ 11.1s  chaos: removed 2 s of latency on payments
+ 11.1s  ord_54: breaker open, failed fast in 0 ms: saved as 'payment pending'
+ 11.6s  ord_55: breaker open, failed fast in 0 ms: saved as 'payment pending'
+ 12.1s  ord_56: breaker open, failed fast in 0 ms: saved as 'payment pending'
+ 12.6s  ord_57: breaker open, failed fast in 0 ms: saved as 'payment pending'
+ 13.1s  ord_58: breaker open, failed fast in 0 ms: saved as 'payment pending'
+ 13.6s  breaker OPEN -&gt; HALF-OPEN
+ 13.6s  ord_59: paid pay_250550 in 57 ms
+ 14.2s  breaker HALF-OPEN -&gt; CLOSED
+ 14.2s  ord_60: paid pay_e29caa in 56 ms
+ 14.8s  ord_61: paid pay_384ebd in 57 ms
+ 15.3s  ord_62: paid pay_8b0b43 in 56 ms
+ 15.9s  ord_63: paid pay_24d64c in 55 ms
+ 16.4s  ord_64: paid pay_1188cf in 55 ms
+ 17.0s  ord_65: paid pay_cbb23b in 52 ms
+ 17.6s  ord_66: paid pay_f2e055 in 54 ms</code></pre>
+<p>Match it to the circuit breaker walkthrough: <code>ord_47</code> pays the full price of the outage (three timeouts plus jittered waits, about 3 seconds), and its third failure trips the breaker. <code>ord_48</code> to <code>ord_52</code> fail in 0 ms instead of 3 seconds each and the provider gets no traffic. The first half-open probe at 9.6 s still meets the latency and reopens the breaker; the probe at 13.6 s succeeds, a second one closes it, and payments flow again. Try changing <code>open_seconds</code>, <code>threshold</code> or <code>timeout</code> and run it again.</p>
+</li>
+<li>
+<p>Now the server side. Write a tiny shop API whose product endpoint is guarded by a token bucket per API key (5 tokens, refilled at 1 per second) and whose search endpoint allows at most 4 requests in flight. Start it in the background, then burst 8 requests as alice, one as bob, and look at a rejected response in full.</p>
+<pre class="shell"><code>cat &gt; shop_api.py &lt;&lt;'EOF'
+import json, math, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CAPACITY, REFILL = 5, 1.0      # token bucket: bursts of up to 5, then 1 request per second
+MAX_SEARCHES = 4               # load shedding: at most 4 searches in flight at once
+lock = threading.Lock()
+buckets = {}                   # client -&gt; (tokens, time of the last refill)
+searches = threading.BoundedSemaphore(MAX_SEARCHES)
+
+def take_token(client):
+    """Refill the client's bucket for the time that passed, then try to spend one token."""
+    with lock:
+        now = time.monotonic()
+        tokens, last = buckets.get(client, (CAPACITY, now))
+        tokens = min(CAPACITY, tokens + (now - last) * REFILL)
+        allowed = tokens &gt;= 1
+        if allowed:
+            tokens -= 1
+        buckets[client] = (tokens, now)
+    wait = 0 if allowed else math.ceil((1 - tokens) / REFILL)
+    return allowed, int(tokens), wait
+
+class Shop(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def reply(self, status, obj, headers=()):
+        body = json.dumps(obj).encode() + b"\n"
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Type", "application/problem+json" if status &gt;= 400 else "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        client = self.headers.get("X-Api-Key", self.client_address[0])
+        if self.path == "/v1/products/p_1":
+            allowed, left, wait = take_token(client)          # the limiter runs before the handler
+            limits = [("X-RateLimit-Limit", str(CAPACITY)), ("X-RateLimit-Remaining", str(left))]
+            if not allowed:
+                return self.reply(429, {"title": "Too Many Requests", "status": 429,
+                                        "detail": "Limit for %s reached. Try again in %d s." % (client, wait)},
+                                  limits + [("Retry-After", str(wait))])
+            return self.reply(200, {"id": "p_1", "name": "Coffee mug", "price": "12.00"}, limits)
+        if self.path == "/v1/search":
+            if not searches.acquire(blocking=False):          # full: shed the request at the door
+                return self.reply(503, {"title": "Service Unavailable", "status": 503,
+                                        "detail": "Busy. Try again shortly."}, [("Retry-After", "1")])
+            try:
+                time.sleep(1)                                 # an expensive query
+                return self.reply(200, {"results": []})
+            finally:
+                searches.release()
+        self.reply(404, {"title": "Not Found", "status": 404})
+
+    def log_message(self, fmt, *args):
+        pass
+
+print("shop API listening on http://127.0.0.1:8083", flush=True)
+ThreadingHTTPServer(("127.0.0.1", 8083), Shop).serve_forever()
+EOF
+python3 shop_api.py &gt; shop.log 2&gt;&amp;1 &amp;
+echo $! &gt; shop.pid
+sleep 1
+for i in $(seq 1 8); do curl -s -o /dev/null -w '%{http_code} ' -H 'X-Api-Key: alice' localhost:8083/v1/products/p_1; done; echo
+curl -s -o /dev/null -w '%{http_code}\n' -H 'X-Api-Key: bob' localhost:8083/v1/products/p_1
+curl -s -i -H 'X-Api-Key: alice' localhost:8083/v1/products/p_1 | grep -vE '^(Server|Date):'</code></pre>
+<pre class="output"><code>200 200 200 200 200 429 429 429
+200
+HTTP/1.1 429 Too Many Requests
+X-RateLimit-Limit: 5
+X-RateLimit-Remaining: 0
+Retry-After: 1
+Content-Type: application/problem+json
+Content-Length: 102
+
+{"title": "Too Many Requests", "status": 429, "detail": "Limit for alice reached. Try again in 1 s."}</code></pre>
+<p>alice's burst of 5 drains her bucket and the rest get <code>429</code>, while bob, with his own bucket, is unaffected: per-caller fairness.</p>
+</li>
+<li>
+<p>Be a well-behaved client. Wait 5 seconds for alice's bucket to refill, then send 10 requests that honour <code>Retry-After</code>. Then hit the search endpoint with 10 concurrent requests: the concurrency limit admits 4 and sheds the other 6 at the door with <code>503</code>, even though no single caller broke a rate limit.</p>
+<pre class="shell"><code>sleep 5
+for i in $(seq 1 10); do delay=$(curl -s -o /dev/null -D - -H 'X-Api-Key: alice' localhost:8083/v1/products/p_1 | awk 'tolower($1) == "retry-after:" {print $2 + 0}'); if [ -n "$delay" ]; then echo "429: waiting $delay s"; sleep "$delay"; else echo 200; fi; done
+seq 1 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{http_code}\n' localhost:8083/v1/search | sort | uniq -c</code></pre>
+<pre class="output"><code>200
+200
+200
+200
+200
+429: waiting 1 s
+200
+429: waiting 1 s
+200
+429: waiting 1 s
+   4 200
+   6 503</code></pre>
+</li>
+<li>
+<p>Share the limit across servers. The shop API's buckets live in one process, so ten API servers would allow ten times the limit. Save the token-bucket Lua script from this module, start Redis on <code>sdlab</code> with the lab folder mounted, and call the script 7 times for alice, as seven different servers would. Each line is "allowed, tokens left". The bucket holds 5 tokens and refills one every 5 seconds (0.2 per second), so the sixth and seventh calls are refused; bob's bucket is separate.</p>
+<pre class="shell"><code>cat &gt; bucket.lua &lt;&lt;'EOF'
+-- Token bucket. KEYS[1]: the bucket key. ARGV[1]: capacity. ARGV[2]: tokens added per second.
+local capacity = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) + tonumber(clock[2]) / 1000000
+local saved = redis.call('HMGET', KEYS[1], 'tokens', 'at')
+local tokens = tonumber(saved[1]) or capacity
+local at = tonumber(saved[2]) or now
+tokens = math.min(capacity, tokens + (now - at) * rate)
+local allowed = 0
+if tokens &gt;= 1 then
+  tokens = tokens - 1
+  allowed = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'at', now)
+redis.call('EXPIRE', KEYS[1], math.ceil(capacity / rate) + 1)
+return {allowed, math.floor(tokens)}
+EOF
+docker run -d --name redis --network sdlab -p 127.0.0.1:6379:6379 -v "$PWD":/lab:ro redis:7.4
+sleep 2
+for i in $(seq 1 7); do docker exec redis redis-cli --eval /lab/bucket.lua bucket:alice , 5 0.2 | paste -sd ' ' -; done
+docker exec redis redis-cli --eval /lab/bucket.lua bucket:bob , 5 0.2 | paste -sd ' ' -</code></pre>
+<pre class="output"><code>1 4
+1 3
+1 2
+1 1
+1 0
+0 0
+0 0
+1 4</code></pre>
+<p>Because the script runs atomically inside Redis and reads Redis's own clock, any number of servers can call it concurrently without double-spending a token.</p>
+</li>
+<li>
+<p>Clean up: stop the shop API, remove the containers and the network, and delete the folder.</p>
+<pre class="shell"><code>kill $(cat ~/sd-resilience-lab/shop.pid)
+docker rm -f payments toxiproxy redis
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-resilience-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network the lab's containers use.</td></tr>
+    <tr><td><code>docker run -d --name toxiproxy --network sdlab -p 127.0.0.1:8474:8474 -p 127.0.0.1:8082:8082 ghcr.io/shopify/toxiproxy:2.11.0</code></td><td>Run Toxiproxy with its API on 8474 and room for one proxy on 8082.</td></tr>
+    <tr><td><code>curl -s -X POST localhost:8474/proxies -d '{"name": "payments", "listen": "0.0.0.0:8082", "upstream": "payments:8081"}'</code></td><td>Create a proxy in front of the payments service.</td></tr>
+    <tr><td><code>curl -s -X POST localhost:8474/proxies/payments/toxics -d '{"name": "slow", "type": "latency", "stream": "downstream", "attributes": {"latency": 2000}}'</code></td><td>Add 2 seconds of latency to responses.</td></tr>
+    <tr><td><code>curl -s -X DELETE localhost:8474/proxies/payments/toxics/slow</code></td><td>Remove the toxic.</td></tr>
+    <tr><td><code>curl -s localhost:8474/proxies | jq</code></td><td>List proxies and their active toxics.</td></tr>
+    <tr><td><code>curl -s -X POST localhost:8474/reset</code></td><td>Remove every toxic and re-enable every proxy.</td></tr>
+    <tr><td><code>curl -s -o /dev/null --max-time 1 -w '%{http_code} in %{time_total}s\n' URL</code></td><td>Call with a 1 second limit and print the status and time.</td></tr>
+    <tr><td><code>curl -s -i -H 'X-Api-Key: alice' localhost:8083/v1/products/p_1</code></td><td>Show the status and rate limit headers of one request.</td></tr>
+    <tr><td><code>seq 1 10 | xargs -P 10 -I{} curl -s -o /dev/null -w '%{http_code}\n' URL</code></td><td>Send 10 concurrent requests and print each status.</td></tr>
+    <tr><td><code>docker exec redis redis-cli --eval /lab/bucket.lua bucket:alice , 5 0.2</code></td><td>Run the Lua token bucket atomically in Redis for one caller.</td></tr>
+    <tr><td><code>docker rm -f payments toxiproxy redis</code></td><td>Remove the lab's containers.</td></tr>
+    <tr><td><code>docker network rm sdlab</code></td><td>Remove the shared network.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>In the cascading failure, product pages never called the payment provider. Why did they fail, and which two patterns would each have prevented it on their own?</summary>
+  <div><p>Product pages shared one thread pool with checkout. When payments slowed to 5 seconds, checkout requests held every thread (20 a second &#215; 5 s = 100 threads), so product pages had to queue for a thread and timed out. A <strong>timeout</strong> on the payment call (1 s caps checkout at about 20 threads) or a <strong>bulkhead</strong> (a separate, bounded pool for payment calls) would each have kept threads free for product pages; a circuit breaker would have helped too, once it tripped.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The mobile app, the API gateway and the orders service each retry failed calls up to 4 times (4 attempts each). How many calls can one tap cause at the database, and what do you change?</summary>
+  <div><p>4 &#215; 4 &#215; 4 = 64 calls. Retry at one layer only and make the others fail fast, return an "overloaded, do not retry" signal when shedding, and cap retries with a budget (for example at most 10 percent extra traffic).</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A breaker has a failure-rate threshold of 50 percent and no minimum number of calls. On a quiet night, the first call after midnight times out. What happens, and how do you fix it?</summary>
+  <div><p>One failure out of one call is a 100 percent failure rate, so the breaker trips and the next calls fail fast for the whole open duration, even though the dependency may be fine. Set a minimum number of calls before the rate is trusted, and for low-traffic dependencies use a time-based window sized to the traffic.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A fixed window limiter allows 100 requests per minute. What is the most a client can get through in two seconds, and which algorithm avoids that?</summary>
+  <div><p>200: 100 in the last second of one minute and 100 in the first second of the next, because the counter resets at the boundary. A sliding window log (exact) or a sliding window counter (a close approximation with two counters) avoids the boundary burst.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A token bucket holds 10 tokens and refills 2 per second. A client is idle for a minute, then sends 30 requests at once. How many succeed immediately, and how fast can it continue?</summary>
+  <div><p>The bucket is capped at 10, so 10 succeed immediately and the other 20 are rejected with <code>429</code> (or wait, if the limiter queues). After that the client can sustain 2 requests per second, the refill rate.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>During a flash sale every customer stays within their rate limit, yet the checkout service is at 150 percent of capacity. Which pattern helps, what does it return, and what should it drop first?</summary>
+  <div><p>Load shedding (admission control). It rejects excess work early with <code>503 Service Unavailable</code> and <code>Retry-After</code>, so accepted requests still finish on time. It should drop the least important work first, such as recommendations, analytics and prefetching, and keep checkout and payment confirmation for last.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The orders database replicates synchronously to a second availability zone and asynchronously to another region. Is that a backup? What does it protect against, and what not?</summary>
+  <div><p>No. Replication protects against losing a zone or a region (hardware and site failures), but it copies mistakes too: a dropped table, a bad migration or ransomware encryption reach every replica within seconds. You still need point-in-time backups, with an off-site and immutable copy, and regular restore tests.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The orders system needs an RPO of 5 minutes and an RTO of 1 hour, as cheaply as possible. Which DR strategy fits, and why not the cheaper one?</summary>
+  <div><p>Pilot light: data is replicated continuously (RPO of seconds to minutes) and starting the application servers takes tens of minutes, within the 1 hour RTO. Backup and restore is cheaper, but nightly backups lose up to a day of orders and restoring takes hours; it would meet the RPO only with continuous log shipping, and the RTO only if a restore had been measured at under an hour.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your liveness probe checks the database connection. The database fails over and is unreachable for 40 seconds. What happens to your service?</summary>
+  <div><p>Every replica fails its liveness check at the same time and is restarted, so when the database comes back the service is still restarting with cold caches: a short dependency blip has become a longer outage of your own service. Liveness should check only the process itself; reflect dependency trouble in readiness carefully, and in fallbacks and metrics.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Failure is normal and usually partial. Slowness is more dangerous than a crash, because it quietly turns your capacity into waiting.</li>
+  <li>Cascading failures spread through shared resources and retries. Put a timeout on every call, propagate deadlines, and retry at one layer with backoff, jitter and a budget.</li>
+  <li>A circuit breaker turns repeated slow failures into fast ones: closed, open after a failure-rate threshold with a minimum number of calls, half-open with a few probes, then closed.</li>
+  <li>Bulkheads cap what one dependency or tenant can consume: separate pools, semaphores, connection pools, deployments or cells. Size them with Little's law.</li>
+  <li>Rate limiting is per-caller fairness answered with <code>429</code>. Token buckets allow bursts, leaky buckets smooth them, fixed windows leak at the boundary, sliding logs are exact, sliding counters are a cheap close approximation. Share counters atomically, for example with a Redis Lua script.</li>
+  <li>Load shedding protects the server from total load, answered with <code>503</code>: admit by concurrency, drop low-priority and expired work first, keep queues bounded and short.</li>
+  <li>Decide fallbacks in advance: stale data, defaults, hidden features, queued work, static pages, read-only mode and kill switches. Test them and count them.</li>
+  <li>Keep liveness trivial and dependency checks out of it; balancers fail open when too few hosts look healthy.</li>
+  <li>Set RPO and RTO per class of data, pick the cheapest DR strategy that meets them (backup and restore, pilot light, warm standby, active-active), follow 3-2-1 with an immutable copy, and restore regularly.</li>
+  <li>Chaos engineering tests all of the above on purpose: steady state, hypothesis, small blast radius, abort conditions, and automation once you trust it.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

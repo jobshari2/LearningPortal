@@ -1,0 +1,1237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caching | System Design | Field Guide</title>
+<meta name="description" content="Caching explained from zero: hit ratio maths, the layers from browser to database buffer pool, cache-aside, read-through, write-through, write-back, write-around and refresh-ahead, eviction policies and Redis maxmemory-policy, invalidation and the stale-set race, stampedes, penetration, avalanches and hot keys, Redis versus Memcached, with a hands-on Redis lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="caching">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">06</p>
+  <h1>Caching</h1>
+  <p class="plate-lede">Learn how a cache turns a 20 ms database read into a 1 ms memory read: why the hit ratio decides everything, where caches live, the read and write patterns, eviction, invalidation, the failure modes that take sites down, and how Redis and Memcached fit in.</p>
+</header>
+
+<p class="lede">A cache is the cheapest performance win in system design and the source of some of its most confusing bugs. Put the right data in fast memory and the shop's database handles a tenth of the load while pages load in a few milliseconds; get the details wrong and customers see yesterday's prices, or a single expired key knocks the database over during a flash sale. This module builds caching up from the basic idea, then has you run Redis in front of a deliberately slow database and watch hits, misses, evictions and a stampede happen.</p>
+
+<p>It builds on <a href="02-estimation.html">Back-of-the-envelope estimation</a>, which gave you the latency numbers and the shop's traffic, and on <a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>, which covered caching at the edge in detail. Throughout, the examples use the shop: <code>www.shop.example</code> and <code>api.shop.example</code>, customers alice and bob, 2 million products, and a peak of about 35,000 requests per second, almost all of them reads (the read to write ratio is about 100 to 1).</p>
+
+<h2 id="why-cache">Why cache</h2>
+
+<p>Imagine you are writing a thesis and your sources live in a library across town. Every fact you check costs a 40-minute round trip. So you do the obvious thing: you keep the dozen books you use most on your desk. Most of the time the book you need is right there (a <em>hit</em>) and checking a fact takes seconds; now and then it is not (a <em>miss</em>), so you make the trip, and you bring the book back to your desk because you will probably need it again. Your desk is small, so when it is full you return the book you have not opened for longest. And if the library gets a new edition, the copy on your desk is now out of date, and you may not know.</p>
+
+<p>That is caching, including its hard parts. A <strong>cache</strong> is a small, fast store that keeps copies of data whose authoritative home, the <strong>origin</strong> or <strong>source of truth</strong>, is bigger and slower. The vocabulary you will use throughout:</p>
+
+<ul>
+  <li>A <strong>hit</strong> is a lookup the cache can answer; a <strong>miss</strong> is one it cannot, so the request goes to the origin.</li>
+  <li>The <strong>hit ratio</strong> is hits divided by all lookups. Its complement, the <strong>miss ratio</strong>, is the share of traffic the origin still sees.</li>
+  <li>A <strong>TTL</strong> (time to live) is how long an entry may be served before it expires and must be fetched again.</li>
+  <li><strong>Eviction</strong> is removing entries to make room when the cache is full; <strong>invalidation</strong> is removing or replacing entries because the origin changed.</li>
+  <li>A <strong>stale</strong> entry is a cached copy that no longer matches the origin.</li>
+</ul>
+
+<p>Caches pay off for three reasons. First, <strong>latency</strong>: reading from memory takes about 100 nanoseconds and a round trip to Redis in the same data centre about half a millisecond, while a database query that touches disk or joins tables takes milliseconds to tens of milliseconds (see the latency table in <a href="02-estimation.html">Back-of-the-envelope estimation</a>). Second, <strong>load and cost</strong>: every hit is a query the database never runs, and memory for a cache is far cheaper than scaling a database to the same throughput. Third, <strong>absorbing spikes</strong>: when a flash sale sends 2 million shoppers to one product page, a cache answers the same question two million times from memory instead of asking the database two million times.</p>
+
+<p>Caching works because real access patterns are <strong>skewed</strong>. A small share of the shop's 2 million products (today's deals, best sellers, the home page) receives most of the views, often following a power law such as a Zipf distribution, where the second most popular item gets about half the traffic of the first, the third a third, and so on. Data that is read often, changes rarely and is expensive to produce is the ideal candidate. Data that is read once, changes constantly or must always be exact (an account balance at the moment of payment) is a poor one.</p>
+
+<h3 id="hit-ratio">Hit ratio is everything</h3>
+
+<p>The average time to read through a cache is a weighted average of the two paths:</p>
+
+<pre class="code" data-lang="text"><code>effective latency = h &times; cache latency + (1 - h) &times; origin latency
+database load     = (1 - h) &times; read rate</code></pre>
+
+<p>Here <code>h</code> is the hit ratio. (Strictly, a miss pays for the cache lookup <em>and</em> the origin, but with a 1 ms cache and a 20 ms database the difference is too small to matter.) Put in the shop's numbers: 35,000 reads per second at peak, a Redis hit costing about 1 ms including the network, and a product query costing about 20 ms.</p>
+
+<table>
+  <thead><tr><th>Hit ratio</th><th>Average read</th><th>Database queries per second</th></tr></thead>
+  <tbody>
+    <tr><td>0% (no cache)</td><td>20 ms</td><td>35,000</td></tr>
+    <tr><td>50%</td><td>0.5 + 10 = 10.5 ms</td><td>17,500</td></tr>
+    <tr><td>80%</td><td>0.8 + 4 = 4.8 ms</td><td>7,000</td></tr>
+    <tr><td>90%</td><td>0.9 + 2 = 2.9 ms</td><td>3,500</td></tr>
+    <tr><td>95%</td><td>0.95 + 1 = 1.95 ms</td><td>1,750</td></tr>
+    <tr><td>99%</td><td>0.99 + 0.2 = 1.19 ms</td><td>350</td></tr>
+  </tbody>
+</table>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="hit-title hit-desc">
+  <title id="hit-title">Database load and average read time at different cache hit ratios</title>
+  <desc id="hit-desc">Six horizontal bars show how many of the shop's 35,000 reads per second still reach the database. At 0, 50 and 80 percent hit ratio the bars cross a dashed line marking the database's budget of about 5,000 queries per second. At 90, 95 and 99 percent the bars are short and under the budget. The average read falls from 20 milliseconds to about 1.2.</desc>
+
+  <text class="k-t-sm" x="20" y="20">Peak 35,000 product reads per second. A cache hit costs 1 ms, a database read 20 ms.</text>
+
+  <text class="k-t-sm k-t-b" x="20" y="44">hit ratio</text>
+  <text class="k-t-sm k-t-b" x="100" y="44">queries per second that still reach the database</text>
+  <text class="k-t-sm k-t-b k-t-e" x="600" y="44">DB queries/s</text>
+  <text class="k-t-sm k-t-b k-t-e" x="700" y="44">average read</text>
+
+  <text class="k-t k-t-b" x="20" y="76">0%</text>
+  <rect class="k-pod-bad" x="100" y="62" width="400" height="20" rx="3"/>
+  <text class="k-t-mono k-t-e" x="600" y="76">35,000</text>
+  <text class="k-t-mono k-t-e" x="700" y="76">20.0 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="110">50%</text>
+  <rect class="k-pod-bad" x="100" y="96" width="200" height="20" rx="3"/>
+  <text class="k-t-mono k-t-e" x="600" y="110">17,500</text>
+  <text class="k-t-mono k-t-e" x="700" y="110">10.5 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="144">80%</text>
+  <rect class="k-pod-bad" x="100" y="130" width="80" height="20" rx="3"/>
+  <text class="k-t-mono k-t-e" x="600" y="144">7,000</text>
+  <text class="k-t-mono k-t-e" x="700" y="144">4.8 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="178">90%</text>
+  <rect class="k-pod" x="100" y="164" width="40" height="20" rx="3"/>
+  <text class="k-t-mono k-t-e" x="600" y="178">3,500</text>
+  <text class="k-t-mono k-t-e" x="700" y="178">2.9 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="212">95%</text>
+  <rect class="k-pod" x="100" y="198" width="20" height="20" rx="3"/>
+  <text class="k-t-mono k-t-e" x="600" y="212">1,750</text>
+  <text class="k-t-mono k-t-e" x="700" y="212">2.0 ms</text>
+
+  <text class="k-t k-t-b" x="20" y="246">99%</text>
+  <rect class="k-pod" x="100" y="232" width="4" height="20" rx="1"/>
+  <text class="k-t-mono k-t-e" x="600" y="246">350</text>
+  <text class="k-t-mono k-t-e" x="700" y="246">1.2 ms</text>
+
+  <path class="k-line-bad k-dash" d="M157 54 V260"/>
+  <text class="k-t-sm k-t-bad" x="163" y="278">dashed line: the database's budget, about 5,000 queries per second</text>
+</svg>
+<figcaption>Read the bars as the database's workload. Moving from a 90% to a 99% hit ratio looks like a small improvement, but it cuts database traffic from 3,500 to 350 queries per second, a factor of ten. Think in miss ratio: halving the misses halves the origin's load.</figcaption>
+</figure>
+
+<p>Two lessons fall out of these numbers. First, the database's load depends on the <strong>miss ratio</strong>, so the last few percent of hit ratio are worth the most: 90% to 99% is a tenfold drop in queries. Second, a cache that the database cannot live without is no longer an optimisation, it is load-bearing. If the shop's database can serve about 5,000 queries per second and the cache normally hits 95%, losing the cache (a restart, a failed node, a bad deploy that changes every key) sends 35,000 queries per second at a database sized for 5,000. Several of the failure modes later in this module are variations on that one fact.</p>
+
+<h2 id="cache-layers">Where caches live</h2>
+
+<p>A single request for a product page can pass through half a dozen caches before it reaches the database, and each layer can answer it and stop the journey there. The nearer a layer is to alice, the faster a hit and the more work it saves, but the less control you have over it and the harder it is to invalidate.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 384" role="img" aria-labelledby="layers-title layers-desc">
+  <title id="layers-title">The layers of caching between alice and the shop's database</title>
+  <desc id="layers-desc">Seven stacked layers, from top to bottom: client cache at 0 milliseconds, CDN edge at 10 to 30 milliseconds, reverse proxy cache at about 1 millisecond, in-process cache under a microsecond, distributed cache at 0.2 to 1 millisecond, database buffer pool at 1 to 5 milliseconds, and the origin, disk or computation, at 10 to 100 milliseconds. An arrow on the left shows a miss falling through to the next layer.</desc>
+
+  <text class="k-t-sm" x="60" y="26">a miss falls through to the next layer down</text>
+  <text class="k-t-sm k-t-b k-t-e" x="648" y="26">cost of a hit</text>
+  <path class="k-line-helm" d="M36 44 V364" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-pod-new" x="60" y="40" width="600" height="40" rx="6"/>
+  <use href="#i-browser" x="72" y="46" width="28" height="28"/>
+  <text class="k-t k-t-b" x="112" y="57">Client cache</text>
+  <text class="k-t-sm" x="112" y="73">browser HTTP cache, a mobile app's memory</text>
+  <text class="k-t k-t-e" x="648" y="65">0 ms</text>
+
+  <rect class="k-pod-new" x="60" y="88" width="600" height="40" rx="6"/>
+  <use href="#i-globe" x="72" y="94" width="28" height="28"/>
+  <text class="k-t k-t-b" x="112" y="105">CDN edge</text>
+  <text class="k-t-sm" x="112" y="121">images, scripts and cacheable API responses near alice</text>
+  <text class="k-t k-t-e" x="648" y="113">10 to 30 ms</text>
+
+  <rect class="k-pod" x="60" y="136" width="600" height="40" rx="6"/>
+  <use href="#i-gateway" x="72" y="142" width="28" height="28"/>
+  <text class="k-t k-t-b" x="112" y="153">Reverse proxy cache</text>
+  <text class="k-t-sm" x="112" y="169">nginx or Varnish in front of the app servers</text>
+  <text class="k-t k-t-e" x="648" y="161">about 1 ms</text>
+
+  <rect class="k-pod" x="60" y="184" width="600" height="40" rx="6"/>
+  <use href="#i-chip" x="72" y="190" width="28" height="28"/>
+  <text class="k-t k-t-b" x="112" y="201">In-process cache</text>
+  <text class="k-t-sm" x="112" y="217">a map in each app server's own memory</text>
+  <text class="k-t k-t-e" x="648" y="209">under 1 &micro;s</text>
+
+  <rect class="k-pod" x="60" y="232" width="600" height="40" rx="6"/>
+  <use href="#i-server" x="72" y="238" width="28" height="28"/>
+  <text class="k-t k-t-b" x="112" y="249">Distributed cache</text>
+  <text class="k-t-sm" x="112" y="265">Redis or Memcached, shared by every app server</text>
+  <text class="k-t k-t-e" x="648" y="257">0.2 to 1 ms</text>
+
+  <rect class="k-pod" x="60" y="280" width="600" height="40" rx="6"/>
+  <use href="#i-db" x="72" y="286" width="28" height="28"/>
+  <text class="k-t k-t-b" x="112" y="297">Database buffer pool</text>
+  <text class="k-t-sm" x="112" y="313">table and index pages already in the database's memory</text>
+  <text class="k-t k-t-e" x="648" y="305">1 to 5 ms</text>
+
+  <rect class="k-store" x="60" y="328" width="600" height="40" rx="6"/>
+  <use href="#i-db" class="i-bad" x="72" y="334" width="28" height="28"/>
+  <text class="k-t k-t-b" x="112" y="345">Origin: disk or computation</text>
+  <text class="k-t-sm" x="112" y="361">the source of truth, the slowest and most expensive path</text>
+  <text class="k-t k-t-e" x="648" y="353">10 to 100 ms</text>
+</svg>
+<figcaption>Blue layers sit outside your data centre, so their costs include alice's network; green layers sit inside it, and the grey origin is where a miss finally ends up. The database buffer pool still costs a query round trip and parsing, which is why a Redis hit beats even a fully cached database query.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Layer</th><th>What the shop caches there</th><th>Who controls freshness</th></tr></thead>
+  <tbody>
+    <tr><td>Client</td><td>Product images, scripts, the category list in the mobile app</td><td>HTTP headers you send (<code>Cache-Control</code>, <code>ETag</code>); you cannot purge it</td></tr>
+    <tr><td>CDN edge</td><td>Static assets, product pages for anonymous visitors</td><td>Headers plus the CDN's purge API</td></tr>
+    <tr><td>Reverse proxy</td><td>Whole responses for popular, public endpoints</td><td>Proxy configuration, short TTLs</td></tr>
+    <tr><td>In-process</td><td>Small, hot, rarely changing data: categories, feature flags, the flash-sale product</td><td>Your code, separately in every instance</td></tr>
+    <tr><td>Distributed</td><td>Product details, sessions, carts, computed recommendations, rate-limit counters</td><td>Your code, one shared copy</td></tr>
+    <tr><td>Database</td><td>Recently used table and index pages</td><td>The database itself, always consistent</td></tr>
+  </tbody>
+</table>
+
+<h3 id="client-and-edge">Client and edge caches</h3>
+
+<p>The first two layers are driven by HTTP. Your API tells browsers, apps and CDNs what they may store and for how long with the <code>Cache-Control</code> header, and lets them check cheaply whether a stored copy is still valid with <code>ETag</code> and conditional requests. The APIs track covers those headers in <a href="../apis/05-reliability-performance.html">Reliability and performance</a>, and <a href="04-dns-cdn-proxies.html">DNS, CDNs and proxies</a> covers CDNs, edge caching and purging. The key design point for this module: once a response is in alice's browser you cannot take it back, so anything that must change quickly (a price, stock levels) should be cached there briefly or not at all, while versioned assets such as <code>app.3f9a1c.js</code> can be cached for a year.</p>
+
+<h3 id="in-process-cache">In-process caches</h3>
+
+<p>An <strong>in-process</strong> (or <em>local</em>) cache is a data structure inside each application server's own memory: a dictionary with a size limit, Python's <code>functools.lru_cache</code>, Java's Caffeine, Go's Ristretto. It is the fastest cache you can have, a lookup of well under a microsecond with no network, no serialisation and nothing extra to operate.</p>
+
+<p>The catch is that the shop runs dozens of app servers, and each one has its <em>own</em> copy. When a price changes, you must invalidate it in every instance, or each one serves the old price until its own TTL runs out, and two refreshes of the same page can show two different prices. Each copy also costs memory in every instance, starts empty after every deploy or restart, and has a lower hit ratio than one shared cache because traffic is spread over many small caches. Use in-process caching for small, very hot data that tolerates a few seconds of staleness: configuration, feature flags, category trees, exchange rates, or the one product everyone is viewing during a flash sale.</p>
+
+<h3 id="distributed-cache">Distributed caches</h3>
+
+<p>A <strong>distributed</strong> (or <em>remote</em>) cache is a separate service that every app server talks to over the network: Redis, its open-source fork Valkey, or Memcached, self-run or managed (Amazon ElastiCache, Google Memorystore, Azure Managed Redis). There is one copy of each entry, so an invalidation is a single delete, the cache survives app deploys, and it scales independently of the app tier. You pay a network round trip (about 0.2 to 1 ms) and the cost of serialising objects to bytes, and you have another system to run, monitor and keep available.</p>
+
+<p>Large systems often stack the two into a <strong>two-tier</strong> or <em>near</em> cache: a tiny in-process cache with a short TTL (a few seconds) in front of Redis. The local tier soaks up the hottest keys and the shared tier holds everything else. Redis 6 and later can even tell clients when a key they cached locally changes (<em>client-side caching</em> with the <code>CLIENT TRACKING</code> command), which keeps the local tier fresh without guessing TTLs.</p>
+
+<h3 id="database-caches">Caches inside the database</h3>
+
+<p>Databases cache too. PostgreSQL keeps recently used pages in <code>shared_buffers</code> (128 MB by default, commonly raised to about a quarter of the machine's memory) and leans on the operating system's page cache for the rest; MySQL's InnoDB keeps its <em>buffer pool</em>. These caches are always consistent, because the database manages them itself, but a hit still costs a network round trip, query parsing and planning. MySQL once had a <em>query cache</em> that stored whole result sets; it was removed in MySQL 8.0 because every write to a table had to invalidate all cached results for that table, and the locking around it became a bottleneck on busy servers. That history is a small preview of this module's main lesson: caching is easy, invalidation is not.</p>
+
+<p>Finally, any <strong>precomputed result</strong> is a cache: a materialised view, a denormalised "product page" document assembled from five tables, a search index, a nightly report. They follow the same rules about staleness and rebuilding as everything else in this module. <a href="07-databases.html">Choosing a database</a> covers the stores themselves.</p>
+
+<h2 id="read-patterns">Caching patterns for reads</h2>
+
+<p>A caching pattern answers two questions: who loads data into the cache, and what happens to the cache when data changes. There are three common answers for reads and three for writes. Most systems use <strong>cache-aside</strong> for reads and invalidate on write, so learn that one first and treat the rest as variations.</p>
+
+<h3 id="cache-aside">Cache-aside (lazy loading)</h3>
+
+<p>In <strong>cache-aside</strong> the application is in charge and the cache sits to one side of it, like a notebook it consults. To read, the app checks the cache; on a miss it reads the database itself, puts the result in the cache with a TTL, and returns it. To write, it updates the database and then deletes the cached entry so the next read loads the new value. The cache never talks to the database.</p>
+
+<figure class="anim" data-autoplay data-interval="3800">
+<figcaption class="anim-title">Cache-aside: a miss, a hit, and a write that invalidates</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="aside-title">
+  <title id="aside-title">The app server reads product 42 through Redis: a miss that loads from PostgreSQL and fills the cache, a hit that never touches the database, then a price change that updates the database and deletes the cached copy</title>
+
+  <use href="#i-user" class="i-helm" x="24" y="125" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="181" data-text="1:alice;4:bob;5:merchant;7:alice">alice</text>
+  <path class="k-line-helm" d="M68 145 H146" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-pod" x="150" y="40" width="130" height="210" rx="10"/>
+  <use href="#i-server" x="197" y="100" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="215" y="156">app server</text>
+  <text class="k-t-sm k-t-c" x="215" y="176" data-text="1:asks the cache first;2:miss: asks the DB;3:replied in 22 ms;4:replied in 1 ms;5:saves a new price;6:invalidates;7:replied in 22 ms">asks the cache first</text>
+
+  <path class="k-line" d="M280 75 H486" marker-end="url(#k-arrow)" data-hl="1,3-4,6-7"/>
+  <text class="k-t-mono" x="290" y="67" data-text="1:GET product:42;2:;3:SET product:42 EX 300;4:GET product:42;5:;6:DEL product:42;7:GET, then SET">GET product:42</text>
+  <text class="k-t-sm" x="290" y="93" data-text="1:(nil): a miss;2:;3:OK;4:hit: the product, 1 ms;5:;6:(integer) 1;7:miss, then OK">(nil): a miss</text>
+
+  <path class="k-line" d="M280 225 H486" marker-end="url(#k-arrow)" data-hl="2,5,7"/>
+  <text class="k-t-mono" x="290" y="217" data-text="1:;2:SELECT ... WHERE id = 42;3:;5:UPDATE ... SET price = 20;6:;7:SELECT ... WHERE id = 42"></text>
+  <text class="k-t-sm" x="290" y="243" data-text="1:;2:1 row in 20 ms;3:;5:UPDATE 1;6:;7:1 row in 20 ms"></text>
+
+  <rect class="k-svc" x="490" y="30" width="210" height="90" rx="10" data-hl="4"/>
+  <use href="#i-bolt" x="502" y="42" width="30" height="30"/>
+  <text class="k-t k-t-b" x="542" y="62">Redis cache</text>
+  <text class="k-t-sm" x="502" y="100" data-text="1:product:42 is not cached;3:product:42 = $25, TTL 300 s;6:product:42 deleted;7:product:42 = $20, TTL 300 s">product:42 is not cached</text>
+
+  <rect class="k-store" x="490" y="180" width="210" height="90" rx="10" data-hl="2,5"/>
+  <use href="#i-db" x="502" y="192" width="30" height="30"/>
+  <text class="k-t k-t-b" x="542" y="212">PostgreSQL</text>
+  <text class="k-t-sm" x="502" y="250" data-text="1:product 42 costs $25;5:product 42 costs $20">product 42 costs $25</text>
+
+  <rect class="k-box" x="20" y="284" width="680" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="304" data-text="1:alice opens product 42. The app asks Redis first, and the key is not there: a miss.;2:On a miss the app queries the database itself, which takes about 20 ms.;3:It stores the row in Redis with a 300 s TTL, then replies: about 22 ms in total.;4:bob opens product 42 a moment later: a hit in about 1 ms. The database never sees it.;5:A merchant changes the price. The app writes the database first.;6:Then it deletes product:42 from Redis instead of writing the new value there.;7:The next read misses, loads the new $20 price and caches it again.">alice opens product 42. The app asks Redis first, and the key is not there: a miss.</text>
+</svg>
+<ol class="anim-steps">
+  <li>alice opens the page for product 42. The app server builds the key <code>product:42</code> and sends <code>GET product:42</code> to Redis. Nothing is stored under that key yet, so Redis answers <code>(nil)</code>: a <strong>miss</strong>.</li>
+  <li>On a miss the application, not the cache, goes to the source of truth: it runs the product query against PostgreSQL, which takes about 20 ms.</li>
+  <li>The app writes the result into Redis with <code>SET product:42 ... EX 300</code>, so the entry expires on its own after 300 seconds, and replies to alice. Her request took about 22 ms: the failed lookup, the query and the write.</li>
+  <li>bob opens the same product a moment later. <code>GET product:42</code> now returns the product: a <strong>hit</strong> in about 1 ms, and the database does no work at all. Every further read within the TTL is just as cheap.</li>
+  <li>A merchant lowers the price to $20. The write path updates the database first, because the database is the source of truth and must never be behind the cache.</li>
+  <li>Then the app <strong>deletes</strong> <code>product:42</code> from Redis rather than writing the new value into it. Deleting is simpler and avoids a race between concurrent writers that you will meet in the invalidation section.</li>
+  <li>The next read misses, loads the new $20 price from the database and caches it again. Until the delete in step 6, readers could still see $25: that short window is the price of caching.</li>
+</ol>
+</figure>
+
+<p>In code, cache-aside is a few lines. This is the shape of the helper the lab builds, using the redis-py client:</p>
+
+<pre class="code" data-lang="python"><code>def get_product(product_id):
+    key = f"product:{product_id}"
+    cached = r.get(key)
+    if cached is not None:
+        return json.loads(cached)             # hit
+    product = db.fetch_product(product_id)    # miss: ask the source of truth
+    r.set(key, json.dumps(product), ex=300)   # fill the cache with a TTL
+    return product
+
+def update_price(product_id, cents):
+    db.set_price(product_id, cents)           # 1. write the database
+    r.delete(f"product:{product_id}")         # 2. then invalidate the cache</code></pre>
+
+<p><strong>Why it is the default.</strong> Only data someone actually asked for is cached, so memory goes to the working set. The cache is not in the write path and holds nothing that is not also in the database, so if Redis dies the app can still serve every request from the database (slowly, and only if the database can take the load). It works with any database and any data shape, because your code decides what to store.</p>
+
+<p><strong>What it costs.</strong> The first read of every key is slower than no cache at all (a lookup, a query and a write), so a freshly started or flushed cache hits the database hard. Readers can see stale data between a database write and the delete, or for a whole TTL if an invalidation is lost. And the logic lives in your application, so put it in one shared helper rather than copying it into every handler, or the copies will drift.</p>
+
+<h3 id="read-through">Read-through</h3>
+
+<p>In <strong>read-through</strong> the cache sits <em>in line</em>: the application only ever asks the cache, and on a miss the cache itself loads the value from the database through a loader function you registered, stores it and returns it. The data flow is the same as cache-aside; what changes is who does the loading. Java's Caffeine <code>LoadingCache</code>, JCache and Ehcache loaders, Hazelcast's <code>MapLoader</code>, Amazon DynamoDB Accelerator (DAX) in front of DynamoDB, and every CDN in front of its origin work this way.</p>
+
+<p>Read-through keeps application code simple and puts loading in one place, which is also the natural place to <strong>coalesce</strong> misses: when a hundred requests miss the same key at once, a good read-through cache runs the loader once and hands the result to all hundred (Caffeine does this). The cost is coupling: the cache has to know how to reach your database, and plain Redis and Memcached cannot do it on their own, so in practice read-through means a library in the app or a caching proxy.</p>
+
+<h3 id="refresh-ahead">Refresh-ahead</h3>
+
+<p>Both patterns above make someone wait whenever a popular entry expires. <strong>Refresh-ahead</strong> reloads hot entries <em>before</em> they expire: when an entry is read and has used up, say, 80% of its TTL, the cache returns the current value immediately and reloads it in the background. Caffeine calls this <code>refreshAfterWrite</code>, and HTTP has the same idea in the <code>stale-while-revalidate</code> directive of <code>Cache-Control</code> (RFC 5861).</p>
+
+<p>For the shop's home page or a flash-sale product, refresh-ahead means readers never see a miss and the database sees one calm reload per TTL instead of a burst. The cost is wasted work for keys that will not be read again before they expire, and it does nothing for keys nobody reads, so use it for a small set of known-hot, expensive entries rather than everything.</p>
+
+<h2 id="write-patterns">Caching patterns for writes</h2>
+
+<p>Reads decide how data gets <em>into</em> the cache. Writes decide whether the cache and the database agree afterwards, and what happens if something crashes in between. Back at your desk: when you correct a fact, do you fix your desk copy and phone the library at once (write-through), fix your copy and post the library a batch of corrections at the end of the week (write-back), or only tell the library and throw away your desk copy (write-around)?</p>
+
+<h3 id="write-through">Write-through</h3>
+
+<p>In <strong>write-through</strong>, every write goes to the cache <em>and</em> the database synchronously, and the writer gets its acknowledgement only when both have it. Usually the cache layer (DAX, a Hazelcast <code>MapStore</code>, a caching library) performs the database write; sometimes the application simply writes both itself. Because every written key is refreshed on the spot, a read straight after a write is a hit with fresh data, which suits data that is read soon after it changes, such as alice's cart or profile.</p>
+
+<p>The costs: every write pays both latencies, so writes get slower, not faster. Data that is written but never read still takes cache memory, so keep a TTL on it. And "both" is harder than it sounds: if the database write succeeds and the cache write fails (or the other way round), they disagree, and two concurrent writers can update the database in one order and the cache in the other. That is the general <em>dual-write problem</em>, covered in <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a>.</p>
+
+<h3 id="write-back">Write-back (write-behind)</h3>
+
+<p>In <strong>write-back</strong>, also called <strong>write-behind</strong>, the write goes only to the cache and is acknowledged at once; the cache marks the entry <em>dirty</em> and flushes it to the database later, asynchronously, often in batches. Several writes to the same key between flushes collapse into one database write, which is why CPUs, disks and databases themselves (the buffer pool, protected by a write-ahead log) all use it internally.</p>
+
+<p>Write-back gives the fastest writes and absorbs bursts the database could never take directly. The danger is plain: until the flush, the only copy of the write is in the cache, so a crash loses it unless the cache is itself durable and replicated. Meanwhile the database is behind, so anything that reads it directly (reports, other services, a failover) sees old data. Use it where speed matters more than every single write: view counters, "likes", analytics events, rate-limit counters, game scores. At 35,000 product views per second, <code>INCR views:42</code> in Redis with a flush every 10 seconds turns thousands of database writes per product into one. Never use it for orders or payments.</p>
+
+<h3 id="write-around">Write-around</h3>
+
+<p>In <strong>write-around</strong>, writes go straight to the database and skip the cache; if the key is cached, you delete it, and the next read loads it through cache-aside or read-through. This keeps the cache full of data that is actually <em>read</em> rather than merely written. The shop's 500,000 orders a day are a good fit: most are written once and rarely read again, so caching each one on write would waste memory. The cost is that a read straight after a write is a miss. The write path of cache-aside, "update the database, then delete the key", is write-around.</p>
+
+<figure class="anim" data-interval="4000">
+<figcaption class="anim-title">Write-through, write-back and write-around</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="writes-title">
+  <title id="writes-title">An app server writes a product price through a cache to a database: write-through updates both before acknowledging, write-back acknowledges after the cache write and flushes later or loses the write in a crash, and write-around writes the database and deletes the cached copy</title>
+
+  <text class="k-t k-t-b k-t-c" x="360" y="34" data-text="1:Write-through;3:Write-back (write-behind);7:Write-around">Write-through</text>
+
+  <rect class="k-pod" x="30" y="70" width="150" height="90" rx="10"/>
+  <use href="#i-server" x="40" y="80" width="30" height="30"/>
+  <text class="k-t k-t-b" x="78" y="100">app server</text>
+  <text class="k-t-sm" x="40" y="142" data-text="1:ack after 21 ms;2:reads hit, 1 ms;3:ack after 1 ms;4:ack after 1 ms each;5:no waiting;6:ack after 1 ms;7:ack after 20 ms">ack after 21 ms</text>
+
+  <path class="k-line" d="M180 115 H281" marker-end="url(#k-arrow)" data-hl="1,3-4,6-7"/>
+  <text class="k-t-mono" x="188" y="107" data-text="1:write $20;2:;3:write $19;4:$18, then $17;5:;6:write $16;7:DEL key">write $20</text>
+
+  <rect class="k-svc" x="285" y="70" width="150" height="90" rx="10" data-cls="1:k-svc;6:k-pod-bad;7:k-svc"/>
+  <use href="#i-bolt" x="295" y="80" width="30" height="30"/>
+  <text class="k-t k-t-b" x="333" y="100">cache</text>
+  <use href="#i-cross" class="i-bad" x="398" y="78" width="28" height="28" data-show="6"/>
+  <text class="k-t-sm" x="295" y="142" data-text="1:price $20;2:price $20, fresh;3:$19, dirty;4:$17, dirty;5:$17, clean;6:$16, dirty, then lost;7:deleted, empty">price $20</text>
+
+  <path class="k-line" d="M435 115 H536" marker-end="url(#k-arrow)" data-hl="1,5"/>
+  <text class="k-t-mono" x="443" y="107" data-text="1:same write;2:;3:;5:flush $17;6:;7:">same write</text>
+  <text class="k-t-sm" x="443" y="133" data-text="1:synchronous;2:;3:not yet;5:batched, later;6:never sent;7:">synchronous</text>
+
+  <rect class="k-store" x="540" y="70" width="150" height="90" rx="10" data-hl="5,7"/>
+  <use href="#i-db" x="550" y="80" width="30" height="30"/>
+  <text class="k-t k-t-b" x="588" y="100">database</text>
+  <text class="k-t-sm" x="550" y="142" data-text="1:price $20;3:still $20;5:price $17;6:still $17;7:price $15">price $20</text>
+
+  <path class="k-line-helm" d="M105 160 V210 H615 V164" marker-end="url(#k-arrow-helm)" data-show="7"/>
+  <text class="k-t-sm k-t-c" x="360" y="230" data-show="7">write-around: $15 goes straight to the database, then the cached copy is deleted</text>
+
+  <rect class="k-box" x="20" y="250" width="680" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="270" data-text="1:Write-through: the write goes to the cache and the database, ack when both are done.;2:Reads right after a write hit fresh data. But every write pays the database's latency.;3:Write-back: the write goes to the cache only and is acked in 1 ms. The entry is dirty.;4:Two more writes overwrite it in memory. The database has not seen any of them.;5:A background flush sends only the latest value, $17, in a batch: 3 writes became 1.;6:A new write of $16 is acked, then the node crashes before the flush. The write is lost.;7:Write-around: write the database only and delete the cached copy. Reads refill it.">Write-through: the write goes to the cache and the database, ack when both are done.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Write-through.</strong> The app changes the price to $20. The write goes to the cache and, synchronously, to the database. The app gets its acknowledgement only when both have the new value: about 1 ms plus 20 ms.</li>
+  <li>The payoff: the cache and the database agree, and anyone who reads the product right after the write gets a fresh hit. The cost is that every write waits for the database, and every written key occupies cache memory whether or not anyone reads it.</li>
+  <li><strong>Write-back.</strong> The app writes $19. Only the cache is updated and the app is acknowledged in about 1 ms. The entry is marked <em>dirty</em>: it differs from the database, which still says $20.</li>
+  <li>Two more writes, $18 and then $17, simply overwrite the entry in memory. The app was never slowed down, and the database has not seen any of the three writes.</li>
+  <li>A background flush runs, every few seconds or when enough dirty entries pile up. It writes only the latest value, $17, so three writes became one database write. The entry is clean again.</li>
+  <li>A new write of $16 is acknowledged, and then the cache node crashes before the next flush. The only copy of that write was in the cache's memory, so it is gone, and the database still says $17. This is the risk you accept with write-back unless the cache is durable and replicated.</li>
+  <li><strong>Write-around.</strong> The app writes $15 straight to the database and deletes the cached copy. The cache holds nothing for this product until someone reads it, and that first read is a miss that loads $15.</li>
+</ol>
+</figure>
+
+<h3 id="pattern-comparison">Comparing the patterns</h3>
+
+<table>
+  <thead><tr><th>Pattern</th><th>Consistency with the database</th><th>Latency</th><th>Risk of data loss</th><th>Complexity</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td>Cache-aside</td><td>Stale until the delete or TTL</td><td>Fast hits, slow first read</td><td>None (database is written first)</td><td>Low, logic in the app</td><td>The default for read-heavy data</td></tr>
+    <tr><td>Read-through</td><td>Same as cache-aside</td><td>Same as cache-aside</td><td>None</td><td>Medium, needs a loader or library</td><td>Libraries, DAX, CDNs</td></tr>
+    <tr><td>Refresh-ahead</td><td>Stale up to the refresh point</td><td>Hot keys never miss</td><td>None</td><td>Medium, background reloads</td><td>A few hot, expensive keys</td></tr>
+    <tr><td>Write-through</td><td>Fresh after each write (if both writes succeed)</td><td>Slower writes, fresh hits after writes</td><td>None</td><td>Medium, dual-write care</td><td>Data read soon after writing</td></tr>
+    <tr><td>Write-back</td><td>Database behind until the flush</td><td>Fastest writes</td><td>High: unflushed writes die with the node</td><td>High: flushing, ordering, retries</td><td>Counters, metrics, scores</td></tr>
+    <tr><td>Write-around</td><td>Fresh after the delete</td><td>Normal writes, first read misses</td><td>None</td><td>Low</td><td>Write-once, read-rarely data</td></tr>
+  </tbody>
+</table>
+
+<p>Real systems combine them: cache-aside with delete-on-write for product data, write-back counters for views, refresh-ahead for the home page, and no cache at all for the final stock check and payment at checkout, which must read the database.</p>
+
+<h2 id="eviction">Eviction: what to throw out when the cache is full</h2>
+
+<p>Your desk holds a dozen books. When you bring back a thirteenth, one has to go back to the library, and the choice matters: return the wrong one and you will be making the trip again tomorrow. A cache's <strong>eviction policy</strong> makes that choice every time memory runs out. The perfect policy would evict the entry that will next be needed furthest in the future (Bélády's optimal algorithm), but that needs knowledge of the future, so real policies use the past as a guide.</p>
+
+<ul>
+  <li><strong>LRU (least recently used)</strong> evicts the entry that has gone longest without being read. It bets that what was used recently will be used again soon, which is true for most web traffic. A hash map plus a doubly linked list gives constant-time lookups and updates. Its weakness is <em>scans</em>: a crawler or a nightly export that reads all 2 million products once pushes the genuinely hot entries out.</li>
+  <li><strong>LFU (least frequently used)</strong> evicts the entry with the fewest reads. It keeps long-term favourites through scans, but without decay it clings to yesterday's flash-sale product forever, and brand-new entries are evicted before they can build up a count. Practical LFU implementations age their counters.</li>
+  <li><strong>FIFO (first in, first out)</strong> evicts the oldest inserted entry, however popular. It needs almost no bookkeeping. Plain FIFO ignores popularity, but recent FIFO-based designs such as SIEVE and S3-FIFO add a "was this used?" bit and match or beat LRU on many real traces.</li>
+  <li><strong>Random</strong> evicts any entry. It needs no bookkeeping at all and does reasonably when access is spread evenly, but wastes hits when access is skewed.</li>
+  <li><strong>TTL-based</strong> evicts the entries closest to expiring first. Expiry itself is separate from eviction: a TTL removes data because it may be <em>stale</em>, eviction removes data because there is no <em>room</em>.</li>
+</ul>
+
+<p>Modern caches blend these. Memcached splits its LRU into hot, warm and cold segments so one-hit wonders do not push out popular items, and Caffeine uses W-TinyLFU, which admits a new entry only if it is likely to be more popular than the one it would replace.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 324" role="img" aria-labelledby="lru-title lru-desc">
+  <title id="lru-title">An LRU cache with room for four entries handling eight reads</title>
+  <desc id="lru-desc">Reads of p1, p2, p3 and p4 are misses that fill the cache. A read of p1 is a hit that moves p1 to the front. A read of p5 misses and evicts p2, the least recently used. A read of p3 is a hit that moves it to the front. A read of p6 misses and evicts p4.</desc>
+
+  <text class="k-t-sm k-t-b" x="30" y="30">request</text>
+  <text class="k-t-sm k-t-b" x="110" y="30">result</text>
+  <text class="k-t-sm k-t-b" x="200" y="30">cache after the request, most recently used first</text>
+  <text class="k-t-sm k-t-b" x="560" y="30">evicted</text>
+
+  <text class="k-t k-t-b" x="30" y="65">read p1</text>
+  <text class="k-t k-t-bad" x="110" y="65">miss</text>
+  <rect class="k-pod-new" x="200" y="48" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="65">p1</text>
+  <rect class="k-ghost" x="290" y="48" width="80" height="26" rx="5"/>
+  <rect class="k-ghost" x="380" y="48" width="80" height="26" rx="5"/>
+  <rect class="k-ghost" x="470" y="48" width="80" height="26" rx="5"/>
+
+  <text class="k-t k-t-b" x="30" y="99">read p2</text>
+  <text class="k-t k-t-bad" x="110" y="99">miss</text>
+  <rect class="k-pod-new" x="200" y="82" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="99">p2</text>
+  <rect class="k-pod" x="290" y="82" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="330" y="99">p1</text>
+  <rect class="k-ghost" x="380" y="82" width="80" height="26" rx="5"/>
+  <rect class="k-ghost" x="470" y="82" width="80" height="26" rx="5"/>
+
+  <text class="k-t k-t-b" x="30" y="133">read p3</text>
+  <text class="k-t k-t-bad" x="110" y="133">miss</text>
+  <rect class="k-pod-new" x="200" y="116" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="133">p3</text>
+  <rect class="k-pod" x="290" y="116" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="330" y="133">p2</text>
+  <rect class="k-pod" x="380" y="116" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="420" y="133">p1</text>
+  <rect class="k-ghost" x="470" y="116" width="80" height="26" rx="5"/>
+
+  <text class="k-t k-t-b" x="30" y="167">read p4</text>
+  <text class="k-t k-t-bad" x="110" y="167">miss</text>
+  <rect class="k-pod-new" x="200" y="150" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="167">p4</text>
+  <rect class="k-pod" x="290" y="150" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="330" y="167">p3</text>
+  <rect class="k-pod" x="380" y="150" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="420" y="167">p2</text>
+  <rect class="k-pod" x="470" y="150" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="510" y="167">p1</text>
+
+  <text class="k-t k-t-b" x="30" y="201">read p1</text>
+  <text class="k-t k-t-ok" x="110" y="201">hit</text>
+  <rect class="k-pod-new" x="200" y="184" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="201">p1</text>
+  <rect class="k-pod" x="290" y="184" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="330" y="201">p4</text>
+  <rect class="k-pod" x="380" y="184" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="420" y="201">p3</text>
+  <rect class="k-pod" x="470" y="184" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="510" y="201">p2</text>
+
+  <text class="k-t k-t-b" x="30" y="235">read p5</text>
+  <text class="k-t k-t-bad" x="110" y="235">miss</text>
+  <rect class="k-pod-new" x="200" y="218" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="235">p5</text>
+  <rect class="k-pod" x="290" y="218" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="330" y="235">p1</text>
+  <rect class="k-pod" x="380" y="218" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="420" y="235">p4</text>
+  <rect class="k-pod" x="470" y="218" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="510" y="235">p3</text>
+  <text class="k-t k-t-bad" x="560" y="235">p2</text>
+
+  <text class="k-t k-t-b" x="30" y="269">read p3</text>
+  <text class="k-t k-t-ok" x="110" y="269">hit</text>
+  <rect class="k-pod-new" x="200" y="252" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="269">p3</text>
+  <rect class="k-pod" x="290" y="252" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="330" y="269">p5</text>
+  <rect class="k-pod" x="380" y="252" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="420" y="269">p1</text>
+  <rect class="k-pod" x="470" y="252" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="510" y="269">p4</text>
+
+  <text class="k-t k-t-b" x="30" y="303">read p6</text>
+  <text class="k-t k-t-bad" x="110" y="303">miss</text>
+  <rect class="k-pod-new" x="200" y="286" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="240" y="303">p6</text>
+  <rect class="k-pod" x="290" y="286" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="330" y="303">p3</text>
+  <rect class="k-pod" x="380" y="286" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="420" y="303">p5</text>
+  <rect class="k-pod" x="470" y="286" width="80" height="26" rx="5"/>
+  <text class="k-t-mono k-t-c" x="510" y="303">p1</text>
+  <text class="k-t k-t-bad" x="560" y="303">p4</text>
+</svg>
+<figcaption>An LRU cache with room for four entries; p1 to p6 stand for keys such as <code>product:1</code>. Each read puts its key at the front (blue). When a miss arrives and the cache is full, the key at the back, the least recently used, is evicted. p1 was the first key in, but because it was read again it survives, and p2 goes instead.</figcaption>
+</figure>
+
+<h3 id="redis-eviction">Eviction in Redis</h3>
+
+<p>Redis evicts only when you give it a memory limit. Two settings control it: <code>maxmemory</code>, the limit (the default, 0, means no limit on 64-bit systems, so Redis grows until the operating system intervenes), and <code>maxmemory-policy</code>, what to do when the limit is reached:</p>
+
+<table>
+  <thead><tr><th>Policy</th><th>Which keys can be evicted</th><th>How it picks</th></tr></thead>
+  <tbody>
+    <tr><td><code>noeviction</code> (default)</td><td>None: writes that need memory fail with an <code>OOM</code> error, reads still work</td><td>&mdash;</td></tr>
+    <tr><td><code>allkeys-lru</code></td><td>Any key</td><td>Least recently used</td></tr>
+    <tr><td><code>allkeys-lfu</code></td><td>Any key</td><td>Least frequently used</td></tr>
+    <tr><td><code>allkeys-random</code></td><td>Any key</td><td>Random</td></tr>
+    <tr><td><code>volatile-lru</code></td><td>Only keys with a TTL</td><td>Least recently used</td></tr>
+    <tr><td><code>volatile-lfu</code></td><td>Only keys with a TTL</td><td>Least frequently used</td></tr>
+    <tr><td><code>volatile-random</code></td><td>Only keys with a TTL</td><td>Random</td></tr>
+    <tr><td><code>volatile-ttl</code></td><td>Only keys with a TTL</td><td>Shortest remaining TTL first</td></tr>
+  </tbody>
+</table>
+
+<p>Redis approximates LRU and LFU rather than keeping a perfect ordering: it samples a few keys (<code>maxmemory-samples</code>, default 5), keeps the best candidates in a small pool and evicts the oldest or least used of them. Its LRU clock ticks once a second, and its LFU counter is a logarithmic 8-bit counter that decays over time (<code>lfu-log-factor</code> and <code>lfu-decay-time</code>), so one burst of reads does not make a key popular forever. The <code>volatile-*</code> policies behave like <code>noeviction</code> when no key with a TTL is left to evict.</p>
+
+<p>For a pure cache, choose <code>allkeys-lru</code>, or <code>allkeys-lfu</code> when a stable set of popular items is hit far more than the rest. Keep <code>noeviction</code> for Redis instances that hold data you must not lose silently, such as queues or sessions without a backup; better still, run caching and storage on separate instances so a cache fill can never evict a session. Set <code>maxmemory</code> below the machine's memory to leave headroom for fragmentation, client buffers and the copy-on-write memory that persistence snapshots use. The lab fills a 2 MB Redis under both <code>noeviction</code> and <code>allkeys-lru</code> so you can see the difference.</p>
+
+<h2 id="invalidation">Invalidation: keeping the cache honest</h2>
+
+<div class="callout">
+  <p>&ldquo;There are only two hard things in Computer Science: cache invalidation and naming things.&rdquo; &mdash; Phil Karlton</p>
+</div>
+
+<p>The quote is a joke with a point. A cache is a copy, and the moment the original changes the copy is wrong. <strong>Invalidation</strong> is how you make the copy right again: remove it or replace it. It is hard because the database and the cache are separate systems updated at different moments by many concurrent processes, and any message between them can be delayed or lost. You have four main tools, and most systems use several together.</p>
+
+<h3 id="ttl-expiry">Expire with a TTL</h3>
+
+<p>Give every entry a <strong>TTL</strong> and let it expire. No coordination is needed, and the TTL is a hard upper bound on how stale anything can get, even when every other mechanism fails. The trade-off is direct: a short TTL means fresher data but more misses, a long TTL the reverse. Pick it per kind of data by asking "how long can a customer see an old value before it matters?": seconds for stock counts, minutes for prices on the product page, hours for product descriptions, a year for fingerprinted images. A TTL is your safety net even when you invalidate explicitly, so almost every cached entry should have one.</p>
+
+<h3 id="delete-on-write">Delete on write</h3>
+
+<p>When the application changes data, it deletes the cached copy after the database write commits, and the next read reloads it. This is the cache-aside write path. Two details matter:</p>
+
+<ul>
+  <li><strong>Delete, do not update.</strong> If two writers set the price to $20 and then $18, the database applies them in that order, but their cache writes can arrive in the opposite order and leave $20 in the cache next to $18 in the database. Two deletes cannot conflict like that.</li>
+  <li><strong>Delete after the write, not before.</strong> If you delete first, a reader can miss in the gap, read the old row from the database (the write has not committed yet) and put the old value straight back.</li>
+</ul>
+
+<h3 id="versioned-keys">Versioned keys</h3>
+
+<p>Instead of deleting entries, put a version in the key: <code>product:42:v7</code>. When the product changes, its version in the database becomes 8, readers ask for <code>product:42:v8</code>, miss, and load the new value; the old entry is never read again and ages out through its TTL or eviction. The same trick invalidates a whole group at once: prefix every catalogue key with a namespace version such as <code>catalog:v3:</code> and bump it to <code>v4</code> after a bulk price import, instead of scanning for and deleting millions of keys. Fingerprinted asset names such as <code>app.3f9a1c.js</code> are versioned keys for CDNs and browsers. The cost is that the reader must know the current version, which usually means it is stored in the row you already read or in a small, short-lived key of its own.</p>
+
+<h3 id="event-driven-invalidation">Event-driven invalidation</h3>
+
+<p>Delete-on-write only works if every code path that changes a product remembers to delete. Once several services, batch jobs and admin tools write the same tables, one of them will forget. <strong>Event-driven invalidation</strong> moves the job out of the writers: a process subscribes to the database's own change stream, using <strong>change data capture</strong> (CDC) with a tool such as Debezium reading the PostgreSQL write-ahead log or the MySQL binary log, and deletes the matching cache keys for every committed change, in commit order, with retries. Changes are seen however they were made. The invalidation arrives a little later (usually well under a second), so keep TTLs as a backstop. <a href="12-distributed-data-patterns.html">Data patterns for distributed systems</a> covers CDC and the outbox pattern in depth.</p>
+
+<h3 id="stale-set-race">The stale-set race</h3>
+
+<p>Even with delete-after-write, cache-aside has a classic race. It needs a read and a write of the same key to interleave in a particular way, which sounds unlikely until you serve 35,000 requests per second:</p>
+
+<pre class="code" data-lang="text"><code>  reader A                          writer B
+  --------                          --------
+1 GET product:42   -&gt; miss
+2 SELECT price     -&gt; $25 (old)
+3                                   UPDATE price = $20 (commit)
+4                                   DEL product:42  (nothing to delete)
+5 SET product:42 = $25, EX 300
+  result: the cache serves $25 for up to 300 s, the database says $20</code></pre>
+
+<p>Reader A read the old value before the write, but its <code>SET</code> landed after the delete, so the stale value outlives the invalidation. Ways to close or shrink the window:</p>
+
+<ul>
+  <li><strong>Short TTLs</strong> bound the damage: the stale value lives at most one TTL.</li>
+  <li><strong>Delayed double delete</strong>: delete again a moment after the write (say 500 ms later, from a background task or a delayed message), which removes most stale sets because a reader rarely holds a value that long.</li>
+  <li><strong>Leases</strong>: Facebook's memcache paper (NSDI 2013) has the cache hand out a lease token on each miss and accept the later set only with a valid token; a delete revokes outstanding tokens, so reader A's late set is rejected. Issuing at most one lease per key every few seconds also stops stampedes, described next.</li>
+  <li><strong>Version checks</strong>: store a version (the row's update counter or timestamp) with the cached value and let a small Lua script in Redis refuse to overwrite a newer version with an older one.</li>
+  <li><strong>Do not cache what must be exact.</strong> Checkout reads the price and stock from the database inside the order transaction. The product page can be a few seconds behind; the charge to alice's card cannot.</li>
+</ul>
+
+<h2 id="failure-modes">When caches cause outages</h2>
+
+<p>A cache that hits 95% of the time hides 95% of your traffic from the database. Every failure mode below is a way for that hidden traffic to reappear all at once, or to pile onto one place. They have memorable names because each has taken down large sites.</p>
+
+<h3 id="stampede">Cache stampede (thundering herd)</h3>
+
+<p>A <strong>stampede</strong>, also called a <em>thundering herd</em> or <em>dog-piling</em>, happens when a popular key expires or is deleted and every request that arrives before it is reloaded misses at once and runs the same expensive query. During the shop's flash sale, 2 million shoppers arrive in the first minute and the sale product is read about 5,000 times a second. If reloading it takes 20 ms, about 100 requests miss in that window; if those 100 identical queries slow the database down, the window grows and more requests pile in.</p>
+
+<figure class="anim" data-interval="4000">
+<figcaption class="anim-title">A stampede on one hot key, and the lock that stops it</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="stampede-title">
+  <title id="stampede-title">Three app servers read the flash-sale product through Redis. When the key expires every server queries PostgreSQL and overloads it. With a SET NX PX lock only one server reloads the key while the others wait and then hit</title>
+
+  <use href="#i-user" class="i-helm" x="24" y="118" width="40" height="40"/>
+  <text class="k-t-sm k-t-c" x="44" y="174">5,000/s</text>
+  <path class="k-line-helm" d="M68 130 L116 70" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M68 138 H116" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M68 146 L116 206" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-pod" x="120" y="40" width="150" height="50" rx="8" data-hl="4-6"/>
+  <text class="k-t k-t-b" x="132" y="60">app1</text>
+  <text class="k-t-sm" x="132" y="80" data-text="1:hit;2:miss: queries the DB;3:still waiting;4:gets the lock;5:queries the DB once;6:caches it, unlocks">hit</text>
+
+  <rect class="k-pod" x="120" y="113" width="150" height="50" rx="8"/>
+  <text class="k-t k-t-b" x="132" y="133">app2</text>
+  <text class="k-t-sm" x="132" y="153" data-text="1:hit;2:miss: queries the DB;3:still waiting;4:lock taken: waits;5:checks again in 50 ms;6:hit">hit</text>
+
+  <rect class="k-pod" x="120" y="186" width="150" height="50" rx="8"/>
+  <text class="k-t k-t-b" x="132" y="206">app3</text>
+  <text class="k-t-sm" x="132" y="226" data-text="1:hit;2:miss: queries the DB;3:still waiting;4:lock taken: waits;5:checks again in 50 ms;6:hit">hit</text>
+
+  <path class="k-line" d="M270 65 H300"/>
+  <path class="k-line" d="M270 138 H300"/>
+  <path class="k-line" d="M270 211 H300"/>
+  <path class="k-line" d="M300 65 V230"/>
+
+  <path class="k-line" d="M300 75 H466" marker-end="url(#k-arrow)" data-hl="1,4,6"/>
+  <text class="k-t-mono" x="310" y="67" data-text="1:GET product:42;2:GET: miss ×100;3:GET: miss ×2,500;4:SET lock NX PX 3000;5:GET, still a miss;6:SET product:42 EX 300">GET product:42</text>
+
+  <path class="k-line" d="M300 230 H466" marker-end="url(#k-arrow)" data-cls="1:k-line;2:k-line-bad;4:k-line" data-hl="5"/>
+  <text class="k-t-mono" x="310" y="222" data-text="1:;2:SELECT ×100;3:SELECT ×2,500;4:;5:SELECT ×1;6:"></text>
+
+  <rect class="k-svc" x="470" y="30" width="230" height="90" rx="10"/>
+  <use href="#i-bolt" x="482" y="42" width="30" height="30"/>
+  <text class="k-t k-t-b" x="522" y="62">Redis</text>
+  <text class="k-t-sm" x="482" y="94" data-text="1:product:42, TTL 2 s left;2:product:42 expired;4:product:42 still missing;6:product:42, TTL 300 s">product:42, TTL 2 s left</text>
+  <text class="k-t-sm" x="482" y="110" data-text="1:;4:lock:product:42 = app1;6:lock deleted"></text>
+
+  <rect class="k-store" x="470" y="190" width="230" height="80" rx="10" data-cls="1:k-store;3:k-pod-bad;4:k-store"/>
+  <use href="#i-db" x="482" y="202" width="30" height="30"/>
+  <text class="k-t k-t-b" x="522" y="222">PostgreSQL</text>
+  <text class="k-t-sm" x="482" y="254" data-text="1:idle for this key;2:100 identical queries;3:overloaded: 500 ms each;4:recovering;5:1 query, 20 ms;6:idle for this key">idle for this key</text>
+
+  <rect class="k-box" x="20" y="282" width="680" height="30" rx="6"/>
+  <text class="k-t k-t-c" x="360" y="302" data-text="1:The flash-sale product is read 5,000 times a second, and every read is a hit.;2:The key expires. In the 20 ms a reload takes, about 100 requests miss together.;3:100 identical queries slow the database to 500 ms, so 2,500 more requests miss.;4:The fix: on a miss, SET lock:product:42 NX PX 3000. Only app1 gets the lock.;5:app1 queries the database once. app2 and app3 wait 50 ms and check the cache again.;6:app1 caches the result with a fresh TTL and deletes the lock: 1 query, not 100.">The flash-sale product is read 5,000 times a second, and every read is a hit.</text>
+</svg>
+<ol class="anim-steps">
+  <li>During the flash sale one product key, <code>product:42</code>, takes about 5,000 reads a second spread over many app servers (three are shown). Every read is a hit and the database does nothing for this product. The key has two seconds of TTL left.</li>
+  <li>The key expires. Reloading it takes about 20 ms, and in those 20 ms roughly 5,000 &times; 0.02 = 100 requests arrive, miss, and each runs the same query.</li>
+  <li>A hundred identical queries at once slow the database down, so each now takes 500 ms. The key stays missing for longer, and in half a second another 2,500 requests miss and pile on. Other pages that need the database slow down too. This feedback loop is how one expired key becomes an outage.</li>
+  <li>The fix is to let only one request reload the key. On a miss, each server tries <code>SET lock:product:42 &lt;token&gt; NX PX 3000</code>: <code>NX</code> means "only if the key does not exist", so exactly one server wins, and <code>PX 3000</code> makes the lock expire after 3 seconds in case the winner crashes. app1 wins.</li>
+  <li>app1 runs the query once. app2 and app3 lost the race, so they wait about 50 ms and read the cache again (or, if you keep a stale copy, serve that immediately). The database sees one query, not hundreds.</li>
+  <li>app1 writes the fresh value with a new TTL and deletes the lock, but only if it still holds its own token, checked in a small Lua script. The waiting servers' next reads are hits. The lab runs this with 50 threads: 50 database queries without the lock, 1 with it.</li>
+</ol>
+</figure>
+
+<p>Ways to prevent stampedes, often combined:</p>
+
+<ul>
+  <li><strong>A lock or single-flight on misses.</strong> The distributed lock in the figure lets one server in the whole fleet reload a key. Within one process, a <em>single-flight</em> group (Go's <code>singleflight</code>, Caffeine's loading cache) makes concurrent callers share one in-flight load, so a fleet of N servers runs at most N queries. Always give the lock a short expiry and release it only with your own token. This lock is an efficiency tool: if it fails now and then, the worst case is a duplicate query. Locks that protect correctness need more care, covered in <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>.</li>
+  <li><strong>Serve stale while one request refreshes.</strong> Store a "soft" expiry inside the value and a longer real TTL. After the soft expiry, the request that wins the lock refreshes the value while everyone else keeps getting the slightly old copy, so nobody waits.</li>
+  <li><strong>Probabilistic early expiration.</strong> Each reader decides on its own to refresh a little early, with a probability that rises as expiry approaches, so usually one reader refreshes before the key actually expires. The XFetch rule (Vattani and others, VLDB 2015) refreshes when <code>now - delta &times; beta &times; ln(random()) &ge; expiry</code>, where <code>delta</code> is how long a recompute takes, <code>beta</code> is a tuning factor (1 by default) and <code>random()</code> is between 0 and 1, so its logarithm is negative. No coordination is needed.</li>
+  <li><strong>Refresh-ahead</strong> or a background job that keeps known-hot keys permanently warm, so they never expire under load.</li>
+</ul>
+
+<h3 id="penetration">Cache penetration</h3>
+
+<p><strong>Penetration</strong> is traffic for keys that do not exist in the database either, so they can never be cached and every request goes straight through. A scraper walking product IDs from 1 to 100 million, a bug that requests <code>product:undefined</code>, or an attacker sending random IDs can push thousands of queries per second past a cache with a perfect hit ratio for real products. Defences:</p>
+
+<ul>
+  <li><strong>Negative caching</strong>: cache the fact that something is missing, for example store <code>null</code> under <code>product:99999999</code> for 30 to 60 seconds. Keep that TTL short and delete the entry when the item is created, or a new product stays "not found".</li>
+  <li><strong>A Bloom filter</strong> of every valid product ID in front of the cache. It is a compact bit array that answers "definitely not present" or "probably present": 2 million IDs at a 1% false-positive rate fit in about 2.4 MB, and a "definitely not" answer skips both cache and database. <a href="15-scale-techniques.html">Techniques for scale</a> explains how Bloom filters work.</li>
+  <li><strong>Validate input</strong> before touching any store (an ID must be numeric and in range) and <strong>rate limit</strong> clients that generate many misses, as covered in <a href="13-resilience-patterns.html">Resilience and fault tolerance</a>.</li>
+</ul>
+
+<h3 id="avalanche">Cache avalanche</h3>
+
+<p>An <strong>avalanche</strong> is a stampede across many keys at once: a large part of the cache expires or disappears together and the database receives a wall of misses. Common causes are keys loaded in bulk with the same TTL (a nightly import of 2 million products, each with <code>EX 3600</code>, so all expire an hour later in the same second), a cache node or cluster restart, a deploy that changes the key format so every lookup misses, and someone running <code>FLUSHALL</code> at noon. Defences:</p>
+
+<ul>
+  <li><strong>TTL jitter</strong>: add a random amount to every TTL, such as 300 seconds plus 0 to 60, so entries loaded together expire spread out over a minute.</li>
+  <li><strong>Warm the cache</strong> before it takes traffic: preload the most popular products after a restart or before a sale, and roll out key-format changes gradually.</li>
+  <li><strong>Make the cache highly available</strong> with replicas and automatic failover, so losing one node does not empty it.</li>
+  <li><strong>Protect the database</strong> on the miss path with a concurrency limit, circuit breaker or load shedding, so a cold cache degrades service instead of destroying the database. <a href="13-resilience-patterns.html">Resilience and fault tolerance</a> covers these tools.</li>
+</ul>
+
+<h3 id="hot-keys">Hot keys</h3>
+
+<p>Sharding spreads <em>different</em> keys over many cache nodes, but every read of one key goes to the one node that owns it. A <strong>hot key</strong> receives more traffic than that node can serve. During the flash sale, 2 million shoppers in a minute is about 33,000 product views a second; if each view reads <code>product:42</code> a few times, one Redis node must answer about 100,000 reads a second for one key, and at 5 KB per read that is about 500 MB/s, roughly 4 Gbit/s, from one network card. Adding nodes does not help. Defences:</p>
+
+<ul>
+  <li><strong>A local in-process cache</strong> for the hottest keys, with a TTL of a second or a few seconds. Fifty app servers each reading once per second turns 100,000 reads into 50.</li>
+  <li><strong>Key replication</strong>: store copies under <code>product:42#1</code> to <code>product:42#8</code>, which hash to different nodes, read a random copy, and delete all copies on update.</li>
+  <li><strong>Read from replicas</strong> of the owning node, accepting slightly stale data.</li>
+  <li><strong>Cache higher up</strong>: the sale page itself can be cached at the CDN for anonymous visitors for a few seconds.</li>
+</ul>
+
+<p>To find hot keys, use per-key metrics in your client library, or <code>redis-cli --hotkeys</code>, which requires an LFU eviction policy because it reads the LFU counters.</p>
+
+<h3 id="big-keys">Big keys</h3>
+
+<p>A <strong>big key</strong> is a single value that is too large: all reviews of a product in one 5 MB JSON string, or a set holding every user who ever viewed it. Every read moves the whole value across the network, Redis's single command thread is busy while it serialises or deletes it (deleting a set with millions of members with <code>DEL</code> can block the server for a noticeable time), and the shard that owns it uses more memory and bandwidth than its peers. Split big values into smaller keys (<code>reviews:42:page:1</code>), store only the fields you read, use a hash and read single fields with <code>HGET</code>, delete large keys with <code>UNLINK</code>, which frees memory in the background, and find offenders with <code>redis-cli --bigkeys</code> or <code>--memkeys</code>. Redis accepts strings up to 512 MB, but you want most values measured in kilobytes.</p>
+
+<h2 id="redis-memcached">Redis and Memcached</h2>
+
+<p>Two open-source servers dominate distributed caching. <strong>Memcached</strong> (2003) is a deliberately simple, multithreaded, in-memory store of byte strings. <strong>Redis</strong> (2009) is an in-memory data structure server that is used as a cache, but also as a session store, queue, rate limiter, leaderboard and lock service. In 2024 Redis moved from the BSD licence to source-available licences starting with version 7.4, and the Linux Foundation forked version 7.2.4 as <strong>Valkey</strong>, which stays BSD-licensed; Redis 8 later added the AGPLv3 open-source licence as an option. Valkey and Redis speak the same protocol and commands, so everything in this module applies to both, and many managed services now offer Valkey.</p>
+
+<table>
+  <thead><tr><th>Aspect</th><th>Redis (and Valkey)</th><th>Memcached</th></tr></thead>
+  <tbody>
+    <tr><td>Data model</td><td>Strings, hashes, lists, sets, sorted sets, streams, bitmaps, HyperLogLog, geospatial indexes</td><td>Byte strings only</td></tr>
+    <tr><td>Threads</td><td>Commands run one at a time on a main thread (I/O threads since 6.0), so you scale by adding shards</td><td>Multithreaded, uses every core of one machine</td></tr>
+    <tr><td>Largest value</td><td>512 MB</td><td>1 MB by default (configurable)</td></tr>
+    <tr><td>Persistence</td><td>Optional RDB snapshots and an append-only file</td><td>None: a restart starts empty</td></tr>
+    <tr><td>Replication and failover</td><td>Built-in replicas, Sentinel, Redis Cluster</td><td>None built in; clients shard keys with consistent hashing</td></tr>
+    <tr><td>Eviction</td><td>Eight policies, chosen with <code>maxmemory-policy</code></td><td>Segmented LRU per slab class</td></tr>
+    <tr><td>Extras</td><td>Lua scripts, transactions, pub/sub, client-side caching</td><td>Check-and-set (<code>cas</code>), a very small protocol</td></tr>
+    <tr><td>Choose it when</td><td>You want data structures, replication or persistence: the usual default today</td><td>You need a huge, simple blob cache that uses many cores per node</td></tr>
+  </tbody>
+</table>
+
+<h3 id="redis-data-structures">Redis data structures</h3>
+
+<p>Redis's data structures let you cache the <em>shape</em> your feature needs, and change it in place with one atomic command instead of a read, modify and write. For the shop: <strong>strings</strong> hold product JSON and counters (<code>INCR views:42</code>); a <strong>hash</strong> holds alice's cart with one field per product (<code>HINCRBY cart:alice 42 1</code>); a <strong>list</strong> holds her last 20 viewed products (<code>LPUSH</code> then <code>LTRIM</code>); a <strong>set</strong> holds a product's tags; a <strong>sorted set</strong> keeps a best-seller leaderboard ordered by score (<code>ZINCRBY</code>, <code>ZREVRANGE</code>) and is also the usual building block of sliding-window rate limiters; <strong>HyperLogLog</strong> counts unique visitors in 12 KB however many there are; <strong>geospatial</strong> indexes answer "stores near me"; and <strong>streams</strong> are a small append-only log. Every key can have its own TTL.</p>
+
+<h3 id="redis-scaling">Replication and Redis Cluster</h3>
+
+<p>A Redis <strong>replica</strong> keeps a copy of its primary's data and can serve reads. Replication is asynchronous, so a replica can be slightly behind and a failover can lose the last writes the old primary acknowledged; for a cache that is usually acceptable. <strong>Redis Sentinel</strong> watches a primary and its replicas and promotes a replica if the primary fails. When one primary is not enough, <strong>Redis Cluster</strong> shards the keyspace: every key belongs to one of <strong>16,384 hash slots</strong>, computed as <code>CRC16(key) mod 16384</code>, and each primary owns a range of slots, with replicas for failover. Clients learn the slot map and are redirected (<code>MOVED</code>) when it changes, and adding a node moves some slots rather than rehashing every key.</p>
+
+<p>Commands that touch several keys work only when all the keys are in the same slot. A <strong>hash tag</strong> controls that: only the part of the key inside braces is hashed, so <code>{user:alice}:cart</code> and <code>{user:alice}:profile</code> land in the same slot. Memcached has no cluster mode; its clients spread keys over servers with consistent hashing, the technique shown in <a href="05-load-balancing.html">Load balancing</a>. Replication and sharding in general, including hot partitions, are the subject of <a href="08-replication-sharding.html">Replication and sharding</a>.</p>
+
+<h3 id="redis-persistence">Persistence: RDB and AOF</h3>
+
+<p>Redis keeps everything in memory but can write it to disk in two ways. <strong>RDB</strong> snapshots write the whole dataset to a compact file every so often (the default configuration saves after 3,600 seconds if at least 1 key changed, 300 seconds if 100 changed, or 60 seconds if 10,000 changed); restarts are fast, but you lose writes since the last snapshot, and the snapshot forks the process, which needs spare memory for pages that change while it runs. The <strong>AOF</strong> (append-only file) logs every write; with the default <code>appendfsync everysec</code> you lose at most about a second of writes, and <code>always</code> trades speed for durability. AOF is off by default (<code>appendonly no</code>), and you can combine both. For a pure cache, persistence mainly buys a warm restart instead of a cold one; for sessions or carts kept only in Redis, it is what separates a restart from data loss.</p>
+
+<h2 id="designing-a-cache">Designing the shop's cache</h2>
+
+<h3 id="what-to-cache">What to cache</h3>
+
+<p>Cache data that is read much more often than it changes, is expensive to produce, and can be slightly old. For the shop that means product details and images, category and home pages, results for popular searches (with short TTLs), computed recommendations, sessions and rate-limit counters. Do <strong>not</strong> cache, or cache only for display, anything that must be exact at the moment of use: the stock decrement and payment at checkout, order state, account balances. Per-user data with little reuse belongs in the database unless it is read on every request, like a session. And be careful with data that varies by user, locale or currency: the key must include everything the value depends on, or bob will see alice's cart.</p>
+
+<h3 id="cache-sizing">Sizing the cache</h3>
+
+<p>Estimate as in <a href="02-estimation.html">Back-of-the-envelope estimation</a>. Say a product is about 2 KB of JSON: all 2 million products are 2,000,000 &times; 2 KB = 4 GB. With Redis's per-key overhead and memory fragmentation, budget about 1.5 times that, 6 GB, which fits comfortably in memory, so the simplest plan is to let the whole catalogue be cached rather than reason about a hot set. If it did not fit, the 20% of products that get most views (0.8 GB raw) would carry nearly all the hit ratio. Sessions add 10 million daily users &times; about 1 KB = 10 GB at most, kept on a separate instance with persistence.</p>
+
+<p>Then check throughput. 35,000 requests per second at peak, each reading the cache two or three times, is about 100,000 operations per second. A single Redis node can serve on the order of 100,000 simple operations per second, but you want headroom for the flash sale and a node failure, so a small cluster of three primaries with one replica each is a sensible start. Network matters too: 100,000 reads of 2 KB is 200 MB/s, about 1.6 Gbit/s across the cluster.</p>
+
+<h3 id="consistency-expectations">How fresh is fresh enough?</h3>
+
+<p>Decide staleness per field, together with the product owner, and write it down:</p>
+
+<ul>
+  <li><strong>Descriptions and images</strong> can lag for minutes or hours.</li>
+  <li><strong>Prices on product pages</strong> may lag for seconds: delete on write, CDC invalidation as a backstop, TTL of a few minutes. Checkout re-reads the price from the database, so nobody is charged a stale price.</li>
+  <li><strong>Stock levels</strong> on pages are approximate ("in stock", "only 3 left") with TTLs of seconds; the authoritative decrement happens in the database, or in an atomic Redis counter during a flash sale, which the <a href="17-capstone-flash-sale.html">capstone</a> designs in full.</li>
+  <li><strong>Read-your-writes</strong>: after alice changes her delivery address she must see the new one. Delete her cached profile before responding to the update, or read her own profile from the database for a short time after she writes it. Other people seeing it a second later is fine.</li>
+</ul>
+
+<p>Consistency models such as read-your-writes and eventual consistency are defined precisely in <a href="09-consistency-consensus.html">Consistency, CAP and consensus</a>.</p>
+
+<h2 id="common-mistakes">Common mistakes</h2>
+
+<ul>
+  <li><strong>Entries without a TTL,</strong> so a lost invalidation leaves wrong data in the cache forever.</li>
+  <li><strong>A cache key that misses a dimension,</strong> such as the user, locale, currency or permissions, so one customer sees another's data. This is a security incident, not just a bug.</li>
+  <li><strong>Updating the cache on write instead of deleting,</strong> or deleting before the database write, both of which leave stale values behind.</li>
+  <li><strong>No memory limit, or <code>noeviction</code> on a cache,</strong> so a full cache starts failing writes instead of evicting.</li>
+  <li><strong>Treating the cache as the source of truth by accident:</strong> write-back without durability, or sessions on an instance that evicts.</li>
+  <li><strong>No plan for a cold or missing cache.</strong> If the database cannot survive the cache being empty, you need warm-up, load shedding and highly available cache nodes.</li>
+  <li><strong>Long timeouts on cache calls,</strong> so a sick cache makes every request slower than having no cache. Give cache calls short timeouts (tens of milliseconds) and treat an error as a miss.</li>
+  <li><strong>Identical TTLs on bulk-loaded keys,</strong> which expire together and cause an avalanche.</li>
+  <li><strong>Running <code>KEYS *</code> in production,</strong> which walks the whole keyspace on Redis's single command thread and blocks it. Use <code>SCAN</code>.</li>
+  <li><strong>Watching only the overall hit ratio.</strong> Track it per key prefix, along with miss latency, evictions and memory, or one bad key pattern hides behind a good average.</li>
+</ul>
+
+<h2 id="trade-offs">Trade-offs at a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th><th>Use when</th></tr></thead>
+  <tbody>
+    <tr><td>In-process cache</td><td>Sub-microsecond reads, no network</td><td>One copy per instance, hard to invalidate, cold after deploys</td><td>Small, very hot data that tolerates seconds of staleness</td></tr>
+    <tr><td>Distributed cache</td><td>One shared copy, one delete invalidates, survives deploys</td><td>A network hop, serialisation, another system to run</td><td>Most application caching</td></tr>
+    <tr><td>Cache-aside</td><td>Simple, resilient, caches only what is read</td><td>Slow first reads, stale windows, logic in the app</td><td>The default for read-heavy data</td></tr>
+    <tr><td>Write-through</td><td>Fresh reads right after writes</td><td>Slower writes, dual-write care, cache full of unread data</td><td>Data read soon after it is written</td></tr>
+    <tr><td>Write-back</td><td>Fastest writes, coalesced database writes</td><td>Data loss on crash, database lags</td><td>Counters and metrics</td></tr>
+    <tr><td>Short TTL</td><td>Fresher data, bounded staleness</td><td>More misses and database load</td><td>Prices, stock, anything that changes often</td></tr>
+    <tr><td>Long TTL plus explicit invalidation</td><td>High hit ratio</td><td>Invalidation code, races, a missed delete lingers</td><td>Data that changes rarely but must update promptly</td></tr>
+    <tr><td><code>allkeys-lru</code></td><td>Keeps recently used data, robust default</td><td>Scans can flush the hot set</td><td>General-purpose caches</td></tr>
+    <tr><td><code>allkeys-lfu</code></td><td>Keeps popular data through scans</td><td>Slower to adopt newly popular keys</td><td>Stable, highly skewed popularity</td></tr>
+    <tr><td>Redis</td><td>Data structures, replication, persistence, cluster</td><td>One command thread per shard, licence choices</td><td>The usual default</td></tr>
+    <tr><td>Memcached</td><td>Multithreaded simplicity</td><td>Blobs only, no persistence or replication</td><td>Very large, simple blob caches</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: Redis in front of a slow database</h2>
+<p class="lab-goal">Run Redis 7.4 on port 6379 on the <code>sdlab</code> Docker network and put it in front of a deliberately slow SQLite "database" of 2,000 products. Build a cache-aside helper with TTLs, jitter and negative caching, measure a miss against a hit, watch the hit ratio in <code>INFO stats</code>, fill a 2 MB Redis under <code>noeviction</code> and <code>allkeys-lru</code>, then cause a stampede and fix it with a <code>SET NX PX</code> lock. You need Docker, Python 3.10 or later and a terminal; it takes about 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create a working folder and the shared Docker network (the second command does nothing if <code>sdlab</code> already exists from another lab).</p>
+<pre class="shell"><code>mkdir -p ~/sd-caching-lab &amp;&amp; cd ~/sd-caching-lab
+docker network inspect sdlab &gt;/dev/null 2&gt;&amp;1 || docker network create sdlab</code></pre>
+</li>
+<li>
+<p>Start Redis and check that it answers. Note the default eviction policy: <code>noeviction</code>, with no memory limit.</p>
+<pre class="shell"><code>docker run -d --name redis --network sdlab -p 6379:6379 redis:7.4
+sleep 1
+docker exec redis redis-cli PING
+docker exec redis redis-cli CONFIG GET maxmemory-policy</code></pre>
+<pre class="output"><code>PONG
+maxmemory-policy
+noeviction</code></pre>
+</li>
+<li>
+<p>Create a Python virtual environment and install the Redis client, pinned to a known version. Keep this terminal: the later steps run inside the environment.</p>
+<pre class="shell"><code>python3 -m venv .venv
+source .venv/bin/activate
+pip install redis==5.2.1</code></pre>
+</li>
+<li>
+<p>Save the "database". It is SQLite from the standard library with 2,000 products, made deliberately slow: each query sleeps 50 ms multiplied by the number of queries running at that moment, a crude model of a database that slows down as identical queries pile up. It also counts every query it runs.</p>
+<pre class="shell"><code>cat &gt; shopdb.py &lt;&lt;'EOF'
+import sqlite3
+import threading
+import time
+
+DB = "shop.db"
+QUERY_DELAY = 0.05
+queries = 0
+_in_flight = 0
+_lock = threading.Lock()
+
+
+def setup(n=2000):
+    con = sqlite3.connect(DB)
+    con.execute("DROP TABLE IF EXISTS products")
+    con.execute("CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price_cents INTEGER, stock INTEGER)")
+    con.executemany(
+        "INSERT INTO products VALUES (?, ?, ?, ?)",
+        [(i, f"Product {i}", 500 + (i * 37) % 9500, 100) for i in range(1, n + 1)],
+    )
+    con.commit()
+    con.close()
+
+
+def fetch_product(pid):
+    global queries, _in_flight
+    with _lock:
+        queries += 1
+        _in_flight += 1
+        busy = _in_flight
+    # A crude busy database: each query takes QUERY_DELAY seconds
+    # times the number of queries running at the same moment.
+    time.sleep(QUERY_DELAY * busy)
+    try:
+        con = sqlite3.connect(DB)
+        row = con.execute(
+            "SELECT id, name, price_cents, stock FROM products WHERE id = ?", (pid,)
+        ).fetchone()
+        con.close()
+    finally:
+        with _lock:
+            _in_flight -= 1
+    if row is None:
+        return None
+    return {"id": row[0], "name": row[1], "price_cents": row[2], "stock": row[3]}
+
+
+def set_price(pid, cents):
+    con = sqlite3.connect(DB)
+    con.execute("UPDATE products SET price_cents = ? WHERE id = ?", (cents, pid))
+    con.commit()
+    con.close()
+
+
+if __name__ == "__main__":
+    setup()
+    print("shop.db ready with 2000 products")
+EOF
+python3 shopdb.py</code></pre>
+<pre class="output"><code>shop.db ready with 2000 products</code></pre>
+</li>
+<li>
+<p>Save the cache-aside helper. Reads check Redis first and fill it on a miss with a TTL of 300 seconds plus up to 60 seconds of jitter; products that do not exist are cached as <code>null</code> for 30 seconds (negative caching); a price change writes the database and then deletes the key.</p>
+<pre class="shell"><code>cat &gt; cache.py &lt;&lt;'EOF'
+import json
+import random
+
+import redis
+
+import shopdb
+
+r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
+TTL = 300
+
+
+def key(pid):
+    return f"product:{pid}"
+
+
+def get_product(pid):
+    cached = r.get(key(pid))
+    if cached is not None:
+        return json.loads(cached)
+    product = shopdb.fetch_product(pid)
+    if product is None:
+        # Negative caching: remember "no such product" for 30 seconds.
+        r.set(key(pid), "null", ex=30)
+        return None
+    # TTL jitter: 300 to 360 seconds, so keys loaded together expire apart.
+    r.set(key(pid), json.dumps(product), ex=TTL + random.randint(0, 60))
+    return product
+
+
+def update_price(pid, cents):
+    shopdb.set_price(pid, cents)
+    r.delete(key(pid))
+EOF</code></pre>
+</li>
+<li>
+<p>Time a miss against a hit, a price change and a missing product.</p>
+<pre class="shell"><code>cat &gt; demo.py &lt;&lt;'EOF'
+import time
+
+import cache
+import shopdb
+
+
+def timed(label, pid):
+    start = time.perf_counter()
+    product = cache.get_product(pid)
+    ms = (time.perf_counter() - start) * 1000
+    price = product["price_cents"] if product else None
+    print(f"{label:&lt;30} {ms:7.2f} ms   price_cents={price}")
+
+
+cache.r.delete("product:42", "product:999999")
+timed("product 42, first read", 42)
+timed("product 42, second read", 42)
+cache.update_price(42, 1999)
+timed("product 42, after price change", 42)
+timed("product 42, again", 42)
+timed("product 999999, first read", 999999)
+timed("product 999999, second read", 999999)
+print("database queries:", shopdb.queries)
+EOF
+python3 demo.py</code></pre>
+<pre class="output"><code>product 42, first read           52.64 ms   price_cents=2054
+product 42, second read           0.41 ms   price_cents=2054
+product 42, after price change   51.87 ms   price_cents=1999
+product 42, again                 0.38 ms   price_cents=1999
+product 999999, first read       51.12 ms   price_cents=None
+product 999999, second read       0.36 ms   price_cents=None
+database queries: 3</code></pre>
+<p>A hit is over a hundred times faster than a miss, and six reads cost three queries. The delete in <code>update_price</code> made the next read fetch the new price, and the second read of the missing product was answered by the negative cache entry.</p>
+</li>
+<li>
+<p>Look at the entries in Redis. The TTL of <code>product:42</code> is somewhere between 300 and 360 seconds because of the jitter, and the negative entry is just the string <code>null</code> with a short TTL.</p>
+<pre class="shell"><code>docker exec redis redis-cli GET product:42
+docker exec redis redis-cli TTL product:42
+docker exec redis redis-cli GET product:999999
+docker exec redis redis-cli TTL product:999999</code></pre>
+<pre class="output"><code>{"id": 42, "name": "Product 42", "price_cents": 1999, "stock": 100}
+331
+null
+24</code></pre>
+</li>
+<li>
+<p>Send skewed traffic: 2,000 reads from 20 threads, 80% of them to the 100 most popular products. The script reads Redis's own hit and miss counters from <code>INFO stats</code> before and after. Run it twice.</p>
+<pre class="shell"><code>cat &gt; traffic.py &lt;&lt;'EOF'
+import random
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import cache
+import shopdb
+
+shopdb.QUERY_DELAY = 0.005
+reads = int(sys.argv[1]) if len(sys.argv) &gt; 1 else 2000
+
+
+def pick():
+    # 80% of reads go to the 100 most popular products.
+    if random.random() &lt; 0.8:
+        return random.randint(1, 100)
+    return random.randint(101, 2000)
+
+
+before = cache.r.info("stats")
+start = time.perf_counter()
+with ThreadPoolExecutor(max_workers=20) as pool:
+    list(pool.map(lambda _: cache.get_product(pick()), range(reads)))
+elapsed = time.perf_counter() - start
+after = cache.r.info("stats")
+hits = after["keyspace_hits"] - before["keyspace_hits"]
+misses = after["keyspace_misses"] - before["keyspace_misses"]
+print(f"{reads} reads in {elapsed:.1f} s, {shopdb.queries} database queries")
+print(f"hit ratio {hits / (hits + misses):.1%}")
+EOF
+python3 traffic.py
+python3 traffic.py</code></pre>
+<pre class="output"><code>2000 reads in 2.3 s, 484 database queries
+hit ratio 75.8%
+2000 reads in 1.2 s, 292 database queries
+hit ratio 85.4%</code></pre>
+<p>The popular products were cached during the first run, so the second run misses mostly in the long tail: products read so rarely that each read is the first in a while. That is the shape of real traffic, and why the last few percent of hit ratio are the hardest to win. The same counters are visible directly:</p>
+<pre class="shell"><code>docker exec redis redis-cli INFO stats | grep -E 'keyspace_(hits|misses)'</code></pre>
+<pre class="output"><code>keyspace_hits:3227
+keyspace_misses:779</code></pre>
+</li>
+<li>
+<p>Now make memory run out. Empty Redis, give it a 2 MB limit, and write 1 KB values until something gives. With the default <code>noeviction</code> policy, Redis refuses writes once it is full.</p>
+<pre class="shell"><code>docker exec redis redis-cli FLUSHALL
+docker exec redis redis-cli CONFIG SET maxmemory 2mb
+cat &gt; fill.py &lt;&lt;'EOF'
+import redis
+
+r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
+value = "x" * 1000
+written = 0
+try:
+    for i in range(5000):
+        r.set(f"filler:{i}", value)
+        written += 1
+except redis.exceptions.ResponseError as err:
+    print(f"write {written + 1} failed: {type(err).__name__}: {err}")
+print(f"keys stored: {r.dbsize()}")
+EOF
+python3 fill.py
+docker exec redis redis-cli INFO memory | grep -E '^(used_memory_human|maxmemory_human|maxmemory_policy):'</code></pre>
+<pre class="output"><code>OK
+OK
+write 838 failed: OutOfMemoryError: command not allowed when used memory &gt; 'maxmemory'.
+keys stored: 837
+used_memory_human:2.00M
+maxmemory_human:2.00M
+maxmemory_policy:noeviction</code></pre>
+<p>The exact count depends on how much memory Redis itself uses. Reads still work; only commands that need more memory fail. For a cache that is the wrong behaviour.</p>
+</li>
+<li>
+<p>Switch to <code>allkeys-lru</code> and run a script that writes 3,000 keys nobody reads again, then 50 "hot" keys that it reads again a couple of seconds later, then 300 new keys. Each write now evicts something instead of failing.</p>
+<pre class="shell"><code>docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
+cat &gt; lru.py &lt;&lt;'EOF'
+import time
+
+import redis
+
+r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
+value = "x" * 1000
+
+
+def count(pattern):
+    return sum(1 for _ in r.scan_iter(pattern, count=1000))
+
+
+# 3,000 keys that are written once and never read again.
+for i in range(3000):
+    r.set(f"old:{i}", value)
+time.sleep(1.5)
+# 50 hot keys, written later and read again below.
+for i in range(50):
+    r.set(f"hot:{i}", value)
+time.sleep(2)
+for i in range(50):
+    r.get(f"hot:{i}")
+# 300 new keys force more evictions.
+for i in range(300):
+    r.set(f"new:{i}", value)
+print("hot keys left:", count("hot:*"), "of 50")
+print("new keys left:", count("new:*"), "of 300")
+print("old keys left:", count("old:*"), "of 3000")
+print("filler keys left:", count("filler:*"))
+EOF
+python3 lru.py
+docker exec redis redis-cli INFO stats | grep evicted_keys</code></pre>
+<pre class="output"><code>OK
+hot keys left: 50 of 50
+new keys left: 300 of 300
+old keys left: 487 of 3000
+filler keys left: 0
+evicted_keys:3350</code></pre>
+<p>The keys that were used recently survived and the ones nobody touched were evicted, oldest first: the filler keys, then most of the old ones. The pauses in the script matter because Redis's LRU clock ticks once per second. Your counts will differ a little, because Redis samples keys rather than keeping an exact order.</p>
+</li>
+<li>
+<p>Remove the memory limit, restore the default policy and empty Redis for the last experiment.</p>
+<pre class="shell"><code>docker exec redis redis-cli CONFIG SET maxmemory 0
+docker exec redis redis-cli CONFIG SET maxmemory-policy noeviction
+docker exec redis redis-cli FLUSHALL</code></pre>
+</li>
+<li>
+<p>Cause a stampede. The script deletes <code>product:42</code> and releases 50 threads at the same instant to read it. Without protection every thread misses and queries the database. With the <code>lock</code> argument each thread that misses tries <code>SET lock:product:42 &lt;token&gt; NX PX 3000</code>; the one winner checks the cache again, loads the product and caches it, then releases the lock with a Lua script that deletes it only if it still holds its own token. The losers wait 50 ms and read the cache again.</p>
+<pre class="shell"><code>cat &gt; stampede.py &lt;&lt;'EOF'
+import json
+import sys
+import threading
+import time
+import uuid
+
+import redis
+
+import shopdb
+
+r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
+KEY = "product:42"
+LOCK = "lock:product:42"
+use_lock = len(sys.argv) &gt; 1 and sys.argv[1] == "lock"
+
+# Delete the lock only if it still holds our own token.
+release = r.register_script("""
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+""")
+
+
+def load():
+    product = shopdb.fetch_product(42)
+    r.set(KEY, json.dumps(product), ex=300)
+    return product
+
+
+def get_naive():
+    cached = r.get(KEY)
+    if cached is not None:
+        return json.loads(cached)
+    return load()
+
+
+def get_with_lock():
+    while True:
+        cached = r.get(KEY)
+        if cached is not None:
+            return json.loads(cached)
+        token = str(uuid.uuid4())
+        if r.set(LOCK, token, nx=True, px=3000):
+            try:
+                # Another request may have filled the cache meanwhile.
+                cached = r.get(KEY)
+                if cached is not None:
+                    return json.loads(cached)
+                return load()
+            finally:
+                release(keys=[LOCK], args=[token])
+        time.sleep(0.05)
+
+
+get = get_with_lock if use_lock else get_naive
+barrier = threading.Barrier(50)
+
+
+def worker():
+    barrier.wait()
+    get()
+
+
+r.delete(KEY)
+start = time.perf_counter()
+threads = [threading.Thread(target=worker) for _ in range(50)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+elapsed = time.perf_counter() - start
+mode = "with lock" if use_lock else "without lock"
+print(f"{mode}: {elapsed:.2f} s for 50 reads, database queries: {shopdb.queries}")
+EOF
+python3 stampede.py
+python3 stampede.py lock</code></pre>
+<pre class="output"><code>without lock: 2.53 s for 50 reads, database queries: 50
+with lock: 0.12 s for 50 reads, database queries: 1</code></pre>
+<p>Fifty identical queries made the simulated database crawl; with the lock it ran one query and everyone was served in about two query times. Run <code>python3 stampede.py lock</code> again while watching <code>docker exec redis redis-cli MONITOR</code> in a second terminal (stop it with <code>Ctrl-C</code>) to see the <code>SET ... NX PX</code> calls and the single winner.</p>
+</li>
+<li>
+<p>Clean up: leave the virtual environment, remove the container and the network (Docker refuses to remove the network if another lab still uses it, which is fine), then the folder.</p>
+<pre class="shell"><code>deactivate
+docker rm -f redis
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-caching-lab</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker run -d --name redis --network sdlab -p 6379:6379 redis:7.4</code></td><td>Run Redis 7.4 on the lab network, reachable on port 6379.</td></tr>
+    <tr><td><code>docker exec redis redis-cli PING</code></td><td>Check that Redis answers (<code>PONG</code>).</td></tr>
+    <tr><td><code>docker exec redis redis-cli GET product:42</code></td><td>Read a cached value; <code>(nil)</code> in an interactive session means a miss.</td></tr>
+    <tr><td><code>docker exec redis redis-cli TTL product:42</code></td><td>Seconds until the key expires (<code>-1</code>: no TTL, <code>-2</code>: no such key).</td></tr>
+    <tr><td><code>docker exec redis redis-cli INFO stats | grep -E 'keyspace_(hits|misses)'</code></td><td>Show Redis's cumulative hit and miss counters.</td></tr>
+    <tr><td><code>docker exec redis redis-cli CONFIG SET maxmemory 2mb</code></td><td>Limit Redis's memory, which enables eviction.</td></tr>
+    <tr><td><code>docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru</code></td><td>Evict the least recently used keys when memory is full.</td></tr>
+    <tr><td><code>docker exec redis redis-cli INFO stats | grep evicted_keys</code></td><td>Count keys evicted since Redis started.</td></tr>
+    <tr><td><code>docker exec redis redis-cli FLUSHALL</code></td><td>Delete every key. Never on a production cache at peak.</td></tr>
+    <tr><td><code>SET lock:product:42 &lt;token&gt; NX PX 3000</code></td><td>Take a lock that only one client can win and that expires after 3 seconds.</td></tr>
+    <tr><td><code>docker exec redis redis-cli --bigkeys</code></td><td>Scan for the largest keys of each type.</td></tr>
+    <tr><td><code>docker exec redis redis-cli --hotkeys</code></td><td>Scan for the most frequently used keys (needs an LFU policy).</td></tr>
+    <tr><td><code>docker exec redis redis-cli MONITOR</code></td><td>Print every command Redis receives; for debugging only, it slows Redis down.</td></tr>
+    <tr><td><code>python3 -m venv .venv &amp;&amp; source .venv/bin/activate</code></td><td>Create and enter a Python virtual environment.</td></tr>
+    <tr><td><code>docker rm -f redis</code></td><td>Stop and remove the lab's Redis container.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>The shop's product cache hits 95% of 35,000 reads per second. A tuning change lifts it to 99%. By how much does database read load fall, and why is that bigger than the change in hit ratio suggests?</summary>
+  <div><p>From 5% of 35,000 = 1,750 to 1% = 350 queries per second, a fivefold drop. The database sees the <em>miss</em> ratio, which went from 5% to 1%; a four-point change in hit ratio is an 80% cut in misses. The average read barely changes (about 1.95 ms to 1.19 ms), but the database's headroom changes enormously.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>In cache-aside, why should the write path delete the cached entry rather than write the new value into it, and why after the database commit rather than before?</summary>
+  <div><p>Two concurrent writers can update the database in one order and the cache in the other, leaving an old value cached next to a newer one in the database; two deletes cannot conflict that way. Deleting before the commit opens a window in which a reader misses, reads the old row from the database and caches it again, so the delete must come after the write is durable.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Even with delete-after-commit, a product occasionally shows an old price for a full five minutes after a change. What race causes it, and name two fixes.</summary>
+  <div><p>The stale-set race: a reader missed and read the old row before the write, the writer committed and deleted the (absent) key, and then the reader's <code>SET</code> of the old value landed, living for a whole TTL. Fixes: a shorter TTL to bound it, a delayed second delete, leases that reject sets issued before an invalidation, or version checks that refuse to overwrite a newer value. Checkout should read the price from the database regardless.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>At the start of the flash sale, the database's CPU jumps to 100% every five minutes, exactly when <code>product:42</code> expires. What is happening, and what would you change?</summary>
+  <div><p>A cache stampede: thousands of requests miss the hot key together and all run the same query, which slows the database and lengthens the window. Let only one request reload the key (a <code>SET NX PX</code> lock or single-flight), serve the stale value while it refreshes, refresh it early (refresh-ahead or probabilistic early expiration), and add a short-lived in-process cache for this one key, which also deals with it being a hot key.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The cache hit ratio for real products is 99%, yet the database is busy serving lookups for product IDs that do not exist, sent by a scraper. What is this called, and how do you stop it?</summary>
+  <div><p>Cache penetration: keys that do not exist anywhere can never be cached, so every request reaches the database. Cache "not found" results briefly (negative caching), put a Bloom filter of valid IDs in front, validate IDs before any lookup, and rate limit clients that produce many misses.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A nightly job loads all 2 million products into Redis at 01:00 with <code>EX 3600</code>. What happens at about 02:00, and what is the simplest fix?</summary>
+  <div><p>A cache avalanche: all 2 million keys expire within moments of each other, so for a while nearly every read misses and the database takes the full read load. Add random jitter to every TTL (for example 3,600 seconds plus 0 to 600) so expiries spread out, and protect the database's miss path with concurrency limits or load shedding.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A team runs Redis as a cache with its default configuration. Months later, writes start failing or the machine runs out of memory. Why, and what should they have configured?</summary>
+  <div><p>By default <code>maxmemory</code> is 0 (no limit) and the policy is <code>noeviction</code>, so Redis grows until the operating system runs out of memory, or, once a limit is set, rejects writes with an <code>OOM</code> error instead of evicting. A cache needs a <code>maxmemory</code> below the machine's memory and a policy such as <code>allkeys-lru</code> or <code>allkeys-lfu</code>, plus a TTL on entries.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Someone proposes write-back caching for orders so that checkout feels faster. What is the risk, and what would you suggest instead?</summary>
+  <div><p>With write-back the order exists only in the cache until the next flush, so a cache crash or failover silently loses orders that customers were told succeeded, and the database (and every service reading it) lags behind. Orders must be written durably to the database first. Speed up checkout in other ways: cache the product and price data that checkout <em>reads</em>, keep the transaction small, and move slow follow-up work (emails, analytics) to a queue.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>A cache keeps copies of data from a slower source of truth. It pays off when access is skewed and reads far outnumber writes, and it saves both latency and database load.</li>
+  <li>Effective latency is <code>h &times; cache + (1 - h) &times; origin</code>, but the origin sees the miss ratio: going from 90% to 99% hits cuts database load tenfold. Once the database depends on that, the cache is load-bearing and needs a plan for when it is cold or gone.</li>
+  <li>Caches live at every layer, from the browser and CDN to in-process maps, Redis and the database buffer pool. Nearer is faster but harder to invalidate.</li>
+  <li>Cache-aside (read through the cache, fill on a miss, delete on write) is the default. Read-through moves loading into the cache, refresh-ahead keeps hot keys warm, write-through keeps the cache fresh at the cost of slower writes, write-back is fast but can lose data, write-around keeps written-but-unread data out.</li>
+  <li>Give a cache a memory limit and an eviction policy: LRU is the usual default, LFU keeps stable favourites. Redis defaults to no limit and <code>noeviction</code>, which is wrong for a cache.</li>
+  <li>Invalidate with TTLs as the safety net, delete after the database commit, versioned keys for groups, and CDC events when many writers exist. Decide per field how stale is acceptable, and never serve money or stock decisions from the cache.</li>
+  <li>Guard against stampedes (locks, single-flight, early refresh), penetration (negative caching, Bloom filters), avalanches (TTL jitter, warm-up, highly available caches), hot keys (local caches, key copies) and big keys (split them).</li>
+  <li>Redis offers data structures, replication, persistence and a 16,384-slot cluster; Memcached is a simple multithreaded blob cache. Size the cache from the working set and the operation rate, with headroom.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

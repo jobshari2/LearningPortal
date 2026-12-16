@@ -1,0 +1,1523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capstone: design a flash sale end to end | System Design | Field Guide</title>
+<meta name="description" content="An end-to-end system design walkthrough: a flash sale of 10,000 units to 2 million shoppers. Requirements, estimates, API, data model, a two-region architecture, one checkout traced through DNS, CDN, waiting room, gateway, Redis, PostgreSQL, outbox, Kafka and payments, deep dives on overselling and sagas, failure drills, SLOs and a hands-on Redis and PostgreSQL lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="system-design" data-module="capstone-flash-sale">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">17</p>
+  <h1>Capstone: design a flash sale end to end</h1>
+  <p class="plate-lede">Put every building block to work at once: take the shop's busiest minute from requirements and estimates to a two-region design, follow one checkout through every component, then break the system on purpose and watch it recover.</p>
+</header>
+
+<p class="lede">On Friday at 12:00 the shop releases 10,000 pairs of its own Aurora headphones at half price. Marketing expects two million people to be waiting. For one minute the shop will see more traffic than on any normal day's peak, almost all of it aimed at a single product and a single number: how many pairs are left. Sell one pair too many and you owe someone an apology and a refund; fall over and you lose the sale and the trust of two million customers.</p>
+
+<p>The previous sixteen modules taught the building blocks one at a time. This module uses them together, in the order a real design review would: requirements, estimates, API, data, a high-level design, deep dives on the hard parts, failure drills, operations and a final review of the trade-offs. Every section names the module that teaches its idea in full, so you can jump back whenever something is new. The shop is the one you know from the rest of the track: <code>www.shop.example</code> for the web, <code>api.shop.example</code> for the API, and customers alice and bob.</p>
+
+<div class="callout tip">
+  <strong>How to use this module</strong>
+  <p>Read it once straight through for the story. Then try the exercise properly: close the page after <a href="#estimates">the estimates</a>, sketch your own design on paper, and come back to compare. The <a href="#variations">variations</a> at the end change one requirement each and make good interview practice.</p>
+</div>
+
+<h2 id="the-brief">The brief</h2>
+
+<p>Think of a box office on the morning a famous band's tour goes on sale. Thousands of fans are outside before the doors open. A good box office hands out numbered tickets at the door, lets people in a few at a time, keeps one list of which seats are sold, gives you ten minutes to pay for the seat you picked, and never sells seat 14B twice. A bad one opens the doors at nine and lets everyone rush the counter. Our job is to build the good box office in software.</p>
+
+<p>The product team's brief, as it arrived:</p>
+
+<div class="panel">
+  <h4>Aurora drop, Friday 12:00 UTC</h4>
+  <ul>
+    <li>10,000 pairs of Aurora headphones at 99.00, one pair per customer account.</li>
+    <li>A shopper who gets a pair has 10 minutes to pay; after that it goes back on sale.</li>
+    <li>Shoppers are mostly in Europe and North America. Expect 2 million in the first minute and a long tail of latecomers.</li>
+    <li>The rest of the shop must keep working normally during the drop.</li>
+    <li>Last year's drop sold 1,300 units more than we had and the site was down for 20 minutes. Neither can happen again.</li>
+  </ul>
+</div>
+
+<p>We will follow the design process from <a href="01-what-is-system-design.html">module 01</a>, one step per section:</p>
+
+<ol>
+  <li><a href="#requirements">Requirements</a>: what must it do, and how well?</li>
+  <li><a href="#estimates">Estimates</a>: how big is the problem, and which number hurts?</li>
+  <li><a href="#api">API</a> and <a href="#data-model">data</a>: the contract and where each piece of data lives.</li>
+  <li><a href="#high-level">High-level design</a>: from one server to the sale-day architecture.</li>
+  <li><a href="#trace">One checkout, end to end</a>: alice's request through every component.</li>
+  <li><a href="#deep-dives">Deep dives</a>: overselling, the waiting room, the checkout saga and the read load.</li>
+  <li><a href="#multi-region">Two regions</a>, <a href="#failure-drills">failure drills</a> and <a href="#operations">running the day</a>.</li>
+  <li><a href="#review">Review</a>: every trade-off we made, and what we gave up.</li>
+</ol>
+
+<h2 id="requirements">Step 1: requirements</h2>
+
+<p>Requirements come first because every later choice is a trade-off, and you cannot judge a trade-off without knowing what matters. <a href="01-what-is-system-design.html">Module 01</a> splits them into <strong>functional requirements</strong> (what the system does) and <strong>non-functional requirements</strong> (how well it must do it). For a flash sale, the non-functional ones decide almost everything.</p>
+
+<h3 id="functional">Functional requirements</h3>
+
+<ul>
+  <li><strong>See the drop.</strong> Anyone can load the Aurora page, see the price, a countdown and a rough stock level.</li>
+  <li><strong>Wait in line.</strong> From 11:55 shoppers can join a queue. At 12:00 they are let in a few at a time.</li>
+  <li><strong>Hold a pair.</strong> A shopper who is let in can hold one unit for 10 minutes, or is told clearly that it is sold out.</li>
+  <li><strong>Pay.</strong> The shopper pays for the held unit; the order is confirmed and an email is sent.</li>
+  <li><strong>Give back.</strong> Holds that are not paid in time go back on sale, to people still waiting.</li>
+  <li><strong>Check.</strong> Shoppers can see their order; staff can see units held, paid and left in real time.</li>
+</ul>
+
+<h3 id="non-functional">Non-functional requirements</h3>
+
+<table>
+  <thead><tr><th>Quality</th><th>Target</th><th>Why it matters here</th></tr></thead>
+  <tbody>
+    <tr><td>Correctness</td><td>Never more than 10,000 units sold, never two per account, never a double charge</td><td>Hard invariants: one violation is a refund, an apology and a news story. They are not percentages.</td></tr>
+    <tr><td>Availability</td><td>Drop page and queue 99.99% during the event window; checkout 99.9%</td><td>Over a one-hour event 99.99% allows 0.36 seconds of failure. The page is the front door: if it is down, nothing else matters.</td></tr>
+    <tr><td>Latency</td><td>Page p99 under 200 ms; a hold answered in under 300 ms at p99; queue status under 100 ms</td><td>A slow answer looks like a broken one, and impatient shoppers retry, which multiplies load (<a href="13-resilience-patterns.html">module 13</a>).</td></tr>
+    <tr><td>Fairness</td><td>Arrive earlier, get in earlier; a random order for everyone already waiting at 12:00; bots limited</td><td>Without it the fastest script wins, and real customers notice.</td></tr>
+    <tr><td>Scale</td><td>2 million shoppers in a minute, on top of the shop's normal traffic</td><td>The rest of the shop keeps selling during the drop.</td></tr>
+    <tr><td>Durability</td><td>A confirmed order is never lost; survive the loss of a whole region with a restart time (RTO) of 5 minutes</td><td>Losing a paid order is as bad as overselling (<a href="13-resilience-patterns.html">module 13</a> defines RPO and RTO).</td></tr>
+    <tr><td>Cost</td><td>Pay for burst capacity for a couple of hours, not all year</td><td>The drop is one hour a month.</td></tr>
+  </tbody>
+</table>
+
+<p><strong>Out of scope</strong> for this design: fraud scoring internals, the card network, warehouse picking and shipping. We treat the payment provider as an external API with its own limits, and we assume customers sign in with the existing shop accounts (the Security track's <a href="../security/05-oauth-oidc-jwt.html">OAuth, OpenID Connect and JWT</a> module covers how).</p>
+
+<div class="callout warn">
+  <strong>Ask before you assume</strong>
+  <p>In a review or an interview, the questions are part of the answer. "Is one pair per account enforced at checkout or at the queue?" "Can a held unit be given to someone still in the queue?" "Is a rough stock level on the page acceptable, or must it be exact?" Each answer changes the design. Here: enforced at the hold, yes, and rough is fine.</p>
+</div>
+
+<h2 id="estimates">Step 2: estimate the load</h2>
+
+<p>Before drawing a box, size the problem with round numbers, as in <a href="02-estimation.html">module 02</a>. The aim is not precision; it is to find the number that breaks a naive design.</p>
+
+<table>
+  <thead><tr><th>Quantity</th><th>Estimate</th><th>How</th></tr></thead>
+  <tbody>
+    <tr><td>Shoppers arriving</td><td>about 33,000 per second</td><td>2,000,000 in 60 seconds</td></tr>
+    <tr><td>Requests during the first minute</td><td>about 170,000 per second</td><td>5 requests each (page, queue join, status polls, buy) &times; 33,000</td></tr>
+    <tr><td>Normal shop peak, still running</td><td>about 35,000 per second</td><td>the shared numbers for the track</td></tr>
+    <tr><td>Page bytes</td><td>about 3 TB in a minute, or 400 Gbit/s</td><td>2,000,000 &times; 1.5 MB of HTML, scripts and images</td></tr>
+    <tr><td>Buy clicks</td><td>about 33,000 per second, all on one product</td><td>every shopper clicks buy at least once</td></tr>
+    <tr><td>One hot database row</td><td>a few thousand updates per second at best</td><td>each update waits for the previous one's lock and commit</td></tr>
+    <tr><td>Successful orders</td><td>10,000, about 20 MB</td><td>10,000 &times; 2 KB</td></tr>
+    <tr><td>Payment calls</td><td>about 10,000 over 10 minutes, peaks of a few hundred per second</td><td>one per hold that is paid, plus retries</td></tr>
+  </tbody>
+</table>
+
+<p>Three numbers drive the design, and one number does not matter at all:</p>
+
+<ul>
+  <li><strong>400 Gbit/s of page bytes</strong> rules out serving the page from our own servers. Only a content delivery network (CDN) has that much edge capacity, so the page must be fully cacheable (<a href="04-dns-cdn-proxies.html">module 04</a>).</li>
+  <li><strong>170,000 requests per second for about a minute</strong> is five times the normal peak, and it arrives faster than any autoscaler reacts: Kubernetes needs seconds to add pods and minutes to add nodes (<a href="../modules/16-autoscaling.html">Kubernetes autoscaling</a>). We must scale up before the drop and keep most of the burst at the edge.</li>
+  <li><strong>33,000 buy clicks per second on one counter</strong> is the number that breaks things. A single relational row can take a few thousand locked updates a second, and no amount of sharding helps, because it is <em>one</em> row: a hot key (<a href="08-replication-sharding.html">module 08</a>). We need two ideas: let fewer clicks through, and make each one cheap.</li>
+  <li><strong>20 MB of orders</strong> is nothing. Storage is not the problem; contention is. Saying this out loud saves time in a review.</li>
+</ul>
+
+<p>Check the arithmetic yourself. The calculator below is set to the drop: 2 million shoppers with 5 requests each, one request in five a buy click, and a peak multiplier of 1,440, which squeezes a whole day's traffic into one minute (86,400 seconds &divide; 60). Ignore the storage rows: they assume every write is kept, but only 10,000 of the 2 million buy clicks become orders.</p>
+
+<div class="play" data-play="capacity" data-dau="2000000" data-reqs="5" data-ratio="4" data-size="2000" data-peak="1440" data-years="1" data-replicas="3" data-perserver="2000"></div>
+
+<p>Now draw the minute you are designing for. The shape matters as much as the height: the load arrives as a cliff, stays near the top for half a minute and then falls away once the stock is gone.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="spike-title spike-desc">
+  <title id="spike-title">Traffic during the flash sale, at the edge and at checkout</title>
+  <desc id="spike-desc">A line chart from 11:58 to 12:04. Requests at the edge rise from about 60,000 per second to 200,000 per second at 12:00:00 and stay near the top until about 12:00:30, when every unit is held, then fall to about 55,000 by 12:04. A dashed line marks the normal daily peak of 35,000 per second. A flat green line near the bottom shows the traffic that reaches the checkout services: about 5,000 requests per second, because the waiting room lets in only 1,000 shoppers a second.</desc>
+  <path class="k-line" d="M70 30 V240 H690"/>
+  <text class="k-t-sm k-t-c" transform="rotate(-90 22 140)" x="22" y="140">requests per second</text>
+  <text class="k-t-sm k-t-e" x="64" y="244">0</text>
+  <text class="k-t-sm k-t-e" x="64" y="194">50K</text>
+  <text class="k-t-sm k-t-e" x="64" y="144">100K</text>
+  <text class="k-t-sm k-t-e" x="64" y="94">150K</text>
+  <text class="k-t-sm k-t-e" x="64" y="44">200K</text>
+  <text class="k-t-sm k-t-c" x="70" y="258">11:58</text>
+  <text class="k-t-sm k-t-c" x="173" y="258">11:59</text>
+  <text class="k-t-sm k-t-c" x="277" y="258">12:00</text>
+  <text class="k-t-sm k-t-c" x="380" y="258">12:01</text>
+  <text class="k-t-sm k-t-c" x="483" y="258">12:02</text>
+  <text class="k-t-sm k-t-c" x="587" y="258">12:03</text>
+  <text class="k-t-sm k-t-c" x="690" y="258">12:04</text>
+  <text class="k-t-sm k-t-c" x="380" y="276">time on the day of the drop</text>
+
+  <path class="k-line k-dash" d="M70 205 H690"/>
+  <text class="k-t-sm" x="76" y="222">normal daily peak, 35,000/s</text>
+
+  <path class="k-line-bad k-dash" d="M277 30 V240"/>
+  <text class="k-t-sm k-t-b k-t-e" x="271" y="22">sale opens 12:00:00</text>
+  <path class="k-line-ok k-dash" d="M329 30 V240"/>
+  <text class="k-t-sm k-t-b" x="335" y="22">every unit held by 12:00:30</text>
+
+  <path class="k-line-helm" style="stroke-width:3" d="M70 180 C 120 170, 150 140, 173 130 C 210 112, 250 52, 277 42 L 311 44 C 330 60, 350 110, 380 120 C 420 140, 450 165, 483 170 C 530 178, 560 182, 587 184 L 690 186"/>
+  <text class="k-t-sm k-t-b k-t-helm" x="486" y="140">requests at the edge</text>
+  <text class="k-t-sm" x="486" y="156">pages, queue polls, joins</text>
+
+  <path class="k-line-ok" style="stroke-width:3" d="M277 236 H329 L 341 238 H690"/>
+  <text class="k-t-sm k-t-b k-t-ok" x="400" y="232">reaching checkout: about 5,000/s</text>
+
+  <text class="k-t-sm" x="150" y="182">the CDN and the waiting</text>
+  <text class="k-t-sm" x="150" y="196">room absorb this gap</text>
+</svg>
+<figcaption>The drop as a load test would see it. The blue curve is what the edge must survive; the green line is what the checkout services actually see. Everything between the two is absorbed by caching and admission control, which is why those two ideas carry the design.</figcaption>
+</figure>
+
+<h2 id="api">Step 3: the API</h2>
+
+<p>The API is the contract between the shopper's app and our system, so it comes before the internals. The REST conventions come from the APIs track (<a href="../apis/03-rest-design.html">Designing REST APIs</a>); what matters for system design is which calls are cacheable, which are safe to retry and which may answer later.</p>
+
+<pre class="code" data-lang="HTTP"><code># The drop: the same for everyone, so the CDN can cache it for a second
+GET  /v1/sales/aurora
+     200  {"price": "99.00", "opens_at": "12:00:00Z", "stock_hint": "plenty"}
+     Cache-Control: public, max-age=1, stale-while-revalidate=5
+
+# Join the waiting room: returns a signed queue token
+POST /v1/sales/aurora/queue
+     201  {"queue_token": "q.eyJ1Ijoi...", "position": null}
+
+# Where is the line? One shared, cached answer for two million pollers
+GET  /v1/sales/aurora/now-serving
+     200  {"now_serving": 31000, "sold_out": false}
+     Cache-Control: public, max-age=1
+
+# My turn: swap the queue token for a short-lived admission pass
+POST /v1/sales/aurora/admission          (body: the queue token)
+     201  {"pass": "p.eyJ1Ijoi...", "expires_at": "12:10:48Z"}
+     409  {"type": ".../problems/not-your-turn-yet"}   Retry-After: 5
+
+# Hold one unit. Safe to retry with the same key. The hold starts an order
+POST /v1/sales/aurora/holds
+     Authorization: Bearer ...   Admission-Pass: p.eyJ...   Idempotency-Key: k-7c1e
+     201  {"order": "ord_42", "unit": 7412, "status": "held", "expires_at": "12:10:51Z"}
+     409  {"type": "https://api.shop.example/problems/sold-out"}
+
+# Pay for it. The charge finishes in the background
+POST /v1/orders/ord_42/payment            Idempotency-Key: o-91ab
+     {"payment_method": "pm_card_alice"}
+     202  {"order": "ord_42", "status": "payment_pending"}
+     Location: /v1/orders/ord_42
+
+GET  /v1/orders/ord_42
+     200  {"order": "ord_42", "status": "paid", "unit": 7412}</code></pre>
+
+<p>Four design choices hide in that listing:</p>
+
+<ul>
+  <li><strong>Shared answers are cacheable.</strong> The drop details and <code>now-serving</code> are identical for every shopper, so the CDN answers them. A personal question ("what is <em>my</em> position?") would have to reach our servers two million times; a shared one ("how far has the line moved?") plus the position inside the shopper's own token reaches them once a second per edge location.</li>
+  <li><strong>Writes carry idempotency keys.</strong> Phones drop connections. The client sends the same <code>Idempotency-Key</code> on a retry and gets the same hold back instead of a second one (<a href="../apis/05-reliability-performance.html#idempotency-keys">idempotency keys</a> in the APIs track).</li>
+  <li><strong>Slow work answers <code>202 Accepted</code>.</strong> Charging a card can take seconds and depends on a partner. The order is accepted at once and the payment finishes asynchronously (<a href="10-messaging-streaming.html">module 10</a>).</li>
+  <li><strong>"Sold out" is a normal answer, not an error.</strong> <code>409</code> with a problem type tells the client to stop retrying. A <code>5xx</code> would invite retries at the worst moment.</li>
+</ul>
+
+<h2 id="data-model">Step 4: the data</h2>
+
+<p>Next, list every piece of data with its access pattern and the consistency it needs. The point is that one system does not need one database: each kind of data goes where its pattern is cheap (<a href="07-databases.html">module 07</a>).</p>
+
+<table>
+  <thead><tr><th>Data</th><th>Lives in</th><th>Access pattern</th><th>Consistency it needs</th></tr></thead>
+  <tbody>
+    <tr><td>Drop page, scripts, images</td><td>Object storage, served by the CDN</td><td>Read 2 million times a minute, written once</td><td>Seconds stale is fine</td></tr>
+    <tr><td>Product details and price</td><td>PostgreSQL catalog, cached in Redis</td><td>Read-heavy, rare writes</td><td>Stale for a few seconds is fine (<a href="06-caching.html">module 06</a>)</td></tr>
+    <tr><td>Queue: now-serving counter</td><td>Redis; positions live inside signed tokens</td><td>One write a second, cached reads</td><td>Monotonic, may lag a second</td></tr>
+    <tr><td>Stock gate: units left, units returned, live holds</td><td>One Redis primary, keys under the hash tag <code>{aurora}</code></td><td>Thousands of atomic updates a second on one key</td><td>Strong: one owner, one step at a time (<a href="09-consistency-consensus.html">module 09</a>)</td></tr>
+    <tr><td>Unit claims: who holds or bought each unit</td><td>PostgreSQL, the sale's home shard</td><td>At most a few hundred inserts a second</td><td>Strong, with a unique index as the hard guarantee</td></tr>
+    <tr><td>Orders and payments history</td><td>PostgreSQL, sharded by customer ID</td><td>Read by the customer, written once per order</td><td>Strong per customer (<a href="08-replication-sharding.html">module 08</a>)</td></tr>
+    <tr><td>Events: <code>OrderPlaced</code>, <code>PaymentSucceeded</code></td><td>Kafka topics, keyed by order ID</td><td>Append, then many readers</td><td>Ordered per order, at least once (<a href="10-messaging-streaming.html">module 10</a>)</td></tr>
+    <tr><td>Product search</td><td>Search index (OpenSearch), fed by events</td><td>Text queries</td><td>Seconds behind is fine (<a href="15-scale-techniques.html">module 15</a>)</td></tr>
+  </tbody>
+</table>
+
+<p>Two rows deserve a second look. The <strong>stock gate</strong> and the <strong>unit claims</strong> both record who holds which unit. That is deliberate: Redis is the fast gate that answers thousands of buy clicks a second, and PostgreSQL is the slower but durable record whose unique index makes overselling impossible even if Redis loses its memory. <a href="#never-oversell">The first deep dive</a> explains why we need both.</p>
+
+<p>The other subtle point is the shard key. Orders are sharded by customer ID so that alice's order history is a one-shard query. But "unit 7,412 belongs to only one person" is a rule about the <em>sale</em>, not the customer, so it can only be checked in one place. The claims for a sale therefore live together on the sale's home shard, and alice's order row on her own shard is written from an event. Two shards, no distributed transaction: the outbox carries the change across (<a href="12-distributed-data-patterns.html">module 12</a>).</p>
+
+<pre class="code" data-lang="SQL"><code>-- On the sale's home shard: the hard guarantee
+CREATE TABLE unit_claims (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sale      text   NOT NULL,
+  unit      int    NOT NULL,
+  customer  text   NOT NULL,
+  order_id  text   NOT NULL UNIQUE,
+  status    text   NOT NULL DEFAULT 'held'   -- held, paid or released
+);
+-- One live claim per unit, and one per customer, in each sale
+CREATE UNIQUE INDEX one_claim_per_unit ON unit_claims (sale, unit)     WHERE status &lt;&gt; 'released';
+CREATE UNIQUE INDEX one_per_customer   ON unit_claims (sale, customer) WHERE status &lt;&gt; 'released';
+
+-- Written in the same transaction as each claim, read by a relay
+CREATE TABLE outbox (
+  id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  topic    text  NOT NULL,
+  key      text  NOT NULL,
+  payload  jsonb NOT NULL,
+  sent_at  timestamptz
+);</code></pre>
+
+<p>Order IDs such as <code>ord_42</code> are friendly names in this module. In production they come from a time-ordered generator such as a Snowflake-style ID, so every service can create one without asking a central counter (<a href="15-scale-techniques.html">module 15</a>).</p>
+
+<h2 id="high-level">Step 5: the high-level design</h2>
+
+<p>A good design grows by fixing one bottleneck at a time, so start with the simplest thing that could work and let the estimates break it. This is the scaling journey from <a href="03-scalability-availability.html">module 03</a>, run on fast-forward for one product and one minute.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">From one server to the sale-day design, one bottleneck at a time</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="evo-title">
+  <title id="evo-title">Six versions of the flash sale design. Version 1 sends every buy click to one database row. Later versions add a CDN, a load balancer with many app servers, a waiting room, a Redis stock gate, and finally Kafka workers and a second region.</title>
+
+  <text class="k-t k-t-b" x="20" y="30" data-text="1:v1  One app, one database;2:v2  Add a CDN;3:v3  Scale out behind a load balancer;4:v4  Add a waiting room;5:v5  Move the stock count to Redis;6:v6  Go asynchronous and add a region">v1  One app, one database</text>
+  <text class="k-t-sm" x="212" y="66">buy clicks reaching the database</text>
+  <text class="k-t-lg" x="212" y="94" data-text="1:33,000 per second;4:about 700 per second;5:none, Redis answers them">33,000 per second</text>
+
+  <path class="k-line" d="M64 150 H536" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M520 150 V68 H536" marker-end="url(#k-arrow)" data-show="5-"/>
+  <path class="k-line" d="M520 150 V232 H536" marker-end="url(#k-arrow)" data-show="6-"/>
+  <circle class="k-dot" r="5"><animateMotion dur="2.6s" repeatCount="indefinite" path="M64 150 H532"/></circle>
+
+  <use href="#i-user" class="i-helm" x="26" y="114" width="36" height="36"/>
+  <text class="k-t-sm k-t-b k-t-c" x="44" y="174">2 million</text>
+  <text class="k-t-sm k-t-c" x="44" y="188">shoppers</text>
+
+  <g data-show="2-">
+    <rect class="k-svc" x="96" y="122" width="100" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="146" y="146">CDN edge</text>
+    <text class="k-t-sm k-t-c" x="146" y="164">pages, images</text>
+  </g>
+  <g data-show="4-">
+    <rect class="s-trust" x="212" y="122" width="110" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="267" y="146">waiting room</text>
+    <text class="k-t-sm k-t-c" x="267" y="164">admits 1,000/s</text>
+  </g>
+  <g data-show="3-">
+    <rect class="k-svc" x="338" y="122" width="60" height="56" rx="8"/>
+    <use href="#i-lb" x="354" y="126" width="28" height="28"/>
+    <text class="k-t k-t-b k-t-c" x="368" y="170">LB</text>
+    <rect class="k-box" x="426" y="110" width="90" height="56" rx="8"/>
+    <rect class="k-box" x="420" y="116" width="90" height="56" rx="8"/>
+  </g>
+  <rect class="k-pod" x="414" y="122" width="90" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="459" y="146">app</text>
+  <text class="k-t-sm k-t-c" x="459" y="164" data-text="1:one server;3:many, stateless">one server</text>
+
+  <rect class="k-pod-bad" x="540" y="122" width="160" height="56" rx="8" data-cls="1:k-pod-bad;4:s-warn;5:k-store"/>
+  <use href="#i-db" x="548" y="134" width="28" height="28"/>
+  <text class="k-t k-t-b" x="584" y="146">PostgreSQL</text>
+  <text class="k-t-sm" x="584" y="164" data-text="1:stock row + orders;5:claims + orders">stock row + orders</text>
+
+  <g data-show="5-">
+    <rect class="k-store" x="540" y="40" width="160" height="56" rx="8"/>
+    <use href="#i-chip" x="548" y="54" width="28" height="28"/>
+    <text class="k-t k-t-b" x="584" y="64">Redis</text>
+    <text class="k-t-sm" x="584" y="82">atomic stock gate</text>
+  </g>
+  <g data-show="6-">
+    <rect class="k-store" x="540" y="204" width="160" height="56" rx="8"/>
+    <use href="#i-queue" x="548" y="218" width="28" height="28"/>
+    <text class="k-t k-t-b" x="584" y="228">Kafka</text>
+    <text class="k-t-sm" x="584" y="246">events to workers</text>
+    <rect class="k-ghost" x="338" y="204" width="178" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="427" y="228">second region</text>
+    <text class="k-t-sm k-t-c" x="427" y="246">same stack, warm standby</text>
+  </g>
+
+  <rect class="k-box" x="20" y="276" width="680" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c" x="360" y="296" data-text="1:Every buy click is an UPDATE on one row. Transactions queue for its lock, time out and retry.;2:The CDN serves pages and images, so the app sees only API calls. The stock row still melts.;3:Many stateless app servers share the load, and all of them wait on the same row lock.;4:Only 1,000 shoppers a second get in. The row copes, with little room to spare.;5:Redis answers buy clicks in microseconds. PostgreSQL keeps one claim per unit as the guarantee.;6:Payments and emails move to workers behind Kafka, and a second region stands by.">Every buy click is an UPDATE on one row. Transactions queue for its lock, time out and retry.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>v1.</strong> One application server and one PostgreSQL database, with the stock as a row: <code>UPDATE stock SET left = left - 1 WHERE sku = 'aurora' AND left &gt; 0</code>. It is correct, and it dies at 12:00:01: 33,000 transactions a second queue for one row lock, time out and retry, and the retries make it worse.</li>
+  <li><strong>v2: a CDN.</strong> The page, scripts and images move to the edge, which removes 400 Gbit/s and almost all requests from our servers (<a href="04-dns-cdn-proxies.html">module 04</a>). The app now sees only API calls, but every buy click still lands on the same row.</li>
+  <li><strong>v3: scale out.</strong> A load balancer spreads requests over many stateless app servers (<a href="05-load-balancing.html">module 05</a>). The app tier now has room, which only moves the queue: every server waits on the same lock. Horizontal scaling cannot fix a single hot row.</li>
+  <li><strong>v4: a waiting room.</strong> Admission control at the edge lets in 1,000 shoppers a second, the rate the checkout path was tested to handle (<a href="13-resilience-patterns.html">module 13</a>). About 700 buy clicks a second reach the row: survivable, with little headroom.</li>
+  <li><strong>v5: a stock gate in Redis.</strong> The count moves to one Redis key, updated by an atomic script in microseconds (<a href="06-caching.html">module 06</a> on hot keys). PostgreSQL now stores one claim per unit, with a unique index as the final guarantee.</li>
+  <li><strong>v6: asynchronous work and a second region.</strong> Paying, emailing and updating search move to workers fed by Kafka through an outbox (<a href="10-messaging-streaming.html">module 10</a>), and a second region keeps warm copies so the drop survives losing one (<a href="#multi-region">two regions</a>).</li>
+</ol>
+</figure>
+
+<p>Here is v6 in full: every component, which module explains it, and how they connect. It looks large, but each box is a pattern you have already met, and the edge, the gateway and the services are all stateless, so each can be scaled out on its own.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 430" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">The sale-day architecture across two regions</title>
+  <desc id="arch-desc">alice reaches GeoDNS, then a CDN edge that also hosts the waiting room; the CDN pulls images from object storage. Region A, home of the sale, has an API gateway in front of five services: queue, catalog, inventory, orders and payments. Below them sit Redis for the queue counter, product cache and stock gate; PostgreSQL shards; and Kafka, which the orders database feeds through an outbox. Kafka feeds payments, notifications, a search index and alice's order history. Payments calls an external card payments API. Region B holds the same services and asynchronous replicas of Redis, PostgreSQL and Kafka. An observability strip spans everything.</desc>
+
+  <use href="#i-user" class="i-helm" x="20" y="22" width="32" height="32"/>
+  <text class="k-t-sm k-t-b k-t-c" x="36" y="68">alice</text>
+  <path class="k-line" d="M54 40 H68" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="70" y="20" width="120" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="130" y="39">GeoDNS</text>
+  <text class="k-t-sm k-t-c" x="130" y="55">health-checked</text>
+  <path class="k-line" d="M190 42 H208" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="210" y="20" width="210" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="315" y="39">CDN edge + waiting room</text>
+  <text class="k-t-sm k-t-c" x="315" y="55">pages, images, queue status</text>
+  <path class="k-line" d="M420 42 H438" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="440" y="20" width="120" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="500" y="39">object store</text>
+  <text class="k-t-sm k-t-c" x="500" y="55">images (origin)</text>
+  <rect class="k-box" x="580" y="20" width="120" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="640" y="39">card payments</text>
+  <text class="k-t-sm k-t-c" x="640" y="55">external API</text>
+
+  <rect class="k-panel" x="20" y="88" width="490" height="272" rx="10"/>
+  <text class="k-t-sm k-t-b" x="32" y="106">Region A: home of the sale</text>
+  <rect class="k-panel" x="540" y="88" width="160" height="272" rx="10"/>
+  <text class="k-t-sm k-t-b" x="552" y="106">Region B: standby</text>
+
+  <path class="k-line" d="M315 64 V118" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M492 194 H524 V76 H640 V66" marker-end="url(#k-arrow)"/>
+  <path class="k-line-helm k-dash" d="M512 258 H538" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-svc" x="36" y="120" width="458" height="38" rx="6"/>
+  <text class="k-t k-t-b" x="48" y="144">API gateway</text>
+  <text class="k-t-sm" x="140" y="144">TLS, admission pass, per-user rate limit, routing</text>
+
+  <path class="k-line" d="M78 158 V170" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M171 158 V170" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M264 158 V170" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M357 158 V170" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M450 158 V170" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-pod" x="36" y="172" width="84" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="78" y="191">queue</text>
+  <text class="k-t-sm k-t-c" x="78" y="207">tokens</text>
+  <rect class="k-pod" x="129" y="172" width="84" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="171" y="191">catalog</text>
+  <text class="k-t-sm k-t-c" x="171" y="207">cache-aside</text>
+  <rect class="k-pod" x="222" y="172" width="84" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="264" y="191">inventory</text>
+  <text class="k-t-sm k-t-c" x="264" y="207">holds units</text>
+  <rect class="k-pod" x="315" y="172" width="84" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="357" y="191">orders</text>
+  <text class="k-t-sm k-t-c" x="357" y="207">+ outbox</text>
+  <rect class="k-pod" x="408" y="172" width="84" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="450" y="191">payments</text>
+  <text class="k-t-sm k-t-c" x="450" y="207">idempotent</text>
+
+  <path class="k-line" d="M78 216 V234" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M171 216 V234" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M264 216 V234" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M357 216 V234" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M450 236 V218" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M408 258 H418" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-store" x="36" y="236" width="264" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="48" y="255">Redis</text>
+  <text class="k-t-sm" x="48" y="272">now-serving, product cache, stock gate</text>
+  <rect class="k-store" x="312" y="236" width="96" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="255">PostgreSQL</text>
+  <text class="k-t-sm k-t-c" x="360" y="272">sharded</text>
+  <rect class="k-store" x="420" y="236" width="74" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="457" y="255">Kafka</text>
+  <text class="k-t-sm k-t-c" x="457" y="272">events</text>
+
+  <path class="k-line" d="M462 280 V294" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M432 280 V288 H102 V294" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M244 288 V294" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="36" y="296" width="132" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="102" y="315">order history</text>
+  <text class="k-t-sm k-t-c" x="102" y="331">alice's shard</text>
+  <rect class="k-pod" x="180" y="296" width="128" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="244" y="315">search index</text>
+  <text class="k-t-sm k-t-c" x="244" y="331">CQRS view</text>
+  <rect class="k-pod" x="330" y="296" width="164" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="412" y="315">notifications</text>
+  <text class="k-t-sm k-t-c" x="412" y="331">email and push</text>
+
+  <rect class="k-box" x="552" y="120" width="136" height="38" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="144">same services</text>
+  <rect class="k-store" x="552" y="172" width="136" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="191">Redis replica</text>
+  <text class="k-t-sm k-t-c" x="620" y="207">promoted on failover</text>
+  <rect class="k-store" x="552" y="236" width="136" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="255">PostgreSQL</text>
+  <text class="k-t-sm k-t-c" x="620" y="272">async replicas</text>
+  <rect class="k-store" x="552" y="296" width="136" height="44" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="315">Kafka mirror</text>
+  <text class="k-t-sm k-t-c" x="620" y="331">replicated topics</text>
+
+  <rect class="s-trust" x="20" y="376" width="680" height="40" rx="8"/>
+  <use href="#i-chart" x="30" y="382" width="28" height="28"/>
+  <text class="k-t k-t-b" x="66" y="401">observability</text>
+  <text class="k-t-sm" x="172" y="401">metrics, logs and one trace ID per checkout, from the edge to the payment provider</text>
+</svg>
+<figcaption>The sale-day design. Amber boxes are stateless entry points, green boxes are services and workers, and grey boxes hold state. Region A owns the stock; region B keeps asynchronous copies and serves pages, ready to take over.</figcaption>
+</figure>
+
+<p>Read it from top to bottom, one layer at a time:</p>
+
+<ul>
+  <li><strong>Edge.</strong> GeoDNS sends each shopper to a nearby, healthy CDN location (<a href="04-dns-cdn-proxies.html">module 04</a>). The CDN serves the page and images from cache, pulling them from object storage only on a miss, and runs the waiting room: the queue page and the cached <code>now-serving</code> answer.</li>
+  <li><strong>Gateway.</strong> One entry point in each region terminates TLS (the Security track's <a href="../security/08-tls-https.html">TLS module</a>), checks the admission pass and the customer's session, applies per-customer rate limits and routes to services (<a href="11-architecture-styles.html">module 11</a> covers gateways).</li>
+  <li><strong>Services.</strong> Five small services split along business lines: queue, catalog, inventory, orders and payments. Each scales on its own, and a slow one cannot starve the others because each has its own pool of connections and threads (bulkheads, <a href="13-resilience-patterns.html">module 13</a>).</li>
+  <li><strong>State.</strong> Redis holds fast, small, hot state; PostgreSQL holds the durable record, sharded where it needs to be; Kafka carries events between services.</li>
+  <li><strong>Asynchronous work.</strong> Payments, notifications, search and order history all react to events instead of being called inline, so a slow email provider can never slow down a checkout.</li>
+  <li><strong>Two regions.</strong> Region A owns the stock for this sale. Region B serves pages and keeps copies of everything, ready to take over.</li>
+  <li><strong>Observability</strong> spans everything, so that a single checkout can be followed through every box (<a href="14-observability-operations.html">module 14</a>).</li>
+</ul>
+
+<h2 id="trace">Step 6: follow one checkout end to end</h2>
+
+<p>Diagrams hide time. The best way to check a design is to follow one real request through it, hop by hop, and ask at each hop: what happens here, how long does it take, and what if this part is slow or down? Here is alice's checkout, from opening the link at 11:58 to the confirmation email.</p>
+
+<figure class="anim" data-interval="5200">
+<figcaption class="anim-title">alice's checkout through every component, with the request at each hop</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="trace-title">
+  <title id="trace-title">Ten hops of one checkout: DNS, CDN edge, waiting room, admission, API gateway, inventory, orders, relay to Kafka, payments and the consumers, with the request and the module for each hop</title>
+
+  <path class="k-line" d="M132 46 H157" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M271 46 H296" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M410 46 H435" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M549 46 H574" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M632 72 V110" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M576 138 H551" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M437 138 H412" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M298 138 H273" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M159 138 H134" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-pod" x="20" y="20" width="112" height="52" rx="8" data-hl="1"/>
+  <text class="k-t k-t-b k-t-c" x="76" y="44">DNS</text>
+  <text class="k-t-sm k-t-c" x="76" y="60">GeoDNS</text>
+  <rect class="k-box" x="159" y="20" width="112" height="52" rx="8" data-hl="2" data-cls="1:k-box;2:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="215" y="44">CDN edge</text>
+  <text class="k-t-sm k-t-c" x="215" y="60">cached page</text>
+  <rect class="k-box" x="298" y="20" width="112" height="52" rx="8" data-hl="3" data-cls="1:k-box;3:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="354" y="44">waiting room</text>
+  <text class="k-t-sm k-t-c" x="354" y="60">random draw</text>
+  <rect class="k-box" x="437" y="20" width="112" height="52" rx="8" data-hl="4" data-cls="1:k-box;4:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="493" y="44">admission</text>
+  <text class="k-t-sm k-t-c" x="493" y="60">signed pass</text>
+  <rect class="k-box" x="576" y="20" width="112" height="52" rx="8" data-hl="5" data-cls="1:k-box;5:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="632" y="44">API gateway</text>
+  <text class="k-t-sm k-t-c" x="632" y="60">rate limit</text>
+
+  <rect class="k-box" x="576" y="112" width="112" height="52" rx="8" data-hl="6" data-cls="1:k-box;6:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="632" y="136">inventory</text>
+  <text class="k-t-sm k-t-c" x="632" y="152">atomic hold</text>
+  <rect class="k-box" x="437" y="112" width="112" height="52" rx="8" data-hl="7" data-cls="1:k-box;7:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="493" y="136">orders</text>
+  <text class="k-t-sm k-t-c" x="493" y="152">claim + outbox</text>
+  <rect class="k-box" x="298" y="112" width="112" height="52" rx="8" data-hl="8" data-cls="1:k-box;8:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="354" y="136">relay, Kafka</text>
+  <text class="k-t-sm k-t-c" x="354" y="152">OrderPlaced</text>
+  <rect class="k-box" x="159" y="112" width="112" height="52" rx="8" data-hl="9" data-cls="1:k-box;9:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="215" y="136">payments</text>
+  <text class="k-t-sm k-t-c" x="215" y="152">charge once</text>
+  <rect class="k-box" x="20" y="112" width="112" height="52" rx="8" data-hl="10" data-cls="1:k-box;10:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="76" y="136">consumers</text>
+  <text class="k-t-sm k-t-c" x="76" y="152">email, history</text>
+
+  <circle class="k-dot" r="5" data-show="2"><animateMotion dur="1.4s" repeatCount="indefinite" path="M132 46 H157"/></circle>
+  <circle class="k-dot" r="5" data-show="3"><animateMotion dur="1.4s" repeatCount="indefinite" path="M271 46 H296"/></circle>
+  <circle class="k-dot" r="5" data-show="4"><animateMotion dur="1.4s" repeatCount="indefinite" path="M410 46 H435"/></circle>
+  <circle class="k-dot" r="5" data-show="5"><animateMotion dur="1.4s" repeatCount="indefinite" path="M549 46 H574"/></circle>
+  <circle class="k-dot" r="5" data-show="6"><animateMotion dur="1.4s" repeatCount="indefinite" path="M632 72 V110"/></circle>
+  <circle class="k-dot" r="5" data-show="7"><animateMotion dur="1.4s" repeatCount="indefinite" path="M576 138 H551"/></circle>
+  <circle class="k-dot" r="5" data-show="8"><animateMotion dur="1.4s" repeatCount="indefinite" path="M437 138 H412"/></circle>
+  <circle class="k-dot" r="5" data-show="9"><animateMotion dur="1.4s" repeatCount="indefinite" path="M298 138 H273"/></circle>
+  <circle class="k-dot" r="5" data-show="10"><animateMotion dur="1.4s" repeatCount="indefinite" path="M159 138 H134"/></circle>
+
+  <rect class="k-box" x="20" y="186" width="680" height="134" rx="8"/>
+  <g data-show="1">
+    <text class="k-t k-t-b" x="36" y="210">11:58:02  DNS: find the nearest edge</text>
+    <text class="k-t-mono" x="36" y="236">www.shop.example  CNAME shop.cdn.example  A 203.0.113.10  (TTL 60 s)</text>
+    <text class="k-t-sm" x="36" y="262">GeoDNS answers with a CDN location close to alice that passed its health checks. Short</text>
+    <text class="k-t-sm" x="36" y="280">time to live (TTL) values let the answer change within a minute if a location fails.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Module 04: DNS, CDNs and proxies</text>
+  </g>
+  <g data-show="2">
+    <text class="k-t k-t-b" x="36" y="210">11:58:02  CDN edge: the page without the origin</text>
+    <text class="k-t-mono" x="36" y="236">GET /drops/aurora  200  x-cache: HIT  age: 0  21 ms</text>
+    <text class="k-t-sm" x="36" y="262">HTML, scripts and images are the same for every shopper, so the edge answers from its</text>
+    <text class="k-t-sm" x="36" y="280">cache. Two million page loads reach the shop's own servers a few hundred times at most.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 04 and 06: CDNs and caching</text>
+  </g>
+  <g data-show="3">
+    <text class="k-t k-t-b" x="36" y="210">11:58:03  Waiting room: take a ticket</text>
+    <text class="k-t-mono" x="36" y="236">POST /v1/sales/aurora/queue  201  {"queue_token": "q.eyJ1Ijoi..."}</text>
+    <text class="k-t-sm" x="36" y="262">At 12:00:00 everyone already waiting gets a random position, so refreshing at the exact</text>
+    <text class="k-t-sm" x="36" y="280">second wins nothing. alice draws position 48,213. Later arrivals join at the back.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Module 13: rate limiting and load shedding</text>
+  </g>
+  <g data-show="4">
+    <text class="k-t k-t-b" x="36" y="210">12:00:48  Admission: swap the ticket for a pass</text>
+    <text class="k-t-mono" x="36" y="236">now_serving 48,500 is past 48,213  201  pass valid until 12:10:48</text>
+    <text class="k-t-sm" x="36" y="262">The queue lets in 1,000 shoppers a second, the rate the checkout path was load tested</text>
+    <text class="k-t-sm" x="36" y="280">to handle. The pass is signed, so later hops can check it without a lookup.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 10 and 13: queues and admission control</text>
+  </g>
+  <g data-show="5">
+    <text class="k-t k-t-b" x="36" y="210">12:00:51.120  Load balancer and API gateway</text>
+    <text class="k-t-mono" x="36" y="236">POST /v1/sales/aurora/holds  Admission-Pass: p.eyJ...  Idempotency-Key: k-7c1e</text>
+    <text class="k-t-sm" x="36" y="262">TLS ends at the load balancer. The gateway checks the pass's signature and expiry,</text>
+    <text class="k-t-sm" x="36" y="280">applies alice's rate limit (a token bucket of 10) and picks a healthy inventory pod.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 05 and 13: load balancing and rate limiting</text>
+  </g>
+  <g data-show="6">
+    <text class="k-t k-t-b" x="36" y="210">12:00:51.124  Inventory: hold one unit</text>
+    <text class="k-t-mono" x="36" y="236">EVALSHA reserve 4 {aurora}:stock ...  unit 7412, held until 12:10:51</text>
+    <text class="k-t-sm" x="36" y="262">One atomic script on the Redis primary checks the count, takes a unit and records the</text>
+    <text class="k-t-sm" x="36" y="280">hold. No lock queue, no oversell, and a retry with the same key gets the same unit.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 06 and 09: hot keys and atomic operations</text>
+  </g>
+  <g data-show="7">
+    <text class="k-t k-t-b" x="36" y="210">12:00:51.131  Orders: a claim and an event in one transaction</text>
+    <text class="k-t-mono" x="36" y="236">INSERT unit_claims (aurora, 7412, alice)  +  INSERT outbox (OrderPlaced)</text>
+    <text class="k-t-sm" x="36" y="262">The unique index allows one live claim per unit, the guarantee that does not depend on</text>
+    <text class="k-t-sm" x="36" y="280">Redis. Both rows commit together, then the API answers 201 with ord_42.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 08 and 12: sharding and the transactional outbox</text>
+  </g>
+  <g data-show="8">
+    <text class="k-t k-t-b" x="36" y="210">12:00:51.300  Relay: the event leaves the database</text>
+    <text class="k-t-mono" x="36" y="236">outbox row 9,215  Kafka topic orders, key ord_42, partition 7</text>
+    <text class="k-t-sm" x="36" y="262">A relay publishes committed outbox rows, so the event exists if and only if the order</text>
+    <text class="k-t-sm" x="36" y="280">does. Keying by order ID keeps all events for ord_42 in order on one partition.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 10 and 12: event streaming and change data capture</text>
+  </g>
+  <g data-show="9">
+    <text class="k-t k-t-b" x="36" y="210">12:01:20  Payments: charge exactly once</text>
+    <text class="k-t-mono" x="36" y="236">POST provider/charges  Idempotency-Key: pay-ord_42  approved in 840 ms</text>
+    <text class="k-t-sm" x="36" y="262">A 3-second timeout, a circuit breaker and a separate worker pool keep a slow provider</text>
+    <text class="k-t-sm" x="36" y="280">from blocking anything else. The key makes a retried charge safe.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 12 and 13: sagas, timeouts and circuit breakers</text>
+  </g>
+  <g data-show="10">
+    <text class="k-t k-t-b" x="36" y="210">12:01:21  Everyone else hears about it</text>
+    <text class="k-t-mono" x="36" y="236">PaymentSucceeded  claim paid, order history, email, analytics</text>
+    <text class="k-t-sm" x="36" y="262">Each consumer reads at its own pace and skips duplicates by event ID. One trace ID ties</text>
+    <text class="k-t-sm" x="36" y="280">all ten hops together, so a slow checkout can be explained hop by hop.</text>
+    <text class="k-t-sm k-t-b" x="36" y="306">Modules 10, 12 and 14: consumers and tracing</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>alice taps the link in the newsletter. Her phone resolves <code>www.shop.example</code> and gets the address of a nearby CDN location.</li>
+  <li>The CDN edge serves the drop page from its cache. Nothing reaches the shop's servers.</li>
+  <li>alice joins the waiting room two minutes early. At 12:00:00 the queue draws a random order for everyone already waiting.</li>
+  <li>Her position comes up 48 seconds later. She exchanges the queue token for an admission pass valid for 10 minutes.</li>
+  <li>She taps "Buy". The load balancer and gateway check the pass, apply her rate limit and route the request.</li>
+  <li>The orders service asks inventory for a unit, and inventory holds unit 7,412 for her in one atomic step on Redis.</li>
+  <li>The orders service writes the durable claim and an <code>OrderPlaced</code> event in one PostgreSQL transaction, and answers <code>201</code>: <code>ord_42</code> is held for her.</li>
+  <li>A relay publishes the event to Kafka. From here on, everything is asynchronous.</li>
+  <li>alice pays 29 seconds later. The orders service accepts with <code>202</code> and queues the charge; the payments worker charges her card once, protected by a timeout, a circuit breaker and an idempotency key.</li>
+  <li>Consumers mark the claim paid, write her order history, send the email and update analytics.</li>
+</ol>
+</figure>
+
+<p>The same journey as a table, with the patterns and the modules that teach them. Notice how little of it happens inside the request: alice gets her answer as soon as the claim commits (row 8), about 11 milliseconds after the gateway saw her click, and the slow, unreliable parts happen after that.</p>
+
+<table>
+  <thead><tr><th>#</th><th>When</th><th>Where</th><th>What happens</th><th>Patterns</th><th>Module</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>11:58:02</td><td>DNS</td><td>GeoDNS answers with a nearby, healthy CDN location; 60-second TTL</td><td>GeoDNS, anycast, health checks</td><td><a href="04-dns-cdn-proxies.html">04</a></td></tr>
+    <tr><td>2</td><td>11:58:02</td><td>CDN edge</td><td>Page, scripts and images from cache; no cookies in the cache key</td><td>Pull CDN, origin shield, cache headers</td><td><a href="04-dns-cdn-proxies.html">04</a>, <a href="06-caching.html">06</a></td></tr>
+    <tr><td>3</td><td>11:58:03</td><td>Waiting room</td><td>Signed queue token; random draw at 12:00:00</td><td>Admission control, fairness</td><td><a href="13-resilience-patterns.html">13</a></td></tr>
+    <tr><td>4</td><td>12:00:00 to 12:00:48</td><td>CDN edge</td><td>Polls <code>now-serving</code> every 5 s, answered from a 1-second edge cache</td><td>Micro-caching, request collapsing</td><td><a href="06-caching.html">06</a></td></tr>
+    <tr><td>5</td><td>12:00:48</td><td>Queue service</td><td>Position reached; issues a signed pass for 10 minutes</td><td>Stateless tokens</td><td><a href="03-scalability-availability.html">03</a></td></tr>
+    <tr><td>6</td><td>12:00:51.120</td><td>Load balancer, gateway</td><td>TLS, pass check, per-customer token bucket, route to a healthy pod</td><td>L7 load balancing, rate limiting</td><td><a href="05-load-balancing.html">05</a>, <a href="13-resilience-patterns.html">13</a></td></tr>
+    <tr><td>7</td><td>12:00:51.124</td><td>Inventory, Redis</td><td>Atomic script holds unit 7,412 until 12:10:51</td><td>Atomic counter, hot key, idempotency</td><td><a href="06-caching.html">06</a>, <a href="09-consistency-consensus.html">09</a></td></tr>
+    <tr><td>8</td><td>12:00:51.131</td><td>Orders, PostgreSQL</td><td>Claim and outbox row in one transaction; <code>201</code> with <code>ord_42</code>, status held</td><td>Unique index, transactional outbox</td><td><a href="08-replication-sharding.html">08</a>, <a href="12-distributed-data-patterns.html">12</a></td></tr>
+    <tr><td>9</td><td>12:00:51.300</td><td>Relay, Kafka</td><td><code>OrderPlaced</code> published, keyed by order ID</td><td>Outbox relay or CDC, partitioned log</td><td><a href="10-messaging-streaming.html">10</a></td></tr>
+    <tr><td>10</td><td>12:01:20</td><td>Payments</td><td>alice pays; the orders service queues the charge and the worker charges once with an idempotency key</td><td>Saga step, timeout, circuit breaker, bulkhead</td><td><a href="12-distributed-data-patterns.html">12</a>, <a href="13-resilience-patterns.html">13</a></td></tr>
+    <tr><td>11</td><td>12:01:21</td><td>Consumers</td><td>Claim marked paid, order history row on alice's shard, email, analytics</td><td>Pub/sub, idempotent consumers, CQRS</td><td><a href="10-messaging-streaming.html">10</a>, <a href="12-distributed-data-patterns.html">12</a></td></tr>
+    <tr><td>12</td><td>throughout</td><td>Observability</td><td>One trace ID across every hop; the checkout SLI counts one good event</td><td>Tracing, SLIs and SLOs</td><td><a href="14-observability-operations.html">14</a></td></tr>
+  </tbody>
+</table>
+
+<p>What alice saw was much simpler: a page that loaded instantly, a queue screen that said "about a minute", a green "You got one! Pay within 10 minutes", and a confirmation email half a minute after she paid. That gap between a simple experience and a busy system is what good design buys.</p>
+
+<h2 id="deep-dives">Step 7: deep dives</h2>
+
+<p>A high-level design is a promise; deep dives check that the hard parts keep it. In a review you pick the two or three places where the design is most likely to be wrong. For a flash sale they are the stock count, the waiting room, the checkout across services, and the read load.</p>
+
+<h3 id="never-oversell">Never oversell: the stock gate</h3>
+
+<p>Picture two shop assistants and one cake left on the shelf. Both glance at the shelf, both see one cake, both promise it to a customer, and only then does one of them walk over to pick it up. Neither did anything wrong on their own; the mistake is that <em>looking</em> and <em>taking</em> were two separate steps with a gap between them. In software this is a <strong>race condition</strong>, and the classic form is <strong>check-then-act</strong>: read a value, decide, then write, while someone else does the same in between. The second writer silently overwrites the first, a <strong>lost update</strong> (<a href="09-consistency-consensus.html">module 09</a> covers isolation levels and why the default ones allow this).</p>
+
+<p>The fix is to make the check and the change one indivisible step, so that nobody can act in the gap. There are several ways to get that, with very different ceilings:</p>
+
+<table>
+  <thead><tr><th>Approach</th><th>How it works</th><th>Updates per second on one item</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>Lock the row</td><td><code>SELECT ... FOR UPDATE</code>, check, then <code>UPDATE</code>, in one transaction</td><td>A few thousand at best</td><td>Every buyer queues for one lock; timeouts and retries pile up</td></tr>
+    <tr><td>Conditional update</td><td><code>UPDATE stock SET left = left - 1 WHERE sku = 'aurora' AND left &gt; 0</code>, then check that one row changed</td><td>Similar: shorter locks, same single row</td><td>Correct and simple; still one hot row</td></tr>
+    <tr><td>Atomic script in Redis</td><td>One script checks the count, takes a unit and records the hold</td><td>Tens of thousands on one core</td><td>Memory first, with asynchronous replication, so it needs a durable guarantee behind it</td></tr>
+    <tr><td>Sharded counters</td><td>Split 10,000 units into 10 keys of 1,000 on different shards; pick one at random</td><td>Grows with the number of shards</td><td>A shopper can hit an empty shard while others still have units; the last units take extra tries</td></tr>
+    <tr><td>Pre-made unit tokens</td><td>Put one token per unit in a queue; a buyer pops one</td><td>Very high</td><td>The same idea as a counter, with more storage; easy to reason about</td></tr>
+  </tbody>
+</table>
+
+<p>A conditional update in PostgreSQL is the right answer for most shops and most days. For this drop, the estimates rule it out as the <em>only</em> gate, so we put an atomic script in Redis in front of it. The animation shows why a single atomic step matters, using the last unit.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">The last unit: check-then-act sells it twice, one atomic script sells it once</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="race-title">
+  <title id="race-title">alice and bob try to buy the last unit at the same moment. With check-then-act both read one unit and both are sold it. With an atomic script, alice's script runs first and takes the unit, bob's script then sees zero and answers sold out, and alice's retry gets the same unit back.</title>
+
+  <text class="k-t k-t-b" x="20" y="28" data-text="1:One unit left, two buyers;2:Check, then act: both read 1;3:Check, then act: both write 0;4:One atomic script: alice first;5:One atomic script: then bob;6:A retry with the same key">One unit left, two buyers</text>
+
+  <use href="#i-user" class="i-helm" x="30" y="52" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="48" y="104">alice</text>
+  <use href="#i-user" class="i-helm" x="30" y="178" width="36" height="36"/>
+  <text class="k-t k-t-b k-t-c" x="48" y="230">bob</text>
+
+  <rect class="k-store" x="330" y="96" width="150" height="96" rx="10"/>
+  <use href="#i-chip" x="342" y="104" width="26" height="26"/>
+  <text class="k-t k-t-b" x="376" y="122">Redis</text>
+  <text class="k-t-lg k-t-c" x="405" y="156" data-text="1:stock = 1;3:stock = 0">stock = 1</text>
+  <text class="k-t k-t-b k-t-c" x="405" y="180" data-text="1:sold 0;3:sold 2 for 1 unit;4:sold 1" data-cls="1:k-t k-t-b k-t-c;3:k-t k-t-b k-t-c k-t-bad;4:k-t k-t-b k-t-c k-t-ok">sold 0</text>
+
+  <g data-show="2">
+    <path class="k-line-helm" d="M70 70 C 180 70, 240 110, 326 122" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M70 196 C 180 196, 240 172, 326 166" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-mono" x="150" y="62">GET stock: 1</text>
+    <text class="k-t-mono" x="150" y="222">GET stock: 1</text>
+  </g>
+  <g data-show="3">
+    <path class="k-line-bad" d="M70 70 C 180 70, 240 110, 326 122" marker-end="url(#k-arrow-bad)"/>
+    <path class="k-line-bad" d="M70 196 C 180 196, 240 172, 326 166" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t-mono" x="150" y="62">SET stock 0</text>
+    <text class="k-t-mono" x="150" y="222">SET stock 0</text>
+    <text class="k-t k-t-b k-t-bad" x="74" y="104">reserved</text>
+    <text class="k-t k-t-b k-t-bad" x="74" y="230">reserved</text>
+  </g>
+  <g data-show="4">
+    <path class="k-line-ok" d="M70 70 C 180 70, 240 110, 326 122" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line k-dash" d="M70 196 C 180 196, 240 172, 326 166"/>
+    <text class="k-t-mono" x="150" y="62">EVALSHA reserve</text>
+    <text class="k-t-sm" x="150" y="222">waits its turn</text>
+  </g>
+  <g data-show="4-5">
+    <text class="k-t k-t-b k-t-ok" x="74" y="104">unit 1 held</text>
+  </g>
+  <g data-show="5">
+    <path class="k-line-helm" d="M70 196 C 180 196, 240 172, 326 166" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-mono" x="150" y="222">EVALSHA reserve</text>
+  </g>
+  <g data-show="5-">
+    <text class="k-t k-t-b" x="74" y="230">sold out</text>
+  </g>
+  <g data-show="6">
+    <path class="k-line-ok" d="M70 70 C 180 70, 240 110, 326 122" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-mono" x="150" y="62">same key, again</text>
+    <text class="k-t k-t-b k-t-ok" x="74" y="104">unit 1 again</text>
+  </g>
+
+  <rect class="k-box" x="500" y="40" width="200" height="132" rx="8" data-show="2-"/>
+  <g data-show="2-3">
+    <text class="k-t-sm k-t-b" x="512" y="58">check, then act: two steps</text>
+    <text class="k-t-mono" x="512" y="80">n = GET stock</text>
+    <text class="k-t-mono" x="512" y="96">if n &gt; 0:</text>
+    <text class="k-t-mono" x="512" y="112">  look up address</text>
+    <text class="k-t-mono" x="512" y="128">  SET stock n - 1</text>
+    <text class="k-t-mono" x="512" y="144">  reply reserved</text>
+  </g>
+  <g data-show="4-">
+    <text class="k-t-sm k-t-b" x="512" y="58">reserve.lua: one step</text>
+    <text class="k-t-mono" x="512" y="78" data-cls="1:k-t-mono;6:k-t-mono k-t-ok">if key seen: same answer</text>
+    <text class="k-t-mono" x="512" y="94">n = GET stock</text>
+    <text class="k-t-mono" x="512" y="110">if n &lt;= 0: sold_out</text>
+    <text class="k-t-mono" x="512" y="126">DECR stock</text>
+    <text class="k-t-mono" x="512" y="142">HSET hold, unit = n</text>
+    <text class="k-t-mono" x="512" y="158">return n</text>
+  </g>
+
+  <rect class="k-box" x="20" y="252" width="680" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="360" y="275" data-text="1:Both shoppers click at 12:00:00.000. The store has one unit.;2:Each reads stock = 1. Neither knows the other is about to buy.;3:Both write 0 and both are told yes. One unit, two orders: a lost update.;4:Redis runs one script at a time, so bob's script waits while alice's checks and takes the unit.;5:bob's script now reads 0 and answers sold out. Exactly one sale.;6:alice's phone retries with the same idempotency key and gets the same unit, not a second one.">Both shoppers click at 12:00:00.000. The store has one unit.</text>
+</svg>
+<ol class="anim-steps">
+  <li>One unit is left. alice and bob click "Buy" in the same millisecond.</li>
+  <li><strong>Check, then act.</strong> Both requests read the count and see 1. The application now spends a few milliseconds on other work, such as looking up the address.</li>
+  <li>Both write 0 and both tell their shopper "reserved". The count looks right, but two people now own one pair of headphones.</li>
+  <li><strong>One atomic script.</strong> Redis executes one script at a time, from start to finish. alice's script reads 1, takes the unit and records the hold; bob's script waits.</li>
+  <li>bob's script runs next, reads 0 and answers "sold out". The count and the holds agree.</li>
+  <li>alice's phone lost the response and retries with the same idempotency key. The script finds her earlier answer and returns the same unit instead of taking another.</li>
+</ol>
+</figure>
+
+<p>Here is the script the inventory service runs. It is the same file you will run in <a href="#lab">the lab</a>. It does five things in one step: answers a retry with the earlier result, reuses a unit someone gave back, checks and decrements the count, records the hold with its owner, and files it under its expiry time so a sweeper can release it later.</p>
+
+<pre class="code" data-lang="Lua"><code>-- Hold one unit for one shopper, in one atomic step.
+-- KEYS: 1 stock counter, 2 returned units, 3 holds by expiry time, 4 this request
+-- ARGV: 1 shopper, 2 when the hold expires (Unix seconds)
+local seen = redis.call('HMGET', KEYS[4], 'unit', 'status')
+if seen[1] then                                  -- a retry of the same request
+  if seen[2] == 'expired' then return 'expired' end
+  return seen[1]                                 -- gets the same answer again
+end
+local unit = redis.call('LPOP', KEYS[2])         -- reuse units that came back first
+if not unit then
+  local left = tonumber(redis.call('GET', KEYS[1]) or '0')
+  if left &lt;= 0 then return 'sold_out' end
+  redis.call('DECR', KEYS[1])
+  unit = tostring(left)                          -- units are numbered from N down to 1
+end
+redis.call('HSET', KEYS[4], 'unit', unit, 'shopper', ARGV[1], 'status', 'held')
+redis.call('ZADD', KEYS[3], ARGV[2], KEYS[4])
+return unit</code></pre>
+
+<p>Three details are worth copying into any design like this:</p>
+
+<ul>
+  <li><strong>The idempotency key is the hold's own key</strong> (<code>KEYS[4]</code>), so "have I seen this request?" and "what did I answer?" are one lookup, inside the same atomic step.</li>
+  <li><strong>Every key shares the hash tag <code>{aurora}</code>.</strong> In Redis Cluster only the part inside the braces is hashed, so all the sale's keys land in one slot and one script may touch them all (<a href="08-replication-sharding.html">module 08</a> explains slots and hashing).</li>
+  <li><strong>Units have numbers.</strong> A plain counter can only say "one fewer". Numbered units let PostgreSQL check, independently of Redis, that no unit is ever claimed twice.</li>
+</ul>
+
+<h4>Is Redis safe enough to hold the count?</h4>
+
+<p>Not on its own, and the design does not ask it to be. Redis replicates <strong>asynchronously</strong>: the primary answers alice before her hold reaches the replica. If the primary crashes in that gap and the replica is promoted, the new primary has never heard of unit 7,412 and may give it to bob. Three layers turn that from an oversell into a rare apology:</p>
+
+<ol>
+  <li><strong>The unique index decides.</strong> Every hold is written to <code>unit_claims</code>, whose partial unique index allows one live claim per unit. bob's insert for unit 7,412 fails; he is told "that one just went, trying another", and his retry takes the next unit or gets "sold out". The invariant lives in the database, not in the cache.</li>
+  <li><strong>The window is narrow.</strong> After the script, the inventory service can call <code>WAIT 1 50</code>, which blocks until at least one replica has the write or 50 ms pass. It shrinks the window; it does not close it, as the Redis documentation itself says. Append-only file persistence with <code>appendfsync everysec</code> limits what a simple restart loses to about a second.</li>
+  <li><strong>The gate can be rebuilt.</strong> After any failover, the inventory service rebuilds Redis from PostgreSQL: units left = 10,000 minus live claims, holds = claims with status <code>held</code>. A reconciliation job compares both every minute during the drop, and the difference is a dashboard panel that should always read zero.</li>
+</ol>
+
+<p>Is one Redis key fast enough? A Redis primary executes commands on one main thread; simple commands reach the order of 100,000 per second on one core, and a short script like this one tens of thousands. The waiting room lets in about 1,000 shoppers a second, each making one or two hold calls, so the gate has at least ten times the headroom it needs. A sale ten times bigger would split the count into sharded counters before anything else changed.</p>
+
+<h3 id="waiting-room">The waiting room</h3>
+
+<p>Theme parks solved this long ago with virtual queues: you scan your ticket at a machine, it gives you a return time, and you spend the wait somewhere pleasant instead of in a crush at the ride's entrance. The ride runs at the speed it was built for, all day. A <strong>waiting room</strong> is that machine for a website: admission control at the edge that turns a cliff of arrivals into a steady flow at the rate the system behind it can serve, and tells everyone honestly where they stand.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">How the waiting room lets two million people in, 1,000 a second, without storing a queue</figcaption>
+<svg viewBox="0 0 720 270" role="img" aria-labelledby="wr-title">
+  <title id="wr-title">alice joins the queue and receives a signed token, polls a cached now-serving counter at the CDN edge, swaps her token for an admission pass when her number comes up, and then presents the pass to the API gateway, which checks the signature without a lookup and forwards her hold to inventory.</title>
+
+  <use href="#i-phone" class="i-helm" x="24" y="100" width="40" height="40"/>
+  <text class="k-t k-t-b k-t-c" x="44" y="158">alice</text>
+  <text class="k-t-sm k-t-c" x="44" y="174" data-text="1:joins at 11:58;2:waits;3:her turn;4:buying">joins at 11:58</text>
+
+  <rect class="k-svc" x="120" y="24" width="180" height="80" rx="8" data-hl="2"/>
+  <text class="k-t k-t-b" x="136" y="48">CDN edge</text>
+  <text class="k-t-sm" x="136" y="68">queue page, now_serving</text>
+  <text class="k-t-sm" x="136" y="86">cached for 1 second</text>
+
+  <rect class="k-pod" x="120" y="150" width="180" height="80" rx="8" data-hl="1,3"/>
+  <text class="k-t k-t-b" x="136" y="174">queue service</text>
+  <text class="k-t-sm" x="136" y="192">random draw at 12:00</text>
+  <text class="k-t-sm" x="136" y="210">signs tokens (HMAC)</text>
+
+  <rect class="k-store" x="350" y="24" width="170" height="80" rx="8"/>
+  <text class="k-t k-t-b" x="366" y="48">now_serving</text>
+  <text class="k-t-sm" x="366" y="66">moves 1,000 a second</text>
+  <text class="k-t k-t-b" x="366" y="90" data-text="1:0, not open yet;2:31,000;3:48,500;4:51,500">0, not open yet</text>
+
+  <rect class="k-svc" x="350" y="150" width="170" height="80" rx="8" data-hl="4"/>
+  <text class="k-t k-t-b" x="366" y="174">API gateway</text>
+  <text class="k-t-sm" x="366" y="192">checks signature, expiry</text>
+  <text class="k-t-sm" x="366" y="210">no lookup needed</text>
+
+  <rect class="k-pod" x="570" y="150" width="130" height="80" rx="8" data-hl="4"/>
+  <text class="k-t k-t-b" x="586" y="174">inventory</text>
+  <text class="k-t-sm" x="586" y="192">holds a unit</text>
+
+  <rect class="s-trust" x="570" y="24" width="130" height="96" rx="8"/>
+  <text class="k-t k-t-b" x="582" y="44">alice's token</text>
+  <g data-show="1">
+    <text class="k-t-mono" x="582" y="66">kind queue</text>
+    <text class="k-t-mono" x="582" y="84">pos  (draw)</text>
+    <text class="k-t-mono" x="582" y="102">sig  9f3a</text>
+  </g>
+  <g data-show="2">
+    <text class="k-t-mono" x="582" y="66">kind queue</text>
+    <text class="k-t-mono" x="582" y="84">pos  48213</text>
+    <text class="k-t-mono" x="582" y="102">sig  9f3a</text>
+  </g>
+  <g data-show="3-">
+    <text class="k-t-mono" x="582" y="66">kind pass</text>
+    <text class="k-t-mono" x="582" y="84">exp  12:10:48</text>
+    <text class="k-t-mono" x="582" y="102">sig  c41d</text>
+  </g>
+
+  <g data-show="1">
+    <path class="k-line-helm" d="M66 128 C 92 128, 96 190, 118 190" marker-end="url(#k-arrow-helm)"/>
+    <circle class="k-dot" r="5"><animateMotion dur="1.6s" repeatCount="indefinite" path="M66 128 C 92 128, 96 190, 114 190"/></circle>
+  </g>
+  <g data-show="2">
+    <path class="k-line-helm" d="M66 112 C 92 112, 96 64, 118 64" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm k-dash" d="M300 64 H348" marker-end="url(#k-arrow-helm)"/>
+    <circle class="k-dot" r="5"><animateMotion dur="1.6s" repeatCount="indefinite" path="M66 112 C 92 112, 96 64, 114 64"/></circle>
+  </g>
+  <g data-show="3">
+    <path class="k-line-helm" d="M66 128 C 92 128, 96 190, 118 190" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line k-dash" d="M300 170 H326 V84 H348" marker-end="url(#k-arrow)"/>
+    <circle class="k-dot" r="5"><animateMotion dur="1.6s" repeatCount="indefinite" path="M66 128 C 92 128, 96 190, 114 190"/></circle>
+  </g>
+  <g data-show="4">
+    <path class="k-line-helm" d="M66 140 C 90 170, 90 246, 140 246 H435 V232" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-ok" d="M520 190 H568" marker-end="url(#k-arrow-ok)"/>
+    <circle class="k-dot" r="5"><animateMotion dur="2s" repeatCount="indefinite" path="M66 140 C 90 170, 90 246, 140 246 H435 V236"/></circle>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Join.</strong> alice opens the queue page at 11:58 and gets a signed queue token. At 12:00:00 the queue service draws a random order for everyone already waiting and writes each position into a fresh token: alice draws 48,213.</li>
+  <li><strong>Wait.</strong> Her browser asks "how far has the line moved?" every few seconds. The answer is the same for everyone, so the CDN caches it for one second: two million pollers cost the origin about one request per second per edge location.</li>
+  <li><strong>Her turn.</strong> When <code>now_serving</code> passes 48,213, she sends her queue token to the queue service, which checks the signature and the counter and returns an admission pass valid for 10 minutes.</li>
+  <li><strong>Buy.</strong> The gateway checks the pass's signature and expiry with a shared key, no database lookup, and forwards her hold to inventory. The waiting room has done its job: inventory only ever sees shoppers at the rate it was built for.</li>
+</ol>
+</figure>
+
+<p>The details that make it work in practice:</p>
+
+<ul>
+  <li><strong>No per-shopper state on the hot path.</strong> Positions live inside signed tokens, and the line is one number. Storing two million positions would work too, but every status check would then be a personal question the CDN cannot answer.</li>
+  <li><strong>The admission rate is a control loop, not a constant.</strong> Start at the load-tested rate and adjust from live signals: if checkout p99 latency or errors rise, slow down; if they stay healthy, speed up a little. This is the same "add slowly, cut quickly" idea that TCP congestion control uses, and it is a form of back-pressure (<a href="10-messaging-streaming.html">module 10</a>).</li>
+  <li><strong>Sold out is pushed to the edge.</strong> When held plus paid units reach 10,000, the queue sets <code>sold_out: true</code> in the cached answer, and two million screens change within seconds without anyone being let in to discover it. Units that come back from expired holds re-open admission for exactly that many people, who are still waiting in order.</li>
+  <li><strong>Bots are limited at the door.</strong> Joining needs a signed-in account; one pass per account; new or suspicious accounts can be asked for a challenge such as a proof-of-work puzzle; joins are rate limited per account, address and device. The one-per-customer index on <code>unit_claims</code> is the final check. A Bloom filter of accounts already admitted can reject repeat joins cheaply at the edge (<a href="15-scale-techniques.html">module 15</a>).</li>
+</ul>
+
+<p>Products such as Cloudflare Waiting Room and Queue-it sell exactly this, and AWS publishes a virtual waiting room reference design. Whether you build or buy, the trade-off is the same: a minute of honest waiting instead of a minute of errors, at the cost of one more component that must itself never fall over, which is why it runs at the edge.</p>
+
+<h3 id="checkout-saga">The checkout saga</h3>
+
+<p>Booking a holiday with separate airline and hotel websites works like this: you hold the flight, book the hotel, then pay. If the payment fails, you cancel the hotel and release the flight. There is no single "undo everything" button across companies, so each step has its own undo, and you run the undos in reverse when something fails. That is a <strong>saga</strong>: a sequence of local transactions, each with a <strong>compensating action</strong>, instead of one distributed transaction (<a href="12-distributed-data-patterns.html">module 12</a>).</p>
+
+<p>Checkout crosses three of our services and one company we do not control, so it cannot be one database transaction. Two-phase commit across a payment provider is not on offer, and even inside our own walls it would hold locks across services during the busiest minute of the year (<a href="09-consistency-consensus.html">module 09</a> on 2PC). The orders service therefore runs checkout as a saga that it orchestrates, with a small state machine for each order.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">The checkout saga: hold, record, pay, and undo in reverse when payment fails</figcaption>
+<svg viewBox="0 0 720 380" role="img" aria-labelledby="saga-title">
+  <title id="saga-title">A sequence diagram with alice, orders, inventory, Kafka, payments and the payment provider. alice asks orders for a hold, orders asks inventory for a unit and records a claim and an outbox row in one transaction, then alice pays and orders publishes a payment request. On the happy path the provider approves and the order is paid. On the failure path the provider declines, payments publishes PaymentFailed, and orders releases the unit back to inventory.</title>
+
+  <path class="k-line k-dash" d="M60 46 V372"/>
+  <path class="k-line k-dash" d="M186 46 V372"/>
+  <path class="k-line k-dash" d="M312 46 V372"/>
+  <path class="k-line k-dash" d="M438 46 V372"/>
+  <path class="k-line k-dash" d="M564 46 V372"/>
+  <path class="k-line k-dash" d="M668 46 V372"/>
+
+  <rect class="k-box" x="20" y="14" width="80" height="32" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="60" y="35">alice</text>
+  <rect class="k-pod" x="136" y="14" width="100" height="32" rx="6" data-hl="2,6"/>
+  <text class="k-t k-t-b k-t-c" x="186" y="35">orders</text>
+  <rect class="k-pod" x="262" y="14" width="100" height="32" rx="6" data-hl="1,6"/>
+  <text class="k-t k-t-b k-t-c" x="312" y="35">inventory</text>
+  <rect class="k-store" x="388" y="14" width="100" height="32" rx="6" data-hl="3"/>
+  <text class="k-t k-t-b k-t-c" x="438" y="35">Kafka</text>
+  <rect class="k-pod" x="514" y="14" width="100" height="32" rx="6" data-hl="4,5"/>
+  <text class="k-t k-t-b k-t-c" x="564" y="35">payments</text>
+  <rect class="k-box" x="628" y="14" width="80" height="32" rx="6" data-hl="4,5"/>
+  <text class="k-t k-t-b k-t-c" x="668" y="35">provider</text>
+
+  <g data-show="1-">
+    <path class="k-line-helm" d="M60 74 H182" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="123" y="68">POST /holds</text>
+    <path class="k-line-helm" d="M186 96 H308" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="249" y="90">reserve</text>
+    <path class="k-line-ok k-dash" d="M312 118 H190" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="249" y="112">unit 7412</text>
+  </g>
+  <g data-show="2-">
+    <rect class="s-good" x="72" y="128" width="108" height="40" rx="4"/>
+    <text class="k-t-sm" x="80" y="144">claim + outbox</text>
+    <text class="k-t-sm" x="80" y="160">one transaction</text>
+    <path class="k-line-ok k-dash" d="M186 186 H64" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="123" y="180">201 ord_42, held</text>
+  </g>
+  <g data-show="3-">
+    <path class="k-line-helm" d="M60 212 H182" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="123" y="206">POST /payment</text>
+    <path class="k-line-helm" d="M186 234 H434" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="312" y="228">PaymentRequested</text>
+  </g>
+  <g data-show="4-">
+    <path class="k-line-helm" d="M438 256 H560" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="501" y="250">consume</text>
+    <path class="k-line-helm" d="M564 278 H664" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="616" y="272">charge, key</text>
+  </g>
+  <g data-show="4">
+    <path class="k-line-ok k-dash" d="M668 300 H568" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-b k-t-ok k-t-c" x="616" y="294">approved</text>
+    <path class="k-line-ok" d="M564 322 H190" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-b k-t-ok k-t-c" x="375" y="316">PaymentSucceeded</text>
+    <text class="k-t-sm k-t-b k-t-ok" x="196" y="364">ord_42 paid: the unit is alice's</text>
+  </g>
+  <g data-show="5-">
+    <path class="k-line-bad k-dash" d="M668 300 H568" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t-sm k-t-b k-t-bad k-t-c" x="616" y="294">declined</text>
+    <path class="k-line-bad" d="M564 322 H190" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t-sm k-t-b k-t-bad k-t-c" x="375" y="316">PaymentFailed</text>
+  </g>
+  <g data-show="6">
+    <path class="k-line-helm" d="M186 344 H308" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-c" x="249" y="338">release unit 7412</text>
+    <text class="k-t-sm k-t-b" x="196" y="366">ord_42 cancelled, unit back on sale</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Hold.</strong> alice asks the orders service for a hold. Orders asks inventory, which takes unit 7,412 with the atomic script.</li>
+  <li><strong>Record.</strong> Orders writes the claim and an <code>OrderPlaced</code> outbox row in one local transaction and answers <code>201</code>: <code>ord_42</code> is held for 10 minutes.</li>
+  <li><strong>Pay.</strong> alice submits her card. Orders records the request, answers <code>202</code>, and an outbox row becomes a <code>PaymentRequested</code> event.</li>
+  <li><strong>Happy path.</strong> The payments worker charges the card with the key <code>pay-ord_42</code>. The provider approves, <code>PaymentSucceeded</code> flows back, and orders marks the claim paid. The saga is complete.</li>
+  <li><strong>Failure path.</strong> This time the card is declined, or the provider stays down past the order's deadline. Payments publishes <code>PaymentFailed</code>.</li>
+  <li><strong>Compensate.</strong> Orders runs the undo for every step that succeeded, in reverse: it cancels the order and tells inventory to release unit 7,412, which goes back to the returned list for the next shopper in the queue.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Order state</th><th>Entered when</th><th>Can move to</th><th>Undo if the saga fails later</th></tr></thead>
+  <tbody>
+    <tr><td><code>held</code></td><td>A unit is claimed</td><td><code>payment_pending</code>, or <code>cancelled</code> when the 10 minutes run out</td><td>Release the unit</td></tr>
+    <tr><td><code>payment_pending</code></td><td>alice submits her card</td><td><code>paid</code>, or <code>cancelled</code> when declined or timed out</td><td>Void the card authorisation, release the unit</td></tr>
+    <tr><td><code>paid</code></td><td>The provider approves</td><td>Shipped, later</td><td>Refund, if the order is cancelled afterwards</td></tr>
+    <tr><td><code>cancelled</code></td><td>Expired, declined or compensated</td><td>Nothing: final</td><td>None</td></tr>
+  </tbody>
+</table>
+
+<p>The rules that keep a saga honest:</p>
+
+<ul>
+  <li><strong>Every step is idempotent and every message may arrive twice.</strong> Kafka consumers get at-least-once delivery, so payments keys charges by order ID and orders ignores a <code>PaymentSucceeded</code> it has already applied (<a href="10-messaging-streaming.html">module 10</a>).</li>
+  <li><strong>Every state change goes through the outbox.</strong> Writing the order and publishing the event separately is a dual write: a crash between them loses one of the two (<a href="12-distributed-data-patterns.html">module 12</a>).</li>
+  <li><strong>Plan for the late success.</strong> A charge can succeed after the hold has expired and the unit has gone to someone else. The saga must notice and refund automatically. Authorising the card first and capturing the money only after the order is confirmed makes this cheap.</li>
+  <li><strong>Timers are part of the saga.</strong> Hold expiry is enforced by a sweeper that runs every few seconds (the lab's <code>sweep.lua</code>), not by trusting clients to give units back.</li>
+  <li><strong>Poison messages go to a dead-letter queue</strong> after a few attempts, with an alert, instead of blocking the partition behind them.</li>
+</ul>
+
+<p>We chose <strong>orchestration</strong> (orders drives the steps) over <strong>choreography</strong> (each service reacts to the others' events) because checkout has one clear owner, timers and a refund path, and one place that knows each order's state is easier to debug at 12:01 on drop day. Notifications, search and analytics, which nobody waits for, stay choreographed: they simply subscribe.</p>
+
+<h3 id="reads">Reads at 170,000 per second</h3>
+
+<p>A busy café does not answer "what do you sell?" one customer at a time; it writes the menu on the wall. Most of the drop's traffic is the same question asked two million times, and the design's job is to answer it once and let the edge repeat the answer (<a href="06-caching.html">module 06</a>).</p>
+
+<ul>
+  <li><strong>Keep the page shared.</strong> The drop page contains nothing personal, and the CDN's cache key ignores cookies. The shopper's name and cart arrive in a small API call after the page loads. One personalised byte would make every page a cache miss.</li>
+  <li><strong>Micro-cache dynamic answers.</strong> <code>Cache-Control: public, max-age=1, stale-while-revalidate=5</code> on the drop details and <code>now-serving</code>. Edge locations also collapse simultaneous misses into one origin request, and an origin shield adds one more layer, so the origin sees roughly one request per object per second.</li>
+  <li><strong>Warm everything before 12:00.</strong> A cold cache at the busiest moment causes a stampede: thousands of misses for the same key at once. Load the product into Redis and request the page through the CDN at 11:50; set cache TTLs with jitter so they never expire together (an avalanche).</li>
+  <li><strong>Copy the hottest key closer.</strong> The Aurora product record is read tens of thousands of times a second. Each catalog pod keeps it in process memory for one second, so Redis sees one read per pod per second instead of all of them: the hot-key fix from <a href="06-caching.html">module 06</a>.</li>
+  <li><strong>Let the stock hint be stale.</strong> The page shows "plenty", "under 1,000", "under 100" or "sold out", from a snapshot inventory writes once a second. Being a second behind is harmless because the hold, not the hint, is the truth. Choosing consistency per piece of data, instead of one level for the whole system, is the most useful habit this module can leave you with.</li>
+</ul>
+
+<h2 id="multi-region">Step 8: two regions</h2>
+
+<p>Imagine two box offices in two cities selling seats for one concert. Either one office keeps the seating chart and the other phones in every sale, or you split the seats between them in the morning and let each sell its own. The first is always right but depends on the phone line; the second keeps working if the line goes down, but one office may sell out while the other still has seats. A second region forces exactly this choice for the stock count.</p>
+
+<table>
+  <thead><tr><th>Option</th><th>How it works</th><th>Good</th><th>Costs</th></tr></thead>
+  <tbody>
+    <tr><td><strong>One home region</strong> (chosen)</td><td>Region A owns the gate and the claims for this sale; holds from region B travel to A</td><td>One owner, so the count is simple and strongly consistent</td><td>Region B shoppers pay a cross-region round trip (about 70 ms) on one call; holds pause during a failover</td></tr>
+    <tr><td>Split the stock</td><td>A gets 6,000 units and B 4,000, by expected demand; leftovers move after 2 minutes</td><td>Each region sells on its own; losing a region loses only its share</td><td>One region can sell out while the other still has units; rebalancing is its own small distributed problem</td></tr>
+    <tr><td>Consensus across regions</td><td>A store replicated with Raft or Paxos across three regions, as Spanner and CockroachDB do</td><td>Survives losing a region with no lost holds, automatically</td><td>Every hold waits for a cross-region majority (tens to hundreds of milliseconds); more cost and operational skill</td></tr>
+  </tbody>
+</table>
+
+<p>In the language of <a href="09-consistency-consensus.html">module 09</a>: during a network partition (the P in CAP and PACELC) we choose <strong>consistency for the stock</strong>, refusing holds rather than risking a double sale, and <strong>availability for everything else</strong>: pages, queue status and order history keep working from region B's copies. When there is no partition, we choose low latency for reads and pay the extra round trip for the rare write that needs it. The failover itself is a short, rehearsed procedure:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Drill: region A goes dark in the middle of the drop</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="fo-title">
+  <title id="fo-title">GeoDNS sends shoppers to two regions. Region A owns the stock and replicates asynchronously to region B. Region A fails, health checks fail, GeoDNS sends everyone to region B, B's replicas are promoted with a new epoch while A's old leaders are fenced, and the gate is rebuilt from the claims table before holds resume.</title>
+
+  <use href="#i-user" class="i-helm" x="40" y="14" width="30" height="30"/>
+  <use href="#i-user" class="i-helm" x="650" y="14" width="30" height="30"/>
+  <path class="k-line" d="M74 30 H276" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M646 30 H444" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="280" y="12" width="160" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="32">GeoDNS</text>
+  <text class="k-t-sm k-t-c" x="360" y="50">health checks every 10 s</text>
+
+  <path class="k-line" d="M320 60 C 300 76, 230 80, 200 94" marker-end="url(#k-arrow)" data-show="1-2" data-cls="1:k-line;2:k-line-bad"/>
+  <path class="k-line" d="M400 60 C 420 76, 490 80, 520 94" marker-end="url(#k-arrow)" data-cls="1:k-line;3:k-line-ok"/>
+  <circle class="k-dot" r="5" data-show="1"><animateMotion dur="1.8s" repeatCount="indefinite" path="M320 60 C 300 76, 230 80, 204 92"/></circle>
+  <circle class="k-dot" r="5" data-show="1,3-"><animateMotion dur="1.8s" repeatCount="indefinite" path="M400 60 C 420 76, 490 80, 516 92"/></circle>
+
+  <rect class="k-panel" x="20" y="96" width="300" height="170" rx="10" data-cls="1:k-panel;2:s-bad"/>
+  <text class="k-t k-t-b" x="36" y="118">Region A</text>
+  <text class="k-t-sm" x="110" y="118" data-text="1:owns the stock;2:dark since 12:00:30;4:fenced off">owns the stock</text>
+  <use href="#i-cross" class="i-bad" x="272" y="100" width="32" height="32" data-show="2-"/>
+  <rect class="k-pod" x="36" y="136" width="268" height="32" rx="6" data-cls="1:k-pod;2:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="170" y="157">services</text>
+  <rect class="k-store" x="36" y="182" width="128" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="48" y="200">Redis</text>
+  <text class="k-t-sm" x="48" y="216" data-text="1:primary;2:unreachable;4:fenced, epoch 1">primary</text>
+  <rect class="k-store" x="176" y="182" width="128" height="44" rx="6"/>
+  <text class="k-t k-t-b" x="188" y="200">PostgreSQL</text>
+  <text class="k-t-sm" x="188" y="216" data-text="1:primary;2:unreachable;4:fenced">primary</text>
+  <text class="k-t-sm" x="36" y="250" data-text="1:serves pages, owns holds and claims;2:no answers from any service;3:no new traffic;4:old leaders cannot write">serves pages, owns holds and claims</text>
+
+  <path class="k-line-helm k-dash" d="M320 204 H398" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <text class="k-t-sm k-t-c" x="360" y="196" data-show="1">async</text>
+
+  <rect class="k-panel" x="400" y="96" width="300" height="170" rx="10"/>
+  <text class="k-t k-t-b" x="416" y="118">Region B</text>
+  <text class="k-t-sm" x="490" y="118" data-text="1:warm standby;3:takes all traffic;4:owns the stock, epoch 2">warm standby</text>
+  <rect class="k-pod" x="416" y="136" width="268" height="32" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="550" y="157">services</text>
+  <rect class="k-store" x="416" y="182" width="128" height="44" rx="6" data-cls="1:k-store;4:k-pod"/>
+  <text class="k-t k-t-b" x="428" y="200">Redis</text>
+  <text class="k-t-sm" x="428" y="216" data-text="1:replica;4:primary, epoch 2">replica</text>
+  <rect class="k-store" x="556" y="182" width="128" height="44" rx="6" data-cls="1:k-store;4:k-pod"/>
+  <text class="k-t k-t-b" x="568" y="200">PostgreSQL</text>
+  <text class="k-t-sm" x="568" y="216" data-text="1:replica;4:primary">replica</text>
+  <text class="k-t-sm" x="416" y="250" data-text="1:async copies, under a second behind;3:pages served, holds paused;4:gate rebuilt from the claims table;5:holds open again, queue resumes">async copies, under a second behind</text>
+
+  <rect class="k-box" x="20" y="280" width="680" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c" x="360" y="300" data-text="1:12:00:00  Both regions serve pages. Region A owns the stock and B keeps async copies.;2:12:00:30  Region A goes dark. Three health checks in a row fail.;3:12:01:00  GeoDNS stops handing out A. Clients retry with the same keys and land in B.;4:12:02:00  B's replicas are promoted with epoch 2. Writes from epoch 1 are refused.;5:12:02:40  The gate is rebuilt from the claims table and the queue starts moving again.">12:00:00  Both regions serve pages. Region A owns the stock and B keeps async copies.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Normal running.</strong> GeoDNS sends shoppers to the nearer region. Region A owns the stock; region B serves pages and keeps asynchronous copies of Redis, PostgreSQL and Kafka, less than a second behind.</li>
+  <li><strong>Region A fails</strong> at 12:00:30, perhaps a network partition or a power event. Health checks every 10 seconds fail three times in a row before anyone is paged, so a brief blip does not trigger a failover.</li>
+  <li><strong>Traffic moves.</strong> GeoDNS stops returning region A. With a 60-second TTL, most clients move within a minute; they retry with the same idempotency keys, so a retried hold cannot become a second one. Pages and queue status keep working from B; holds are paused.</li>
+  <li><strong>Promote and fence.</strong> An operator, or automation with a human approval, promotes B's replicas with a higher <strong>epoch</strong>. Every write carries the epoch, and storage rejects writes from epoch 1, so if region A comes back with its old leaders still running, they cannot corrupt the new state: this is fencing (<a href="09-consistency-consensus.html">module 09</a>).</li>
+  <li><strong>Reconcile and resume.</strong> The gate is rebuilt from the claims table: holds made in A's last second that never reached B are gone, and those shoppers' retries simply take new units. The queue starts moving again about two minutes after the failure, inside the five-minute target.</li>
+</ol>
+</figure>
+
+<p>What does the failover lose? For holds, the recovery point (RPO) is the replication lag, under a second, and the claims table repairs it. For <em>paid</em> orders the requirement is zero loss, so PostgreSQL in region A replicates <strong>synchronously</strong> to a second availability zone and asynchronously to region B. A whole-region loss could still drop the last second of paid orders, and the backstop is the payment provider: its record of approved charges, keyed by our order IDs, is replayed to rebuild any order we lost. Knowing which outside system holds the other copy of your truth is part of the design (<a href="13-resilience-patterns.html">module 13</a> covers RPO, RTO and disaster recovery strategies).</p>
+
+<h2 id="failure-drills">Step 9: break it on purpose</h2>
+
+<p>A design is only as good as its behaviour on a bad day, and the drop is a bad day by construction. Before launch, the team runs a <strong>game day</strong>: a full-size load test at twice the expected traffic, with failures injected on purpose (Toxiproxy for latency and dropped connections, killed pods, a failed-over Redis), while the on-call engineers watch the dashboards they will use on Friday (<a href="13-resilience-patterns.html">module 13</a> on chaos engineering). Each row below is a drill with an expected result written down beforehand.</p>
+
+<table>
+  <thead><tr><th>Failure</th><th>What you see</th><th>What contains it</th><th>What shoppers see</th></tr></thead>
+  <tbody>
+    <tr><td>Redis primary dies at 12:00:10</td><td>Hold errors and latency spike; failover in 10 to 15 seconds</td><td>Automatic failover; the admission controller pauses the queue when errors rise; the unique index stops duplicate units; the gate is rebuilt from claims</td><td>A spinner for a few seconds, then their retry succeeds or says sold out</td></tr>
+    <tr><td>Payment provider p99 rises from 0.8 s to 9 s</td><td>Payment worker latency, then the circuit breaker opens</td><td>3-second timeout, breaker, a separate worker pool (bulkhead), retries with backoff and the same key; holds extended while the breaker is open</td><td>"Payment processing, we'll email you." Nobody loses their unit.</td></tr>
+    <tr><td>An app bug retries failed holds instantly</td><td>Request rate jumps five-fold; many <code>429</code> responses</td><td>Per-customer token bucket with <code>Retry-After</code>; idempotency keys make the retries harmless; a retry budget in the next app release</td><td>Slightly slower answers</td></tr>
+    <tr><td>A bot farm with 50,000 new accounts</td><td>Joins from few devices and networks; account-age outliers</td><td>Account and device limits, a proof-of-work challenge, one pass per account, the one-per-customer index</td><td>Nothing; the bots wait at the back</td></tr>
+    <tr><td>The email consumer falls 10 minutes behind</td><td>Consumer lag rising on one Kafka consumer group</td><td>Email is outside the checkout path; add consumers up to the partition count; lag alert</td><td>The order page shows "paid" at once; the email arrives late</td></tr>
+    <tr><td>All events land on one Kafka partition</td><td>One partition lags while others idle</td><td>Key events by order ID, not by sale ID, so they spread (<a href="08-replication-sharding.html">module 08</a> on hot partitions)</td><td>Late emails, nothing else</td></tr>
+    <tr><td>A bad inventory deploy at 11:59</td><td>Error rate on new pods</td><td>Deploy freeze from 11:00 to 13:00; canary releases with automatic rollback the rest of the time; a kill switch that pauses admission</td><td>Nothing, because it never ships</td></tr>
+    <tr><td>Region A goes dark</td><td>Health checks fail; traffic shifts to B</td><td>The failover drill above: GeoDNS, promotion with fencing, rebuild from claims</td><td>About two minutes of "please wait" on holds; pages never go down</td></tr>
+  </tbody>
+</table>
+
+<p>Notice the pattern in the last column. Good failure handling rarely makes failures invisible; it makes them <strong>small, honest and recoverable</strong>: a short wait, a clear message, and no lost money or double sales.</p>
+
+<h2 id="operations">Step 10: run the day</h2>
+
+<p>The drop is an operation as much as a design. <a href="14-observability-operations.html">Module 14</a> covers the tools; here is how they are pointed at Friday.</p>
+
+<h3 id="slos">Service level objectives for the event</h3>
+
+<table>
+  <thead><tr><th>Indicator (SLI)</th><th>Objective (SLO) for the event</th><th>Why this one</th></tr></thead>
+  <tbody>
+    <tr><td>Hold requests answered definitely (a unit or "sold out") within 1 second</td><td>99.9%</td><td>The moment the shopper cares about most</td></tr>
+    <tr><td>Drop page and queue status served successfully</td><td>99.99%</td><td>The front door</td></tr>
+    <tr><td>Units claimed minus 10,000</td><td>Never above zero; pages the on-call engineer at once</td><td>An invariant, not a percentage</td></tr>
+    <tr><td>Admitted in queue order, within 5 seconds of their position</td><td>99.9%</td><td>Fairness is a promise we made</td></tr>
+    <tr><td>Paid orders with a confirmation email within 5 minutes</td><td>99%</td><td>Asynchronous, so it may lag a little</td></tr>
+  </tbody>
+</table>
+
+<p>With roughly a million hold requests during the event, a 99.9% objective is an error budget of about 1,000 bad answers. If the budget burns fast, the admission controller slows the queue automatically: the SLO is wired into the system, not only into a dashboard.</p>
+
+<h3 id="run-book">The run book</h3>
+
+<ul>
+  <li><strong>Scale before, not during.</strong> At 11:30 the checkout services are scaled to the planned size from the estimates, and nodes are added ahead of time, because adding nodes takes minutes (<a href="../modules/16-autoscaling.html#cluster-autoscaler">cluster autoscaling</a>). Autoscaling still runs, as a safety net rather than the plan. Scale back down at 13:00.</li>
+  <li><strong>Warm the caches, the CDN and the connection pools</strong> at 11:50.</li>
+  <li><strong>Freeze deploys</strong> from 11:00 to 13:00, and agree the exceptions in advance.</li>
+  <li><strong>Degrade on purpose.</strong> Feature flags switch off recommendations, reviews and personalised banners on the drop page for the hour. They are nice to have, and every dependency removed is one that cannot fail.</li>
+  <li><strong>Trace everything that matters.</strong> Record 100% of hold and payment traces during the event (about a million) and 1% of page loads. Every log line carries the trace ID (<a href="../modules/20-observability.html#tracing">tracing in the Kubernetes track</a>).</li>
+  <li><strong>Watch one dashboard per hop</strong>: rate, errors and latency (RED) for each service, Redis operations and latency, the gate-versus-claims difference (should be zero), the payment circuit breaker's state, admission rate against checkout p99, and Kafka consumer lag.</li>
+  <li><strong>Staff a war room</strong> with an incident commander and named owners for each component, and hold a blameless review afterwards.</li>
+</ul>
+
+<p>And the cost? Extra capacity for two hours, a few terabytes of CDN traffic and one day of preparation, against 990,000 in sales and the reputation that comes with a drop that works. Estimating cost is part of the design (<a href="14-observability-operations.html">module 14</a>): here it is easy to justify, and saying so with numbers ends the discussion quickly.</p>
+
+<h2 id="review">Step 11: review the trade-offs</h2>
+
+<p>Every decision bought something and paid for it with something else. Writing both sides down is what turns a diagram into a design that other engineers can challenge, and it is the habit <a href="01-what-is-system-design.html">module 01</a> started with: an architecture decision record for each row below would be short and useful.</p>
+
+<h3 id="trade-offs">Trade-offs at a glance</h3>
+
+<table>
+  <thead><tr><th>Decision</th><th>We chose</th><th>We gave up</th><th>Why it is worth it</th></tr></thead>
+  <tbody>
+    <tr><td>Admission</td><td>A waiting room at the edge, 1,000 shoppers a second</td><td>Instant access; one more component</td><td>Overload becomes a predictable queue, and everything behind it runs at its tested speed</td></tr>
+    <tr><td>Stock count</td><td>An atomic script on one Redis key</td><td>Durability of each decrement (asynchronous replication)</td><td>Microsecond holds with no lock queue</td></tr>
+    <tr><td>Hard guarantee</td><td>A partial unique index on live claims in PostgreSQL</td><td>A second write per hold</td><td>Overselling is impossible even if Redis forgets</td></tr>
+    <tr><td>Consistency</td><td>Strong for stock and claims; eventual for pages, the stock hint, search and history</td><td>One simple rule for all data</td><td>Each piece of data pays only for the guarantee it needs</td></tr>
+    <tr><td>Payment</td><td>An orchestrated saga with idempotency keys, answering <code>202</code></td><td>An immediate "paid" on the same screen</td><td>A slow provider cannot block holds, and retries are safe</td></tr>
+    <tr><td>Events</td><td>Transactional outbox and Kafka</td><td>A relay to run; consumers lag by a fraction of a second</td><td>No lost or phantom events, and no two-phase commit</td></tr>
+    <tr><td>Shard keys</td><td>Claims by sale, orders by customer</td><td>One table for both</td><td>Each access pattern stays on one shard</td></tr>
+    <tr><td>Regions</td><td>One home region for the stock, a warm standby</td><td>About 70 ms on region B's holds; a two-minute pause on failover</td><td>One owner keeps the count simple and correct</td></tr>
+    <tr><td>Capacity</td><td>Pre-scaled for the event window</td><td>Money for idle capacity for two hours</td><td>Autoscalers are slower than a one-minute spike</td></tr>
+    <tr><td>Features</td><td>Switch off non-essential features during the drop</td><td>Recommendations and reviews for an hour</td><td>Capacity and fewer moving parts where it counts</td></tr>
+  </tbody>
+</table>
+
+<h3 id="module-map">Every module in one design</h3>
+
+<table>
+  <thead><tr><th>Module</th><th>Where it shows up in the drop</th></tr></thead>
+  <tbody>
+    <tr><td><a href="01-what-is-system-design.html">01 What is system design?</a></td><td>The process this module followed; requirements first; trade-offs written down</td></tr>
+    <tr><td><a href="02-estimation.html">02 Estimation</a></td><td>170,000 requests a second, 400 Gbit/s of pages, 33,000 buy clicks on one key, 20 MB of orders</td></tr>
+    <tr><td><a href="03-scalability-availability.html">03 Scalability and availability</a></td><td>Stateless services, signed tokens instead of sessions, the scaling journey, redundancy everywhere</td></tr>
+    <tr><td><a href="04-dns-cdn-proxies.html">04 DNS, CDNs and proxies</a></td><td>GeoDNS with health checks, the CDN serving the page and the waiting room, origin shield</td></tr>
+    <tr><td><a href="05-load-balancing.html">05 Load balancing</a></td><td>L7 load balancing at the gateway, health checks, draining during deploys</td></tr>
+    <tr><td><a href="06-caching.html">06 Caching</a></td><td>Micro-caching, request collapsing, cache warming, the hot product key, jittered TTLs</td></tr>
+    <tr><td><a href="07-databases.html">07 Databases</a></td><td>Redis for hot counters, PostgreSQL for the durable record, a search index, object storage</td></tr>
+    <tr><td><a href="08-replication-sharding.html">08 Replication and sharding</a></td><td>Claims sharded by sale, orders by customer, hash tags, hot keys and partitions, asynchronous replicas</td></tr>
+    <tr><td><a href="09-consistency-consensus.html">09 Consistency and consensus</a></td><td>Lost updates, atomic operations, PACELC choices per data, epochs and fencing on failover</td></tr>
+    <tr><td><a href="10-messaging-streaming.html">10 Messaging and streaming</a></td><td>Kafka topics keyed by order, at-least-once delivery, consumer lag, back-pressure, dead letters</td></tr>
+    <tr><td><a href="11-architecture-styles.html">11 Architecture styles</a></td><td>Services split by business capability, an API gateway, a waiting room at the edge</td></tr>
+    <tr><td><a href="12-distributed-data-patterns.html">12 Distributed data patterns</a></td><td>Transactional outbox, the checkout saga, idempotent consumers, CQRS views for search and history</td></tr>
+    <tr><td><a href="13-resilience-patterns.html">13 Resilience</a></td><td>Admission control, rate limits, timeouts, circuit breaker, bulkheads, degradation, RPO and RTO, game days</td></tr>
+    <tr><td><a href="14-observability-operations.html">14 Observability and operations</a></td><td>SLIs and SLOs, error budgets, traces, dashboards per hop, pre-scaling, deploy freezes, cost</td></tr>
+    <tr><td><a href="15-scale-techniques.html">15 Techniques for scale</a></td><td>Time-ordered order IDs, a Bloom filter of admitted accounts, counting unique visitors with HyperLogLog</td></tr>
+    <tr><td><a href="16-case-studies.html">16 Classic design problems</a></td><td>The rate limiter and the notification system, used here as parts of a bigger whole</td></tr>
+  </tbody>
+</table>
+
+<h2 id="variations">Variations to practise</h2>
+
+<p>Change one requirement, and work out what moves. These make good practice on your own or with a colleague playing the interviewer.</p>
+
+<ul>
+  <li><strong>Concert seats instead of identical units.</strong> Shoppers pick a seat on a map. The counter becomes one hold per seat key, the seat map becomes a hot read, and popular seats get contended. Offering "best available" instead of picking spreads the contention.</li>
+  <li><strong>A million cheap units.</strong> Scarcity disappears, so fairness matters less, but the spike does not. Is a waiting room still needed, or are sharded counters and the CDN enough?</li>
+  <li><strong>A lottery.</strong> Registration is open for 24 hours, winners are drawn afterwards and get a pass. The spike disappears entirely. Sometimes the best system design is a change to the product, and suggesting it is a sign of seniority, not avoidance.</li>
+  <li><strong>Stock in five warehouses.</strong> Each warehouse's stock is a natural shard of the counter. Route holds by delivery address, and decide what happens when the nearest warehouse sells out.</li>
+  <li><strong>Ten times bigger.</strong> Which component breaks first? Walk the trace table hop by hop. (A good first answer: the single Redis key; split the count.)</li>
+</ul>
+
+<section class="lab">
+<h2 id="lab">Lab: run a small flash sale on your laptop</h2>
+<p class="lab-goal">Feel why one hot row cannot carry the drop, oversell on purpose with check-then-act, then run the real stock gate: 2,000 shoppers, 100 units, retries, payments, expiring holds and units going back on sale. Finish with the PostgreSQL guarantee and the outbox. You need Docker, Python 3.10 or newer and about 40 minutes.</p>
+<ol class="steps">
+<li>
+<p>Make a folder, start Redis 7.4 and PostgreSQL 17 on the shared lab network, and install the Redis client in a virtual environment. If an earlier lab already created the <code>sdlab</code> network, the first <code>docker</code> line says so and you can carry on.</p>
+<pre class="shell"><code>mkdir -p ~/sd-flash-sale &amp;&amp; cd ~/sd-flash-sale
+docker network create sdlab
+docker run -d --name sd-redis --network sdlab -p 6379:6379 redis:7.4
+docker run -d --name sd-pg --network sdlab -p 5432:5432 -e POSTGRES_PASSWORD=lab postgres:17
+python3 -m venv .venv &amp;&amp; source .venv/bin/activate &amp;&amp; pip install redis==5.2.1
+until docker exec sd-pg pg_isready -U postgres; do sleep 1; done</code></pre>
+<p>The last line waits until PostgreSQL accepts connections and prints <code>/var/run/postgresql:5432 - accepting connections</code>.</p>
+</li>
+<li>
+<p><strong>Feel a hot row.</strong> Create one stock row, and for comparison 1,000 rows, then let 50 clients decrement for 10 seconds with <code>pgbench</code>, PostgreSQL's built-in load tester: first all on the same row, then spread over the 1,000.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -q -U postgres &lt;&lt;'EOF'
+CREATE TABLE stock (sku text PRIMARY KEY, units int NOT NULL);
+INSERT INTO stock VALUES ('aurora', 1000000);
+CREATE TABLE stock_spread (id int PRIMARY KEY, units int NOT NULL);
+INSERT INTO stock_spread SELECT g, 1000000 FROM generate_series(1, 1000) AS g;
+EOF
+echo "UPDATE stock SET units = units - 1 WHERE sku = 'aurora' AND units &gt; 0;" | docker exec -i sd-pg sh -c 'cat &gt; /tmp/hot.sql'
+printf '%s\n' '\set id random(1, 1000)' 'UPDATE stock_spread SET units = units - 1 WHERE id = :id AND units &gt; 0;' | docker exec -i sd-pg sh -c 'cat &gt; /tmp/spread.sql'
+docker exec sd-pg pgbench -U postgres -n -c 50 -j 4 -T 10 -f /tmp/hot.sql postgres | grep -E 'latency average|tps'
+docker exec sd-pg pgbench -U postgres -n -c 50 -j 4 -T 10 -f /tmp/spread.sql postgres | grep -E 'latency average|tps'</code></pre>
+<p>Your numbers depend on your laptop; the shape is what matters. Output similar to:</p>
+<pre class="code" data-lang="Output"><code>latency average = 17.902 ms
+tps = 2793.010870 (without initial connection time)
+latency average = 5.122 ms
+tps = 9761.551093 (without initial connection time)</code></pre>
+<p>The same work is several times slower on one row, and every client waits several times longer, because the 50 clients take turns holding one row lock, each until its commit is on disk. More clients would not help: they would just queue. That is the wall v1 of the design hit at 12:00:01.</p>
+</li>
+<li>
+<p><strong>Feel a hot key in Redis.</strong> Run Redis's own benchmark with 50 clients incrementing a counter. Without the <code>-r</code> option the key name's placeholder is not replaced, so every one of the 200,000 increments hits the same key.</p>
+<pre class="shell"><code>docker exec sd-redis redis-benchmark -q -n 200000 -c 50 -t incr</code></pre>
+<pre class="code" data-lang="Output"><code>INCR: 142857.14 requests per second, p50=0.183 msec</code></pre>
+<p>Tens of times faster on a single key, because Redis keeps the value in memory and applies commands one after another on one thread: no locks to wait for. The trade is durability, which is why PostgreSQL stays in the design.</p>
+</li>
+<li>
+<p><strong>Oversell on purpose.</strong> Save a script in which 500 shoppers all click at the same moment and use check-then-act against 100 units, then run it.</p>
+<pre class="shell"><code>cat &gt; naive.py &lt;&lt;'EOF'
+"""Check, then act: what happens when 500 shoppers want the last 100 units."""
+import threading, time
+import redis
+
+r = redis.Redis(decode_responses=True)
+r.set("{aurora}:naive", 100)
+sold, start = [], threading.Barrier(500)
+
+def shopper(i):
+    start.wait()                                 # everyone clicks at 12:00:00
+    left = int(r.get("{aurora}:naive"))          # check ...
+    if left &gt; 0:
+        time.sleep(0.01)                         # ... look up the price and address ...
+        r.set("{aurora}:naive", left - 1)        # ... then act on a number that is stale
+        sold.append(i)
+
+threads = [threading.Thread(target=shopper, args=(i,)) for i in range(500)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(f"units sold: {len(sold)}, stock left: {r.get('{aurora}:naive')}")
+EOF
+python3 naive.py</code></pre>
+<pre class="code" data-lang="Output"><code>units sold: 500, stock left: 98</code></pre>
+<p>Every shopper read a number above zero before anyone wrote, so all 500 were sold one of 100 units, and the counter, overwritten again and again, barely moved. Each request was correct on its own. This is the lost update from the animation, at scale.</p>
+</li>
+<li>
+<p><strong>Write the stock gate.</strong> Save the three Lua scripts from the <a href="#never-oversell">deep dive</a>: one to hold a unit, one to mark a hold as paid, and one to sweep expired holds back into stock. Each runs as a single atomic step inside Redis.</p>
+<pre class="shell"><code>cat &gt; reserve.lua &lt;&lt;'EOF'
+-- Hold one unit for one shopper, in one atomic step.
+-- KEYS: 1 stock counter, 2 returned units, 3 holds by expiry time, 4 this request
+-- ARGV: 1 shopper, 2 when the hold expires (Unix seconds)
+local seen = redis.call('HMGET', KEYS[4], 'unit', 'status')
+if seen[1] then                                  -- a retry of the same request
+  if seen[2] == 'expired' then return 'expired' end
+  return seen[1]                                 -- gets the same answer again
+end
+local unit = redis.call('LPOP', KEYS[2])         -- reuse units that came back first
+if not unit then
+  local left = tonumber(redis.call('GET', KEYS[1]) or '0')
+  if left &lt;= 0 then return 'sold_out' end
+  redis.call('DECR', KEYS[1])
+  unit = tostring(left)                          -- units are numbered from N down to 1
+end
+redis.call('HSET', KEYS[4], 'unit', unit, 'shopper', ARGV[1], 'status', 'held')
+redis.call('ZADD', KEYS[3], ARGV[2], KEYS[4])
+return unit
+EOF
+cat &gt; pay.lua &lt;&lt;'EOF'
+-- Mark a held unit as paid, so the sweeper never gives it back.
+-- KEYS: 1 holds, 2 the reservation
+if redis.call('HGET', KEYS[2], 'status') ~= 'held' then return 0 end
+redis.call('HSET', KEYS[2], 'status', 'paid')
+redis.call('ZREM', KEYS[1], KEYS[2])
+return 1
+EOF
+cat &gt; sweep.lua &lt;&lt;'EOF'
+-- Give back the units of holds that expired unpaid.
+-- KEYS: 1 holds, 2 returned units. ARGV: 1 now (Unix seconds)
+-- It also writes the reservation hashes it finds. That is fine on one server,
+-- and in Redis Cluster the shared {aurora} hash tag keeps them on one shard.
+local expired = redis.call('ZRANGE', KEYS[1], '-inf', ARGV[1], 'BYSCORE')
+for _, res in ipairs(expired) do
+  redis.call('RPUSH', KEYS[2], redis.call('HGET', res, 'unit'))
+  redis.call('HSET', res, 'status', 'expired')
+  redis.call('ZREM', KEYS[1], res)
+end
+return #expired
+EOF</code></pre>
+</li>
+<li>
+<p>Save the driver. It plays the services' part: <code>crowd</code> sends shoppers through 50 concurrent connections, and every shopper sends its hold <em>twice</em> with the same idempotency key, as a phone would after a timeout. Holds last 15 seconds here instead of 10 minutes.</p>
+<pre class="shell"><code>cat &gt; sale.py &lt;&lt;'EOF'
+"""A tiny flash sale: python3 sale.py start N | crowd N | pay N | sweep | status"""
+import sys, time, uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import redis
+
+r = redis.Redis(decode_responses=True)
+reserve = r.register_script(Path("reserve.lua").read_text())
+pay = r.register_script(Path("pay.lua").read_text())
+sweep = r.register_script(Path("sweep.lua").read_text())
+STOCK, RETURNED, HOLDS = "{aurora}:stock", "{aurora}:returned", "{aurora}:holds"
+HOLD_SECONDS = 15          # ten minutes in the real sale, short here so the lab is quick
+
+def buy(shopper):
+    res = "{aurora}:res:" + uuid.uuid4().hex     # one idempotency key per attempt
+    keys, args = [STOCK, RETURNED, HOLDS, res], [shopper, time.time() + HOLD_SECONDS]
+    first = reserve(keys=keys, args=args)
+    retry = reserve(keys=keys, args=args)        # the app timed out and sent it again
+    assert retry == first, (first, retry)
+    return first
+
+cmd = sys.argv[1]
+if cmd == "start":
+    for key in r.scan_iter("{aurora}:*"):
+        r.delete(key)
+    r.set(STOCK, sys.argv[2])
+elif cmd == "crowd":
+    n = int(sys.argv[2])
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        answers = list(pool.map(buy, [f"shopper{i}" for i in range(n)]))
+    won = [a for a in answers if a != "sold_out"]
+    print(f"{n} shoppers: {len(won)} got a unit, {n - len(won)} saw sold out, "
+          f"{len(set(won))} different units")
+elif cmd == "pay":
+    paid = sum(pay(keys=[HOLDS, res]) for res in r.zrange(HOLDS, 0, int(sys.argv[2]) - 1))
+    print(f"paid for {paid} units")
+elif cmd == "sweep":
+    print(f"released {sweep(keys=[HOLDS, RETURNED], args=[time.time()])} expired holds")
+print(f"stock {r.get(STOCK)}, returned {r.llen(RETURNED)}, held {r.zcard(HOLDS)}")
+EOF</code></pre>
+</li>
+<li>
+<p><strong>Open the sale.</strong> Put 100 units on sale and send 2,000 shoppers at them.</p>
+<pre class="shell"><code>python3 sale.py start 100
+python3 sale.py crowd 2000</code></pre>
+<pre class="code" data-lang="Output"><code>stock 100, returned 0, held 0
+2000 shoppers: 100 got a unit, 1900 saw sold out, 100 different units
+stock 0, returned 0, held 100</code></pre>
+<p>Exactly 100 holds on 100 different units, and every one of the 2,000 retries received the same answer as its first attempt (the driver's <code>assert</code> would have stopped otherwise). Compare that with the 500 sales of the naive version.</p>
+</li>
+<li>
+<p><strong>Pay for some, let the rest expire, sell them again.</strong> Pay for 60 holds, wait for the other 40 to expire, run the sweeper, and send a second, smaller crowd.</p>
+<pre class="shell"><code>python3 sale.py pay 60
+sleep 16
+python3 sale.py sweep
+python3 sale.py crowd 500</code></pre>
+<pre class="code" data-lang="Output"><code>paid for 60 units
+stock 0, returned 0, held 40
+released 40 expired holds
+stock 0, returned 40, held 0
+500 shoppers: 40 got a unit, 460 saw sold out, 40 different units
+stock 0, returned 0, held 40</code></pre>
+<p>The 40 unpaid units went back on sale and were sold exactly once more; the 60 paid units were never at risk. Notice that the sweeper, not the clock, ends a hold: in production it runs every few seconds, and the saga treats "paid just after the sweep" as a refund case.</p>
+</li>
+<li>
+<p>Look inside Redis at the holds, sorted by expiry time, and at one hold's record. Your keys and numbers will differ.</p>
+<pre class="shell"><code>docker exec sd-redis redis-cli ZRANGE '{aurora}:holds' 0 1 WITHSCORES
+docker exec sd-redis redis-cli HGETALL "$(docker exec sd-redis redis-cli ZRANGE '{aurora}:holds' 0 0)"</code></pre>
+<pre class="code" data-lang="Output"><code>1) "{aurora}:res:3b9e1f0c6a1d4e0f9a7c2b51d8e6f413"
+2) "1797336072.4180372"
+3) "{aurora}:res:8c02d7a45be94b6c8f1e09a3c7d5b260"
+4) "1797336072.4183111"
+1) "unit"
+2) "57"
+3) "shopper"
+4) "shopper12"
+5) "status"
+6) "held"</code></pre>
+</li>
+<li>
+<p><strong>The hard guarantee and the outbox.</strong> Create the claims table with its partial unique index and the outbox. Record alice's claim and its event in one transaction, then pretend Redis failed over and handed unit 7,412 to bob as well.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres &lt;&lt;'EOF'
+CREATE TABLE unit_claims (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sale text NOT NULL, unit int NOT NULL, customer text NOT NULL,
+  order_id text NOT NULL UNIQUE, status text NOT NULL DEFAULT 'held');
+CREATE UNIQUE INDEX one_claim_per_unit ON unit_claims (sale, unit) WHERE status &lt;&gt; 'released';
+CREATE TABLE outbox (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  topic text NOT NULL, key text NOT NULL, payload jsonb NOT NULL, sent_at timestamptz);
+BEGIN;
+INSERT INTO unit_claims (sale, unit, customer, order_id) VALUES ('aurora', 7412, 'alice', 'ord_42');
+INSERT INTO outbox (topic, key, payload) VALUES ('orders', 'ord_42', '{"type": "OrderPlaced", "unit": 7412}');
+COMMIT;
+INSERT INTO unit_claims (sale, unit, customer, order_id) VALUES ('aurora', 7412, 'bob', 'ord_43');
+EOF</code></pre>
+<pre class="code" data-lang="Output"><code>CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+BEGIN
+INSERT 0 1
+INSERT 0 1
+COMMIT
+ERROR:  duplicate key value violates unique constraint "one_claim_per_unit"
+DETAIL:  Key (sale, unit)=(aurora, 7412) already exists.</code></pre>
+<p>Whatever Redis believes, the database refuses a second live claim on unit 7,412. bob's service would answer "that one just went" and try for another unit.</p>
+</li>
+<li>
+<p>Now act as the relay, then as the saga's compensation. The relay locks unsent outbox rows with <code>SKIP LOCKED</code>, so several relays can run without publishing the same row twice; in production it would send each row to Kafka before marking it. Then alice's payment fails, her claim is released, and bob can claim the unit.</p>
+<pre class="shell"><code>docker exec -i sd-pg psql -U postgres &lt;&lt;'EOF'
+BEGIN;
+SELECT id, topic, key, payload FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED;
+UPDATE outbox SET sent_at = now() WHERE id = 1;
+COMMIT;
+UPDATE unit_claims SET status = 'released' WHERE order_id = 'ord_42';
+INSERT INTO unit_claims (sale, unit, customer, order_id) VALUES ('aurora', 7412, 'bob', 'ord_43');
+SELECT unit, customer, order_id, status FROM unit_claims ORDER BY id;
+EOF</code></pre>
+<pre class="code" data-lang="Output"><code>BEGIN
+ id | topic  |  key   |                payload
+----+--------+--------+---------------------------------------
+  1 | orders | ord_42 | {"type": "OrderPlaced", "unit": 7412}
+(1 row)
+
+UPDATE 1
+COMMIT
+UPDATE 1
+INSERT 0 1
+ unit | customer | order_id |  status
+------+----------+----------+----------
+ 7412 | alice    | ord_42   | released
+ 7412 | bob      | ord_43   | held
+(2 rows)</code></pre>
+<p>The released claim stays as history, and the partial index only counts live ones, so the unit can be sold again without deleting anything.</p>
+</li>
+<li>
+<p>Clean up. Leave the <code>sdlab</code> network if you are going on to another lab.</p>
+<pre class="shell"><code>deactivate
+docker rm -f sd-redis sd-pg
+docker network rm sdlab
+cd ~ &amp;&amp; rm -rf ~/sd-flash-sale</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>docker network create sdlab</code></td><td>Create the shared network for the track's labs.</td></tr>
+    <tr><td><code>docker run -d --name sd-redis --network sdlab -p 6379:6379 redis:7.4</code></td><td>Start Redis 7.4 on the lab network.</td></tr>
+    <tr><td><code>docker run -d --name sd-pg --network sdlab -p 5432:5432 -e POSTGRES_PASSWORD=lab postgres:17</code></td><td>Start PostgreSQL 17 on the lab network.</td></tr>
+    <tr><td><code>docker exec sd-pg pg_isready -U postgres</code></td><td>Check whether PostgreSQL accepts connections yet.</td></tr>
+    <tr><td><code>docker exec sd-pg pgbench -U postgres -n -c 50 -j 4 -T 10 -f /tmp/hot.sql postgres</code></td><td>Run a custom SQL script from 50 clients for 10 seconds and report latency and transactions per second.</td></tr>
+    <tr><td><code>docker exec sd-redis redis-benchmark -q -n 200000 -c 50 -t incr</code></td><td>Measure Redis INCR throughput on a single key.</td></tr>
+    <tr><td><code>docker exec sd-redis redis-cli ZRANGE '{aurora}:holds' 0 -1 WITHSCORES</code></td><td>List every live hold with its expiry time.</td></tr>
+    <tr><td><code>docker exec sd-redis redis-cli HGETALL '{aurora}:res:KEY'</code></td><td>Show one hold's unit, shopper and status.</td></tr>
+    <tr><td><code>docker exec sd-redis redis-cli GET '{aurora}:stock'</code></td><td>Show how many never-sold units are left.</td></tr>
+    <tr><td><code>python3 sale.py crowd 2000</code></td><td>Send 2,000 shoppers, each retrying once, through the atomic hold script.</td></tr>
+    <tr><td><code>docker exec -i sd-pg psql -U postgres</code></td><td>Run SQL from standard input against the lab database.</td></tr>
+    <tr><td><code>docker rm -f sd-redis sd-pg</code></td><td>Stop and remove both lab containers.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Why not keep the stock in a PostgreSQL row and use a conditional UPDATE, which is perfectly correct?</summary>
+  <div><p>Because correctness is not the problem; contention is. Every buy click must update the same row, and each update waits for the previous one's lock and commit, so one row manages a few thousand updates a second against 33,000 arriving. Requests queue, time out and retry, which adds load. Sharding cannot help with a single row. The design keeps the conditional logic but moves the fast path to an atomic script on Redis, behind a waiting room that limits arrivals, and keeps PostgreSQL as the durable guarantee.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The Redis primary fails over and the new primary missed the last 30 holds. What happens to those 30 units, and why is nothing oversold?</summary>
+  <div><p>The new primary's count is 30 too high, so it may hand out some of those unit numbers again. Each hold must also insert a claim into PostgreSQL, whose partial unique index allows one live claim per unit, so the second claim on any of those units fails and that shopper retries for another unit or gets "sold out". After the failover the gate is rebuilt from the claims table anyway. The cost is a few awkward retries, never an oversell, because the invariant lives in the durable store, not in the cache.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Two million browsers poll for their queue position every five seconds. Why does that not overwhelm the shop?</summary>
+  <div><p>They do not ask for their own position. Each shopper's position is inside their signed token, and they ask a shared question, "how far has the line moved?", whose answer is the same for everyone and cached at the CDN for one second. Each edge location sends roughly one request per second to the origin, however many people are polling it. Turning a personal question into a shared, cacheable one is the trick.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The payment provider's p99 latency jumps from 0.8 seconds to 9 seconds during the drop. Which parts of the design stop this from spreading?</summary>
+  <div><p>Payment is outside the hold path, so holds keep working: the order answers <code>202</code> and the charge happens in a worker. That worker uses a 3-second timeout and its own pool (a bulkhead), so slow calls cannot use up threads other work needs, and a circuit breaker stops calling the provider while it is failing. Retries use backoff and the same idempotency key, so they cannot double-charge. Holds are extended while the breaker is open, so nobody loses their unit because a partner was slow.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why does the orders service write OrderPlaced to an outbox table instead of publishing it to Kafka straight after its commit?</summary>
+  <div><p>Writing to the database and publishing to Kafka are two separate writes to two systems. If the service crashes between them, you get an order with no event (payments never starts) or, in the other order, an event for an order that was rolled back. Writing the event into an outbox table in the same transaction as the claim makes both happen or neither; a relay then publishes committed rows, at least once, and consumers ignore duplicates.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The stock hint on the page may be a second out of date, but the hold may not. Is that inconsistent design?</summary>
+  <div><p>No, it is deliberate. Each piece of data gets the consistency it needs. The hint only shapes what shoppers expect, so serving it from a once-a-second snapshot through the CDN is harmless and saves millions of reads. The hold is a promise to sell a specific unit to a specific person, so it goes through one atomic step on one owner and a unique index. Paying for strong consistency everywhere would make the page slow and expensive and buy nothing.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Region A, which owns the stock, disappears at 12:00:30. What do shoppers see, and what stops region A's old leaders from causing damage if they come back?</summary>
+  <div><p>Pages and queue status keep working from region B. Holds pause while health checks fail, GeoDNS moves traffic and B's replicas are promoted, about two minutes in this design. B's leaders are promoted with a higher epoch, and storage rejects writes from the old epoch, so a returning region A cannot overwrite the new state: that is fencing. Holds made in A's last second that never replicated are rebuilt from the claims table, and those shoppers' retries take new units.</p></div>
+</details>
+
+<h2 id="takeaways">Takeaways</h2>
+<ul class="takeaways">
+  <li>Follow the process: requirements, estimates, API, data, high-level design, deep dives, failures, operations, then a written review of the trade-offs.</li>
+  <li>Estimates find the number that hurts. Here it was not storage or total traffic but 33,000 updates a second on one counter: a hot key.</li>
+  <li>Keep the burst at the edge. A fully cacheable page, micro-cached shared answers and a waiting room let the services behind them run at their tested speed.</li>
+  <li>Make check-and-change one atomic step, and keep the invariant in a durable store: a fast gate in Redis, a unique index in PostgreSQL.</li>
+  <li>Choose consistency per piece of data. Strong for stock and claims, eventual for pages, hints, search and history.</li>
+  <li>Take slow and unreliable work out of the request with an outbox, Kafka and a saga whose every step is idempotent and has an undo.</li>
+  <li>Plan failures in advance: timeouts, breakers, bulkheads, fencing on failover, and a game day that proves it before the real day.</li>
+  <li>Operate the event deliberately: pre-scale, warm caches, freeze deploys, switch off extras, and wire SLOs into the system's own controls.</li>
+  <li>Follow one request end to end. A trace through every hop is the quickest way to find what a box diagram hides.</li>
+</ul>
+
+<p>That completes the System Design track. Go back to the <a href="../system-design.html">track page</a> for the pattern cheat sheet, practise on the <a href="16-case-studies.html">classic design problems</a>, or see how these services run on <a href="../modules/16-autoscaling.html#designing-for-autoscaling">Kubernetes</a>.</p>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>
