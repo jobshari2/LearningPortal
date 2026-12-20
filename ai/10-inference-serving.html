@@ -1,0 +1,1465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference, optimisation and serving | Artificial Intelligence | Field Guide</title>
+<meta name="description" content="How language models run in production: the generation loop, prefill and decode, time to first token and inter-token latency, sampling with temperature, top-k, top-p and min-p, structured decoding, the KV cache and its memory maths, paged attention, continuous batching, prefix caching, speculative decoding with draft models, Medusa and EAGLE, quantisation (INT8, INT4, FP8, FP4, GPTQ, AWQ, GGUF), serving engines (vLLM, SGLang, TensorRT-LLM, llama.cpp, Ollama, MLX, NVIDIA Dynamo, llm-d), disaggregated prefill and decode, GPUs and accelerators, memory sizing and cost per token, with an Ollama and NumPy lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="ai" data-module="inference-serving">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">10</p>
+  <h1>Inference, optimisation and serving</h1>
+  <p class="plate-lede">Follow a request through a language model token by token, then make it fast and cheap: sampling, the KV cache and its memory maths, paged attention and continuous batching, speculative decoding, quantisation, the serving engines and accelerators, and how to size and cost a deployment.</p>
+</header>
+
+<p class="lede">Training a model happens once; running it happens billions of times. For most teams the bill, the latency users feel and the number of GPUs needed are all decided at inference time, by a handful of ideas: generation is a loop, the loop is limited by memory bandwidth rather than arithmetic, and almost every optimisation is a way to read fewer bytes or to share each byte read across more users.</p>
+
+<p>This module follows on from <a href="05-transformers.html">Transformers, layer by layer</a> (attention, keys and values) and <a href="06-modern-architectures.html">Modern LLM architectures</a> (grouped-query and latent attention, FlashAttention and mixture of experts, which this module uses but does not re-teach). <a href="09-fine-tuning.html">Fine-tuning and adapting models</a> produces the adapters served here, <a href="15-prompt-context-engineering.html">Prompt and context engineering</a> covers prompt caching and structured output from the caller's side, and <a href="19-real-world-architectures.html">AI architectures in the real world</a> puts the serving stack into whole systems. Running GPUs on Kubernetes and the platforms that wrap these engines are in the Platform Engineering track: <a href="../platform-engineering/15-ai-platform-engineering.html#gpus">GPUs on Kubernetes</a>, <a href="../platform-engineering/15-ai-platform-engineering.html#model-serving">model serving platforms</a> and <a href="../cncf/ai-ml.html#kserve">KServe</a>. The running example is the shop assistant at <code>assistant.shop.example</code>, which <code>dev-kim</code> is moving from a hosted API to self-hosted open models. Facts, versions and dates are as of December 2026; inference engines release every few weeks, so check the release notes and each model card before you rely on a detail. The shop's numbers are illustrative.</p>
+
+<h2 id="kitchen">A kitchen that cooks one word at a time</h2>
+
+<p>Imagine a restaurant kitchen with a strange rule: every dish is plated one spoonful at a time, and before each spoonful the chef must walk to the pantry and look at every ingredient on every shelf. Reading the order ticket is quick, because the chef reads the whole ticket at once. But plating is slow, and the slowness has nothing to do with how fast the chef can chop: it is all the walking to the pantry. The obvious fixes are the ones real kitchens use. Keep notes on what you have already plated so you never redo it. Plate spoonfuls for many tables on each trip to the pantry. Let a junior guess the next few spoonfuls and have the chef check them all in one trip. Store the ingredients in smaller jars so each trip is shorter.</p>
+
+<p>That is LLM inference. Reading the prompt is <strong>prefill</strong>; plating spoonful by spoonful is <strong>decode</strong>; the pantry is GPU memory holding the model's weights; the notes are the <strong>KV cache</strong>; serving many tables per trip is <strong>batching</strong>; the junior is <strong>speculative decoding</strong>; smaller jars are <strong>quantisation</strong>.</p>
+
+<dl class="terms">
+  <dt>Inference</dt><dd>Running a trained model to get outputs, as opposed to training it. For a language model: turning a prompt into generated tokens.</dd>
+  <dt>Prefill and decode</dt><dd>The two phases of generation: processing the whole prompt at once (prefill), then producing output tokens one at a time (decode).</dd>
+  <dt>Time to first token (TTFT)</dt><dd>How long the user waits before the first output token appears: queueing, prefill and the first step.</dd>
+  <dt>Inter-token latency (ITL)</dt><dd>The time between consecutive output tokens during decode. Also called time per output token (TPOT).</dd>
+  <dt>Throughput</dt><dd>Tokens (or requests) per second across all users of a server, as opposed to the speed one user sees.</dd>
+  <dt>KV cache</dt><dd>The keys and values that attention computed for earlier tokens, kept in memory so they are never recomputed.</dd>
+  <dt>Quantisation</dt><dd>Storing numbers with fewer bits (8, 4, even fewer instead of 16) to save memory and bandwidth, at some cost in accuracy.</dd>
+  <dt>Serving engine</dt><dd>The program that loads a model onto accelerators and serves requests efficiently: vLLM, SGLang, TensorRT-LLM, llama.cpp, Ollama and others.</dd>
+</dl>
+
+<h2 id="generation-loop">The generation loop: prefill and decode</h2>
+
+<p>A language model computes one thing: given a sequence of tokens, a probability for every possible next token (<a href="05-transformers.html">module 05</a>). Generating text means running that computation in a loop: pick a token from the probabilities, append it, run again. The walkthrough follows <code>alice</code>'s question through the loop.</p>
+
+<figure class="anim" data-autoplay data-interval="4400">
+<figcaption class="anim-title">Prefill reads the whole prompt in one pass, then decode adds one token per pass</figcaption>
+<svg viewBox="0 0 720 282" role="img" aria-labelledby="loop-title">
+  <title id="loop-title">Seven prompt tokens pass through the model's layers together in the prefill step, filling the KV cache and producing the first token after the time to first token. Then decode passes one token at a time through all the layers, adding one KV cache column and one output token per step, separated by the inter-token latency</title>
+
+  <rect class="k-box" x="20" y="24" width="48" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="44" y="40">Will</text>
+  <rect class="k-box" x="74" y="24" width="48" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="98" y="40">this</text>
+  <rect class="k-box" x="128" y="24" width="48" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="152" y="40">jacket</text>
+  <rect class="k-box" x="182" y="24" width="48" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="206" y="40">keep</text>
+  <rect class="k-box" x="236" y="24" width="48" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="260" y="40">me</text>
+  <rect class="k-box" x="290" y="24" width="48" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="314" y="40">dry</text>
+  <rect class="k-box" x="344" y="24" width="48" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="368" y="40">?</text>
+  <g data-show="3-">
+    <rect class="k-pod" x="398" y="24" width="48" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="422" y="40">Yes</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-pod" x="452" y="24" width="48" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="476" y="40">,</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-pod" x="506" y="24" width="48" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="530" y="40">it</text>
+    <rect class="k-pod" x="560" y="24" width="48" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="584" y="40">has</text>
+  </g>
+
+  <rect class="k-cp" x="20" y="58" width="620" height="14" rx="3"/>
+  <rect class="k-cp" x="20" y="76" width="620" height="14" rx="3"/>
+  <rect class="k-cp" x="20" y="94" width="620" height="14" rx="3"/>
+  <rect class="k-cp" x="20" y="112" width="620" height="14" rx="3"/>
+  <text class="k-t-sm" x="650" y="96">32 layers</text>
+
+  <rect class="k-line-helm" x="16" y="20" width="380" height="110" rx="6" data-show="2-3"/>
+  <rect class="k-line-helm" x="394" y="20" width="56" height="110" rx="6" data-show="4-" data-pos="4:0,0;5:108,0"/>
+
+  <g data-show="2-">
+    <rect class="k-store" x="20" y="136" width="48" height="16" rx="3"/>
+    <rect class="k-store" x="74" y="136" width="48" height="16" rx="3"/>
+    <rect class="k-store" x="128" y="136" width="48" height="16" rx="3"/>
+    <rect class="k-store" x="182" y="136" width="48" height="16" rx="3"/>
+    <rect class="k-store" x="236" y="136" width="48" height="16" rx="3"/>
+    <rect class="k-store" x="290" y="136" width="48" height="16" rx="3"/>
+    <rect class="k-store" x="344" y="136" width="48" height="16" rx="3"/>
+  </g>
+  <rect class="k-store" x="398" y="136" width="48" height="16" rx="3" data-show="4-"/>
+  <rect class="k-store" x="452" y="136" width="48" height="16" rx="3" data-show="5-"/>
+  <rect class="k-store" x="506" y="136" width="48" height="16" rx="3" data-show="5-"/>
+  <text class="k-t-sm" x="650" y="149" data-show="2-">KV cache</text>
+
+  <text class="k-t-sm" x="20" y="178" data-text="1:A 7-token prompt arrives. Real prompts are often hundreds or thousands of tokens.;2:Prefill: all 7 tokens go through every layer in one pass. Matrix times matrix: compute-bound.;3:The same pass predicts the first new token, Yes. The user sees it after the TTFT.;4:Decode: one new token per pass, and every weight is read again for it: memory-bound.;5:Each step adds one token and one KV column. Latency = TTFT + (tokens − 1) × ITL.">A 7-token prompt arrives. Real prompts are often hundreds or thousands of tokens.</text>
+
+  <path class="k-line" d="M20 236 H688" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-e" x="690" y="226">time</text>
+  <g data-show="2-">
+    <rect class="s-warn" x="20" y="208" width="150" height="22" rx="3"/>
+    <text class="k-t-sm k-t-c" x="95" y="223">prefill</text>
+  </g>
+  <g data-show="3-">
+    <rect class="k-pod-new" x="176" y="208" width="34" height="22" rx="3"/>
+    <text class="k-t-sm k-t-c" x="193" y="223">Yes</text>
+    <path class="k-line-helm" d="M20 244 V252 H208 V244"/>
+    <text class="k-t-sm k-t-c k-t-helm" x="115" y="268">time to first token (TTFT)</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-pod-new" x="216" y="208" width="34" height="22" rx="3"/>
+    <text class="k-t-sm k-t-c" x="233" y="223">,</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-pod-new" x="256" y="208" width="34" height="22" rx="3"/>
+    <text class="k-t-sm k-t-c" x="273" y="223">it</text>
+    <rect class="k-pod-new" x="296" y="208" width="34" height="22" rx="3"/>
+    <text class="k-t-sm k-t-c" x="313" y="223">has</text>
+    <path class="k-line-helm" d="M212 244 V252 H248 V244"/>
+    <text class="k-t-sm k-t-c k-t-helm" x="230" y="268">ITL</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><code>alice</code>'s question arrives as tokens. The model is a stack of transformer layers (32 in Llama 3.1 8B). Nothing has been computed yet.</li>
+  <li><strong>Prefill.</strong> All prompt tokens go through all layers <em>together</em>. Each layer multiplies a whole matrix of token vectors by its weight matrices, so every weight fetched from memory is used for every prompt token: lots of arithmetic per byte read. Prefill is <strong>compute-bound</strong>. Along the way each layer stores the keys and values of every prompt token in the <strong>KV cache</strong>.</li>
+  <li>The prefill pass ends with a probability for the next token; sampling picks <code>Yes</code>. The wait until now (queueing, prefill and this step) is the <strong>time to first token</strong>. It grows with prompt length: a 20,000-token document takes far longer to prefill than a one-line question.</li>
+  <li><strong>Decode.</strong> Now only the newest token goes through the layers, attending to everything in the KV cache. But every weight of the model still has to be read from memory to process that single token, so the GPU spends most of its time waiting for memory. Decode is <strong>memory-bandwidth-bound</strong>.</li>
+  <li>Each decode step adds one token and one column of KV cache, until the model emits an end token or hits the maximum length. The gap between tokens is the <strong>inter-token latency</strong>, and the total time is roughly <code>TTFT + (output tokens − 1) × ITL</code>.</li>
+</ol>
+</figure>
+
+<p>The reason decode is slow is easiest to see with a little arithmetic. A forward pass costs about <strong>2 floating-point operations per parameter per token</strong>. For an 8-billion-parameter model that is 16 billion operations per token, which a modern GPU does in a few microseconds. But the same pass must read all 16 GB of 16-bit weights from memory, and at a memory bandwidth of about 3 TB/s (the order of magnitude for a data-centre GPU of 2023 to 2025) that takes over 5 milliseconds. So a single sequence decodes at most around <strong>190 tokens per second</strong> however fast the arithmetic units are:</p>
+
+<pre class="code" data-lang="Text"><code>upper bound on decode speed for one sequence
+  = memory bandwidth / bytes read per token
+  ≈ 3,000 GB/s / 16 GB  ≈ 190 tokens per second   (8B model in BF16)
+
+the same weights read once can serve a whole batch:
+  32 sequences per step ≈ 32 × 190 ≈ 6,000 tokens per second in total
+  (until arithmetic, or reading each sequence's KV cache, becomes the limit)</code></pre>
+
+<p>Two conclusions drive the rest of this module. First, <strong>batching is nearly free</strong> during decode: the weights are read once per step whether one sequence or fifty use them, so serving engines work hard to keep many sequences in every step. Second, <strong>fewer bytes means faster</strong>: halve the bytes per weight (quantisation) and the single-user decode speed nearly doubles. The ratio of arithmetic to bytes moved is called <strong>arithmetic intensity</strong>; prefill has a lot of it, single-sequence decode almost none.</p>
+
+<h3 id="latency-metrics">Latency metrics and throughput</h3>
+
+<table>
+  <thead><tr><th>Metric</th><th>What it measures</th><th>Driven by</th><th>Shop target (illustrative)</th></tr></thead>
+  <tbody>
+    <tr><td>Time to first token (TTFT)</td><td>How long before text starts appearing</td><td>Queueing, prompt length, prefill speed, prefix-cache hits</td><td>p95 under 800 ms</td></tr>
+    <tr><td>Inter-token latency (ITL, TPOT)</td><td>Smoothness of streaming</td><td>Model size, bytes per weight, batch size, KV cache length</td><td>p95 under 40 ms (25 tokens a second, faster than people read)</td></tr>
+    <tr><td>End-to-end latency</td><td>Time to the complete answer</td><td><code>TTFT + (n − 1) × ITL</code></td><td>Matters most for tool calls and non-streamed answers</td></tr>
+    <tr><td>Throughput</td><td>Output tokens per second for the whole server</td><td>Batch size, memory left for the KV cache, engine efficiency</td><td>Decides how many GPUs the shop needs</td></tr>
+    <tr><td>Goodput</td><td>Requests per second that <em>meet</em> the latency targets</td><td>The trade-off between batching and latency</td><td>The number to maximise</td></tr>
+  </tbody>
+</table>
+
+<p>A worked example: TTFT of 300 ms, ITL of 20 ms, and a 250-token answer take <code>0.3 + 249 × 0.02 ≈ 5.3</code> seconds end to end, but feel fast because the first words appear in 0.3 seconds. Report latencies as percentiles (p50, p95, p99), never only as averages, and always together with the load they were measured at: every engine can show great latency with one user or great throughput with no latency target. The two pull against each other, because a bigger batch raises throughput and also raises every user's ITL.</p>
+
+<h2 id="sampling">Sampling: choosing the next token</h2>
+
+<p>The model's output for each step is a list of scores, called <strong>logits</strong>, one for every token in its vocabulary (128,256 tokens for Llama 3). Softmax turns them into probabilities. <strong>Sampling</strong> is how one token is chosen from those probabilities, and it is the cheapest quality knob you have: the same model can be a precise extractor or a chatty copywriter depending on a few numbers.</p>
+
+<p>Think of a quiz-show contestant with a shortlist of answers and a feeling of how likely each one is. They can always say their top answer (greedy). They can be bolder or more cautious (temperature). They can consider only their top three (top-k), or only enough answers to be 90% sure the right one is among them (top-p), or anything at least a tenth as likely as their favourite (min-p).</p>
+
+<dl class="terms">
+  <dt>Greedy decoding</dt><dd>Always take the most likely token. Repeatable and good for extraction, classification and tool calls; in open-ended text it tends to loop and sound flat.</dd>
+  <dt>Temperature</dt><dd>Divide the logits by <code>T</code> before softmax. <code>T &lt; 1</code> sharpens the distribution towards the top tokens; <code>T &gt; 1</code> flattens it so unlikely tokens get picked more often; <code>T = 0</code> is treated as greedy.</dd>
+  <dt>Top-k</dt><dd>Keep only the <code>k</code> most likely tokens, renormalise, sample. Simple, but a fixed <code>k</code> is too many when the model is sure and too few when it is not.</dd>
+  <dt>Top-p (nucleus sampling)</dt><dd>Keep the smallest set of top tokens whose probabilities add up to <code>p</code> (say 0.9). The set shrinks when the model is confident and grows when it is unsure.</dd>
+  <dt>Min-p</dt><dd>Keep tokens whose probability is at least <code>p</code> times the top token's (say 0.1 × the top probability). Scales with confidence like top-p, and holds up better at high temperatures.</dd>
+  <dt>Repetition, frequency and presence penalties</dt><dd>Lower the scores of tokens that already appeared: a repetition penalty divides their logits by a factor (Ollama's <code>repeat_penalty</code>), a frequency penalty subtracts more the more often a token appeared, a presence penalty subtracts a flat amount once it has appeared at all. Useful against loops; too strong and the model avoids words it legitimately needs, such as a product name.</dd>
+  <dt>Beam search</dt><dd>Keep the <code>b</code> best partial sequences at every step and return the most likely complete one. Good for translation and speech recognition, where there is one right answer; for chat it produces bland, repetitive text and is rarely used.</dd>
+</dl>
+
+<p>Here is the whole pipeline on one logits vector, in NumPy. This is what an engine does at every step, after the forward pass and before appending the token:</p>
+
+<pre class="code" data-lang="Python"><code>import numpy as np
+
+TOKENS = ["waterproof", "light", "warm", "great", "blue", "packable", "expensive", "noisy"]
+LOGITS = np.array([4.0, 3.2, 2.9, 2.8, 2.0, 1.9, 1.5, 0.3])   # after "The jacket is"
+
+
+def next_token_probs(logits, temperature=1.0, top_k=None, top_p=None, min_p=None):
+    if temperature == 0:                        # greedy: all mass on the top token
+        p = np.zeros_like(logits)
+        p[logits.argmax()] = 1.0
+        return p
+    z = logits / temperature
+    p = np.exp(z - z.max())
+    p /= p.sum()                                # softmax
+    keep = np.ones_like(p, dtype=bool)
+    order = np.argsort(-p)                      # most likely first
+    if top_k:
+        keep[order[top_k:]] = False
+    if top_p:                                   # smallest set reaching top_p
+        cut = np.searchsorted(np.cumsum(p[order]), top_p) + 1
+        keep[order[cut:]] = False
+    if min_p:
+        keep &amp;= p &gt;= min_p * p.max()
+    p = np.where(keep, p, 0.0)
+    return p / p.sum()
+
+
+rng = np.random.default_rng(0)
+p = next_token_probs(LOGITS, temperature=0.8, top_p=0.9)
+print(dict(zip(TOKENS, p.round(3).tolist())), rng.choice(TOKENS, p=p))</code></pre>
+
+<p>Drag the controls below to see the same effect on a real-looking distribution: lower the temperature and the bars collapse onto the favourite, raise it and the long tail wakes up; switch on top-p or min-p and watch the tail being cut off before the sampler draws.</p>
+
+<div class="play" data-play="sampling" data-temperature="1.0"></div>
+
+<table>
+  <thead><tr><th>Task</th><th>Typical settings</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Ticket triage, extraction, tool calls</td><td>Temperature 0 (greedy), or low, plus structured output</td><td>Repeatable, valid, no creativity wanted</td></tr>
+    <tr><td>The shop assistant's chat replies</td><td>Temperature about 0.6 to 0.8, top-p 0.9 to 0.95</td><td>Natural variety without drifting off-topic</td></tr>
+    <tr><td>Product copy and brainstorming</td><td>Temperature about 0.9 to 1.0 with top-p 0.95 or min-p 0.05 to 0.1</td><td>Variety, with the nonsense tail cut off</td></tr>
+    <tr><td>Open reasoning models</td><td>The model card's values (Qwen3's card recommends temperature 0.6, top-p 0.95, top-k 20 in thinking mode and warns against greedy)</td><td>Reasoning models are tuned and evaluated at specific settings</td></tr>
+  </tbody>
+</table>
+
+<p>Two practical notes. Some hosted reasoning models fix their sampling settings and reject a temperature parameter; read the API reference. And <strong>temperature 0 is not always perfectly repeatable</strong> on a busy server: the batch your request lands in changes the order of floating-point additions inside the kernels, which can flip a near-tie between two tokens. An analysis published by Thinking Machines Lab in September 2025 traced most of this to batch-dependent kernels and showed batch-invariant kernels that remove it, at some cost in speed. If you need exact repeatability, fix the seed, run at batch size one or use an engine mode built for it, and still test.</p>
+
+<h3 id="structured-decoding">Structured and constrained decoding</h3>
+
+<p>Asking a model nicely for JSON works most of the time. "Most of the time" is not good enough for the order tools, so engines can <strong>constrain</strong> decoding: before sampling each token, they work out which tokens could still lead to output that matches a JSON Schema, a regular expression or a grammar, and set every other token's probability to zero. The model cannot produce invalid output because invalid tokens are never on the menu.</p>
+
+<p>Under the hood the schema is compiled into a state machine (a finite-state machine for regular expressions, a pushdown automaton for nested JSON and grammars), and at each step the engine looks up a precomputed mask of allowed tokens for the current state. Libraries such as <strong>XGrammar</strong> (used by vLLM and SGLang), <strong>Outlines</strong> and <strong>llguidance</strong> do this fast enough that the overhead is small; llama.cpp uses its own <strong>GBNF</strong> grammars; Ollama's <code>format</code> field takes <code>"json"</code> or a full JSON Schema; hosted APIs offer the same as "structured outputs".</p>
+
+<ul>
+  <li><strong>It guarantees shape, not truth.</strong> A schema-valid order lookup can still name the wrong order. Validate content in code, and use <a href="09-fine-tuning.html">fine-tuning</a> or better prompts for content quality.</li>
+  <li><strong>Field order matters.</strong> The model writes fields in schema order, so put a <code>reasoning</code> or <code>evidence</code> field before the <code>answer</code> field if you want it to think first.</li>
+  <li><strong>Very tight constraints can lower quality</strong> when they force token sequences the model finds unnatural; test against unconstrained output.</li>
+</ul>
+
+<p>The prompt side of structured output (JSON mode, schemas, tool definitions) is taught in <a href="15-prompt-context-engineering.html">module 15</a>.</p>
+
+
+<h2 id="kv-cache">The KV cache</h2>
+
+<p>Imagine reading a long novel and, before writing each word of your review, re-reading the whole book from page one. That is what a transformer would do without a cache. Attention compares the newest token's <em>query</em> with the <em>key</em> of every earlier token and mixes their <em>values</em> (<a href="05-transformers.html">module 05</a>). Because attention in a decoder is causal, the keys and values of earlier tokens never change once computed. So the model keeps them: a set of notes per page, per layer, that it reads instead of the book. Those notes are the <strong>KV cache</strong>.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">The KV cache fills one column per token, in every layer</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="kv-title">
+  <title id="kv-title">A grid with one row per layer and one column per token. Each cell holds a key and a value. Prompt tokens fill the first columns, then each generated token adds one column in every layer. A formula on the right gives 128 kibibytes per token for Llama 3.1 8B, and bars below show that 32 conversations of 8,192 tokens need 32 gibibytes, more than the 15 gibibytes of weights</title>
+
+  <text class="k-t-sm k-t-c" x="102" y="30">Will</text>
+  <text class="k-t-sm k-t-c" x="144" y="30">this</text>
+  <text class="k-t-sm k-t-c" x="186" y="30">jacket</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="228" y="30" data-show="2-">Yes</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="270" y="30" data-show="3-">,</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="312" y="30" data-show="4-">it</text>
+  <text class="k-t-sm" x="20" y="55">layer 1</text>
+  <text class="k-t-sm" x="20" y="83">layer 2</text>
+  <text class="k-t k-t-b" x="40" y="104">⋮</text>
+  <text class="k-t-sm" x="20" y="121">layer 32</text>
+
+  <g>
+    <rect class="s-trust" x="84" y="40" width="18" height="22"/><rect class="s-good" x="102" y="40" width="18" height="22"/>
+    <rect class="s-trust" x="84" y="68" width="18" height="22"/><rect class="s-good" x="102" y="68" width="18" height="22"/>
+    <rect class="s-trust" x="84" y="106" width="18" height="22"/><rect class="s-good" x="102" y="106" width="18" height="22"/>
+    <rect class="s-trust" x="126" y="40" width="18" height="22"/><rect class="s-good" x="144" y="40" width="18" height="22"/>
+    <rect class="s-trust" x="126" y="68" width="18" height="22"/><rect class="s-good" x="144" y="68" width="18" height="22"/>
+    <rect class="s-trust" x="126" y="106" width="18" height="22"/><rect class="s-good" x="144" y="106" width="18" height="22"/>
+    <rect class="s-trust" x="168" y="40" width="18" height="22"/><rect class="s-good" x="186" y="40" width="18" height="22"/>
+    <rect class="s-trust" x="168" y="68" width="18" height="22"/><rect class="s-good" x="186" y="68" width="18" height="22"/>
+    <rect class="s-trust" x="168" y="106" width="18" height="22"/><rect class="s-good" x="186" y="106" width="18" height="22"/>
+  </g>
+  <g data-show="2-" data-hl="2">
+    <rect class="s-trust" x="210" y="40" width="18" height="22"/><rect class="s-good" x="228" y="40" width="18" height="22"/>
+    <rect class="s-trust" x="210" y="68" width="18" height="22"/><rect class="s-good" x="228" y="68" width="18" height="22"/>
+    <rect class="s-trust" x="210" y="106" width="18" height="22"/><rect class="s-good" x="228" y="106" width="18" height="22"/>
+  </g>
+  <g data-show="3-" data-hl="3">
+    <rect class="s-trust" x="252" y="40" width="18" height="22"/><rect class="s-good" x="270" y="40" width="18" height="22"/>
+    <rect class="s-trust" x="252" y="68" width="18" height="22"/><rect class="s-good" x="270" y="68" width="18" height="22"/>
+    <rect class="s-trust" x="252" y="106" width="18" height="22"/><rect class="s-good" x="270" y="106" width="18" height="22"/>
+  </g>
+  <g data-show="4-" data-hl="4">
+    <rect class="s-trust" x="294" y="40" width="18" height="22"/><rect class="s-good" x="312" y="40" width="18" height="22"/>
+    <rect class="s-trust" x="294" y="68" width="18" height="22"/><rect class="s-good" x="312" y="68" width="18" height="22"/>
+    <rect class="s-trust" x="294" y="106" width="18" height="22"/><rect class="s-good" x="312" y="106" width="18" height="22"/>
+  </g>
+  <rect class="s-trust" x="84" y="140" width="12" height="12"/>
+  <text class="k-t-sm" x="102" y="150">key</text>
+  <rect class="s-good" x="140" y="140" width="12" height="12"/>
+  <text class="k-t-sm" x="158" y="150">value</text>
+
+  <g data-show="1-2">
+    <text class="k-t-sm" x="372" y="48">Without a cache, every decode step would</text>
+    <text class="k-t-sm" x="372" y="64">recompute K and V for every earlier token.</text>
+    <text class="k-t-sm" x="372" y="88">With it, each token's K and V are computed</text>
+    <text class="k-t-sm" x="372" y="104">once per layer, stored, and read back.</text>
+  </g>
+  <g data-show="3-">
+    <text class="k-t k-t-b" x="372" y="40">KV cache per token</text>
+    <text class="k-t k-t-mono" x="372" y="64">2 × layers × KV heads × head dim × bytes</text>
+    <text class="k-t k-t-mono" x="372" y="86">2 × 32 × 8 × 128 × 2 = 131,072 B</text>
+    <text class="k-t-sm" x="372" y="108">= 128 KiB per token, Llama 3.1 8B in BF16</text>
+    <text class="k-t-sm" x="372" y="130">K and V for each of 8 KV heads of 128 numbers</text>
+    <text class="k-t-sm" x="372" y="148">(32 query heads share them: grouped-query attention)</text>
+  </g>
+
+  <g data-show="4-">
+    <text class="k-t-sm" x="20" y="189">one chat, 8,192 tokens</text>
+    <rect class="s-warn" x="170" y="177" width="13" height="16" rx="2"/>
+    <text class="k-t-sm k-t-b" x="190" y="189">1 GiB</text>
+    <text class="k-t-sm" x="20" y="215">model weights, BF16</text>
+    <rect class="k-cp" x="170" y="203" width="188" height="16" rx="2"/>
+    <text class="k-t-sm k-t-b" x="366" y="215">15 GiB</text>
+  </g>
+  <g data-show="5">
+    <text class="k-t-sm" x="20" y="241">32 chats × 8,192</text>
+    <rect class="s-bad" x="170" y="229" width="400" height="16" rx="2"/>
+    <text class="k-t-sm k-t-b" x="578" y="241">32 GiB</text>
+    <text class="k-t-sm" x="20" y="272">Grouped-query attention (8 KV heads, not 32) already makes this 4× smaller than plain multi-head attention.</text>
+    <text class="k-t-sm" x="20" y="292">Paging, FP8 KV cache and offloading to CPU memory stretch the budget further.</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>During prefill, every layer computes a key (blue) and a value (green) for every prompt token and stores them. This grid shows three prompt tokens and three of Llama 3.1 8B's 32 layers.</li>
+  <li>The first decode step processes only the new token, <code>Yes</code>. In each layer it computes that one token's key and value, appends them as a new column, and attends over the whole column set. Nothing for earlier tokens is recomputed.</li>
+  <li>How big is one column? Two vectors (K and V) per KV head per layer: <code>2 × 32 layers × 8 KV heads × 128 numbers × 2 bytes = 131,072 bytes</code>, so 128 KiB for every token of every conversation.</li>
+  <li>One conversation of 8,192 tokens needs 1 GiB of KV cache. The 8B model's weights need 15 GiB, but they are shared by every user, while each conversation brings its own cache.</li>
+  <li>Thirty-two concurrent 8K conversations need 32 GiB, twice the weights. On a serving GPU, the KV cache, not the model, decides how many users fit and how long their contexts can be. Grouped-query attention already shrinks it fourfold; the next sections stretch the rest.</li>
+</ol>
+</figure>
+
+<p>The formula is worth memorising, because it explains most capacity plans:</p>
+
+<pre class="code" data-lang="Text"><code>KV bytes per token = 2 × layers × KV heads × head dimension × bytes per number
+KV bytes in total  = KV bytes per token × tokens in context × concurrent sequences</code></pre>
+
+<p>Applied to real open models (from their published <code>config.json</code> files; BF16 cache):</p>
+
+<table>
+  <thead><tr><th>Model</th><th>Layers × KV heads × head dim</th><th>KV cache per token</th><th>8,192 tokens</th><th>128K tokens (131,072)</th></tr></thead>
+  <tbody>
+    <tr><td>Llama 3.2 1B</td><td>16 × 8 × 64</td><td>32 KiB</td><td>0.25 GiB</td><td>4 GiB</td></tr>
+    <tr><td>Llama 3.2 3B</td><td>28 × 8 × 128</td><td>112 KiB</td><td>0.9 GiB</td><td>14 GiB</td></tr>
+    <tr><td>Llama 3.1 8B</td><td>32 × 8 × 128</td><td>128 KiB</td><td>1 GiB</td><td>16 GiB</td></tr>
+    <tr><td>Qwen3 8B</td><td>36 × 8 × 128</td><td>144 KiB</td><td>1.1 GiB</td><td>18 GiB</td></tr>
+    <tr><td>Qwen3 30B-A3B (mixture of experts)</td><td>48 × 4 × 128</td><td>96 KiB</td><td>0.75 GiB</td><td>12 GiB</td></tr>
+    <tr><td>Llama 3.3 70B</td><td>80 × 8 × 128</td><td>320 KiB</td><td>2.5 GiB</td><td>40 GiB</td></tr>
+  </tbody>
+</table>
+
+<p>Ways to make it smaller, from the model side and the engine side:</p>
+
+<ul>
+  <li><strong>Fewer KV heads.</strong> Grouped-query and multi-query attention share each key and value head among several query heads; DeepSeek's multi-head latent attention stores a compressed latent instead. These are architecture choices made at training time (<a href="06-modern-architectures.html">module 06</a>).</li>
+  <li><strong>Fewer cached tokens per layer.</strong> Sliding-window layers keep only the last few hundred or thousand tokens (gpt-oss alternates layers with a 128-token window and full-attention layers), and the Mamba layers in hybrid models such as Granite 4 keep a fixed-size state instead of a growing cache.</li>
+  <li><strong>Fewer bytes per number.</strong> An FP8 KV cache halves it (in vLLM, <code>--kv-cache-dtype fp8</code>); Ollama's <code>OLLAMA_KV_CACHE_TYPE=q8_0</code> halves it and <code>q4_0</code> quarters it, with "a very small" and "a small-medium" loss in precision respectively, according to its documentation.</li>
+  <li><strong>Better use of the memory you have:</strong> paging, prefix sharing and offloading cold blocks to CPU memory or SSD, the next three sections.</li>
+</ul>
+
+<p>Here is the cache in code: one attention head decoding token by token, storing each token's key and value once.</p>
+
+<pre class="code" data-lang="Python"><code>import numpy as np
+
+rng = np.random.default_rng(0)
+d = 8                                             # head dimension (128 in Llama 3.1 8B)
+Wq, Wk, Wv = (rng.normal(size=(d, d)) for _ in range(3))
+K_cache, V_cache = [], []
+
+
+def softmax(z):
+    e = np.exp(z - z.max())
+    return e / e.sum()
+
+
+def decode_step(x):
+    # x: [d], hidden state of the newest token only
+    q, k, v = x @ Wq, x @ Wk, x @ Wv
+    K_cache.append(k)                             # computed once, never again
+    V_cache.append(v)
+    K, V = np.stack(K_cache), np.stack(V_cache)   # [tokens_so_far, d]
+    weights = softmax(K @ q / np.sqrt(d))          # attend to every cached token
+    return weights @ V                             # [d]
+
+
+for t in range(5):
+    out = decode_step(rng.normal(size=d))
+print("cached tokens:", len(K_cache), "output shape:", out.shape)   # 5 (8,)</code></pre>
+
+<h2 id="batching">Batching: static and continuous</h2>
+
+<p>A bus that waits until every passenger has reached their stop before letting anyone new on would be absurd, yet that is how early LLM servers batched. In <strong>static batching</strong> a batch of requests starts together and finishes together: short answers sit idle in their slot until the longest answer in the batch is done, and new requests wait outside. Generation lengths vary enormously (a "yes" against a 900-token comparison), so most of the GPU's slots are empty most of the time.</p>
+
+<p><strong>Continuous batching</strong>, introduced as iteration-level scheduling by the Orca paper (2022), works like a tram that lets people on and off at every stop. After <em>every decode step</em> the scheduler removes finished sequences and admits waiting ones, so the batch stays full.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Static batching leaves slots idle; continuous batching refills them after every step</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="batch-title">
+  <title id="batch-title">Two timelines with four slots each. With static batching, requests A, C and D finish early but their slots stay idle until the longest request B ends at step 8, and queued requests E and F only start then, finishing at step 12. With continuous batching, E and F take the slots freed by A and D straight away and all work is done by step 8</title>
+
+  <text class="k-t-sm k-t-b" x="20" y="20">STATIC BATCHING</text>
+  <text class="k-t-sm" x="20" y="45">slot 1</text>
+  <text class="k-t-sm" x="20" y="67">slot 2</text>
+  <text class="k-t-sm" x="20" y="89">slot 3</text>
+  <text class="k-t-sm" x="20" y="111">slot 4</text>
+  <rect class="k-pod-new" x="100" y="32" width="120" height="18" rx="3"/>
+  <text class="k-t-sm k-t-c" x="160" y="45">A</text>
+  <rect class="k-pod-new" x="100" y="54" width="320" height="18" rx="3"/>
+  <text class="k-t-sm k-t-c" x="260" y="67">B</text>
+  <rect class="k-pod-new" x="100" y="76" width="200" height="18" rx="3"/>
+  <text class="k-t-sm k-t-c" x="200" y="89">C</text>
+  <rect class="k-pod-new" x="100" y="98" width="80" height="18" rx="3"/>
+  <text class="k-t-sm k-t-c" x="140" y="111">D</text>
+  <g data-show="2-" data-hl="2">
+    <rect class="k-pod-bad" x="220" y="32" width="200" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="320" y="45">idle</text>
+    <rect class="k-pod-bad" x="300" y="76" width="120" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="360" y="89">idle</text>
+    <rect class="k-pod-bad" x="180" y="98" width="240" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="300" y="111">idle</text>
+  </g>
+  <g data-show="3-">
+    <rect class="k-pod" x="420" y="32" width="160" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="500" y="45">E</text>
+    <rect class="k-pod" x="420" y="54" width="120" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="480" y="67">F</text>
+    <text class="k-t-sm k-t-b k-t-bad" x="600" y="111">done at step 12</text>
+  </g>
+  <g data-show="1-2">
+    <rect class="k-box" x="600" y="32" width="100" height="40" rx="8"/>
+    <text class="k-t-sm k-t-c" x="650" y="49">queued:</text>
+    <text class="k-t-sm k-t-b k-t-c" x="650" y="64">E and F</text>
+  </g>
+  <text class="k-t-sm k-t-c" x="100" y="134">0</text>
+  <text class="k-t-sm k-t-c" x="260" y="134">4</text>
+  <text class="k-t-sm k-t-c" x="420" y="134">8</text>
+  <text class="k-t-sm k-t-c" x="580" y="134">12</text>
+  <text class="k-t-sm" x="600" y="134">decode steps</text>
+
+  <g data-show="4-">
+    <text class="k-t-sm k-t-b" x="20" y="160">CONTINUOUS BATCHING</text>
+    <text class="k-t-sm" x="20" y="185">slot 1</text>
+    <text class="k-t-sm" x="20" y="207">slot 2</text>
+    <text class="k-t-sm" x="20" y="229">slot 3</text>
+    <text class="k-t-sm" x="20" y="251">slot 4</text>
+    <rect class="k-pod-new" x="100" y="172" width="120" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="160" y="185">A</text>
+    <rect class="k-pod" x="220" y="172" width="160" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="300" y="185">E</text>
+    <rect class="k-pod-new" x="100" y="194" width="320" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="260" y="207">B</text>
+    <rect class="k-pod-new" x="100" y="216" width="200" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="200" y="229">C</text>
+    <rect class="k-pod-new" x="100" y="238" width="80" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="140" y="251">D</text>
+    <rect class="k-pod" x="180" y="238" width="120" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="240" y="251">F</text>
+    <text class="k-t-sm k-t-c" x="100" y="274">0</text>
+    <text class="k-t-sm k-t-c" x="260" y="274">4</text>
+    <text class="k-t-sm k-t-c" x="420" y="274">8</text>
+    <text class="k-t-sm k-t-c" x="580" y="274">12</text>
+    <text class="k-t-sm" x="600" y="274">decode steps</text>
+  </g>
+  <g data-show="5" data-hl="5">
+    <rect class="k-ghost" x="380" y="172" width="40" height="18" rx="3"/>
+    <rect class="k-ghost" x="300" y="216" width="120" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="360" y="229">free</text>
+    <rect class="k-ghost" x="300" y="238" width="120" height="18" rx="3"/>
+    <text class="k-t-sm k-t-c" x="360" y="251">free</text>
+    <text class="k-t-sm k-t-b k-t-ok" x="600" y="229">done at step 8</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Four requests arrive together and are batched: A needs 3 decode steps, B 8, C 5 and D 2. Two more, E and F, arrive just after and must queue.</li>
+  <li>With <strong>static batching</strong> the batch runs until its longest member, B, finishes. Slots that finished early (A, C, D) sit idle (red), but they still hold their place in the batch, and often their memory.</li>
+  <li>E and F only start at step 8, when the whole batch is done; everything finishes at step 12. E's time to first token includes eight steps of pure waiting.</li>
+  <li>With <strong>continuous batching</strong> the scheduler checks after every step. D finishes at step 2, so F joins at step 2; A finishes at step 3, so E joins at step 3.</li>
+  <li>All six requests are done by step 8, and the free slots (dashed) are ready for whatever arrives next. Same GPU, same model: higher throughput and much lower waiting time. Every modern engine works this way.</li>
+</ol>
+</figure>
+
+<p>Continuous batching raises a new problem: admitting a request means running its <em>prefill</em>, which for a long prompt can take as long as hundreds of decode steps and would stall every stream in the batch. <strong>Chunked prefill</strong> splits a long prefill into pieces and mixes them into ordinary decode steps, so running streams keep flowing while the new request is read in; vLLM and SGLang both support it. And when the KV cache fills up, the scheduler must <strong>pre-empt</strong> a sequence, either dropping its cache and recomputing it later or swapping it out to CPU memory. Frequent pre-emption is the sign that a server is over capacity.</p>
+
+<h3 id="paged-attention">Paged attention</h3>
+
+<p>Early servers reserved one contiguous slab of GPU memory per request, big enough for the longest answer it might give. Most answers are short, so most of every slab was wasted, and the gaps between slabs (fragmentation) wasted more: the vLLM paper (Kwon and colleagues, 2023) measured existing systems wasting 60% to 80% of their KV cache memory. <strong>PagedAttention</strong>, the idea vLLM was built on, borrows virtual memory from operating systems. A library does the same with a long manuscript: the chapters go on whichever shelves are free, and an index card says where each one is.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="paged-title paged-desc">
+  <title id="paged-title">Paged attention: logical KV blocks mapped to physical blocks through block tables</title>
+  <desc id="paged-desc">alice's request has four logical blocks and bob's has three. Both start with the same system prompt. Block tables map alice's blocks to physical blocks 7, 2, 12 and 5 and bob's to 7, 2 and 19, so the two system prompt blocks are stored once and shared with a reference count of two. Physical blocks are scattered across GPU memory and the rest are free.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="242" height="194" rx="10"/>
+  <text class="k-t-sm k-t-b" x="22" y="30">LOGICAL KV BLOCKS</text>
+  <text class="k-t-sm k-t-b" x="22" y="54">alice's request</text>
+  <rect class="s-warn" x="22" y="62" width="48" height="26" rx="4"/>
+  <text class="k-t k-t-c" x="46" y="80">0</text>
+  <rect class="s-warn" x="76" y="62" width="48" height="26" rx="4"/>
+  <text class="k-t k-t-c" x="100" y="80">1</text>
+  <rect class="s-trust" x="130" y="62" width="48" height="26" rx="4"/>
+  <text class="k-t k-t-c" x="154" y="80">2</text>
+  <rect class="k-ghost" x="184" y="62" width="48" height="26" rx="4"/>
+  <rect class="s-trust" x="184" y="62" width="20" height="26" rx="4"/>
+  <text class="k-t k-t-c" x="208" y="80">3</text>
+  <text class="k-t-sm k-t-c" x="46" y="104">system</text>
+  <text class="k-t-sm k-t-c" x="100" y="104">system</text>
+  <text class="k-t-sm k-t-c" x="154" y="104">query</text>
+  <text class="k-t-sm k-t-c" x="208" y="104">reply</text>
+  <text class="k-t-sm k-t-b" x="22" y="134">bob's request</text>
+  <rect class="s-warn" x="22" y="142" width="48" height="26" rx="4"/>
+  <text class="k-t k-t-c" x="46" y="160">0</text>
+  <rect class="s-warn" x="76" y="142" width="48" height="26" rx="4"/>
+  <text class="k-t k-t-c" x="100" y="160">1</text>
+  <rect class="s-good" x="130" y="142" width="48" height="26" rx="4"/>
+  <text class="k-t k-t-c" x="154" y="160">2</text>
+  <text class="k-t-sm k-t-c" x="46" y="184">system</text>
+  <text class="k-t-sm k-t-c" x="100" y="184">system</text>
+  <text class="k-t-sm k-t-c" x="154" y="184">query</text>
+
+  <rect class="k-panel" x="264" y="10" width="146" height="194" rx="10"/>
+  <text class="k-t-sm k-t-b" x="276" y="30">BLOCK TABLES</text>
+  <text class="k-t-sm k-t-b" x="276" y="54">alice</text>
+  <text class="k-t k-t-mono" x="276" y="76">0→7   1→2</text>
+  <text class="k-t k-t-mono" x="276" y="96">2→12  3→5</text>
+  <text class="k-t-sm k-t-b" x="276" y="134">bob</text>
+  <text class="k-t k-t-mono" x="276" y="156">0→7   1→2</text>
+  <text class="k-t k-t-mono" x="276" y="176">2→19</text>
+  <path class="k-line" d="M252 106 H262" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M410 106 H420" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-panel" x="422" y="10" width="288" height="194" rx="10"/>
+  <text class="k-t-sm k-t-b" x="436" y="30">GPU MEMORY: PHYSICAL BLOCKS</text>
+  <rect class="k-ghost" x="436" y="44" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="482" y="44" width="40" height="30" rx="4"/>
+  <rect class="s-warn" x="528" y="44" width="40" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="548" y="64">2</text>
+  <rect class="k-ghost" x="574" y="44" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="620" y="44" width="40" height="30" rx="4"/>
+  <rect class="s-trust" x="666" y="44" width="40" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="686" y="64">5</text>
+  <rect class="k-ghost" x="436" y="82" width="40" height="30" rx="4"/>
+  <rect class="s-warn" x="482" y="82" width="40" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="502" y="102">7</text>
+  <rect class="k-ghost" x="528" y="82" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="574" y="82" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="620" y="82" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="666" y="82" width="40" height="30" rx="4"/>
+  <rect class="s-trust" x="436" y="120" width="40" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="456" y="140">12</text>
+  <rect class="k-ghost" x="482" y="120" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="528" y="120" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="574" y="120" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="620" y="120" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="666" y="120" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="436" y="158" width="40" height="30" rx="4"/>
+  <rect class="s-good" x="482" y="158" width="40" height="30" rx="4"/>
+  <text class="k-t k-t-c" x="502" y="178">19</text>
+  <rect class="k-ghost" x="528" y="158" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="574" y="158" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="620" y="158" width="40" height="30" rx="4"/>
+  <rect class="k-ghost" x="666" y="158" width="40" height="30" rx="4"/>
+
+  <rect class="s-warn" x="20" y="213" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="40" y="224">shared system prompt, reference count 2</text>
+  <rect class="s-trust" x="300" y="213" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="320" y="224">alice only</text>
+  <rect class="s-good" x="400" y="213" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="420" y="224">bob only</text>
+  <rect class="k-ghost" x="500" y="213" width="14" height="14" rx="2"/>
+  <text class="k-t-sm" x="520" y="224">free</text>
+  <text class="k-t-sm" x="20" y="252">Each block holds K and V for 16 tokens. Only a request's last block is ever part-empty.</text>
+  <text class="k-t-sm" x="20" y="272">Blocks need not be next to each other, so nothing is reserved for the longest possible reply.</text>
+  <text class="k-t-sm" x="20" y="292">A shared prefix is stored once; a shared block is copied only when a request writes into it.</text>
+</svg>
+<figcaption>Paged attention. Each request's cache is a list of fixed-size <em>logical</em> blocks (16 tokens each by default in vLLM); a block table maps them to <em>physical</em> blocks wherever there is free GPU memory. Waste is limited to the unfilled part of each request's last block, and identical prefixes, here the shop's system prompt, are stored once and shared, with copy-on-write if a request ever modifies a shared block.</figcaption>
+</figure>
+
+<p>The attention kernel follows the block table to find each block, which costs a little indirection but lets the engine pack far more sequences into the same memory, and more sequences per step is exactly what memory-bound decode needs. Sharing blocks also makes parallel sampling (several answers to one prompt) and beam search cheap, because the candidates share the prompt's blocks. The idea is now standard across the major GPU engines.</p>
+
+<h3 id="prefix-caching">Prefix caching</h3>
+
+<p>Many requests start the same way. Every shop assistant request begins with the same 2,000-token system prompt and the same tool definitions; a customer asking three questions about one product guide re-sends the guide each time; every turn of a conversation re-sends the turns before it. <strong>Prefix caching</strong> keeps the KV blocks of recent prompts after their requests finish, so the next request that starts with the same tokens skips that part of prefill entirely: its time to first token drops to almost nothing for the shared part.</p>
+
+<ul>
+  <li><strong>vLLM's automatic prefix caching</strong> identifies each full block by a hash of its tokens and everything before them, so identical prefixes map to identical blocks; old blocks are evicted least-recently-used first.</li>
+  <li><strong>SGLang's RadixAttention</strong> keeps cached prefixes in a radix tree, a structure built for finding the longest shared prefix, which suits branching workloads such as agents and few-shot prompts.</li>
+  <li><strong>Routing matters.</strong> A prefix cache only helps if the request lands on the replica that holds it. Cache-aware routers (llm-d, NVIDIA Dynamo, and the endpoint picker of the Kubernetes Gateway API Inference Extension, all in <a href="../platform-engineering/15-ai-platform-engineering.html#model-serving">model serving platforms</a>) send requests to the replica with the longest matching prefix and the least load.</li>
+  <li><strong>Prompt design matters.</strong> Put static content first (instructions, tools, examples, documents) and per-request content last; a timestamp at the top of the system prompt breaks the cache for every request. Hosted APIs' "prompt caching" with discounted cached input tokens is the same mechanism sold as a price (<a href="15-prompt-context-engineering.html">module 15</a>).</li>
+</ul>
+
+<p>Ollama reports cache hits too: its API documentation lists a <code>prompt_eval_cached_count</code> field ("number of prompt tokens read from the cache") next to <code>prompt_eval_count</code>.</p>
+
+<h2 id="speculative">Speculative decoding</h2>
+
+<p>A senior editor writes slowly, but can check a paragraph at a glance. Pair them with a fast junior: the junior drafts the next few words, the senior glances at all of them at once, keeps the ones they would have written themselves, and fixes the first one they would not. The text is exactly what the senior would have written, produced in a fraction of the time. That is <strong>speculative decoding</strong> (Leviathan and colleagues at Google, 2022; Chen and colleagues at DeepMind, 2023).</p>
+
+<p>It works because decode is memory-bound. Checking four tokens in one forward pass costs the large model about the same as generating one, since the weights are read once either way. If the draft is usually right, the large model advances several tokens per pass.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A small draft model proposes four tokens; the target model checks them all in one pass</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="spec-title">
+  <title id="spec-title">After the text "The storm shell jacket", a draft model proposes four tokens: keeps, you, dry, in. The target model scores all four positions in one forward pass and would have chosen keeps, you, dry and on. The first three match and are accepted, in is rejected and replaced by the target's own on, so one target pass yields four tokens</title>
+
+  <rect class="k-box" x="20" y="24" width="52" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="46" y="40">The</text>
+  <rect class="k-box" x="78" y="24" width="52" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="104" y="40">storm</text>
+  <rect class="k-box" x="136" y="24" width="52" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="162" y="40">shell</text>
+  <rect class="k-box" x="194" y="24" width="52" height="24" rx="10"/>
+  <text class="k-t-sm k-t-c" x="220" y="40">jacket</text>
+
+  <g data-show="2-">
+    <rect class="k-ghost" x="252" y="24" width="52" height="24" rx="10" data-cls="2-3:k-ghost;4:k-pod"/>
+    <text class="k-t-sm k-t-c" x="278" y="40">keeps</text>
+    <rect class="k-ghost" x="310" y="24" width="52" height="24" rx="10" data-cls="2-3:k-ghost;4:k-pod"/>
+    <text class="k-t-sm k-t-c" x="336" y="40">you</text>
+    <rect class="k-ghost" x="368" y="24" width="52" height="24" rx="10" data-cls="2-3:k-ghost;4:k-pod"/>
+    <text class="k-t-sm k-t-c" x="394" y="40">dry</text>
+    <rect class="k-ghost" x="426" y="24" width="52" height="24" rx="10" data-cls="2-3:k-ghost;4:k-pod-bad;5:k-pod-new"/>
+    <text class="k-t-sm k-t-c" x="452" y="40" data-text="2-4:in;5:on">in</text>
+  </g>
+  <g data-show="4-">
+    <use href="#i-check" x="266" y="56" width="24" height="24" class="i-ok"/>
+    <use href="#i-check" x="324" y="56" width="24" height="24" class="i-ok"/>
+    <use href="#i-check" x="382" y="56" width="24" height="24" class="i-ok"/>
+    <use href="#i-cross" x="440" y="56" width="24" height="24" class="i-bad"/>
+  </g>
+
+  <g data-hl="2">
+    <rect class="k-pod-new" x="20" y="100" width="190" height="54" rx="10"/>
+    <use href="#i-neuron" x="30" y="112" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="70" y="124">Draft model</text>
+    <text class="k-t-sm" x="70" y="142">small, fast</text>
+  </g>
+  <path class="k-line k-dash" d="M210 120 H278 V54" marker-end="url(#k-arrow)" data-show="2-3"/>
+
+  <g data-hl="3">
+    <rect class="k-cp" x="20" y="176" width="190" height="54" rx="10"/>
+    <use href="#i-brain" x="30" y="188" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="70" y="200">Target model</text>
+    <text class="k-t-sm" x="70" y="218">large, the real one</text>
+  </g>
+  <g data-show="3-">
+    <text class="k-t-sm" x="252" y="182">the target's own choice at each position, from one pass</text>
+    <path class="k-line" d="M210 203 H248" marker-end="url(#k-arrow)"/>
+    <rect class="k-cp" x="252" y="190" width="52" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="278" y="206">keeps</text>
+    <rect class="k-cp" x="310" y="190" width="52" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="336" y="206">you</text>
+    <rect class="k-cp" x="368" y="190" width="52" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="394" y="206">dry</text>
+    <rect class="k-cp" x="426" y="190" width="52" height="24" rx="10"/>
+    <text class="k-t-sm k-t-c" x="452" y="206">on</text>
+  </g>
+
+  <text class="k-t-sm" x="20" y="256" data-text="1:Normally the large model runs once per token: 4 tokens would take 4 slow passes.;2:The draft model guesses 4 tokens, one cheap pass each.;3:The target scores all 4 positions in a single pass, like a short prefill.;4:Compare left to right: keep matches, stop at the first mismatch.;5:3 accepted + the target's own token = 4 tokens for 1 target pass.">Normally the large model runs once per token: 4 tokens would take 4 slow passes.</text>
+  <text class="k-t-sm" x="20" y="274" data-show="5">With sampling, an accept-or-resample rule keeps the output distribution exactly the target model's.</text>
+</svg>
+<ol class="anim-steps">
+  <li>The assistant has written "The storm shell jacket". A large target model (say a 70B) would now need one full forward pass, reading all its weights, for each further token.</li>
+  <li>A small <strong>draft model</strong> from the same family, sharing the same tokenizer (Llama 3.2 1B drafting for Llama 3.3 70B, for example), quickly proposes the next four tokens: <code>keeps you dry in</code>.</li>
+  <li>The target runs <strong>once</strong> over the context plus all four guesses. Like prefill, that single pass yields its own prediction at every position: <code>keeps</code>, <code>you</code>, <code>dry</code>, <code>on</code>.</li>
+  <li>Compare left to right. The first three guesses match the target's choices and are accepted. <code>in</code> differs from the target's <code>on</code>, so it is rejected, and anything after it would be discarded too.</li>
+  <li>The target's own token at the first mismatch comes for free, so this round produced four tokens (three accepted plus <code>on</code>) for one target pass. With sampling instead of greedy decoding, an accept-or-resample rule guarantees the output has exactly the target model's distribution: speculative decoding changes speed, never quality.</li>
+</ol>
+</figure>
+
+<p>How much faster depends on the <strong>acceptance rate</strong>: how often the draft guesses what the target would have chosen. With an acceptance rate <code>a</code> per token and <code>k</code> drafted tokens, the expected number of tokens per target pass is <code>(1 − a<sup>k+1</sup>) / (1 − a)</code>. At <code>a = 0.8</code> and <code>k = 4</code> that is 3.4 tokens per pass, minus the cost of running the draft. Predictable text (code, JSON, answers that quote the retrieved context) accepts well; creative text at high temperature accepts poorly.</p>
+
+<pre class="code" data-lang="Python"><code>TEXT = "the storm shell jacket keeps you dry on long wet hikes".split()
+
+
+def target_next(words):                      # the big model: always right here
+    return TEXT[len(words)] if len(words) &lt; len(TEXT) else "&lt;eos&gt;"
+
+
+def draft_next(words):                       # the small model: right most of the time
+    guess = target_next(words)
+    return "warm" if guess == "dry" else guess
+
+
+def speculative_step(words, k=4):
+    proposal = []
+    for _ in range(k):                       # k cheap draft steps
+        proposal.append(draft_next(words + proposal))
+    # one target pass scores all k+1 positions at once
+    checks = [target_next(words + proposal[:i]) for i in range(k + 1)]
+    accepted = []
+    for guess, truth in zip(proposal, checks):
+        if guess != truth:
+            break
+        accepted.append(guess)
+    accepted.append(checks[len(accepted)])   # the target's own token comes free
+    return words + accepted, len(accepted)
+
+
+words = ["the"]
+while words[-1] != "&lt;eos&gt;" and len(words) &lt;= len(TEXT):
+    words, n = speculative_step(words)
+    print(f"+{n} tokens: {' '.join(words)}")
+# +5 tokens: the storm shell jacket keeps you
+# +1 tokens: the storm shell jacket keeps you dry
+# +5 tokens: the storm shell jacket keeps you dry on long wet hikes &lt;eos&gt;</code></pre>
+
+<table>
+  <thead><tr><th>Variant</th><th>Where the draft comes from</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Draft model</td><td>A separate small model with the same tokenizer</td><td>Simple; costs memory for a second model</td></tr>
+    <tr><td>N-gram or prompt lookup</td><td>Copy the continuation of a matching sequence already in the prompt</td><td>No extra model; excellent for RAG answers and code edits that quote their input</td></tr>
+    <tr><td>Medusa (2024)</td><td>Extra decoding heads on the target predict tokens 2, 3, 4 ahead; candidates are checked as a tree</td><td>Needs the heads trained for the model</td></tr>
+    <tr><td>EAGLE family (2024, EAGLE-3 in 2025)</td><td>A small head drafts from the target's own hidden features, not just tokens</td><td>High acceptance; supported in vLLM, SGLang and TensorRT-LLM for popular models</td></tr>
+    <tr><td>Multi-token prediction heads</td><td>Heads trained into the model during pretraining (DeepSeek V3, <a href="06-modern-architectures.html">module 06</a>)</td><td>The model brings its own drafter</td></tr>
+  </tbody>
+</table>
+
+<p>Speculative decoding helps most when the server is lightly loaded and latency matters: one user, a chat, a coding assistant. On a busy server running large batches, the GPU's arithmetic is no longer idle, verification of rejected tokens is real wasted work, and the gain shrinks or turns negative. Engines therefore let you enable it per deployment, and some adjust the number of drafted tokens to the load.</p>
+
+
+<h2 id="quantisation">Quantisation</h2>
+
+<p>A shopkeeper who rounds every price to the nearest 5p can write the whole price list on half the paper, and nobody notices the difference on a 20-pound jacket. Rounding the price of a 3p sweet the same way would be a disaster. <strong>Quantisation</strong> is that trade for model weights (and sometimes activations and the KV cache): store each number in fewer bits, accept a small rounding error, and get a model that needs less memory and, because decode is memory-bound, runs faster. The art is in rounding so that the numbers that matter keep their precision.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="quant-title quant-desc">
+  <title id="quant-title">The same weights on FP16, INT8 and INT4 number lines</title>
+  <desc id="quant-desc">Eight weights of one matrix row sit on a number line from minus one to one: seven small ones near zero and one outlier at 0.9. INT8 offers 256 evenly spaced levels between minus 0.9 and 0.9, so every weight keeps its position closely. INT4 offers only 16 levels with a step of about 0.13, set by the outlier, so the small weights collapse onto the same few levels. Memory for an 8 billion parameter model is 16 gigabytes in FP16, 8 in INT8 and about 4.5 to 5 in INT4.</desc>
+
+  <text class="k-t k-t-b" x="20" y="66">FP16</text>
+  <text class="k-t-sm" x="20" y="82">16 bits a weight</text>
+  <text class="k-t-sm" x="20" y="98">8B model: 16 GB</text>
+  <path class="k-line" d="M150 70 H690"/>
+  <path class="k-line" d="M150 64v12M285 64v12M420 64v12M555 64v12M690 64v12"/>
+  <text class="k-t-sm k-t-c" x="150" y="92">−1</text>
+  <text class="k-t-sm k-t-c" x="285" y="92">−0.5</text>
+  <text class="k-t-sm k-t-c" x="420" y="92">0</text>
+  <text class="k-t-sm k-t-c" x="555" y="92">0.5</text>
+  <text class="k-t-sm k-t-c" x="682" y="92">1</text>
+  <text class="k-t-sm k-t-c" x="424" y="52">most weights are small</text>
+  <text class="k-t-sm k-t-c k-t-bad" x="652" y="52">outlier</text>
+  <circle class="k-dot-helm" cx="363" cy="70" r="4"/>
+  <circle class="k-dot-helm" cx="388" cy="70" r="4"/>
+  <circle class="k-dot-helm" cx="406" cy="70" r="4"/>
+  <circle class="k-dot-helm" cx="425" cy="70" r="4"/>
+  <circle class="k-dot-helm" cx="442" cy="70" r="4"/>
+  <circle class="k-dot-helm" cx="460" cy="70" r="4"/>
+  <circle class="k-dot-helm" cx="485" cy="70" r="4"/>
+  <circle class="k-dot-bad" cx="663" cy="70" r="5"/>
+
+  <text class="k-t k-t-b" x="20" y="146">INT8</text>
+  <text class="k-t-sm" x="20" y="162">8 bits, 256 levels</text>
+  <text class="k-t-sm" x="20" y="178">8B model: 8 GB</text>
+  <path class="k-line" d="M150 150 H690"/>
+  <path class="k-line" d="M177 145v10M183 145v10M189 145v10M195 145v10M201 145v10M207 145v10M213 145v10M219 145v10M225 145v10M231 145v10M237 145v10M243 145v10M249 145v10M255 145v10M261 145v10M267 145v10M273 145v10M279 145v10M285 145v10M291 145v10M297 145v10M303 145v10M309 145v10M315 145v10M321 145v10M327 145v10M333 145v10M339 145v10M345 145v10M351 145v10M357 145v10M363 145v10M369 145v10M375 145v10M381 145v10M387 145v10M393 145v10M399 145v10M405 145v10M411 145v10M417 145v10M423 145v10M429 145v10M435 145v10M441 145v10M447 145v10M453 145v10M459 145v10M465 145v10M471 145v10M477 145v10M483 145v10M489 145v10M495 145v10M501 145v10M507 145v10M513 145v10M519 145v10M525 145v10M531 145v10M537 145v10M543 145v10M549 145v10M555 145v10M561 145v10M567 145v10M573 145v10M579 145v10M585 145v10M591 145v10M597 145v10M603 145v10M609 145v10M615 145v10M621 145v10M627 145v10M633 145v10M639 145v10M645 145v10M651 145v10M657 145v10M663 145v10"/>
+  <circle class="k-dot-helm" cx="363" cy="150" r="4"/>
+  <circle class="k-dot-helm" cx="388" cy="150" r="4"/>
+  <circle class="k-dot-helm" cx="406" cy="150" r="4"/>
+  <circle class="k-dot-helm" cx="425" cy="150" r="4"/>
+  <circle class="k-dot-helm" cx="442" cy="150" r="4"/>
+  <circle class="k-dot-helm" cx="460" cy="150" r="4"/>
+  <circle class="k-dot-helm" cx="485" cy="150" r="4"/>
+  <circle class="k-dot-bad" cx="663" cy="150" r="5"/>
+  <text class="k-t-sm" x="150" y="178">scale s = 0.9 / 127 ≈ 0.0071, so each weight moves by at most 0.0035</text>
+
+  <text class="k-t k-t-b" x="20" y="226">INT4</text>
+  <text class="k-t-sm" x="20" y="242">4 bits, 16 levels</text>
+  <text class="k-t-sm" x="20" y="258">8B: 4.5 to 5 GB</text>
+  <path class="k-line" d="M140 230 H690"/>
+  <path class="k-line-helm" d="M142.3 223v14M177 223v14M211.7 223v14M246.4 223v14M281.1 223v14M315.9 223v14M350.6 223v14M385.3 223v14M420 223v14M454.7 223v14M489.4 223v14M524.1 223v14M558.9 223v14M593.6 223v14M628.3 223v14M663 223v14"/>
+  <circle class="k-dot-helm" cx="350.6" cy="230" r="4"/>
+  <circle class="k-dot-helm" cx="385.3" cy="230" r="4"/>
+  <circle class="k-dot-helm" cx="420" cy="230" r="4"/>
+  <circle class="k-dot-helm" cx="420" cy="214" r="4"/>
+  <circle class="k-dot-helm" cx="454.7" cy="230" r="4"/>
+  <circle class="k-dot-helm" cx="454.7" cy="214" r="4"/>
+  <circle class="k-dot-helm" cx="489.4" cy="230" r="4"/>
+  <circle class="k-dot-bad" cx="663" cy="230" r="5"/>
+  <text class="k-t-sm k-t-bad k-t-e" x="700" y="206">the outlier sets the step</text>
+  <text class="k-t-sm k-t-c" x="420" y="258">small weights collapse onto the same few levels</text>
+
+  <text class="k-t k-t-mono" x="20" y="290">q = round(w / s),  w ≈ s · q,  s = max|w| / (2^(b−1) − 1)</text>
+  <text class="k-t-sm" x="20" y="310">Asymmetric quantisation adds a zero point z: q = round(w / s) + z, for ranges not centred on 0.</text>
+</svg>
+<figcaption>The same eight weights at three precisions. INT8's 256 levels are fine enough that every weight barely moves. INT4 has only 16 levels, and because one outlier at 0.9 sets the scale, the step is about 0.13 and the small weights, which carry most of the information, pile onto the same few levels. Real 4-bit methods avoid this with one scale per small group of weights (32 to 128) and by treating outliers specially.</figcaption>
+</figure>
+
+<p>The vocabulary, in plain words:</p>
+
+<dl class="terms">
+  <dt>Scale and zero point</dt><dd>To store a weight <code>w</code> in <code>b</code> bits, divide by a <strong>scale</strong> <code>s</code> and round to an integer <code>q</code>; to use it, multiply back: <code>w ≈ s · q</code>. Symmetric quantisation picks <code>s</code> from the largest absolute value; asymmetric adds a <strong>zero point</strong> so a range such as 0 to 6 uses every level.</dd>
+  <dt>Granularity</dt><dd>One scale per whole tensor (cheap, fragile), per output channel (row), or per <strong>group</strong> of 32 to 128 weights (the norm for 4-bit). Smaller groups mean more scales to store but less damage from outliers, as the lab shows.</dd>
+  <dt>Weight-only versus weights and activations</dt><dd><strong>W4A16</strong> stores weights in 4 bits and computes in 16: it shrinks memory and speeds up memory-bound decode. <strong>W8A8</strong> and FP8 quantise activations too, so the matrix multiplies themselves run on low-precision tensor cores, which also speeds up compute-bound prefill.</dd>
+  <dt>Outliers</dt><dd>A few activation channels in large transformers are much larger than the rest. LLM.int8() (2022) keeps them in 16-bit; SmoothQuant (2022) moves the difficulty from activations into the weights before quantising.</dd>
+</dl>
+
+<table>
+  <thead><tr><th>Method or format</th><th>What it does</th><th>Where you meet it</th></tr></thead>
+  <tbody>
+    <tr><td>Round-to-nearest (RTN)</td><td>Just round each group with its own scale</td><td>Baseline; fine at 8 bits</td></tr>
+    <tr><td>GPTQ (2022)</td><td>Quantises a layer column by column and adjusts the not-yet-quantised weights to cancel the rounding error, using a small calibration set</td><td>4-bit checkpoints for vLLM, SGLang and TensorRT-LLM</td></tr>
+    <tr><td>AWQ (2023)</td><td>Activation-aware: finds the 1% or so of weight channels that see large activations and scales them up before rounding so they keep precision</td><td>Popular 4-bit format for GPU serving (for example <code>Qwen/Qwen3-8B-AWQ</code>)</td></tr>
+    <tr><td>bitsandbytes (LLM.int8, NF4)</td><td>On-the-fly 8-bit and 4-bit loading in Hugging Face Transformers</td><td>QLoRA fine-tuning (<a href="09-fine-tuning.html#qlora">module 09</a>), quick experiments</td></tr>
+    <tr><td>GGUF and k-quants</td><td>llama.cpp's single-file format (since August 2023) holding weights, tokenizer and chat template; k-quants such as <code>Q4_K_M</code> and <code>Q8_0</code> mix precisions across tensors and use block scales</td><td>llama.cpp, Ollama, LM Studio, on CPUs and Apple silicon</td></tr>
+    <tr><td>FP8 (E4M3, E5M2)</td><td>8-bit floating point with hardware support since NVIDIA Hopper; keeps a float's range, so it handles outliers better than INT8</td><td>Weight-and-activation serving (for example <code>Qwen/Qwen3-8B-FP8</code>), FP8 KV caches, and training (DeepSeek V3)</td></tr>
+    <tr><td>FP4 (NVFP4, MXFP4)</td><td>4-bit floats with a shared scale per small block: 16 values with an FP8 scale in NVFP4 (NVIDIA Blackwell), 32 values with a power-of-two scale in the open MXFP4 format</td><td>gpt-oss ships its expert weights in MXFP4, which lets gpt-oss-20b run within 16 GB; DeepSeek V4 uses FP4 expert weights</td></tr>
+  </tbody>
+</table>
+
+<table>
+  <thead><tr><th>Precision</th><th>Bytes per weight</th><th>Llama 3.1 8B weights</th><th>Llama 3.3 70B weights</th><th>Typical quality (check on your own evals)</th></tr></thead>
+  <tbody>
+    <tr><td>BF16 / FP16</td><td>2</td><td>16 GB</td><td>141 GB</td><td>The reference</td></tr>
+    <tr><td>FP8 / INT8</td><td>1</td><td>8 GB</td><td>71 GB</td><td>Usually very close to 16-bit</td></tr>
+    <tr><td>4-bit with group scales (GPTQ, AWQ, Q4_K_M, FP4)</td><td>About 0.55 to 0.6</td><td>About 4.5 to 5 GB</td><td>About 40 GB</td><td>A small loss, larger for small models and for maths, code and long reasoning</td></tr>
+    <tr><td>3 bits and below</td><td>Under 0.45</td><td>Under 4 GB</td><td>Under 32 GB</td><td>Noticeable degradation; a last resort for fitting on a device</td></tr>
+  </tbody>
+</table>
+
+<p>Ollama makes the trade-off visible in its tags. In its library the default <code>llama3.2:1b</code> is the 8-bit <code>1b-instruct-q8_0</code> (1.3 GB), while the default <code>llama3.2:3b</code> is the 4-bit <code>3b-instruct-q4_K_M</code> (2.0 GB); every size is also offered from <code>q2_K</code> up to <code>fp16</code>. The lab times two quantisations of the same model against each other.</p>
+
+<h3 id="pruning">Pruning and other compression, at a glance</h3>
+
+<p>Quantisation keeps every weight and shrinks it. <strong>Pruning</strong> removes weights. <em>Unstructured</em> pruning zeroes individual weights (SparseGPT and Wanda, both 2023, prune large models in one shot) but only saves time with hardware or kernels that skip zeros; NVIDIA GPUs since Ampere accelerate a <em>2:4</em> pattern, two zeros in every four weights. <em>Structured</em> pruning removes whole attention heads, channels or layers, which any hardware runs faster, but it hurts more, so it is followed by retraining, usually distillation from the original (NVIDIA's Minitron models, 2024, were made this way). For most teams the practical ladder is: a smaller or distilled model (<a href="09-fine-tuning.html#distillation">module 09</a>), then quantisation, and pruning only if you build models yourself.</p>
+
+<h2 id="engines">Serving engines</h2>
+
+<p>A serving engine is the kitchen's whole operation: it loads the weights onto accelerators, schedules requests into continuous batches, manages the paged KV cache and prefix cache, runs optimised attention and matrix kernels, applies sampling and structured-output constraints, and exposes an API, usually compatible with OpenAI's. The main engines in December 2026:</p>
+
+<table>
+  <thead><tr><th>Engine</th><th>From</th><th>What stands out</th><th>Runs on</th><th>Version (December 2026)</th></tr></thead>
+  <tbody>
+    <tr><td><strong>vLLM</strong></td><td>Started at UC Berkeley (2023); a PyTorch Foundation hosted project since May 2025</td><td>PagedAttention, continuous batching, prefix caching, the widest model and quantisation support, multi-LoRA, speculative decoding, OpenAI-compatible server</td><td>Linux; NVIDIA and AMD GPUs, Google TPUs and other accelerators through plugins</td><td>0.35.0 (8 December 2026)</td></tr>
+    <tr><td><strong>SGLang</strong></td><td>Started by LMSYS researchers</td><td>RadixAttention prefix caching, fast structured output, strong large-scale mixture-of-experts serving</td><td>Linux; NVIDIA and AMD GPUs</td><td>1.0.0 (December 2026)</td></tr>
+    <tr><td><strong>TensorRT-LLM</strong></td><td>NVIDIA</td><td>Compiled, heavily tuned kernels for NVIDIA GPUs, FP8 and FP4, in-flight batching</td><td>NVIDIA GPUs</td><td>1.3.0 (20 November 2026)</td></tr>
+    <tr><td><strong>llama.cpp</strong></td><td>Georgi Gerganov and community</td><td>Plain C/C++, GGUF quantisation, runs almost anywhere; <code>llama-server</code> is OpenAI-compatible</td><td>CPUs, Apple Metal, CUDA, Vulkan and more</td><td>Rolling builds plus semantic-version releases since 2026; v1.2.0 (16 December 2026)</td></tr>
+    <tr><td><strong>Ollama</strong></td><td>Ollama</td><td>One-command local models from its library, a simple REST API, structured output and tool calling</td><td>macOS, Linux, Windows; CPU, Apple silicon, NVIDIA and AMD GPUs</td><td>v0.40.23 (14 December 2026)</td></tr>
+    <tr><td><strong>MLX and MLX-LM</strong></td><td>Apple</td><td>Array framework built for unified memory; <code>mlx_lm</code> generates, serves and fine-tunes</td><td>Apple silicon</td><td>MLX 0.32.5, mlx-lm 0.32.2</td></tr>
+    <tr><td><strong>NVIDIA Dynamo</strong></td><td>NVIDIA (announced March 2025)</td><td>A distributed layer above engines: disaggregated prefill and decode, KV-aware routing, KV cache offloading, fast KV transfer</td><td>Clusters; vLLM, SGLang or TensorRT-LLM as backends</td><td>1.7</td></tr>
+    <tr><td><strong>llm-d</strong></td><td>Red Hat, Google Cloud, IBM Research, CoreWeave and NVIDIA (May 2025); CNCF Sandbox</td><td>Kubernetes-native distributed inference on vLLM: cache-aware routing through the Gateway API Inference Extension, disaggregated serving</td><td>Kubernetes</td><td>1.1.0 (1.0 in October 2026)</td></tr>
+    <tr><td>Hugging Face TGI</td><td>Hugging Face</td><td><strong>Archived</strong>: maintenance mode from late 2025, last release v3.3.7 in December 2025; its README recommends vLLM, SGLang, llama.cpp or MLX</td><td>(do not start new projects on it)</td><td>v3.3.7 (final)</td></tr>
+  </tbody>
+</table>
+
+<p>How to choose: <strong>on a laptop or a single small machine</strong>, Ollama or llama.cpp (or MLX on a Mac); <strong>on NVIDIA or AMD GPUs in production</strong>, vLLM or SGLang, with TensorRT-LLM when you want the last bit of performance on NVIDIA hardware and can afford the build step; <strong>across many GPUs on Kubernetes</strong>, llm-d or Dynamo above those engines, wrapped by a platform such as <a href="../cncf/ai-ml.html#kserve">KServe</a>. Starting vLLM for <code>dev-kim</code>'s shop assistant looks like this (a Linux GPU server, not part of this module's lab):</p>
+
+<pre class="code" data-lang="Shell"><code># Linux with an NVIDIA GPU: serve Qwen3 8B (Apache 2.0) with an OpenAI-compatible API on port 8000
+pip install vllm==0.35.0
+vllm serve Qwen/Qwen3-8B \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.90 \
+  --enable-prefix-caching \
+  --kv-cache-dtype fp8
+
+# the same model pre-quantised to FP8 or 4-bit AWQ: the format is read from the checkpoint
+vllm serve Qwen/Qwen3-8B-FP8
+vllm serve Qwen/Qwen3-8B-AWQ
+
+# llama.cpp on any machine: download a 4-bit GGUF from Hugging Face and serve it on port 8080
+llama-server -hf Qwen/Qwen3-8B-GGUF:Q4_K_M --ctx-size 16384</code></pre>
+
+<p><code>--gpu-memory-utilization</code> is the share of GPU memory vLLM may use (0.9 by default); whatever is left after the weights becomes paged KV cache, and the startup log reports how many tokens of cache that is, which is the single most useful number for capacity planning.</p>
+
+<h3 id="disaggregated">Disaggregated prefill and decode, and the serving stack</h3>
+
+<p>Prefill and decode want different things: prefill wants arithmetic, decode wants memory bandwidth and lots of KV cache. On one GPU they interfere: a burst of long prompts slows every ongoing stream. <strong>Disaggregated serving</strong> runs them on separate pools of GPUs, each sized and tuned for its phase, and ships each request's KV cache from the prefill pool to a decode replica over a fast interconnect. Research systems such as DistServe and Splitwise (2024) and Moonshot AI's Mooncake platform for Kimi showed the gains; NVIDIA Dynamo and llm-d bring it to everyone. It pays off at scale, with long prompts and strict latency targets; a small deployment is simpler and often faster as one pool.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="stack-title stack-desc">
+  <title id="stack-title">A production serving stack with disaggregated prefill and decode</title>
+  <desc id="stack-desc">Web apps and agents call an LLM gateway that handles authentication, quotas and model routing. A router that knows each replica's cached prefixes and load sends the request to a prefill pool of GPUs, which transfers the KV cache to a decode pool. KV cache can be offloaded from GPU memory to CPU memory and SSD. Metrics such as queue length and KV cache use drive an autoscaler that adds replicas.</desc>
+
+  <use href="#i-browser" x="28" y="118" width="38" height="38" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="47" y="170">web, app</text>
+  <use href="#i-robot" x="28" y="186" width="38" height="38" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="47" y="238">agents</text>
+  <path class="k-line" d="M70 140 H106" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M70 205 H106" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="110" y="118" width="120" height="100" rx="10"/>
+  <use href="#i-gateway" x="122" y="128" width="28" height="28"/>
+  <text class="k-t k-t-b" x="122" y="178">Gateway</text>
+  <text class="k-t-sm" x="122" y="196">auth, quotas</text>
+  <text class="k-t-sm" x="122" y="212">model routing</text>
+  <path class="k-line" d="M230 168 H246" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-svc" x="250" y="118" width="120" height="100" rx="10"/>
+  <use href="#i-router" x="262" y="128" width="28" height="28"/>
+  <text class="k-t k-t-b" x="262" y="178">Router</text>
+  <text class="k-t-sm" x="262" y="196">prefix-aware</text>
+  <text class="k-t-sm" x="262" y="212">load-aware</text>
+  <path class="k-line" d="M370 140 H382 V71 H400" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M370 200 H382 V262 H400" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-panel" x="392" y="20" width="160" height="130" rx="10"/>
+  <text class="k-t-sm k-t-b" x="404" y="40">PREFILL POOL</text>
+  <rect class="k-pod-new" x="404" y="50" width="136" height="42" rx="8"/>
+  <use href="#i-chip" x="412" y="58" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="446" y="70">Prefill 1</text>
+  <text class="k-t-sm" x="446" y="86">compute-bound</text>
+  <rect class="k-pod-new" x="404" y="100" width="136" height="42" rx="8"/>
+  <use href="#i-chip" x="412" y="108" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="446" y="120">Prefill 2</text>
+  <text class="k-t-sm" x="446" y="136">compute-bound</text>
+
+  <path class="k-line-helm" d="M472 150 V176" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-helm" x="482" y="167">KV transfer</text>
+
+  <rect class="k-panel" x="392" y="180" width="160" height="140" rx="10"/>
+  <text class="k-t-sm k-t-b" x="404" y="200">DECODE POOL</text>
+  <rect class="k-pod-new" x="404" y="208" width="136" height="32" rx="8"/>
+  <use href="#i-chip" x="412" y="213" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="442" y="229">Decode 1</text>
+  <rect class="k-pod-new" x="404" y="246" width="136" height="32" rx="8"/>
+  <use href="#i-chip" x="412" y="251" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="442" y="267">Decode 2</text>
+  <rect class="k-pod-new" x="404" y="284" width="136" height="32" rx="8"/>
+  <use href="#i-chip" x="412" y="289" width="22" height="22" class="i-helm"/>
+  <text class="k-t k-t-b" x="442" y="305">Decode 3</text>
+
+  <text class="k-t-sm k-t-b" x="584" y="40">KV CACHE TIERS</text>
+  <rect class="k-store" x="580" y="50" width="126" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="643" y="68">GPU memory</text>
+  <rect class="k-store" x="580" y="84" width="126" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="643" y="102">CPU memory</text>
+  <rect class="k-store" x="580" y="118" width="126" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="643" y="136">SSD or remote</text>
+  <path class="k-line k-dash" d="M552 98 H576" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-box" x="572" y="170" width="138" height="60" rx="8"/>
+  <use href="#i-chart" x="580" y="180" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="612" y="196">Metrics</text>
+  <text class="k-t-sm" x="612" y="214">queue, KV use</text>
+  <path class="k-line" d="M552 220 H568" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M641 230 V246" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="572" y="250" width="138" height="60" rx="8"/>
+  <use href="#i-scale" x="580" y="260" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="612" y="276">Autoscaler</text>
+  <text class="k-t-sm" x="612" y="294">adds replicas</text>
+</svg>
+<figcaption>A production serving stack. The gateway gives every app one API for many models, with keys, budgets and fallbacks (<a href="../platform-engineering/15-ai-platform-engineering.html#llm-gateways">LLM gateways</a>). The router picks the replica that already holds the longest matching prefix and has room. Prefill and decode run on separate pools and the KV cache moves between them; cold KV blocks spill to CPU memory or SSD. Queue length, KV cache use and time to first token, not CPU usage, drive autoscaling.</figcaption>
+</figure>
+
+<h2 id="hardware">Accelerators</h2>
+
+<p>Every accelerator for inference is judged by the same three numbers: <strong>memory capacity</strong> (does the model plus KV cache fit?), <strong>memory bandwidth</strong> (how fast can decode go?) and <strong>low-precision compute</strong> (how fast can prefill go, and is FP8 or FP4 supported?). Then by the software: a chip is only as useful as the engines that support it. Capacities below are per accelerator, as of December 2026; GPUs on Kubernetes (device plugins, dynamic resource allocation, sharing) are in <a href="../platform-engineering/15-ai-platform-engineering.html#gpus">AI platform engineering</a>.</p>
+
+<table>
+  <thead><tr><th>Vendor</th><th>Accelerator</th><th>Memory</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td rowspan="5">NVIDIA</td><td>H100</td><td>80 GB</td><td>Hopper; FP8; the workhorse of 2023 to 2025; CUDA, TensorRT-LLM and every engine</td></tr>
+    <tr><td>H200</td><td>141 GB</td><td>Hopper with more, faster memory: fits a 70B model in FP8 with room for KV cache</td></tr>
+    <tr><td>B200</td><td>192 GB</td><td>Blackwell; adds FP4 (NVFP4)</td></tr>
+    <tr><td>B300 (Blackwell Ultra)</td><td>288 GB</td><td>Shipping from late 2025</td></tr>
+    <tr><td>Vera Rubin</td><td>288 GB HBM4</td><td>Production racks from the second half of 2026</td></tr>
+    <tr><td rowspan="2">AMD</td><td>Instinct MI355X</td><td>288 GB</td><td>June 2025; ROCm software; supported by vLLM and SGLang</td></tr>
+    <tr><td>MI450-class</td><td>432 GB HBM4</td><td>From the second half of 2026</td></tr>
+    <tr><td>Google</td><td>TPU v7 Ironwood</td><td>192 GB</td><td>Generally available November 2025, in Google Cloud only; JAX and XLA, and a vLLM backend</td></tr>
+    <tr><td rowspan="2">AWS</td><td>Trainium2</td><td>96 GB</td><td>In AWS only; Neuron SDK</td></tr>
+    <tr><td>Trainium3</td><td>144 GB</td><td>Generally available December 2025</td></tr>
+    <tr><td>Microsoft</td><td>Maia 200</td><td>216 GB</td><td>January 2026; runs Microsoft's own services, not rentable</td></tr>
+    <tr><td>Groq</td><td>LPU</td><td>On-chip SRAM instead of HBM</td><td>Very fast single-stream decode, offered as a cloud API; NVIDIA took a non-exclusive licence to Groq's technology in December 2025</td></tr>
+    <tr><td>Cerebras</td><td>Wafer-scale engine</td><td>On-chip SRAM across a whole silicon wafer</td><td>Very high tokens per second per user, offered as a cloud API</td></tr>
+    <tr><td>Apple</td><td>M-series Macs</td><td>Unified memory shared by CPU and GPU: M5 Max up to 128 GB, M5 Ultra up to 512 GB (Mac Studio, announced August 2026)</td><td>Runs large local models with MLX, llama.cpp and Ollama</td></tr>
+  </tbody>
+</table>
+
+<p>Two patterns in the table matter more than any single chip. Memory per accelerator has grown from 80 GB to 288 GB and beyond in three years, which is why a 70B model that needed two GPUs in 2023 fits on one with room to spare in 2026. And the SRAM-based designs (Groq, Cerebras) trade capacity for enormous bandwidth: they spread a model across many chips and deliver very fast streams per user, which is why they are sold as APIs rather than as cards.</p>
+
+<h2 id="memory-sizing">Memory sizing</h2>
+
+<p>Before you buy, rent or schedule a GPU, do the arithmetic. Total memory is roughly:</p>
+
+<pre class="code" data-lang="Text"><code>memory ≈ weights + KV cache + activations and runtime overhead
+weights  = parameters × bytes per weight              (total parameters, even for MoE)
+KV cache = 2 × layers × KV heads × head dim × bytes × context tokens × concurrent sequences
+overhead = a few GB for activations, CUDA graphs and fragmentation</code></pre>
+
+<p>Worked for the shop's options (GiB, 1 GiB = 1,073,741,824 bytes; 80 GB is 74.5 GiB):</p>
+
+<ul>
+  <li><strong>Llama 3.1 8B in BF16 on one 80 GB GPU.</strong> Weights 15 GiB. vLLM may use 90% of the memory, 67 GiB, leaving about 52 GiB for KV cache and activations: roughly 425,000 tokens of cache at 128 KiB each, shared by all requests. That is 50 conversations of 8K tokens, or 3 of 128K. The lab's <code>memory.py</code> prints these numbers.</li>
+  <li><strong>Llama 3.3 70B.</strong> In BF16 the weights alone are 131.5 GiB: two 80 GB GPUs with <em>tensor parallelism</em> (each layer's matrices split across both, which needs a fast link such as NVLink). In FP8, 65.8 GiB fits on one H200 (141 GB is 131 GiB) with about 50 GiB left for KV cache. In 4-bit, about 35 to 40 GiB fits on one 80 GB GPU or a 48 GB card.</li>
+  <li><strong>Mixture-of-experts models</strong> need memory for <em>all</em> their experts but compute only the active ones per token (<a href="06-modern-architectures.html">module 06</a>). Qwen3 30B-A3B needs about 57 GiB in BF16, like a 30B dense model, but each token runs through about 3 billion parameters, so it decodes much faster than a 30B dense model. gpt-oss-20b (21B total, 3.6B active, MXFP4 experts) runs within 16 GB of memory.</li>
+</ul>
+
+<p>Try it yourself: pick a model, a precision, a context length and a number of concurrent users, and see the weight and KV cache memory and which GPUs it fits. Notice how quickly long contexts and many users overtake the weights.</p>
+
+<div class="play" data-play="vram" data-preset="llama-8b"></div>
+
+<h2 id="cost">Cost per token, as a model</h2>
+
+<p>Prices change monthly and differ by provider and region, so this section gives the model, not the numbers. Hosted APIs charge <strong>per million input tokens and per million output tokens</strong>, usually with output several times dearer than input, a lower price for <strong>cached input</strong>, and a discount for <strong>batch</strong> jobs that may take hours. Every one of those prices follows from the mechanics above:</p>
+
+<ul>
+  <li><strong>Input is cheaper than output</strong> because prefill processes many tokens per weight read (compute-bound and efficient) while decode reads all the weights for one token per sequence per step.</li>
+  <li><strong>Cached input is cheaper still</strong> because a prefix-cache hit skips prefill altogether.</li>
+  <li><strong>Batch jobs are cheaper</strong> because without a latency target the provider can run enormous batches and fill idle GPUs.</li>
+  <li><strong>Reasoning tokens are billed as output</strong>, and a reasoning model can produce thousands of them before the answer.</li>
+  <li><strong>Long contexts cost more</strong> per request: more prefill, and more KV cache per sequence means fewer sequences per GPU.</li>
+</ul>
+
+<p>For self-hosting, cost per token is the GPU's hourly cost divided by the tokens it actually produces:</p>
+
+<pre class="code" data-lang="Text"><code>cost per million output tokens = (hourly cost per GPU × GPUs) / (output tokens per hour / 1,000,000)
+output tokens per hour          = sustained output tokens per second × 3,600 × utilisation
+
+example: one GPU sustaining 2,000 output tokens per second at the latency target
+         = 7.2 million tokens per hour at 100% utilisation
+         → cost per million output tokens = hourly cost / 7.2
+         at 25% average utilisation it is hourly cost / 1.8: four times as much</code></pre>
+
+<p>The example shows where self-hosting wins and loses. A busy GPU running a well-batched engine can be far cheaper per token than an API; an idle GPU costs the same per hour while producing nothing. That is why <code>dev-kim</code> keeps the hosted API for traffic spikes and hard questions and self-hosts the steady, high-volume, simple traffic. The cost levers, roughly in order of effect: a smaller or distilled model for the task (<a href="09-fine-tuning.html#distillation">module 09</a>), routing easy requests to small models (<a href="19-real-world-architectures.html">module 19</a>), prefix caching, quantisation, larger batches within the latency target, speculative decoding at low load, and batch processing for anything that can wait.</p>
+
+<h2 id="misconceptions">Common misconceptions</h2>
+
+<ul>
+  <li><strong>"A faster GPU makes my single chat much faster."</strong> Single-stream decode is limited by memory bandwidth, not arithmetic. A chip with twice the compute but the same bandwidth decodes one stream at about the same speed; it mainly helps prefill and big batches.</li>
+  <li><strong>"Tokens per second is one number."</strong> There is the speed one user sees (1 / ITL) and the total across all users (throughput). A benchmark that quotes one without the other, and without the load, tells you little.</li>
+  <li><strong>"Temperature 0 means the same answer every time."</strong> Usually, but batch-dependent floating-point order on a busy server can still flip near-ties.</li>
+  <li><strong>"Quantisation always ruins quality."</strong> 8-bit is usually very close to 16-bit, and good 4-bit methods lose little on most tasks. But "little" is task-dependent: measure on your own evaluation set.</li>
+  <li><strong>"Context length is free once the model supports it."</strong> Every token of context costs KV cache memory for the whole conversation and prefill time on every request that is not a cache hit.</li>
+  <li><strong>"Speculative decoding trades quality for speed."</strong> It does not: the accept-or-resample rule keeps the output distribution exactly the target model's. It trades extra compute for lower latency.</li>
+  <li><strong>"Mixture-of-experts models need less memory."</strong> They need memory for every expert; they need less <em>compute</em> per token.</li>
+</ul>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Technique</th><th>Improves</th><th>Costs</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td>KV cache</td><td>Removes recomputation of earlier tokens</td><td>Memory that grows with context × users</td><td>Always (every engine does it)</td></tr>
+    <tr><td>Continuous batching</td><td>Throughput and waiting time</td><td>Scheduler complexity; ITL rises with batch size</td><td>Always for servers</td></tr>
+    <tr><td>Paged attention</td><td>Fits far more sequences in memory; cheap sharing</td><td>A little kernel indirection</td><td>Always on GPU servers</td></tr>
+    <tr><td>Prefix caching</td><td>TTFT and cost for repeated prefixes</td><td>Memory for cached blocks; needs cache-aware routing at scale</td><td>Long shared system prompts, RAG documents, multi-turn chat</td></tr>
+    <tr><td>Speculative decoding</td><td>Latency per user, with identical output</td><td>Extra compute, a draft model or heads</td><td>Low to moderate load, latency-sensitive, predictable text</td></tr>
+    <tr><td>Weight quantisation (8-bit, 4-bit)</td><td>Memory, decode speed, cost</td><td>Some accuracy, calibration work</td><td>Almost always 8-bit or FP8; 4-bit after evaluating</td></tr>
+    <tr><td>KV cache quantisation</td><td>Concurrency and context per GPU</td><td>Small accuracy loss, more at long context</td><td>Memory-bound on KV cache</td></tr>
+    <tr><td>Structured decoding</td><td>Always-valid JSON or grammar</td><td>Small overhead; does not fix content</td><td>Tool calls, extraction, anything parsed by code</td></tr>
+    <tr><td>Disaggregated prefill and decode</td><td>Latency under load, independent scaling</td><td>KV transfer, more moving parts</td><td>Large deployments with long prompts and strict targets</td></tr>
+    <tr><td>Tensor parallelism</td><td>Fits bigger models, lowers latency</td><td>Fast interconnect needed, communication overhead</td><td>Models that do not fit on one accelerator</td></tr>
+  </tbody>
+</table>
+
+
+<section class="lab">
+<h2 id="lab">Lab: measure, size, quantise and sample</h2>
+<p class="lab-goal">Goal: measure time to first token, prefill and decode speed with Ollama for <code>llama3.2:1b</code>, <code>llama3.2:3b</code> and a 4-bit build of the 1B model, and watch the prefix cache at work; then, in plain Python and NumPy, calculate weight and KV cache memory for real open models, quantise a weight matrix to INT8 and INT4 and measure the error, and implement temperature, top-k, top-p and min-p. You need Python 3.12 or 3.13, Ollama v0.40.23 or later, about 4.1 GB of disk for the three models, and <code>jq</code> for one step. It takes about 30 minutes. Everything runs on the CPU or the laptop's own GPU; no API key is needed. Timings depend entirely on your machine, so read the patterns, not the exact numbers.</p>
+<ol class="steps">
+<li>
+<p>Create the lab folder and a virtual environment, and install the two pinned packages: NumPy and the Ollama Python client.</p>
+<pre class="shell"><code>mkdir -p ~/ai-lab/10 &amp;&amp; cd ~/ai-lab/10
+# needs Python 3.12 or 3.13
+python3 --version
+python3 -m venv .venv
+source .venv/bin/activate
+pip install numpy==2.5.5 ollama==0.6.5</code></pre>
+</li>
+<li>
+<p>Install Ollama if you do not have it (on macOS <code>brew install ollama</code> or the installer from ollama.com; on Linux the script below), then start the server in a <strong>second terminal</strong> and leave it running. The desktop app starts the server for you.</p>
+<pre class="shell"><code># Linux (on macOS: brew install ollama)
+curl -fsSL https://ollama.com/install.sh | sh
+# in a second terminal, leave this running
+ollama serve</code></pre>
+</li>
+<li>
+<p>Back in the first terminal, download the three models. The library's default <code>llama3.2:1b</code> is the 8-bit build (<code>1b-instruct-q8_0</code>, 1.3 GB), <code>llama3.2:1b-instruct-q4_K_M</code> is the same model in 4 bits (808 MB), and the default <code>llama3.2:3b</code> is 4-bit (<code>3b-instruct-q4_K_M</code>, 2.0 GB).</p>
+<pre class="shell"><code>ollama pull llama3.2:1b
+ollama pull llama3.2:1b-instruct-q4_K_M
+ollama pull llama3.2:3b
+ollama ls</code></pre>
+</li>
+<li>
+<p>Look at the raw timing fields once. With <code>"stream": false</code>, <code>/api/generate</code> returns one JSON object whose timing fields are all in <strong>nanoseconds</strong>: <code>load_duration</code> (loading the model into memory), <code>prompt_eval_count</code> and <code>prompt_eval_duration</code> (prefill: input tokens and the time spent on the ones not already in the cache), and <code>eval_count</code> and <code>eval_duration</code> (decode: output tokens and the time to generate them). Remove the <code>| jq ...</code> part to see every field.</p>
+<pre class="shell"><code>curl -s http://localhost:11434/api/generate -d '{"model": "llama3.2:1b", "prompt": "Why do rain jackets have taped seams? One sentence.", "stream": false, "options": {"temperature": 0, "num_predict": 64}}' | jq '{load_duration, prompt_eval_count, prompt_eval_duration, eval_count, eval_duration}'</code></pre>
+<p>Decode speed is <code>eval_count / eval_duration × 10⁹</code> tokens per second, and the inter-token latency is its inverse. Run the command twice: the second <code>load_duration</code> is tiny because the model stays loaded for five minutes by default.</p>
+</li>
+<li>
+<p>Now measure properly. <code>bench.py</code> streams each answer so it can time the first token as the user sees it, and reads the server's own timings from the final chunk. For each model it unloads the model, then runs three requests: a <strong>cold</strong> one (load plus prefill), a <strong>warm</strong> one with the identical prompt, and one with the same product text but a <strong>new question</strong> at the end.</p>
+<pre class="shell"><code>cat &gt; bench.py &lt;&lt;'EOF'
+import time
+
+import ollama
+
+MODELS = ["llama3.2:1b", "llama3.2:1b-instruct-q4_K_M", "llama3.2:3b"]
+PRODUCT = (
+    "You are the shop assistant for www.shop.example. Product: Storm shell jacket. "
+    "Description: a three-layer waterproof shell with taped seams, a helmet-compatible "
+    "hood, pit zips for ventilation, two hand pockets and a chest pocket, weighing 390 g "
+    "in size M. Reviews: 'Kept me dry on a three-day trek in Scotland.' 'Runs slightly "
+    "large, I sized down.' 'The hood is excellent but the zip is stiff at first.'"
+)
+QUESTIONS = [
+    ("cold", "Will this jacket keep me dry on a rainy week in the mountains? Answer in four sentences."),
+    ("warm", "Will this jacket keep me dry on a rainy week in the mountains? Answer in four sentences."),
+    ("new q", "Which size should I order if I am usually between M and L? Answer in four sentences."),
+]
+OPTIONS = {"temperature": 0, "num_predict": 128, "seed": 1}
+
+
+def run(model, prompt):
+    start = time.perf_counter()
+    first = None
+    for chunk in ollama.generate(model=model, prompt=prompt, stream=True, options=OPTIONS):
+        if first is None and chunk.response:
+            first = time.perf_counter() - start
+        last = chunk
+    # the final chunk (done=True) carries the timings, in nanoseconds
+    return first, last
+
+
+print(f"{'model':28} {'run':5} {'TTFT':&gt;6} {'load':&gt;6} {'prompt':&gt;6} {'prefill':&gt;8}"
+      f" {'output':&gt;6} {'decode':&gt;8} {'ITL':&gt;7}")
+for model in MODELS:
+    # unload the model so that the first run is a cold start
+    ollama.generate(model=model, keep_alive=0)
+    for label, question in QUESTIONS:
+        ttft, r = run(model, PRODUCT + "\nQuestion from alice: " + question)
+        decode_s = r.eval_duration / 1e9
+        print(f"{model:28} {label:5} {ttft:5.2f}s {(r.load_duration or 0) / 1e9:5.2f}s"
+              f" {r.prompt_eval_count or 0:6} {(r.prompt_eval_duration or 0) / 1e6:6.0f}ms"
+              f" {r.eval_count:6} {r.eval_count / decode_s:6.1f}/s"
+              f" {1000 * decode_s / r.eval_count:5.1f}ms")
+EOF
+python bench.py</code></pre>
+<p>The columns are the client-side time to first token, the model load time, the prompt tokens and the prefill time, the output tokens, the decode speed and the inter-token latency. What to look for in your own table:</p>
+<ul>
+  <li><strong>Cold versus warm.</strong> On the cold run, TTFT is dominated by <code>load</code>: reading the weights from disk into memory. On the warm runs the load time all but disappears.</li>
+  <li><strong>The prefix cache.</strong> The warm run sends the identical prompt, and the "new q" run shares everything but the last sentence. If their prefill times drop well below the cold run's, Ollama reused the KV cache of the shared prefix and only evaluated the new tokens. (The REST API also reports <code>prompt_eval_cached_count</code>; this version of the Python client does not expose it, so the curl command above is the way to see it.)</li>
+  <li><strong>Prefill against decode.</strong> Divide prompt tokens by prefill time: prefill handles many times more tokens per second than decode, because it processes the whole prompt in parallel.</li>
+  <li><strong>Bytes per token.</strong> Compare the two 1B builds. The 4-bit build reads about 40% fewer bytes per token than the 8-bit one, so if decode on your machine is memory-bound it should decode faster; the 3B model (more weights to read even at 4 bits) should be slower than both. Note any differences in the answers as well: that is the quality side of the trade.</li>
+</ul>
+</li>
+<li>
+<p>Calculate weight and KV cache memory for real open models, using the formula from this module and the architecture numbers from each model's <code>config.json</code>, then check what fits on one 80 GB GPU.</p>
+<pre class="shell"><code>cat &gt; memory.py &lt;&lt;'EOF'
+# Weight and KV-cache memory for serving a few open models.
+# Architecture numbers come from each model's config.json on Hugging Face.
+GIB = 1024**3
+
+MODELS = {
+    # name: (parameters, layers, KV heads, head dim)
+    "Llama 3.2 1B": (1.24e9, 16, 8, 64),
+    "Llama 3.2 3B": (3.21e9, 28, 8, 128),
+    "Llama 3.1 8B": (8.03e9, 32, 8, 128),
+    "Qwen3 8B": (8.19e9, 36, 8, 128),
+    "Qwen3 30B-A3B (MoE)": (30.5e9, 48, 4, 128),
+    "Llama 3.3 70B": (70.6e9, 80, 8, 128),
+}
+BYTES = {"BF16": 2, "FP8": 1, "INT4": 0.5}
+
+
+def kv_bytes_per_token(layers, kv_heads, head_dim, bytes_per_value=2):
+    # one key and one value vector per KV head, in every layer
+    return 2 * layers * kv_heads * head_dim * bytes_per_value
+
+
+print(f"{'model':22} {'KV/token':&gt;9} {'BF16':&gt;9} {'FP8':&gt;6} {'INT4':&gt;6}   (weights, GiB)")
+for name, (params, layers, kv_heads, head_dim) in MODELS.items():
+    per_tok = kv_bytes_per_token(layers, kv_heads, head_dim)
+    w = {k: params * b / GIB for k, b in BYTES.items()}
+    print(f"{name:22} {per_tok / 1024:5.0f} KiB {w['BF16']:9.1f} {w['FP8']:6.1f} {w['INT4']:6.1f}")
+
+# vLLM may use 90% of GPU memory by default; activations are ignored here
+budget = 0.9 * 80e9 / GIB
+params, layers, kv_heads, head_dim = MODELS["Llama 3.1 8B"]
+weights = params * 2 / GIB
+per_tok = kv_bytes_per_token(layers, kv_heads, head_dim)
+print(f"\nLlama 3.1 8B in BF16 on one 80 GB GPU ({budget:.1f} GiB usable):")
+for context, seqs in [(8_192, 1), (8_192, 32), (32_768, 16), (131_072, 4)]:
+    kv = per_tok * context * seqs / GIB
+    total = weights + kv
+    verdict = "fits" if total &lt;= budget else "does NOT fit"
+    print(f"  {seqs:3} x {context:7,} tokens: KV {kv:5.1f} + weights {weights:4.1f}"
+          f" = {total:5.1f} GiB  {verdict}")
+
+left = budget - weights
+print(f"\nKV budget after the weights: {left:.1f} GiB = {left * GIB / per_tok:,.0f} tokens"
+      " shared by all requests")
+EOF
+python memory.py</code></pre>
+<pre class="output"><code>model                   KV/token      BF16    FP8   INT4   (weights, GiB)
+Llama 3.2 1B              32 KiB       2.3    1.2    0.6
+Llama 3.2 3B             112 KiB       6.0    3.0    1.5
+Llama 3.1 8B             128 KiB      15.0    7.5    3.7
+Qwen3 8B                 144 KiB      15.3    7.6    3.8
+Qwen3 30B-A3B (MoE)       96 KiB      56.8   28.4   14.2
+Llama 3.3 70B            320 KiB     131.5   65.8   32.9
+
+Llama 3.1 8B in BF16 on one 80 GB GPU (67.1 GiB usable):
+    1 x   8,192 tokens: KV   1.0 + weights 15.0 =  16.0 GiB  fits
+   32 x   8,192 tokens: KV  32.0 + weights 15.0 =  47.0 GiB  fits
+   16 x  32,768 tokens: KV  64.0 + weights 15.0 =  79.0 GiB  does NOT fit
+    4 x 131,072 tokens: KV  64.0 + weights 15.0 =  79.0 GiB  does NOT fit
+
+KV budget after the weights: 52.1 GiB = 426,788 tokens shared by all requests</code></pre>
+<p>The INT4 column counts exactly 4 bits per weight; real 4-bit files are 10% to 20% bigger because they store scales and keep some tensors (often the embeddings and output layer) at higher precision. Change the list to the model you plan to serve, or add an FP8 KV cache by passing <code>bytes_per_value=1</code>, and see how the budget moves.</p>
+</li>
+<li>
+<p>Quantise a 4096 × 4096 weight matrix, the size of one attention projection in an 8B model, with 40 planted outliers. The script quantises symmetrically with one scale per row, then with one scale per group of 128 or 32 weights, and reports the size, the relative error of the weights and of a matrix-vector product, and the error on the rows that contain an outlier.</p>
+<pre class="shell"><code>cat &gt; quantise.py &lt;&lt;'EOF'
+import numpy as np
+
+rng = np.random.default_rng(0)
+# A 4096 x 4096 weight matrix, like one projection in an 8B model
+W = rng.normal(0, 0.02, size=(4096, 4096)).astype(np.float32)
+# Real weights have a few large outliers: plant 40 of them
+rows = rng.choice(4096, 40, replace=False)
+W[rows, rng.integers(0, 4096, 40)] = 0.5
+x = rng.normal(0, 1, size=4096).astype(np.float32)
+
+
+def quantise(w, bits, group=None):
+    # symmetric: q = round(w / scale), one scale per row or per group
+    qmax = 2 ** (bits - 1) - 1
+    n_rows, n_cols = w.shape
+    g = w.reshape(n_rows, n_cols // group, group) if group else w.reshape(n_rows, 1, n_cols)
+    scale = np.abs(g).max(axis=-1, keepdims=True) / qmax
+    q = np.clip(np.round(g / scale), -qmax - 1, qmax).astype(np.int8)
+    return q, scale.astype(np.float16)
+
+
+def dequantise(q, scale, shape):
+    return (q.astype(np.float32) * scale.astype(np.float32)).reshape(shape)
+
+
+def rel(a, b):
+    return np.linalg.norm(a - b) / np.linalg.norm(a)
+
+
+def report(name, bits, group=None):
+    if bits == 16:
+        wq, size = W.astype(np.float16).astype(np.float32), W.size * 2
+    else:
+        q, scale = quantise(W, bits, group)
+        wq = dequantise(q, scale, W.shape)
+        # 4-bit values would be packed two per byte; scales are FP16
+        size = W.size * bits / 8 + scale.size * 2
+    print(f"{name:21} {size / 2**20:5.1f} MiB {rel(W, wq):8.2%} {rel(W @ x, wq @ x):8.2%}"
+          f" {rel(W[rows], wq[rows]):10.2%}")
+
+
+print(f"{'format':21} {'size':&gt;9} {'weights':&gt;8} {'output':&gt;8} {'outlier rows':&gt;12}")
+report("FP16", 16)
+report("INT8, per row", 8)
+report("INT4, per row", 4)
+report("INT4, groups of 128", 4, group=128)
+report("INT4, groups of 32", 4, group=32)
+EOF
+python quantise.py</code></pre>
+<pre class="output"><code>format                     size  weights   output outlier rows
+FP16                   32.0 MiB    0.02%    0.02%      0.02%
+INT8, per row          16.0 MiB    1.03%    1.01%      5.30%
+INT4, per row           8.0 MiB   17.95%   18.89%     82.64%
+INT4, groups of 128     8.2 MiB   11.83%   11.76%     18.20%
+INT4, groups of 32      9.0 MiB    9.72%    9.66%     11.56%</code></pre>
+<p>Read it row by row. INT8 halves the size for about 1% error. Plain INT4 halves it again but the error jumps to about 18%, and on rows with an outlier it is catastrophic (83%), because the outlier sets the scale and the small weights round to zero, exactly as in the number-line figure. Group scales cost 3% to 12% more space and cut the error sharply, especially on the outlier rows. Round-to-nearest is the crudest method there is: GPTQ and AWQ reduce the output error further by choosing roundings that cancel each other out, using a little calibration data.</p>
+</li>
+<li>
+<p>Implement the samplers on a made-up next-token distribution (the word after "The storm shell jacket is") and draw eight tokens with each setting.</p>
+<pre class="shell"><code>cat &gt; sampling.py &lt;&lt;'EOF'
+import numpy as np
+
+# Made-up logits for the word after "The storm shell jacket is"
+TOKENS = ["waterproof", "light", "warm", "great", "blue", "packable", "expensive", "noisy", "edible", "banana"]
+LOGITS = np.array([4.0, 3.2, 2.9, 2.8, 2.0, 1.9, 1.5, 0.3, -1.0, -2.5])
+
+
+def softmax(z):
+    e = np.exp(z - z.max())
+    return e / e.sum()
+
+
+def probs(temperature=1.0, top_k=None, top_p=None, min_p=None):
+    if temperature == 0:
+        p = np.zeros_like(LOGITS)
+        p[LOGITS.argmax()] = 1.0
+        return p
+    p = softmax(LOGITS / temperature)
+    keep = np.ones_like(p, dtype=bool)
+    order = np.argsort(-p)
+    if top_k:
+        keep[order[top_k:]] = False
+    if top_p:
+        # smallest set of tokens whose probabilities add up to top_p
+        cum = np.cumsum(p[order])
+        keep[order[np.searchsorted(cum, top_p) + 1:]] = False
+    if min_p:
+        keep &amp;= p &gt;= min_p * p.max()
+    p = np.where(keep, p, 0.0)
+    return p / p.sum()
+
+
+SETTINGS = {
+    "greedy (T=0)": dict(temperature=0),
+    "T=0.5": dict(temperature=0.5),
+    "T=1.0": dict(temperature=1.0),
+    "T=1.5": dict(temperature=1.5),
+    "T=1.0, top-k=3": dict(temperature=1.0, top_k=3),
+    "T=1.0, top-p=0.9": dict(temperature=1.0, top_p=0.9),
+    "T=1.5, min-p=0.1": dict(temperature=1.5, min_p=0.1),
+}
+rng = np.random.default_rng(42)
+for name, kw in SETTINGS.items():
+    p = probs(**kw)
+    print(f"\n{name}: {np.count_nonzero(p)} candidates")
+    for t, pi in zip(TOKENS, p):
+        if pi &gt; 0.005:
+            print(f"  {t:11} {'#' * int(pi * 40):40} {pi:5.1%}")
+    draws = rng.choice(TOKENS, size=8, p=p)
+    print("  8 samples:", " ".join(draws))
+EOF
+python sampling.py</code></pre>
+<p>Part of the output (three of the seven settings are left out):</p>
+<pre class="output"><code>greedy (T=0): 1 candidates
+  waterproof  ######################################## 100.0%
+  8 samples: waterproof waterproof waterproof waterproof waterproof waterproof waterproof waterproof
+
+T=0.5: 10 candidates
+  waterproof  ###########################              69.2%
+  light       #####                                    14.0%
+  warm        ###                                       7.7%
+  great       ##                                        6.3%
+  blue                                                  1.3%
+  packable                                              1.0%
+  8 samples: waterproof waterproof waterproof great waterproof light waterproof waterproof
+
+T=1.5: 10 candidates
+  waterproof  ###########                              29.9%
+  light       #######                                  17.5%
+  warm        #####                                    14.3%
+  great       #####                                    13.4%
+  blue        ###                                       7.9%
+  packable    ##                                        7.4%
+  expensive   ##                                        5.6%
+  noisy       #                                         2.5%
+  edible                                                1.1%
+  8 samples: blue waterproof light waterproof waterproof great great noisy
+
+T=1.0, top-p=0.9: 5 candidates
+  waterproof  ##################                       45.1%
+  light       ########                                 20.3%
+  warm        ######                                   15.0%
+  great       #####                                    13.6%
+  blue        ##                                        6.1%
+  8 samples: waterproof great warm waterproof great great waterproof waterproof
+
+T=1.5, min-p=0.1: 7 candidates
+  waterproof  ############                             31.1%
+  light       #######                                  18.2%
+  warm        #####                                    14.9%
+  great       #####                                    14.0%
+  blue        ###                                       8.2%
+  packable    ###                                       7.7%
+  expensive   ##                                        5.9%
+  8 samples: great waterproof waterproof waterproof blue great great great</code></pre>
+<p>"Candidates" counts the tokens with any probability left. Temperature reshapes the whole distribution (at 1.5 even "noisy" and "edible" get a chance); top-p cut it to five tokens; min-p at temperature 1.5 kept the variety of the high temperature but removed the nonsense tail, which is why it is popular for creative text.</p>
+</li>
+<li>
+<p>Optional: see the KV cache's memory in Ollama. Stop the server (Ctrl-C in its terminal), start it with a larger default context, load a model and compare the memory <code>ollama ps</code> reports with what it showed at the default 4,096-token context. Then try a quantised KV cache, which Ollama applies when flash attention is in use.</p>
+<pre class="shell"><code># in the server terminal, after Ctrl-C
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve
+# in the first terminal
+ollama run llama3.2:3b "Say hello."
+ollama ps
+# back in the server terminal, after Ctrl-C: an 8-bit KV cache
+OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve</code></pre>
+<p>At 32K tokens of context, Llama 3.2 3B's cache alone is <code>112 KiB × 32,768 ≈ 3.5 GiB</code> in 16-bit, more than its 2 GB of 4-bit weights; with <code>q8_0</code> it is about half that.</p>
+</li>
+<li>
+<p>Clean up: stop the models, delete the three downloads if you do not need them for later modules (module 15 onwards use <code>llama3.2:3b</code>, so you may want to keep that one), leave the virtual environment and delete the lab folder. Stop <code>ollama serve</code> with Ctrl-C.</p>
+<pre class="shell"><code>ollama stop llama3.2:1b
+ollama stop llama3.2:3b
+ollama rm llama3.2:1b-instruct-q4_K_M
+ollama rm llama3.2:1b
+deactivate
+cd ~
+rm -rf ~/ai-lab/10</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>pip install numpy==2.5.5 ollama==0.6.5</code></td><td>Install NumPy and the Ollama Python client.</td></tr>
+    <tr><td><code>ollama serve</code></td><td>Start the Ollama server on <code>localhost:11434</code>.</td></tr>
+    <tr><td><code>ollama pull llama3.2:1b-instruct-q4_K_M</code></td><td>Download a specific quantisation of a model.</td></tr>
+    <tr><td><code>ollama ls</code></td><td>List downloaded models and their sizes.</td></tr>
+    <tr><td><code>ollama ps</code></td><td>Show loaded models and the memory they use.</td></tr>
+    <tr><td><code>ollama stop llama3.2:3b</code></td><td>Unload a model from memory now.</td></tr>
+    <tr><td><code>ollama rm llama3.2:1b</code></td><td>Delete a downloaded model.</td></tr>
+    <tr><td><code>curl -s http://localhost:11434/api/generate -d '{"model": "llama3.2:1b", "prompt": "Hello", "stream": false}'</code></td><td>One non-streamed generation with timing fields in nanoseconds.</td></tr>
+    <tr><td><code>OLLAMA_CONTEXT_LENGTH=32768 ollama serve</code></td><td>Start Ollama with a larger default context (more KV cache).</td></tr>
+    <tr><td><code>OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve</code></td><td>Use an 8-bit KV cache, about half the memory of the default <code>f16</code>.</td></tr>
+    <tr><td><code>python bench.py</code></td><td>Measure TTFT, load, prefill, decode speed and ITL for three models.</td></tr>
+    <tr><td><code>python memory.py</code></td><td>Compute weight and KV cache memory and what fits on an 80 GB GPU.</td></tr>
+    <tr><td><code>python quantise.py</code></td><td>Quantise a matrix to INT8 and INT4 and measure size and error.</td></tr>
+    <tr><td><code>python sampling.py</code></td><td>Compare greedy, temperature, top-k, top-p and min-p sampling.</td></tr>
+    <tr><td><code>vllm serve Qwen/Qwen3-8B --max-model-len 32768 --kv-cache-dtype fp8</code></td><td>Serve a model with vLLM on a Linux GPU server (not part of the lab).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Why is prefill compute-bound and decode memory-bandwidth-bound, and what does that mean for batching?</summary>
+  <div><p>Prefill pushes every prompt token through each layer at once, so each weight read from memory is used for hundreds or thousands of tokens: lots of arithmetic per byte. Decode processes one new token per sequence per step but still reads every weight, so the GPU mostly waits for memory. Batching many sequences into each decode step reuses each weight read for all of them, which raises throughput almost for free until arithmetic or KV cache reads become the limit. The price is a higher inter-token latency for each user as the batch grows.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Qwen3 8B has 36 layers, 8 KV heads and a head dimension of 128. How much BF16 KV cache do 50 concurrent conversations of 16,384 tokens need, and does that fit next to the weights on one 80 GB GPU?</summary>
+  <div><p>Per token: <code>2 × 36 × 8 × 128 × 2 = 147,456</code> bytes, 144 KiB. Per conversation: 144 KiB × 16,384 = 2.25 GiB. For 50: about 112.5 GiB, plus 15.3 GiB of weights: far more than the roughly 67 GiB vLLM would use on an 80 GB GPU. Options: an FP8 KV cache (halves it to about 56 GiB, which would just about fit), fewer conversations per GPU (about 23 fit in BF16), more GPUs, shorter contexts or summarised history, and prefix caching if the conversations share long prefixes.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>After the shop raised the engine's maximum batch size, throughput went up by 40% but customers complained that answers "type slowly". What happened, and how would you choose the setting?</summary>
+  <div><p>Larger batches make every decode step do more work, so each user's inter-token latency rose even as total throughput improved. Choose the batch limit (and the number of replicas) by goodput: the highest throughput at which p95 ITL and TTFT still meet the targets, for example ITL under 40 ms. Add replicas when you need more throughput at that limit, and consider disaggregating prefill and decode if long prompts are what spoils the latency.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Speculative decoding with a 1B draft model sped up the shop's support answers by about 2×, but did almost nothing for creative product descriptions at temperature 1.0 and made the busiest servers slower. Explain all three.</summary>
+  <div><p>Support answers are predictable (they quote retrieved policy text), so the draft's guesses are usually accepted and each target pass yields several tokens. Creative text at high temperature is hard to guess, so most drafts are rejected and the work is wasted. On busy servers with large batches the GPU's arithmetic is no longer idle, so verifying rejected tokens costs real throughput. The output itself is unchanged in every case: speculative decoding only changes speed. Enable it where load is moderate and text is predictable, and tune or disable it elsewhere.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>After switching the shop assistant's model to a 4-bit AWQ build, the tool-call accuracy on the evaluation set dropped from 96% to 89%. What would you try?</summary>
+  <div><p>First confirm the drop with a larger evaluation and by checking which calls fail. Then try a gentler format: FP8 or 8-bit weights (usually very close to 16-bit), a 4-bit build with smaller groups, or a different method such as GPTQ. Keep sensitive layers (often the first and last, and the output head) at higher precision if the tooling allows. Use structured decoding so failures can only be wrong choices, not broken JSON. And weigh the memory and speed gained against the 7 points lost: a slightly bigger GPU or fewer replicas may be the cheaper fix.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop assistant's 3,000-token system prompt is identical for every request, yet the prefix-cache hit rate is close to zero. Name three likely causes.</summary>
+  <div><p>Something changes at the start of the prompt on every request, such as a timestamp, a request ID or the customer's name placed before the static instructions, so no two prompts share a prefix (put dynamic content last). Requests are spread round-robin across many replicas, so each replica rarely sees the same prefix twice (use cache-aware routing). Or the cache is too small or evicts too fast under load (memory spent on long contexts, too many distinct prefixes). Less often, tool definitions are serialised in a different order on each request.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why do hosted APIs usually charge several times more for output tokens than for input tokens, and less again for cached input?</summary>
+  <div><p>Input tokens are processed in prefill, where thousands of tokens share each read of the weights, so the GPU does useful arithmetic efficiently. Output tokens are generated one per sequence per decode step, and each step re-reads all the weights and the sequence's KV cache, so each token ties up far more GPU time. Cached input skips prefill for the shared prefix altogether, so it costs the provider little beyond keeping the cache in memory.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Generation is a loop: prefill reads the whole prompt in parallel (compute-bound, sets the time to first token), then decode adds one token per pass (memory-bound, sets the inter-token latency).</li>
+  <li>Single-stream decode speed is roughly memory bandwidth divided by the bytes read per token; batching and quantisation are the two big levers, and throughput and per-user latency pull against each other.</li>
+  <li>Sampling (temperature, top-k, top-p, min-p, penalties) is a quality knob; structured decoding guarantees the shape of the output, not its truth.</li>
+  <li>The KV cache costs <code>2 × layers × KV heads × head dim × bytes</code> per token per sequence (128 KiB for Llama 3.1 8B in BF16); on a serving GPU it, not the weights, decides how many users fit.</li>
+  <li>Continuous batching, paged attention and prefix caching are why modern engines serve many times more users per GPU than early ones; prefix caching needs prompt design and cache-aware routing to pay off.</li>
+  <li>Speculative decoding (draft models, n-gram lookup, Medusa, EAGLE, multi-token prediction) cuts latency without changing the output, best at low load on predictable text.</li>
+  <li>Quantisation: 8-bit and FP8 are usually close to free, 4-bit with group scales (GPTQ, AWQ, GGUF k-quants, FP4) is a small, task-dependent loss that you must measure; MoE models need memory for all experts.</li>
+  <li>Use Ollama, llama.cpp or MLX locally, vLLM or SGLang (or TensorRT-LLM) on GPUs, and llm-d or Dynamo for disaggregated, cache-aware serving at scale; TGI is archived. Size memory and cost per token with the formulas before you buy GPUs.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,1749 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Modern LLM architectures: MoE, state space and hybrids | Artificial Intelligence | Field Guide</title>
+<meta name="description" content="What changed after the original transformer, explained with animations: multi-query, grouped-query and multi-head latent attention and the KV cache, sliding-window, sink and DeepSeek Sparse Attention, FlashAttention, long context with RoPE scaling and YaRN, mixture of experts with routers, top-k, shared experts and load balancing, state space models from S4 to Mamba-2, linear attention, RWKV and Gated DeltaNet, hybrid models such as Jamba, Granite 4.0, Nemotron 3 and Qwen3-Next, reasoning models, multi-token prediction and diffusion language models, and the anatomy of Llama, Qwen, DeepSeek, gpt-oss, Gemma and Mistral, with a PyTorch lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="ai" data-module="modern-architectures">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">06</p>
+  <h1>Modern LLM architectures: MoE, state space and hybrids</h1>
+  <p class="plate-lede">Learn what changed inside large language models after the 2017 transformer and why: attention variants that shrink the KV cache, sliding-window and sparse attention, FlashAttention, long-context tricks, mixture of experts, state space models such as Mamba, the hybrids that combine them, and how reasoning models use the same machinery. Then read any model's architecture from its config, and build a mixture-of-experts layer, grouped-query attention and a selective state space recurrence yourself.</p>
+</header>
+
+<p class="lede">The transformer of 2017 is still recognisable inside every large language model, but almost every part of it has been tuned, replaced or surrounded. The reasons are economic as much as scientific: a model that answers a million users, reads a million tokens or thinks for ten thousand tokens before answering must be cheap in memory and compute per token. This module shows the changes that made today's open and proprietary models possible, and teaches you to read a model card and know what its architecture means for cost, speed and quality.</p>
+
+<p>This module assumes <a href="05-transformers.html">Transformers, layer by layer</a>: tokens and embeddings, queries, keys and values, multi-head attention, the feed-forward block, RMSNorm and RoPE. Here you go beyond it. <a href="07-generative-architectures.html">Generative architectures</a> comes next and covers the diffusion and flow models behind images and video; <a href="08-training-llms.html">How large language models are trained</a> covers how these architectures are trained (including expert parallelism and reasoning training), <a href="10-inference-serving.html">Inference, optimisation and serving</a> covers the KV cache, batching and quantisation in depth, and <a href="11-language-models.html">Language models, proprietary and open</a> compares the model families. Facts are as of December 2026 and every model fact is dated; architectures change monthly, so check a model's own card and <code>config.json</code> before you rely on a detail. Where a vendor has not published something, this page says "not published". The shop's numbers are illustrative.</p>
+
+<h2 id="what-changed">From the 2017 transformer to a 2026 model</h2>
+
+<p>A car from 1960 and a car from 2026 both have four wheels, a steering wheel and an engine that turns the wheels. Open the bonnet, though, and nearly everything is different: fuel injection, turbochargers, a hybrid drivetrain, regenerative braking, electronics that save fuel at every step. Nobody reinvented "car"; engineers attacked each bottleneck in turn. Large language models went through the same process. The decoder-only transformer from <a href="05-transformers.html">module 05</a> is still the chassis. These are the main parts that changed.</p>
+
+<table>
+  <thead><tr><th>Part</th><th>Original transformer (2017)</th><th>Typical 2025 to 2026 LLM</th><th>Why it changed</th></tr></thead>
+  <tbody>
+    <tr><td>Normalisation</td><td>LayerNorm after each sub-layer (post-norm)</td><td>RMSNorm before each sub-layer (pre-norm), often also on queries and keys (QK-norm)</td><td>Deep stacks train stably; RMSNorm is cheaper</td></tr>
+    <tr><td>Feed-forward block</td><td>Two linear layers with ReLU</td><td>SwiGLU (three matrices with a gate), or a mixture of experts</td><td>Better quality per parameter; MoE adds capacity without adding compute</td></tr>
+    <tr><td>Positions</td><td>Fixed sine and cosine added to embeddings</td><td>RoPE rotations in attention, scaled for long context; some layers with no positions</td><td>Relative positions, and contexts that can be stretched</td></tr>
+    <tr><td>Attention heads</td><td>Multi-head: every head has its own keys and values</td><td>Grouped-query or multi-head latent attention</td><td>The KV cache is the memory bottleneck of serving</td></tr>
+    <tr><td>Attention pattern</td><td>Every token attends to every token</td><td>Mixtures of full, sliding-window and sparse layers; some layers replaced by linear-time mixers</td><td>Cost grows with the square of the length</td></tr>
+    <tr><td>Attention kernel</td><td>Plain matrix operations</td><td>FlashAttention and its successors</td><td>Memory traffic, not arithmetic, was the limit</td></tr>
+    <tr><td>Context</td><td>512 tokens</td><td>128K to 1M tokens (10M advertised for Llama 4 Scout)</td><td>Documents, codebases, agents and long reasoning</td></tr>
+    <tr><td>Size and precision</td><td>65 million to 213 million parameters, 32-bit floats</td><td>Billions to trillions of parameters, trained in BF16 or FP8, served in 8 or 4 bits</td><td>Scaling laws, then the cost of serving</td></tr>
+    <tr><td>Output</td><td>One token per step</td><td>Still one token per step, sometimes with extra prediction heads for speed</td><td>Decoding speed</td></tr>
+  </tbody>
+</table>
+
+<p>Three pressures explain almost every row:</p>
+
+<ol>
+  <li><strong>Compute per token.</strong> Training and serving cost scales with the arithmetic done for each token. Mixture of experts lets a model hold far more knowledge without doing more arithmetic per token.</li>
+  <li><strong>Memory per token.</strong> During generation every layer keeps the keys and values of every earlier token (the KV cache). For long contexts and big batches that cache, not the weights, fills the GPU. Grouped-query attention, latent attention, sliding windows and state space layers all shrink it.</li>
+  <li><strong>Length.</strong> Full attention compares every token with every earlier one, so doubling the context quadruples that work. Sparse attention, linear-time layers and FlashAttention attack this from different sides.</li>
+</ol>
+
+<h3 id="swiglu">SwiGLU and the small changes</h3>
+
+<p>Some improvements are small enough to explain in a paragraph, and you will see them in every config file.</p>
+
+<dl class="terms">
+  <dt>SwiGLU feed-forward</dt>
+  <dd>The original feed-forward block computes <code>W2 · ReLU(W1 · x)</code>. SwiGLU (Shazeer, 2020) uses three matrices: <code>W_down · (SiLU(W_gate · x) * (W_up · x))</code>. One branch is a learned gate that scales the other, element by element. For the same parameter count it gives noticeably better language models, so Llama, Qwen, DeepSeek, Mistral and gpt-oss all use it or a close variant. To keep parameters equal, the hidden width is usually about 8/3 of <code>d_model</code> instead of 4 times: Llama 3.1 8B has <code>d_model</code> 4,096 and an intermediate size of 14,336.</dd>
+  <dt>Pre-norm with RMSNorm</dt>
+  <dd>Normalising <em>before</em> each attention and feed-forward sub-layer, inside the residual branch, keeps the residual stream clean and lets very deep stacks train without careful warm-up. RMSNorm divides by the root mean square and skips LayerNorm's mean subtraction and bias: fewer operations, same quality. Module 05 teaches both.</dd>
+  <dt>QK-norm</dt>
+  <dd>An extra RMSNorm applied to queries and keys before the dot product, which stops attention scores from growing without limit during long training runs. Qwen3, OLMo 2 and Gemma 3 use it.</dd>
+  <dt>No biases, tied or untied embeddings</dt>
+  <dd>Most modern LLMs drop the bias terms in linear layers. Small models often <em>tie</em> the input embedding and output head matrices to save parameters (Llama 3.2 1B and 3B do); large models usually keep them separate.</dd>
+</dl>
+
+<h2 id="attention-variants">Attention variants: shrinking the KV cache</h2>
+
+<p>Imagine a library where every reader who arrives must consult the index cards of every book already shelved. With multi-head attention, each of 32 readers (heads) keeps a private set of index cards for every book; the cards fill the building long before the shelves do. Sharing one set of cards among a group of readers loses a little nuance but saves most of the space. That is the idea behind the attention variants in this section.</p>
+
+<p>Recall from module 05 how generation works. To produce token <em>t</em>, each attention head compares the new token's query with the keys of all earlier tokens and mixes their values. Recomputing those keys and values at every step would be wasteful, so the server stores them: the <strong>KV cache</strong>. Its size, per sequence, is:</p>
+
+<p><code>KV bytes = 2 (K and V) × layers × KV heads × head dimension × tokens × bytes per value</code></p>
+
+<p>For Llama 3.1 8B (32 layers, head dimension 128) in 16-bit precision, with one KV head per query head as in the original design, that would be 2 × 32 × 32 × 128 × 2 = 524,288 bytes, 512 KiB, for <em>every token</em>. A single 128K-token conversation would need 64 GiB of cache, four times the 16 GB of weights. <a href="10-inference-serving.html">Module 10</a> shows how servers manage this memory; here you see how architecture shrinks it in the first place.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="kvv-title kvv-desc">
+  <title id="kvv-title">Multi-head, multi-query, grouped-query and multi-head latent attention, and how much each caches</title>
+  <desc id="kvv-desc">Four columns, each with eight query heads at the top. Multi-head attention gives every query head its own key and value head and caches eight pairs per token. Multi-query attention shares one key and value head among all eight and caches one pair. Grouped-query attention shares two key and value heads, one per group of four query heads, and caches two pairs. Multi-head latent attention caches one small latent vector per token and rebuilds per-head keys and values from it.</desc>
+  <text class="k-t-sm" x="10" y="73">queries</text>
+  <text class="k-t-sm" x="10" y="127">keys and</text>
+  <text class="k-t-sm" x="10" y="141">values</text>
+  <text class="k-t-sm" x="10" y="200">cache</text>
+  <text class="k-t-sm" x="10" y="214">per token</text>
+  <rect class="k-panel" x="56" y="10" width="158" height="262" rx="8"/>
+  <text class="k-t k-t-b" x="65" y="32">Multi-head</text>
+  <text class="k-t-sm" x="65" y="48">MHA, 2017</text>
+  <path class="k-line" d="M72 76 V122 M90 76 V122 M108 76 V122 M126 76 V122 M144 76 V122 M162 76 V122 M180 76 V122 M198 76 V122"/>
+  <path class="k-pod-new" d="M65 62h14v14h-14z M83 62h14v14h-14z M101 62h14v14h-14z M119 62h14v14h-14z M137 62h14v14h-14z M155 62h14v14h-14z M173 62h14v14h-14z M191 62h14v14h-14z"/>
+  <path class="k-svc" d="M65 122h14v14h-14z M83 122h14v14h-14z M101 122h14v14h-14z M119 122h14v14h-14z M137 122h14v14h-14z M155 122h14v14h-14z M173 122h14v14h-14z M191 122h14v14h-14z"/>
+  <path class="k-svc" d="M65 196h16v16h-16z M83 196h16v16h-16z M101 196h16v16h-16z M119 196h16v16h-16z M137 196h16v16h-16z M155 196h16v16h-16z M173 196h16v16h-16z M191 196h16v16h-16z"/>
+  <text class="k-t-sm k-t-b" x="65" y="232">8 K and V pairs</text>
+  <text class="k-t-sm" x="65" y="250">original transformer,</text>
+  <text class="k-t-sm" x="65" y="264">BERT, early GPTs</text>
+  <rect class="k-panel" x="222" y="10" width="158" height="262" rx="8"/>
+  <text class="k-t k-t-b" x="231" y="32">Multi-query</text>
+  <text class="k-t-sm" x="231" y="48">MQA, 2019</text>
+  <path class="k-line" d="M238 76 L301 122 M256 76 L301 122 M274 76 L301 122 M292 76 L301 122 M310 76 L301 122 M328 76 L301 122 M346 76 L301 122 M364 76 L301 122"/>
+  <path class="k-pod-new" d="M231 62h14v14h-14z M249 62h14v14h-14z M267 62h14v14h-14z M285 62h14v14h-14z M303 62h14v14h-14z M321 62h14v14h-14z M339 62h14v14h-14z M357 62h14v14h-14z"/>
+  <rect class="k-svc" x="294" y="122" width="14" height="14" rx="2"/>
+  <rect class="k-svc" x="231" y="196" width="16" height="16" rx="2"/>
+  <text class="k-t-sm k-t-b" x="231" y="232">1 pair, shared by all</text>
+  <text class="k-t-sm" x="231" y="250">PaLM, Falcon,</text>
+  <text class="k-t-sm" x="231" y="264">Gemma 1 2B</text>
+  <rect class="k-panel" x="388" y="10" width="158" height="262" rx="8"/>
+  <text class="k-t k-t-b" x="397" y="32">Grouped-query</text>
+  <text class="k-t-sm" x="397" y="48">GQA, 2023</text>
+  <path class="k-line" d="M404 76 L431 122 M422 76 L431 122 M440 76 L431 122 M458 76 L431 122 M476 76 L503 122 M494 76 L503 122 M512 76 L503 122 M530 76 L503 122"/>
+  <path class="k-pod-new" d="M397 62h14v14h-14z M415 62h14v14h-14z M433 62h14v14h-14z M451 62h14v14h-14z M469 62h14v14h-14z M487 62h14v14h-14z M505 62h14v14h-14z M523 62h14v14h-14z"/>
+  <path class="k-svc" d="M424 122h14v14h-14z M496 122h14v14h-14z"/>
+  <path class="k-svc" d="M397 196h16v16h-16z M415 196h16v16h-16z"/>
+  <text class="k-t-sm k-t-b" x="397" y="232">2 pairs, one per group</text>
+  <text class="k-t-sm" x="397" y="250">Llama 3, Qwen3,</text>
+  <text class="k-t-sm" x="397" y="264">Gemma 3, gpt-oss</text>
+  <rect class="k-panel" x="554" y="10" width="158" height="262" rx="8"/>
+  <text class="k-t k-t-b" x="563" y="32">Latent</text>
+  <text class="k-t-sm" x="563" y="48">MLA, 2024</text>
+  <path class="k-line" d="M570 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L570 136"/>
+  <path class="k-line" d="M588 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L588 136"/>
+  <path class="k-line" d="M606 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L606 136"/>
+  <path class="k-line" d="M624 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L624 136"/>
+  <path class="k-line" d="M642 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L642 136"/>
+  <path class="k-line" d="M660 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L660 136"/>
+  <path class="k-line" d="M678 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L678 136"/>
+  <path class="k-line" d="M696 76 V122"/>
+  <path class="k-line k-dash" d="M633 160 L696 136"/>
+  <path class="k-pod-new" d="M563 62h14v14h-14z M581 62h14v14h-14z M599 62h14v14h-14z M617 62h14v14h-14z M635 62h14v14h-14z M653 62h14v14h-14z M671 62h14v14h-14z M689 62h14v14h-14z"/>
+  <path class="k-ghost" d="M563 122h14v14h-14z M581 122h14v14h-14z M599 122h14v14h-14z M617 122h14v14h-14z M635 122h14v14h-14z M653 122h14v14h-14z M671 122h14v14h-14z M689 122h14v14h-14z"/>
+  <rect class="k-store" x="583" y="160" width="100" height="18" rx="4"/>
+  <text class="k-t-sm k-t-c" x="633" y="173">latent c</text>
+  <rect class="k-store" x="563" y="196" width="16" height="16" rx="2"/>
+  <text class="k-t-sm k-t-b" x="563" y="232">1 small latent vector</text>
+  <text class="k-t-sm" x="563" y="250">DeepSeek V2 and V3,</text>
+  <text class="k-t-sm" x="563" y="264">Kimi K2</text>
+  <text class="k-t-sm" x="56" y="292">Llama 3.1 8B in BF16 (32 layers, 32 query heads of 128 dimensions), per token:</text>
+  <text class="k-t-sm k-t-b" x="56" y="310">as MHA 512 KiB, as published with GQA (8 KV heads) 128 KiB, as MQA 16 KiB</text>
+</svg>
+<figcaption>Blue squares are query heads and yellow squares are key and value heads; the row at the bottom of each column is what the KV cache stores per token in each layer. Sharing key and value heads (MQA, GQA) or compressing them into a latent (MLA) shrinks the cache that limits long contexts and large batches. The drawing uses 8 query heads; real models have 32 to 128.</figcaption>
+</figure>
+
+<h3 id="mqa">Multi-query attention</h3>
+
+<p><strong>Multi-query attention</strong> (MQA, Noam Shazeer, 2019) keeps many query heads but only one key head and one value head, shared by all of them. Each query head can still look for something different; they just all look in the same index. The cache shrinks by the number of heads (32 times for an 8B-sized model), and decoding gets much faster because far less memory is read per token. The cost is some quality and occasional training instability, because one key and value projection must serve every head. Google's PaLM and the Falcon models used it.</p>
+
+<h3 id="gqa">Grouped-query attention</h3>
+
+<p><strong>Grouped-query attention</strong> (GQA, Ainslie and colleagues at Google, 2023) is the compromise that won. Query heads are split into <em>groups</em>, and each group shares one key and one value head. With 32 query heads and 8 KV heads, groups of 4 share, and the cache is 4 times smaller than multi-head attention while quality stays close to it. Llama 2 70B adopted it in 2023; Llama 3 and 4, Qwen2.5 and Qwen3, Mistral, Gemma 2 and 3 and gpt-oss all use it. In a config file it appears as <code>num_key_value_heads</code> smaller than <code>num_attention_heads</code>.</p>
+
+<p>The code change is tiny: project fewer key and value heads, then repeat each one for its group before ordinary attention. PyTorch's fused attention can even do the repeat for you.</p>
+
+<pre class="code" data-lang="Python"><code>import torch
+import torch.nn.functional as F
+
+B, T, D_MODEL, H_Q, H_KV = 1, 16, 512, 8, 2
+HEAD = D_MODEL // H_Q                     # 64 dimensions per head
+GROUP = H_Q // H_KV                       # 4 query heads share each K/V head
+x = torch.randn(B, T, D_MODEL)
+wq = torch.nn.Linear(D_MODEL, H_Q * HEAD, bias=False)
+wk = torch.nn.Linear(D_MODEL, H_KV * HEAD, bias=False)   # 4 times smaller than wq
+wv = torch.nn.Linear(D_MODEL, H_KV * HEAD, bias=False)
+
+q = wq(x).view(B, T, H_Q, HEAD).transpose(1, 2)    # [B, 8, T, 64]
+k = wk(x).view(B, T, H_KV, HEAD).transpose(1, 2)   # [B, 2, T, 64]  this is what gets cached
+v = wv(x).view(B, T, H_KV, HEAD).transpose(1, 2)   # [B, 2, T, 64]
+
+out = F.scaled_dot_product_attention(
+    q, k.repeat_interleave(GROUP, dim=1), v.repeat_interleave(GROUP, dim=1), is_causal=True)
+same = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+print(out.shape, torch.allclose(out, same, atol=1e-5))   # torch.Size([1, 8, 16, 64]) True</code></pre>
+
+<h3 id="mla">Multi-head latent attention</h3>
+
+<p><strong>Multi-head latent attention</strong> (MLA) was introduced with DeepSeek-V2 (May 2024) and used again in DeepSeek V3 (December 2024) and Moonshot's Kimi K2 (2025). Instead of caching per-head keys and values, it caches one small <strong>latent vector</strong> per token per layer, a compressed summary, and rebuilds every head's keys and values from it with learned up-projection matrices when they are needed. Think of keeping one well-written summary card per book and having each reader expand it into the details they need.</p>
+
+<p>The numbers for DeepSeek V3 (from its published config): 61 layers and 128 heads, but the cache per token per layer is a 512-number latent plus a 64-number key that carries RoPE position information (positions are kept in a separate, small "decoupled" part because rotations would not survive the compression). That is 576 numbers, against 128 heads × (192 key + 128 value) = 40,960 numbers if every head's keys and values were cached in full, about 71 times smaller, which the lab computes. Two clever details make it practical: the up-projection for keys can be folded into the query projection, so during decoding the model can attend directly in the compressed space; and the paper reports quality at least as good as standard multi-head attention, unlike MQA. The price is complexity: MLA needs custom kernels and careful handling in serving engines.</p>
+
+<table>
+  <thead><tr><th>Variant</th><th>K and V cached per token per layer</th><th>Quality</th><th>Used by (examples)</th></tr></thead>
+  <tbody>
+    <tr><td>Multi-head (MHA)</td><td>Heads × head dim × 2</td><td>Baseline</td><td>Original transformer, BERT, GPT-2 and GPT-3, Llama 2 7B</td></tr>
+    <tr><td>Multi-query (MQA)</td><td>1 × head dim × 2</td><td>Slightly lower, can be less stable</td><td>PaLM, Falcon, Gemma 1 2B</td></tr>
+    <tr><td>Grouped-query (GQA)</td><td>KV heads × head dim × 2</td><td>Close to MHA</td><td>Llama 3 and 4, Qwen3, Mistral, Gemma 3, gpt-oss</td></tr>
+    <tr><td>Multi-head latent (MLA)</td><td>Latent size + RoPE key size</td><td>Reported at least as good as MHA</td><td>DeepSeek V2 and V3, Kimi K2; Kimi K3 uses a gated variant</td></tr>
+  </tbody>
+</table>
+
+<p>To see why the cache exists at all, try the attention playground: click a token and watch its query compared against every key. During generation, those keys and values for earlier tokens are exactly what the KV cache stores, so that each new token only computes its own.</p>
+
+<div class="play" data-play="attention" data-value="these trail shoes run small"></div>
+
+<div class="callout">
+  <strong>Common misconception: "GQA makes the model smaller"</strong>
+  <p>Grouped-query attention removes some key and value projection weights, but in a large model that is a small share of the parameters. Its real win is at serving time: a 4 to 8 times smaller KV cache means longer contexts, larger batches and faster decoding on the same GPU. Judge attention variants by cache size and decode speed, not by parameter count.</p>
+</div>
+
+<h2 id="sparse-attention">Local, sliding-window and sparse attention</h2>
+
+<p>When you read a long novel you remember the last page in detail, the main characters and the opening scene, and only vaguely the rest; you flip back for a specific quote when you need it. Full attention reads every earlier page in full detail for every new word, which is thorough and very expensive. The patterns in this section decide, per layer, which earlier tokens each query is allowed to look at. Step through them on a 10-token sequence.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Which earlier tokens does each query look at? Full, sliding-window, sink and learned sparse attention</figcaption>
+<svg viewBox="0 0 720 312" role="img" aria-labelledby="mask-title">
+  <title id="mask-title">A ten by ten attention mask, queries in rows and keys in columns. Full causal attention scores every earlier token, a sliding window keeps the last three, stacked layers pass information further, attention sinks keep the first token, DeepSeek Sparse Attention keeps each query's top three tokens wherever they are, and hybrid models mix local and global layers</title>
+  <text class="k-t-sm k-t-b" x="40" y="24">rows: queries, columns: keys</text>
+  <text class="k-t-sm k-t-c" x="49" y="44">1</text>
+  <text class="k-t-sm k-t-c" x="69" y="44">2</text>
+  <text class="k-t-sm k-t-c" x="89" y="44">3</text>
+  <text class="k-t-sm k-t-c" x="109" y="44">4</text>
+  <text class="k-t-sm k-t-c" x="129" y="44">5</text>
+  <text class="k-t-sm k-t-c" x="149" y="44">6</text>
+  <text class="k-t-sm k-t-c" x="169" y="44">7</text>
+  <text class="k-t-sm k-t-c" x="189" y="44">8</text>
+  <text class="k-t-sm k-t-c" x="209" y="44">9</text>
+  <text class="k-t-sm k-t-c" x="229" y="44">10</text>
+  <text class="k-t-sm k-t-e" x="34" y="63">1</text>
+  <text class="k-t-sm k-t-e" x="34" y="83">2</text>
+  <text class="k-t-sm k-t-e" x="34" y="103">3</text>
+  <text class="k-t-sm k-t-e" x="34" y="123">4</text>
+  <text class="k-t-sm k-t-e" x="34" y="143">5</text>
+  <text class="k-t-sm k-t-e" x="34" y="163">6</text>
+  <text class="k-t-sm k-t-e" x="34" y="183">7</text>
+  <text class="k-t-sm k-t-e" x="34" y="203">8</text>
+  <text class="k-t-sm k-t-e" x="34" y="223">9</text>
+  <text class="k-t-sm k-t-e" x="34" y="243">10</text>
+  <path class="k-panel" d="M60 50 H238 V228 H220 V210 H200 V190 H180 V170 H160 V150 H140 V130 H120 V110 H100 V90 H80 V70 H60 Z"/>
+  <path class="k-pod-new" d="M40 50h18v18h-18z M40 70h18v18h-18z M60 70h18v18h-18z M40 90h18v18h-18z M60 90h18v18h-18z M80 90h18v18h-18z M80 110h18v18h-18z M100 110h18v18h-18z M100 130h18v18h-18z M120 130h18v18h-18z M120 150h18v18h-18z M140 150h18v18h-18z M140 170h18v18h-18z M160 170h18v18h-18z M180 190h18v18h-18z M180 210h18v18h-18z M200 210h18v18h-18z M220 230h18v18h-18z"/>
+  <path class="k-pod-new" d="M40 110h18v18h-18z M40 150h18v18h-18z" data-cls="1:k-pod-new;2:k-box;4:k-svc;5:k-pod-new"/>
+  <path class="k-pod-new" d="M60 110h18v18h-18z M80 130h18v18h-18z M100 150h18v18h-18z M120 170h18v18h-18z M140 190h18v18h-18z M160 190h18v18h-18z M160 210h18v18h-18z M180 230h18v18h-18z M200 230h18v18h-18z" data-cls="1:k-pod-new;5:k-box;6:k-pod-new"/>
+  <path class="k-pod-new" d="M40 130h18v18h-18z M40 170h18v18h-18z M40 190h18v18h-18z M40 210h18v18h-18z M40 230h18v18h-18z" data-cls="1:k-pod-new;2:k-box;4:k-svc;5:k-box;6:k-pod-new"/>
+  <path class="k-pod-new" d="M60 130h18v18h-18z M80 170h18v18h-18z M60 190h18v18h-18z M120 190h18v18h-18z M100 210h18v18h-18z M60 230h18v18h-18z M160 230h18v18h-18z" data-cls="1:k-pod-new;2:k-box;5:k-pod-new"/>
+  <path class="k-pod-new" d="M60 150h18v18h-18z M80 150h18v18h-18z M60 170h18v18h-18z M100 170h18v18h-18z M80 190h18v18h-18z M100 190h18v18h-18z M60 210h18v18h-18z M80 210h18v18h-18z M120 210h18v18h-18z M140 210h18v18h-18z M80 230h18v18h-18z M100 230h18v18h-18z M120 230h18v18h-18z M140 230h18v18h-18z" data-cls="1:k-pod-new;2:k-box;6:k-pod-new"/>
+  <rect class="k-pod-new" x="40" y="262" width="12" height="12" rx="2"/>
+  <text class="k-t-sm" x="56" y="272">scored</text>
+  <rect class="k-box" x="104" y="262" width="12" height="12" rx="2"/>
+  <text class="k-t-sm" x="120" y="272">skipped</text>
+  <rect class="k-panel" x="174" y="262" width="12" height="12" rx="2"/>
+  <text class="k-t-sm" x="190" y="272">future</text>
+  <g data-show="4">
+    <rect class="k-svc" x="40" y="282" width="12" height="12" rx="2"/>
+    <text class="k-t-sm" x="56" y="292">sink token</text>
+  </g>
+  <text class="k-t k-t-b" x="290" y="40" data-text="1:Full causal attention;2:Sliding window (w = 3);3:Layers stack the windows;4:Attention sinks;5:Learned sparse attention (DSA);6:Mix local and global layers">Full causal attention</text>
+  <text class="k-t-sm" x="290" y="64" data-text="1:Every query scores every earlier token.;2:Each query sees itself and the 2 tokens before it.;3:Layer 2 sees what layer 1 already mixed in.;4:Softmax must put its weight somewhere, and models;5:A small, fast indexer scores every earlier token,;6:Most layers use a cheap window, a few stay global.">Every query scores every earlier token.</text>
+  <text class="k-t-sm" x="290" y="82" data-text="1:Pairs scored for 10 tokens: 55. For n tokens: about n²/2.;2:Pairs scored: 27, growing only linearly with n.;3:After L layers information travels about L × (w − 1) tokens.;4:learn to park spare attention on the first tokens.;5:then real attention runs only on each query's top-k.;6:Gemma 3: 5 local layers per global one.">Pairs scored for 10 tokens: 55. For n tokens: about n²/2.</text>
+  <text class="k-t-sm" x="290" y="100" data-text="1:The KV cache keeps all 10 tokens in every layer.;2:The cache keeps just 3 tokens per layer.;3:Distant facts can arrive, but faintly and slowly.;4:StreamingLLM keeps a few sink tokens plus the window.;5:Here k = 3. The chosen tokens can be anywhere.;6:gpt-oss alternates banded and full layers.">The KV cache keeps all 10 tokens in every layer.</text>
+  <text class="k-t-sm" x="290" y="118" data-text="1:Exact, but cost and memory grow with the sequence.;2:Mistral 7B used a 4,096-token window. gpt-oss uses 128.;3:Exact recall of a far-away detail is the weak spot.;4:gpt-oss learns a sink value per head instead.;5:DeepSeek V3.2 introduced it. GLM-5.3 uses it too.;6:Llama 4 interleaves layers without positions.">Exact, but cost and memory grow with the sequence.</text>
+  <g data-show="1,2,4">
+    <text class="k-t-sm k-t-b" x="290" y="168">KV cache kept for one layer</text>
+    <rect class="k-svc" x="290" y="178" width="20" height="20" rx="2" data-cls="1:k-svc;2:k-ghost;4:k-svc"/>
+    <text class="k-t-sm k-t-c" x="300" y="214">1</text>
+    <rect class="k-svc" x="314" y="178" width="20" height="20" rx="2" data-cls="1:k-svc;2:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="324" y="214">2</text>
+    <rect class="k-svc" x="338" y="178" width="20" height="20" rx="2" data-cls="1:k-svc;2:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="348" y="214">3</text>
+    <rect class="k-svc" x="362" y="178" width="20" height="20" rx="2" data-cls="1:k-svc;2:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="372" y="214">4</text>
+    <rect class="k-svc" x="386" y="178" width="20" height="20" rx="2" data-cls="1:k-svc;2:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="396" y="214">5</text>
+    <rect class="k-svc" x="410" y="178" width="20" height="20" rx="2" data-cls="1:k-svc;2:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="420" y="214">6</text>
+    <rect class="k-svc" x="434" y="178" width="20" height="20" rx="2" data-cls="1:k-svc;2:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="444" y="214">7</text>
+    <rect class="k-svc" x="458" y="178" width="20" height="20" rx="2"/>
+    <text class="k-t-sm k-t-c" x="468" y="214">8</text>
+    <rect class="k-svc" x="482" y="178" width="20" height="20" rx="2"/>
+    <text class="k-t-sm k-t-c" x="492" y="214">9</text>
+    <rect class="k-svc" x="506" y="178" width="20" height="20" rx="2"/>
+    <text class="k-t-sm k-t-c" x="516" y="214">10</text>
+  </g>
+  <g data-show="3">
+    <path class="k-line-helm" d="M606 170 L538 214"/>
+    <path class="k-line-helm" d="M606 170 L572 214"/>
+    <path class="k-line-helm" d="M606 170 L606 214"/>
+    <path class="k-line" d="M538 214 L538 258"/>
+    <path class="k-line" d="M538 214 L504 258"/>
+    <path class="k-line" d="M538 214 L470 258"/>
+    <path class="k-line" d="M572 214 L572 258"/>
+    <path class="k-line" d="M572 214 L538 258"/>
+    <path class="k-line" d="M572 214 L504 258"/>
+    <path class="k-line" d="M606 214 L606 258"/>
+    <path class="k-line" d="M606 214 L572 258"/>
+    <path class="k-line" d="M606 214 L538 258"/>
+    <circle class="k-box" cx="300" cy="170" r="6"/>
+    <circle class="k-box" cx="334" cy="170" r="6"/>
+    <circle class="k-box" cx="368" cy="170" r="6"/>
+    <circle class="k-box" cx="402" cy="170" r="6"/>
+    <circle class="k-box" cx="436" cy="170" r="6"/>
+    <circle class="k-box" cx="470" cy="170" r="6"/>
+    <circle class="k-box" cx="504" cy="170" r="6"/>
+    <circle class="k-box" cx="538" cy="170" r="6"/>
+    <circle class="k-box" cx="572" cy="170" r="6"/>
+    <circle class="k-dot-helm" cx="606" cy="170" r="6"/>
+    <text class="k-t-sm" x="622" y="174">layer 3</text>
+    <circle class="k-box" cx="300" cy="214" r="6"/>
+    <circle class="k-box" cx="334" cy="214" r="6"/>
+    <circle class="k-box" cx="368" cy="214" r="6"/>
+    <circle class="k-box" cx="402" cy="214" r="6"/>
+    <circle class="k-box" cx="436" cy="214" r="6"/>
+    <circle class="k-box" cx="470" cy="214" r="6"/>
+    <circle class="k-box" cx="504" cy="214" r="6"/>
+    <circle class="k-dot-helm" cx="538" cy="214" r="6"/>
+    <circle class="k-dot-helm" cx="572" cy="214" r="6"/>
+    <circle class="k-dot-helm" cx="606" cy="214" r="6"/>
+    <text class="k-t-sm" x="622" y="218">layer 2</text>
+    <circle class="k-box" cx="300" cy="258" r="6"/>
+    <circle class="k-box" cx="334" cy="258" r="6"/>
+    <circle class="k-box" cx="368" cy="258" r="6"/>
+    <circle class="k-box" cx="402" cy="258" r="6"/>
+    <circle class="k-box" cx="436" cy="258" r="6"/>
+    <circle class="k-dot-helm" cx="470" cy="258" r="6"/>
+    <circle class="k-dot-helm" cx="504" cy="258" r="6"/>
+    <circle class="k-dot-helm" cx="538" cy="258" r="6"/>
+    <circle class="k-dot-helm" cx="572" cy="258" r="6"/>
+    <circle class="k-dot-helm" cx="606" cy="258" r="6"/>
+    <text class="k-t-sm" x="622" y="262">layer 1</text>
+  </g>
+  <g data-show="5">
+    <rect class="k-svc" x="290" y="166" width="170" height="52" rx="8"/>
+    <text class="k-t-sm k-t-b" x="302" y="188">lightning indexer</text>
+    <text class="k-t-sm" x="302" y="206">cheap score for all tokens</text>
+    <path class="k-line-helm" d="M462 192 H506" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-pod-new" x="510" y="166" width="190" height="52" rx="8"/>
+    <text class="k-t-sm k-t-b" x="522" y="188">full attention on top-k</text>
+    <text class="k-t-sm" x="522" y="206">exact maths, few tokens</text>
+  </g>
+  <g data-show="6">
+    <text class="k-t-sm k-t-b" x="290" y="186">Gemma 3</text>
+    <text class="k-t-sm k-t-b" x="290" y="226">gpt-oss</text>
+    <rect class="k-pod-new" x="360" y="171" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="380" y="186">local</text>
+    <rect class="k-pod-new" x="406" y="171" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="426" y="186">local</text>
+    <rect class="k-pod-new" x="452" y="171" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="472" y="186">local</text>
+    <rect class="k-pod-new" x="498" y="171" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="518" y="186">local</text>
+    <rect class="k-pod-new" x="544" y="171" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="564" y="186">local</text>
+    <rect class="k-svc" x="590" y="171" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="610" y="186">global</text>
+    <rect class="k-pod-new" x="360" y="211" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="380" y="226">local</text>
+    <rect class="k-svc" x="406" y="211" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="426" y="226">global</text>
+    <rect class="k-pod-new" x="452" y="211" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="472" y="226">local</text>
+    <rect class="k-svc" x="498" y="211" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="518" y="226">global</text>
+    <rect class="k-pod-new" x="544" y="211" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="564" y="226">local</text>
+    <rect class="k-svc" x="590" y="211" width="40" height="22" rx="4"/>
+    <text class="k-t-sm k-t-c" x="610" y="226">global</text>
+    <text class="k-t-sm" x="290" y="262">Each box is one layer. Local layers use a window,</text>
+    <text class="k-t-sm" x="290" y="278">global layers attend to everything.</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Full causal attention.</strong> Row <em>r</em> is the query of token <em>r</em>; the blue cells are the earlier tokens it scores. The grey upper triangle is the causal mask: no token may look at the future. For <em>n</em> tokens that is about <em>n</em>²/2 scores per head per layer, and the KV cache must keep every token. At 128K tokens that is over 8 billion scores per head per layer.</li>
+  <li><strong>Sliding-window attention.</strong> Each query only looks at the last <em>w</em> tokens, here 3. Work grows linearly with length and the cache for that layer never holds more than <em>w</em> tokens. The idea goes back to Longformer (2020); Mistral 7B (2023) used a 4,096-token window, and gpt-oss uses a 128-token band in half of its layers.</li>
+  <li><strong>Windows stack.</strong> Information still travels further than one window, because layer 2 reads tokens that already mixed in their own neighbours at layer 1. After two layers, token 10 has indirectly seen tokens 6 to 10. Over 30 or more layers the reach becomes large, but a detail from far back arrives diluted, which is why pure sliding-window models struggle to quote something exactly from long ago.</li>
+  <li><strong>Attention sinks.</strong> Researchers found that models put a surprising share of attention on the very first tokens, whatever they say, as a harmless place to park weight the softmax must assign somewhere. Evict those tokens with a sliding window and quality collapses. StreamingLLM (2023) fixed this by always keeping a few sink tokens (yellow) plus the window. gpt-oss builds the idea in: each head has a learned sink value in its softmax.</li>
+  <li><strong>Learned sparse attention.</strong> DeepSeek Sparse Attention (DSA), introduced with DeepSeek V3.2, adds a small, fast <strong>lightning indexer</strong> that gives every earlier token a cheap relevance score; full attention then runs only over each query's top-<em>k</em> tokens (3 here, a few thousand in practice). Unlike a window, the chosen tokens can be anywhere in the context. GLM-5.3 uses DSA, and DeepSeek V4 and MiniMax-M3 use their own compressed or sparse attention schemes.</li>
+  <li><strong>Hybrid layouts.</strong> Production models rarely pick one pattern. Gemma 3 uses five sliding-window layers (1,024 tokens) for every global layer, which shrinks the KV cache several times over; gpt-oss alternates banded and full-attention layers; Llama 4 interleaves layers that use RoPE with layers that use no positional encoding at all. The global layers keep exact long-range recall; the local ones keep the cost down.</li>
+</ol>
+</figure>
+
+<p>Three things to remember about these patterns:</p>
+
+<ul>
+  <li><strong>The savings are in both compute and memory.</strong> A sliding-window layer with a 1,024-token window never caches more than 1,024 tokens, however long the conversation, which is why Gemma 3's five-to-one local-to-global layout reduces its KV cache so much at long context.</li>
+  <li><strong>Global layers keep exact recall.</strong> Models that drop all global attention lose the ability to quote precisely from far back. Every mixed layout in production keeps some full-attention layers.</li>
+  <li><strong>Sparse is not approximate in the same way everywhere.</strong> A window is a fixed rule; DeepSeek Sparse Attention learns which tokens matter for each query. Research such as Native Sparse Attention (DeepSeek, February 2025) and MoBA (Moonshot, February 2025) explores trainable block-sparse patterns; expect more of these in 2027 models.</li>
+</ul>
+
+<h2 id="flashattention">FlashAttention: the same maths, less memory traffic</h2>
+
+<p>A chef preparing a meal can walk to the pantry for every single ingredient, or bring a tray of what is needed for the next step to the worktop and only go back when the tray is empty. The cooking is the same; the walking is the difference. GPUs have a small, very fast on-chip memory (SRAM) next to the arithmetic units and a large, slower main memory (HBM, high-bandwidth memory). In the FlashAttention paper's figures for an NVIDIA A100, SRAM totals about 20 MB at roughly 19 TB/s, while HBM holds 40 to 80 GB at 1.5 to 2 TB/s. For attention, the walking dominates: standard implementations write the full <code>n × n</code> score matrix to HBM, read it back to apply the softmax, write the probabilities, and read them back again.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 296" role="img" aria-labelledby="flash-title flash-desc">
+  <title id="flash-title">Standard attention against FlashAttention: where the data lives</title>
+  <desc id="flash-desc">On the left, standard attention reads Q, K and V from the GPU's large but slower HBM memory, then writes the full n by n score matrix S and probability matrix P back to HBM and reads them again. On the right, FlashAttention loads tiles of Q, K and V into the small, fast on-chip SRAM, computes one block at a time with a running maximum and sum, and writes only the output O to HBM, so no n by n matrix is ever stored.</desc>
+
+  <rect class="k-panel" x="10" y="8" width="345" height="284" rx="10"/>
+  <text class="k-t k-t-b" x="22" y="30">Standard: the n × n matrix goes to memory</text>
+  <rect class="k-svc" x="24" y="44" width="150" height="56" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="66">On-chip SRAM</text>
+  <text class="k-t-sm" x="36" y="84">fast but small</text>
+  <use href="#i-chip" x="200" y="48" width="40" height="40" class="i-helm"/>
+  <text class="k-t-sm" x="246" y="72">GPU cores</text>
+  <path class="k-line-helm" d="M60 160 V104" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm" x="66" y="136">Q, K, V</text>
+  <path class="k-line-bad" d="M130 104 V160" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-bad" x="146" y="124">S and P (n × n) written to</text>
+  <text class="k-t-sm" x="146" y="140">HBM and read back, twice</text>
+  <rect class="k-store" x="24" y="164" width="318" height="118" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="184">HBM: large but slower</text>
+  <path class="k-pod-new" d="M36 196h9v9h-9z M46 196h9v9h-9z M56 196h9v9h-9z M36 206h9v9h-9z M46 206h9v9h-9z M56 206h9v9h-9z M36 216h9v9h-9z M46 216h9v9h-9z M56 216h9v9h-9z M36 226h9v9h-9z M46 226h9v9h-9z M56 226h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="50" y="252">Q</text>
+  <path class="k-pod-new" d="M80 196h9v9h-9z M90 196h9v9h-9z M100 196h9v9h-9z M80 206h9v9h-9z M90 206h9v9h-9z M100 206h9v9h-9z M80 216h9v9h-9z M90 216h9v9h-9z M100 216h9v9h-9z M80 226h9v9h-9z M90 226h9v9h-9z M100 226h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="94" y="252">K</text>
+  <path class="k-pod-new" d="M124 196h9v9h-9z M134 196h9v9h-9z M144 196h9v9h-9z M124 206h9v9h-9z M134 206h9v9h-9z M144 206h9v9h-9z M124 216h9v9h-9z M134 216h9v9h-9z M144 216h9v9h-9z M124 226h9v9h-9z M134 226h9v9h-9z M144 226h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="138" y="252">V</text>
+  <path class="s-bad" d="M172 194h9v9h-9z M182 194h9v9h-9z M192 194h9v9h-9z M202 194h9v9h-9z M212 194h9v9h-9z M222 194h9v9h-9z M172 204h9v9h-9z M182 204h9v9h-9z M192 204h9v9h-9z M202 204h9v9h-9z M212 204h9v9h-9z M222 204h9v9h-9z M172 214h9v9h-9z M182 214h9v9h-9z M192 214h9v9h-9z M202 214h9v9h-9z M212 214h9v9h-9z M222 214h9v9h-9z M172 224h9v9h-9z M182 224h9v9h-9z M192 224h9v9h-9z M202 224h9v9h-9z M212 224h9v9h-9z M222 224h9v9h-9z M172 234h9v9h-9z M182 234h9v9h-9z M192 234h9v9h-9z M202 234h9v9h-9z M212 234h9v9h-9z M222 234h9v9h-9z M172 244h9v9h-9z M182 244h9v9h-9z M192 244h9v9h-9z M202 244h9v9h-9z M212 244h9v9h-9z M222 244h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="201" y="270">scores S</text>
+  <path class="s-bad" d="M252 194h9v9h-9z M262 194h9v9h-9z M272 194h9v9h-9z M282 194h9v9h-9z M292 194h9v9h-9z M302 194h9v9h-9z M252 204h9v9h-9z M262 204h9v9h-9z M272 204h9v9h-9z M282 204h9v9h-9z M292 204h9v9h-9z M302 204h9v9h-9z M252 214h9v9h-9z M262 214h9v9h-9z M272 214h9v9h-9z M282 214h9v9h-9z M292 214h9v9h-9z M302 214h9v9h-9z M252 224h9v9h-9z M262 224h9v9h-9z M272 224h9v9h-9z M282 224h9v9h-9z M292 224h9v9h-9z M302 224h9v9h-9z M252 234h9v9h-9z M262 234h9v9h-9z M272 234h9v9h-9z M282 234h9v9h-9z M292 234h9v9h-9z M302 234h9v9h-9z M252 244h9v9h-9z M262 244h9v9h-9z M272 244h9v9h-9z M282 244h9v9h-9z M292 244h9v9h-9z M302 244h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="281" y="270">weights P</text>
+
+  <rect class="k-panel" x="365" y="8" width="345" height="284" rx="10"/>
+  <text class="k-t k-t-b" x="377" y="30">FlashAttention: tiles stay on chip</text>
+  <rect class="k-svc" x="377" y="44" width="320" height="100" rx="8"/>
+  <text class="k-t k-t-b" x="389" y="62">On-chip SRAM</text>
+  <path class="k-pod-new" d="M393 72h9v9h-9z M403 72h9v9h-9z M413 72h9v9h-9z M393 82h9v9h-9z M403 82h9v9h-9z M413 82h9v9h-9z M437 72h9v9h-9z M447 72h9v9h-9z M457 72h9v9h-9z M437 82h9v9h-9z M447 82h9v9h-9z M457 82h9v9h-9z M481 72h9v9h-9z M491 72h9v9h-9z M501 72h9v9h-9z M481 82h9v9h-9z M491 82h9v9h-9z M501 82h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="408" y="108">Q tile</text>
+  <text class="k-t-sm k-t-c" x="452" y="108">K tile</text>
+  <text class="k-t-sm k-t-c" x="496" y="108">V tile</text>
+  <path class="k-line" d="M516 86 H528" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="532" y="62" width="156" height="58" rx="6"/>
+  <text class="k-t-sm" x="542" y="80">score one block,</text>
+  <text class="k-t-sm" x="542" y="95">keep running max</text>
+  <text class="k-t-sm" x="542" y="110">and sum, update O</text>
+  <text class="k-t-sm" x="389" y="134">loop over the K and V blocks</text>
+  <path class="k-line-helm" d="M408 162 V150" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M458 162 V150" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M508 162 V150" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-ok" d="M572 146 V160" marker-end="url(#k-arrow-ok)"/>
+  <rect class="k-store" x="377" y="164" width="320" height="118" rx="8"/>
+  <text class="k-t k-t-b" x="389" y="184">HBM: only Q, K, V and O</text>
+  <path class="k-pod-new" d="M397 196h9v9h-9z M407 196h9v9h-9z M417 196h9v9h-9z M397 206h9v9h-9z M407 206h9v9h-9z M417 206h9v9h-9z M397 216h9v9h-9z M407 216h9v9h-9z M417 216h9v9h-9z M397 226h9v9h-9z M407 226h9v9h-9z M417 226h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="411" y="252">Q</text>
+  <path class="k-pod-new" d="M447 196h9v9h-9z M457 196h9v9h-9z M467 196h9v9h-9z M447 206h9v9h-9z M457 206h9v9h-9z M467 206h9v9h-9z M447 216h9v9h-9z M457 216h9v9h-9z M467 216h9v9h-9z M447 226h9v9h-9z M457 226h9v9h-9z M467 226h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="461" y="252">K</text>
+  <path class="k-pod-new" d="M497 196h9v9h-9z M507 196h9v9h-9z M517 196h9v9h-9z M497 206h9v9h-9z M507 206h9v9h-9z M517 206h9v9h-9z M497 216h9v9h-9z M507 216h9v9h-9z M517 216h9v9h-9z M497 226h9v9h-9z M507 226h9v9h-9z M517 226h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="511" y="252">V</text>
+  <path class="k-pod" d="M557 196h9v9h-9z M567 196h9v9h-9z M577 196h9v9h-9z M557 206h9v9h-9z M567 206h9v9h-9z M577 206h9v9h-9z M557 216h9v9h-9z M567 216h9v9h-9z M577 216h9v9h-9z M557 226h9v9h-9z M567 226h9v9h-9z M577 226h9v9h-9z"/>
+  <text class="k-t-sm k-t-c" x="571" y="252">O</text>
+  <text class="k-t-sm k-t-ok k-t-b" x="604" y="214">no n × n matrix</text>
+  <text class="k-t-sm" x="604" y="230">memory grows</text>
+  <text class="k-t-sm" x="604" y="246">with n, not n²</text>
+</svg>
+<figcaption>Both sides compute the same attention output. The standard version spends most of its time moving the two <code>n × n</code> matrices (red) between the chip and HBM; FlashAttention streams tiles through the fast on-chip memory and writes only the result. Same maths, far less memory traffic, and memory that grows linearly with length.</figcaption>
+</figure>
+
+<p><strong>FlashAttention</strong> (Tri Dao and colleagues, 2022) computes exactly the same result without ever writing the <code>n × n</code> matrix. It loads a tile of queries and loops over tiles of keys and values, computing a block of scores in SRAM. The trick that makes this possible is the <strong>online softmax</strong>: you can compute a softmax over a row in pieces if you keep a running maximum and a running sum, rescaling the partial output whenever a larger maximum appears. Memory use drops from growing with <code>n²</code> to growing with <code>n</code>, and wall-clock time drops severalfold because far fewer bytes cross between HBM and the chip. In the backward pass it recomputes attention blocks instead of storing them, trading cheap arithmetic for expensive memory traffic again.</p>
+
+<p>Successors followed the hardware: FlashAttention-2 (2023) improved how work is split across the GPU, and FlashAttention-3 (2024) used the asynchronous features and FP8 support of NVIDIA's Hopper GPUs. The same ideas appear in PagedAttention for serving (<a href="10-inference-serving.html">module 10</a>) and in the fused kernels of every serving engine. You rarely call FlashAttention directly: PyTorch's <code>scaled_dot_product_attention</code> picks a fused kernel automatically when the inputs allow it.</p>
+
+<div class="callout tip">
+  <strong>FlashAttention is not an approximation</strong>
+  <p>Unlike sliding-window or sparse attention, FlashAttention changes <em>how</em> attention is computed, not <em>what</em>: the output is the same as the textbook formula, up to floating-point rounding. It makes long contexts affordable in memory, but the arithmetic still grows with the square of the length. Sparse and linear-time designs attack the arithmetic itself.</p>
+</div>
+
+<h2 id="long-context">Long context: stretching positions</h2>
+
+<p>RoPE, from module 05, marks each token's position by rotating its query and key vectors, like a set of clock hands that turn at different speeds: fast hands distinguish neighbouring tokens, slow hands distinguish far-apart ones. A model trained on 8,000-token sequences has only ever seen the slow hands sweep through a limited arc. Show it position 30,000 and the slow hands point to angles it has never seen, and quality collapses. Extending a model's context means teaching it to cope with positions beyond its training, cheaply.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 296" role="img" aria-labelledby="ctx-title ctx-desc">
+  <title id="ctx-title">Three ways to stretch a model trained on 8K tokens to 32K, and the gap between advertised and effective context</title>
+  <desc id="ctx-desc">Extrapolation uses positions beyond 8K directly and meets rotation angles never seen in training, so quality collapses. Position Interpolation squeezes 32K positions into the trained 8K range, so neighbours sit four times closer. NTK-aware scaling and YaRN leave the fast rotation frequencies alone and interpolate only the slow ones. A final bar shows that an advertised context window is reliable only up to a point that you should measure.</desc>
+
+  <text class="k-t-sm k-t-e" x="192" y="34">position</text>
+  <text class="k-t-sm k-t-c" x="200" y="34">0</text>
+  <text class="k-t-sm k-t-c" x="320" y="34">8K</text>
+  <text class="k-t-sm k-t-c" x="440" y="34">16K</text>
+  <text class="k-t-sm k-t-c" x="680" y="34">32K</text>
+
+  <text class="k-t k-t-b" x="14" y="62">Extrapolate</text>
+  <text class="k-t-sm" x="14" y="78">use positions as they come</text>
+  <rect class="s-good" x="200" y="50" width="120" height="26" rx="3"/>
+  <text class="k-t-sm" x="208" y="67">trained: 0 to 8K</text>
+  <rect class="s-bad" x="320" y="50" width="360" height="26" rx="3"/>
+  <text class="k-t-sm" x="330" y="67">angles never seen in training: quality collapses</text>
+
+  <text class="k-t k-t-b" x="14" y="122">Interpolate</text>
+  <text class="k-t-sm" x="14" y="138">Position Interpolation, 2023</text>
+  <path class="k-line" d="M200 104 V110 M215 104 V110 M230 104 V110 M245 104 V110 M260 104 V110 M275 104 V110 M290 104 V110 M305 104 V110 M320 104 V110 M335 104 V110 M350 104 V110 M365 104 V110 M380 104 V110 M395 104 V110 M410 104 V110 M425 104 V110 M440 104 V110 M455 104 V110 M470 104 V110 M485 104 V110 M500 104 V110 M515 104 V110 M530 104 V110 M545 104 V110 M560 104 V110 M575 104 V110 M590 104 V110 M605 104 V110 M620 104 V110 M635 104 V110 M650 104 V110 M665 104 V110 M680 104 V110"/>
+  <rect class="s-good" x="200" y="112" width="480" height="26" rx="3"/>
+  <text class="k-t-sm" x="208" y="129">32K squeezed into the trained 8K range: neighbours 4 times closer</text>
+
+  <text class="k-t k-t-b" x="14" y="180">NTK-aware, YaRN</text>
+  <text class="k-t-sm" x="14" y="196">scale each frequency</text>
+  <text class="k-t-sm" x="14" y="210">differently, 2023</text>
+  <rect class="s-good" x="200" y="164" width="480" height="24" rx="3"/>
+  <text class="k-t-sm" x="208" y="180">fast dials (local word order): left unchanged</text>
+  <rect class="s-good" x="200" y="192" width="480" height="24" rx="3"/>
+  <text class="k-t-sm" x="208" y="208">slow dials (long range): interpolated, attention rescaled</text>
+  <path class="k-line" d="M200 218 V224 M215 218 V224 M230 218 V224 M245 218 V224 M260 218 V224 M275 218 V224 M290 218 V224 M305 218 V224 M320 218 V224 M335 218 V224 M350 218 V224 M365 218 V224 M380 218 V224 M395 218 V224 M410 218 V224 M425 218 V224 M440 218 V224 M455 218 V224 M470 218 V224 M485 218 V224 M500 218 V224 M515 218 V224 M530 218 V224 M545 218 V224 M560 218 V224 M575 218 V224 M590 218 V224 M605 218 V224 M620 218 V224 M635 218 V224 M650 218 V224 M665 218 V224 M680 218 V224"/>
+
+  <text class="k-t k-t-b" x="14" y="254">Advertised versus</text>
+  <text class="k-t k-t-b" x="14" y="272">effective context</text>
+  <rect class="k-box" x="200" y="244" width="480" height="26" rx="3"/>
+  <rect class="k-pod" x="200" y="244" width="300" height="26" rx="3"/>
+  <text class="k-t-sm" x="208" y="261">reliable on your task</text>
+  <text class="k-t-sm" x="510" y="261">degrades: measure it</text>
+  <text class="k-t-sm" x="200" y="288">the whole bar is the advertised window, for example 128K</text>
+</svg>
+<figcaption>RoPE positions are rotations at many speeds. Using positions beyond the trained range shows the model angles it has never seen; interpolation keeps every angle familiar at the cost of resolution; NTK-aware scaling and YaRN interpolate only the slow rotations and keep local order sharp. All of them work best with a short fine-tune on long documents. How much of the window a model really uses well is something to measure, not assume.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Position Interpolation</strong> (Meta, June 2023) squeezes the new, longer range of positions into the old one: position 32,000 is treated as 8,000. Every angle is familiar, but neighbouring tokens now sit four times closer together, which blurs local order; a short fine-tune on long text repairs most of the damage.</li>
+  <li><strong>NTK-aware scaling and YaRN</strong> (both 2023) scale the clock hands unevenly: the fast hands, which carry local word order, are left alone; the slow hands, which carry long-range position, are interpolated; and YaRN also adjusts the attention temperature so scores do not flatten at long range. YaRN extends context with a small fraction of the original training compute. Qwen3 models use it to go from 32,768 native tokens to 131,072, and DeepSeek V3 and gpt-oss use it for their 128K contexts. Llama 3.1 uses its own frequency-dependent "llama3" scaling to go from 8,192 to 131,072 tokens, visible in its config as <code>rope_scaling</code>.</li>
+  <li><strong>Training on long data.</strong> Scaling formulas alone are not enough. Model makers add a context-extension stage near the end of pretraining with long documents, long code files and synthetic long-range tasks, often raising the RoPE base frequency (<code>rope_theta</code>, 500,000 in Llama 3.1, 1,000,000 in Qwen3). <a href="08-training-llms.html">Module 08</a> covers this mid-training stage.</li>
+  <li><strong>No positions at all in some layers.</strong> Llama 4 interleaves layers without positional encoding among its RoPE layers (Meta calls the design iRoPE), betting that those layers generalise to lengths beyond training more easily. Meta advertises a 10-million-token context for Llama 4 Scout and 1 million for Maverick.</li>
+</ul>
+
+<h3 id="effective-context">Advertised versus effective context</h3>
+
+<p>A model that <em>accepts</em> a million tokens does not necessarily <em>use</em> them all well. The first long-context tests hid one "needle" sentence in a long "haystack" and asked for it back; most models now pass. Harder benchmarks such as NVIDIA's RULER (2024) add multiple needles, tracing variables through the text and aggregating information; its authors found that only about half of the models that claimed 32K tokens or more performed satisfactorily at 32K. Models also tend to use information at the beginning and end of the context better than the middle ("lost in the middle", <a href="15-prompt-context-engineering.html">module 15</a>). Treat a context window as a ceiling, not a promise: measure retrieval and reasoning on your own documents at the lengths you need, and remember that a full context is also the most expensive request you can send. For many applications, retrieving the right 20 pages (<a href="16-rag.html">module 16</a>) beats sending 2,000.</p>
+
+
+<h2 id="mixture-of-experts">Mixture of experts</h2>
+
+<p>A large hospital does not send every patient to every specialist. A triage nurse looks at each patient briefly and sends them to the one or two specialists most likely to help. The hospital can employ hundreds of specialists, and its total knowledge grows with every hire, yet each patient only takes up the time of two of them. A <strong>mixture of experts</strong> (MoE) does the same inside a transformer: the feed-forward block of a layer is replaced by many expert blocks and a small <strong>router</strong> that sends each token to a few of them.</p>
+
+<p>The problem it solves: in a dense model, every parameter is used for every token, so the compute per token, and therefore the cost of training and serving, grows in step with the model's size. Most of a transformer's parameters (typically about two thirds) sit in the feed-forward blocks, which act as the model's store of knowledge. MoE separates <strong>capacity</strong> (total parameters, how much the model can know) from <strong>compute</strong> (active parameters per token, how much work each token costs).</p>
+
+<p>The idea is old. Noam Shazeer and colleagues trained a "sparsely-gated" MoE inside an LSTM language model in 2017; Google's GShard (2020) and Switch Transformer (2021, which routed each token to a single expert) scaled it to transformers. Mistral's Mixtral 8x7B (December 2023, Apache 2.0) brought it to open models, and since 2025 most large open-weight models are MoE: DeepSeek V3 and V4, Qwen3 and Qwen3.5, Llama 4, gpt-oss, Kimi, GLM, MiniMax, Mistral Large 4 and Cohere Command A+. Proprietary makers rarely publish architectures, but Google's model card for Gemini 4 Argon describes it as a sparse MoE, and Microsoft describes MAI-Thinking-1 as an MoE with 35 billion active parameters.</p>
+
+<figure class="anim" data-autoplay data-interval="4400">
+<figcaption class="anim-title">A mixture-of-experts layer: the router picks two of eight experts for each token</figcaption>
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="moe-title">
+  <title id="moe-title">A token's hidden state reaches a mixture-of-experts layer. A router scores eight experts, the top two process the token, their outputs are weighted and added together with a shared expert, the next token picks different experts, and a balancing loss evens out how many tokens each expert gets</title>
+  <text class="k-t-sm" x="14" y="128">hidden state x</text>
+  <rect class="k-box" x="14" y="136" width="80" height="26" rx="13"/>
+  <text class="k-t-mono k-t-c" x="54" y="153" data-text="1:runs;6:jacket;7:batch">runs</text>
+  <rect class="k-pod-new" x="14" y="170" width="12" height="12"/>
+  <rect class="k-pod-new" x="28" y="170" width="12" height="12"/>
+  <rect class="k-pod-new" x="42" y="170" width="12" height="12"/>
+  <rect class="k-pod-new" x="56" y="170" width="12" height="12"/>
+  <rect class="k-pod-new" x="70" y="170" width="12" height="12"/>
+  <rect class="k-pod-new" x="84" y="170" width="12" height="12"/>
+  <path class="k-line" d="M100 160 H146" marker-end="url(#k-arrow)"/>
+  <g data-hl="2,6">
+    <rect class="k-svc" x="150" y="132" width="110" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="205" y="156">Router</text>
+    <text class="k-t-mono k-t-c" x="205" y="176">softmax(Wx)</text>
+  </g>
+  <path class="k-line" d="M260 160 L330 28" data-cls="1:k-line"/>
+  <path class="k-line" d="M260 160 L330 58" data-cls="1:k-line;6:k-line-helm;7:k-line"/>
+  <path class="k-line" d="M260 160 L330 88" data-cls="1:k-line;3:k-line-helm;6:k-line"/>
+  <path class="k-line" d="M260 160 L330 118" data-cls="1:k-line"/>
+  <path class="k-line" d="M260 160 L330 148" data-cls="1:k-line"/>
+  <path class="k-line" d="M260 160 L330 178" data-cls="1:k-line;3:k-line-helm;6:k-line"/>
+  <path class="k-line" d="M260 160 L330 208" data-cls="1:k-line;6:k-line-helm;7:k-line"/>
+  <path class="k-line" d="M260 160 L330 238" data-cls="1:k-line"/>
+  <rect class="k-box" x="330" y="16" width="120" height="24" rx="5" data-cls="1:k-box;3:k-ghost;7:k-box"/>
+  <text class="k-t-sm" x="340" y="32">Expert 1</text>
+  <text class="k-t-sm k-t-e" x="442" y="32" data-show="2-6" data-text="2:0.04;6:0.06">0.04</text>
+  <rect class="k-box" x="330" y="46" width="120" height="24" rx="5" data-cls="1:k-box;3:k-ghost;6:k-pod-new;7:k-box"/>
+  <text class="k-t-sm" x="340" y="62">Expert 2</text>
+  <text class="k-t-sm k-t-e" x="442" y="62" data-show="2-6" data-text="2:0.09;6:0.35">0.09</text>
+  <rect class="k-box" x="330" y="76" width="120" height="24" rx="5" data-cls="1:k-box;3:k-pod-new;6:k-ghost;7:k-box"/>
+  <text class="k-t-sm" x="340" y="92">Expert 3</text>
+  <text class="k-t-sm k-t-e" x="442" y="92" data-show="2-6" data-text="2:0.31;6:0.05">0.31</text>
+  <rect class="k-box" x="330" y="106" width="120" height="24" rx="5" data-cls="1:k-box;3:k-ghost;7:k-box"/>
+  <text class="k-t-sm" x="340" y="122">Expert 4</text>
+  <text class="k-t-sm k-t-e" x="442" y="122" data-show="2-6" data-text="2:0.05;6:0.10">0.05</text>
+  <rect class="k-box" x="330" y="136" width="120" height="24" rx="5" data-cls="1:k-box;3:k-ghost;7:k-box"/>
+  <text class="k-t-sm" x="340" y="152">Expert 5</text>
+  <text class="k-t-sm k-t-e" x="442" y="152" data-show="2-6" data-text="2:0.07;6:0.08">0.07</text>
+  <rect class="k-box" x="330" y="166" width="120" height="24" rx="5" data-cls="1:k-box;3:k-pod-new;6:k-ghost;7:k-box"/>
+  <text class="k-t-sm" x="340" y="182">Expert 6</text>
+  <text class="k-t-sm k-t-e" x="442" y="182" data-show="2-6" data-text="2:0.19;6:0.07">0.19</text>
+  <rect class="k-box" x="330" y="196" width="120" height="24" rx="5" data-cls="1:k-box;3:k-ghost;6:k-pod-new;7:k-box"/>
+  <text class="k-t-sm" x="340" y="212">Expert 7</text>
+  <text class="k-t-sm k-t-e" x="442" y="212" data-show="2-6" data-text="2:0.12;6:0.15">0.12</text>
+  <rect class="k-box" x="330" y="226" width="120" height="24" rx="5" data-cls="1:k-box;3:k-ghost;7:k-box"/>
+  <text class="k-t-sm" x="340" y="242">Expert 8</text>
+  <text class="k-t-sm k-t-e" x="442" y="242" data-show="2-6" data-text="2:0.13;6:0.14">0.13</text>
+  <g data-show="5-6" data-hl="5">
+    <path class="k-line-ok" d="M54 184 V282 H326" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M450 282 L544 164" marker-end="url(#k-arrow-ok)"/>
+  </g>
+  <rect class="k-pod" x="330" y="270" width="120" height="26" rx="5"/>
+  <text class="k-t-sm k-t-b" x="340" y="287">Shared expert</text>
+  <g data-show="4-5">
+    <path class="k-line-helm" d="M450 88 L544 144" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M450 178 L542 154" marker-end="url(#k-arrow-helm)"/>
+  </g>
+  <g data-show="6">
+    <path class="k-line-helm" d="M450 58 L544 142" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M450 208 L544 158" marker-end="url(#k-arrow-helm)"/>
+  </g>
+  <g data-show="4-6">
+    <circle class="k-svc" cx="560" cy="150" r="18"/>
+    <text class="k-t k-t-b k-t-c" x="560" y="155">+</text>
+    <text class="k-t-sm k-t-c" x="600" y="104" data-text="4:0.62 E3 + 0.38 E6;5:0.62 E3 + 0.38 E6 + S;6:0.70 E2 + 0.30 E7 + S">0.62 E3 + 0.38 E6</text>
+    <path class="k-line" d="M578 150 H614" marker-end="url(#k-arrow)"/>
+    <rect class="k-pod-new" x="620" y="144" width="12" height="12"/>
+    <rect class="k-pod-new" x="634" y="144" width="12" height="12"/>
+    <rect class="k-pod-new" x="648" y="144" width="12" height="12"/>
+    <rect class="k-pod-new" x="662" y="144" width="12" height="12"/>
+    <rect class="k-pod-new" x="676" y="144" width="12" height="12"/>
+    <rect class="k-pod-new" x="690" y="144" width="12" height="12"/>
+    <text class="k-t-sm" x="620" y="176">next layer</text>
+  </g>
+  <g data-show="7-8">
+    <rect class="k-panel" x="480" y="30" width="226" height="270" rx="8"/>
+    <text class="k-t-sm k-t-b" x="492" y="52">tokens per expert (1,024 tokens)</text>
+    <path class="k-line" d="M492 230 H696"/>
+    <text class="k-t-sm k-t-c" x="505" y="246">1</text>
+    <text class="k-t-sm k-t-c" x="530" y="246">2</text>
+    <text class="k-t-sm k-t-c" x="555" y="246">3</text>
+    <text class="k-t-sm k-t-c" x="580" y="246">4</text>
+    <text class="k-t-sm k-t-c" x="605" y="246">5</text>
+    <text class="k-t-sm k-t-c" x="630" y="246">6</text>
+    <text class="k-t-sm k-t-c" x="655" y="246">7</text>
+    <text class="k-t-sm k-t-c" x="680" y="246">8</text>
+  </g>
+  <g data-show="7">
+    <rect class="k-pod-new" x="496" y="180" width="18" height="50"/>
+    <rect class="k-pod-new" x="521" y="212" width="18" height="18"/>
+    <rect class="k-pod-bad" x="546" y="70" width="18" height="160"/>
+    <rect class="k-pod-new" x="571" y="211" width="18" height="19"/>
+    <rect class="k-pod-new" x="596" y="208" width="18" height="22"/>
+    <rect class="k-pod-new" x="621" y="198" width="18" height="32"/>
+    <rect class="k-pod-new" x="646" y="216" width="18" height="14"/>
+    <rect class="k-pod-new" x="671" y="218" width="18" height="12"/>
+  </g>
+  <g data-show="8">
+    <rect class="k-pod" x="496" y="189" width="18" height="41"/>
+    <rect class="k-pod" x="521" y="189" width="18" height="41"/>
+    <rect class="k-pod" x="546" y="189" width="18" height="41"/>
+    <rect class="k-pod" x="571" y="189" width="18" height="41"/>
+    <rect class="k-pod" x="596" y="189" width="18" height="41"/>
+    <rect class="k-pod" x="621" y="189" width="18" height="41"/>
+    <rect class="k-pod" x="646" y="189" width="18" height="41"/>
+    <rect class="k-pod" x="671" y="189" width="18" height="41"/>
+  </g>
+  <text class="k-t-sm k-t-b" x="492" y="272" data-show="7-8" data-text="7:aux loss 2.20, expert 3 overloaded;8:aux loss 1.00, balanced">aux loss 2.20, expert 3 overloaded</text>
+  <text class="k-t-sm" x="492" y="290" data-show="7-8" data-text="7:others idle, tokens may be dropped;8:every expert gets its share">others idle, tokens may be dropped</text>
+  <text class="k-t-sm" x="14" y="330" data-text="1:A token's hidden state reaches the MoE layer: 8 expert feed-forward blocks and a router.;2:The router scores every expert: a softmax over 8 numbers computed from this token.;3:Top-2: only experts 3 and 6 run for this token. Their weights are rescaled to sum to 1.;4:Each chosen expert transforms the token. The outputs are added, weighted by the router.;5:A shared expert sees every token and is added too. 3 of 9 blocks did the work.;6:The next token gets its own choice: experts 2 and 7. Routing is per token and per layer.;7:Without care the router collapses: one expert gets most tokens, others sit idle.;8:A balancing loss (or a per-expert bias) nudges the router until the load is even.">A token's hidden state reaches the MoE layer: 8 expert feed-forward blocks and a router.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>One token arrives.</strong> In a dense transformer, every token's hidden state (a vector of <code>d_model</code> numbers, drawn as six cells) goes through the same feed-forward block. In a mixture-of-experts (MoE) layer that block is replaced by several smaller or equal-sized feed-forward blocks, the <strong>experts</strong>, plus a tiny <strong>router</strong>. This one has 8 experts and a shared expert; DeepSeek V3 has 256 routed experts and 1 shared expert in most of its layers.</li>
+  <li><strong>The router scores the experts.</strong> The router is one small linear layer: it multiplies the hidden state by a matrix <code>W</code> of shape <code>[d_model, 8]</code> and applies a softmax, giving 8 scores that sum to 1. For the token &ldquo;runs&rdquo; expert 3 scores 0.31 and expert 6 scores 0.19. The router is trained along with everything else; nobody assigns topics to experts.</li>
+  <li><strong>Top-k selection.</strong> Only the <em>k</em> highest-scoring experts run (k = 2 here; gpt-oss uses 4 of 128, DeepSeek V3 uses 8 of 256). Their scores are usually rescaled to sum to 1: 0.31 and 0.19 become 0.62 and 0.38. The other six experts do no work for this token, which is the whole point: compute per token depends on <em>k</em>, not on the number of experts.</li>
+  <li><strong>Weighted sum.</strong> Experts 3 and 6 each turn the hidden state into an output vector, and the layer returns <code>0.62 &times; E3(x) + 0.38 &times; E6(x)</code>, which is added back into the residual stream like any feed-forward output. Because the router's scores multiply the outputs, the loss can push gradients into the router and teach it better choices.</li>
+  <li><strong>A shared expert.</strong> Many recent designs (DeepSeekMoE, Llama 4, Qwen3-Next, Mistral Large 4) add one or more <strong>shared experts</strong> that every token goes through. They learn common knowledge once, so the routed experts can specialise. Here 3 of the 9 feed-forward blocks ran for this token; the parameters of the other 6 sat in memory unused.</li>
+  <li><strong>Per token, per layer.</strong> The next token, &ldquo;jacket&rdquo;, gets its own scores and goes to experts 2 and 7. Every MoE layer has its own router and its own experts, so one sentence lights up a different path through every layer. That is why an MoE model still needs <em>all</em> its experts in memory even though each token uses only a few.</li>
+  <li><strong>Load imbalance.</strong> Left alone, routers tend to collapse: experts that happen to win early get more tokens, learn faster and win more. Here 997 of the 1,024 tokens in a batch choose expert 3 (the lab reproduces this collapse) while others get almost nothing. On real hardware, where each expert lives on a particular GPU, an overloaded expert either becomes a bottleneck or has to drop tokens over its capacity.</li>
+  <li><strong>Balancing.</strong> The classic fix adds an <strong>auxiliary load-balancing loss</strong> that is smallest when tokens and router probability are spread evenly: <code>N &times; &Sigma; f<sub>i</sub> P<sub>i</sub></code>, where <code>f<sub>i</sub></code> is the share of tokens sent to expert <em>i</em> and <code>P<sub>i</sub></code> its average router probability. It equals 1.0 when perfectly balanced. DeepSeek V3 instead adds a per-expert bias to the routing scores, raised for underused experts and lowered for busy ones, with only a tiny auxiliary loss. Either way the result is an even load.</li>
+</ol>
+</figure>
+
+<h3 id="moe-routing">Routing in maths and code</h3>
+
+<p>In words: score every expert for this token, keep the best <em>k</em>, run only those, and add up their outputs weighted by their scores. With <code>x</code> the token's hidden state of shape <code>[d_model]</code>, a router matrix <code>W_r</code> of shape <code>[d_model, N]</code> and experts <code>E_1 … E_N</code>:</p>
+
+<ul>
+  <li><code>p = softmax(W_r · x)</code>: one probability per expert, shape <code>[N]</code>. (DeepSeek V3 uses a sigmoid score per expert instead of a softmax over all of them, then normalises among the chosen ones.)</li>
+  <li><code>S = topk(p, k)</code>: the indices of the <em>k</em> largest scores; rescale their scores to sum to 1, giving weights <code>g_i</code>.</li>
+  <li><code>y = Σ<sub>i in S</sub> g_i · E_i(x) + Σ<sub>shared</sub> E_s(x)</code>: the weighted sum of the chosen experts, plus any shared experts.</li>
+</ul>
+
+<p>Each expert is an ordinary SwiGLU feed-forward block. A minimal PyTorch version of the whole layer, for a batch of tokens of shape <code>[tokens, d_model]</code>, fits in 30 lines; the lab runs and extends it:</p>
+
+<pre class="code" data-lang="Python"><code>import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class Expert(nn.Module):                       # one SwiGLU feed-forward block
+    def __init__(self, d, ff):
+        super().__init__()
+        self.gate, self.up = nn.Linear(d, ff, bias=False), nn.Linear(d, ff, bias=False)
+        self.down = nn.Linear(ff, d, bias=False)
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+class MoE(nn.Module):
+    def __init__(self, d=64, ff=256, n_experts=8, k=2):
+        super().__init__()
+        self.k = k
+        self.router = nn.Linear(d, n_experts, bias=False)
+        self.experts = nn.ModuleList(Expert(d, ff) for _ in range(n_experts))
+        self.shared = Expert(d, ff)            # optional: every token uses it
+    def forward(self, x):                      # x: [tokens, d]
+        probs = F.softmax(self.router(x), dim=-1)            # [tokens, n_experts]
+        w, idx = probs.topk(self.k, dim=-1)                  # [tokens, k] each
+        w = w / w.sum(dim=-1, keepdim=True)                  # rescale to sum to 1
+        out = self.shared(x)
+        for e, expert in enumerate(self.experts):
+            rows, slot = (idx == e).nonzero(as_tuple=True)   # tokens routed to e
+            if rows.numel():
+                out[rows] += w[rows, slot, None] * expert(x[rows])
+        return out
+
+y = MoE()(torch.randn(10, 64))
+print(y.shape)                                 # torch.Size([10, 64])</code></pre>
+
+<p>The loop over experts is how you would explain it; real implementations sort tokens by expert, run each expert once on its whole group with a batched or "grouped" matrix multiply, and scatter the results back, which is much faster on a GPU.</p>
+
+<h3 id="total-active">Total versus active parameters</h3>
+
+<p>Model cards for MoE models give two numbers, and you need both. <strong>Total parameters</strong> decide how much memory the weights need, because every expert must be loaded: any token might be routed to any of them. <strong>Active parameters</strong> decide the arithmetic per token, and so the speed and cost of each forward pass. Model names often encode both: Qwen3-235B-A22B has 235 billion total and 22 billion active (A for active).</p>
+
+<table>
+  <thead><tr><th>Model (developer, release)</th><th>Total</th><th>Active per token</th><th>Experts</th><th>Share used per token</th></tr></thead>
+  <tbody>
+    <tr><td>Mixtral 8x7B (Mistral, December 2023)</td><td>46.7B</td><td>12.9B</td><td>8, top-2</td><td>28%</td></tr>
+    <tr><td>DeepSeek V3 (DeepSeek, December 2024)</td><td>671B</td><td>37B</td><td>256 routed, top-8, plus 1 shared</td><td>5.5%</td></tr>
+    <tr><td>Llama 4 Scout (Meta, April 2025)</td><td>109B</td><td>17B</td><td>16</td><td>16%</td></tr>
+    <tr><td>Llama 4 Maverick (Meta, April 2025)</td><td>400B</td><td>17B</td><td>128 routed, each token to 1 of them plus a shared expert; MoE in alternate layers</td><td>4.2%</td></tr>
+    <tr><td>Qwen3-235B-A22B (Alibaba, April 2025)</td><td>235B</td><td>22B</td><td>128, top-8, no shared expert</td><td>9.4%</td></tr>
+    <tr><td>gpt-oss-120b (OpenAI, August 2025)</td><td>117B</td><td>5.1B</td><td>128, top-4</td><td>4.4%</td></tr>
+    <tr><td>gpt-oss-20b (OpenAI, August 2025)</td><td>21B</td><td>3.6B</td><td>32, top-4</td><td>17%</td></tr>
+    <tr><td>Qwen3-Next-80B-A3B (Alibaba, September 2025)</td><td>80B</td><td>3B</td><td>512, top-10, plus 1 shared</td><td>3.8%</td></tr>
+    <tr><td>Kimi K2 (Moonshot AI, July 2025)</td><td>1T</td><td>32B</td><td>DeepSeek V3-style fine-grained MoE</td><td>3.2%</td></tr>
+    <tr><td>DeepSeek V4-Pro (DeepSeek, April 2026)</td><td>1.6T</td><td>49B</td><td>Fine-grained MoE with FP4 expert weights</td><td>3.1%</td></tr>
+    <tr><td>Mistral Large 4 (Mistral, October 2026)</td><td>1T</td><td>49B</td><td>128, top-4, plus 1 shared</td><td>4.9%</td></tr>
+    <tr><td>Kimi K3 (Moonshot AI, July 2026)</td><td>2.8T</td><td>104B</td><td>Fine-grained MoE</td><td>3.7%</td></tr>
+  </tbody>
+</table>
+
+<p>Work through DeepSeek V3. A forward pass costs roughly 2 floating-point operations per active parameter per token, so about 2 × 37 billion = 74 billion operations per token, the cost of a 37B dense model, instead of 2 × 671 billion = 1.3 trillion for a dense model of the same size: 18 times less compute. But its weights are 671 GB even at 8 bits per parameter, so serving it needs a whole multi-GPU server (eight H200s hold 8 × 141 = 1,128 GB). gpt-oss-120b shows the other end: OpenAI stores its expert weights in a 4-bit format (MXFP4) so that the 117B-parameter model fits on a single 80 GB GPU, while each token only touches 5.1 billion parameters, which is why it runs fast. The trend since 2024 is clear in the table: more, smaller experts and a shrinking active share, from 28% for Mixtral to around 3 to 5% for the 2026 trillion-parameter models.</p>
+
+<p>Try the arithmetic in the memory calculator. It starts on Qwen3-235B-A22B: notice that the weight memory follows the 235 billion total parameters, not the 22 billion active ones. Switch the precision between 16, 8 and 4 bits and see which GPUs it fits on, then raise the context length and batch size to watch the KV cache from the previous sections add to the bill. Compare the Mixtral preset, and a custom model of 117 billion parameters at 4 bits, roughly gpt-oss-120b.</p>
+
+<div class="play" data-play="vram" data-preset="qwen-235b"></div>
+
+<h3 id="load-balancing">Keeping experts busy: load balancing</h3>
+
+<p>An MoE only pays off if the work is spread evenly. Routers left to themselves tend to collapse: a few experts that do slightly better early get more tokens, learn faster and attract more, while the rest starve. That wastes parameters, and on real hardware, where experts live on different GPUs, an overloaded expert becomes the bottleneck for the whole batch. Three tools keep the load even.</p>
+
+<ul>
+  <li><strong>An auxiliary load-balancing loss.</strong> Add <code>α × N × Σ f<sub>i</sub> P<sub>i</sub></code> to the training loss, where <code>N</code> is the number of experts, <code>f<sub>i</sub></code> the fraction of tokens routed to expert <em>i</em> in the batch and <code>P<sub>i</sub></code> the average router probability for it. It reaches its minimum of 1.0 when both are uniform, and <code>α</code> (around 0.01) keeps it from overriding the main objective. In the lab, a skewed router has an auxiliary loss of 2.2, and 200 steps of minimising it bring it back to 1.0 with every expert receiving about 256 of 2,048 slots.</li>
+  <li><strong>Capacity limits.</strong> Each expert accepts at most a fixed number of tokens per batch (the <em>capacity factor</em> times the fair share). Tokens over the limit are dropped from that layer and pass through only the residual connection. Switch Transformer used this; it keeps hardware busy predictably but loses a little quality.</li>
+  <li><strong>Bias-based balancing.</strong> DeepSeek V3 introduced an "auxiliary-loss-free" approach: each expert gets a bias added to its routing score only for the purpose of choosing the top-<em>k</em>. After each step the bias goes up for underused experts and down for overloaded ones. The model's outputs are not distorted by an extra loss term, and DeepSeek keeps only a very small sequence-level balance loss.</li>
+</ul>
+
+<p>A related stabiliser, the <strong>router z-loss</strong> (ST-MoE, 2022), penalises very large router scores, which otherwise cause numerical instability in low-precision training.</p>
+
+<h3 id="shared-experts">Shared and fine-grained experts</h3>
+
+<p>Two design changes from DeepSeekMoE (January 2024) spread quickly.</p>
+
+<ul>
+  <li><strong>Fine-grained experts.</strong> Split each big expert into several smaller ones and route to proportionally more of them. Eight experts choosing 2 allow 28 combinations; 64 smaller experts choosing 8, with the same total size and compute, allow over 4 billion. More combinations let experts specialise more sharply. This is why 2025 to 2026 models have 128, 256 or 512 small experts instead of 8 large ones.</li>
+  <li><strong>Shared experts.</strong> One or a few experts process every token. They absorb knowledge every token needs (grammar, common words), so the routed experts do not each have to relearn it. DeepSeek V3, Llama 4, Qwen3-Next and Mistral Large 4 use them; Qwen3's MoE models do not.</li>
+</ul>
+
+<p>What do experts specialise in? Less than the name suggests. When Mistral analysed Mixtral's routing it found no obvious assignment of experts to topics such as biology or law; routing followed syntax and token types more than subject matter. "Expert" is a term of art for "one of several feed-forward blocks", not a librarian for one subject.</p>
+
+<h3 id="expert-parallelism">Expert parallelism at a glance</h3>
+
+<p>A model with hundreds of experts does not fit on one GPU, so the experts are spread across many: <strong>expert parallelism</strong>. In each MoE layer, every GPU sends each of its tokens to the GPUs holding that token's chosen experts (a step called <em>dispatch</em>), the experts compute, and the results travel back (<em>combine</em>). Both steps are <strong>all-to-all</strong> communications, where every GPU exchanges data with every other, so MoE training and serving depend heavily on fast interconnects such as NVLink within a server and high-bandwidth networking between servers. Serving engines combine expert parallelism with the tensor and data parallelism of dense models, and DeepSeek published dedicated communication kernels for it. <a href="08-training-llms.html">Module 08</a> covers parallelism in training and <a href="10-inference-serving.html">module 10</a> in serving; the GPU side for platform teams is in <a href="../platform-engineering/15-ai-platform-engineering.html#gpus">Platform Engineering 15</a>.</p>
+
+<h3 id="dense-vs-sparse">Dense or sparse?</h3>
+
+<table>
+  <thead><tr><th>Concern</th><th>Dense model</th><th>MoE model</th></tr></thead>
+  <tbody>
+    <tr><td>Training compute for a given quality</td><td>Higher</td><td>Lower: more knowledge per unit of compute</td></tr>
+    <tr><td>Memory for weights</td><td>Equal to its (smaller) size</td><td>All experts must be loaded: memory follows total parameters</td></tr>
+    <tr><td>Speed per token at small batch (one user, a laptop)</td><td>Limited by reading every weight</td><td>Fast: only active experts' weights are read per token</td></tr>
+    <tr><td>Efficiency at large batch (a busy server)</td><td>Simple, predictable</td><td>Good if load is balanced and the interconnect is fast; all-to-all traffic adds overhead</td></tr>
+    <tr><td>Fine-tuning</td><td>Straightforward</td><td>Works, but router stability and expert balance need care (<a href="09-fine-tuning.html">module 09</a>)</td></tr>
+    <tr><td>Running locally</td><td>Small dense models fit easily</td><td>Small-active MoEs (gpt-oss-20b, Qwen3-30B-A3B) run well if you have the memory for all experts</td></tr>
+    <tr><td>Typical choice in 2026</td><td>Small and mid-size models, on-device models, many fine-tuning bases</td><td>Almost every large open model and, where published, frontier models</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <strong>Common misconceptions about MoE</strong>
+  <p>"A 671B MoE runs like a 37B model": in compute per token, yes; in memory, no. You still need room for all 671 billion parameters. "The experts are topic specialists": mostly not; routing follows token patterns. "Active parameters tell you quality": no single number does. A 17B-active model with 400B total can know far more than a dense 17B model, and a dense 32B model can beat an MoE with fewer active parameters on some tasks. Compare models on evaluations of your task (<a href="18-evaluation-safety.html">module 18</a>).</p>
+</div>
+
+<h2 id="state-space-models">State space models: a fixed-size memory</h2>
+
+<p>Reading a long report, you could photocopy every page as you go and reread the whole pile before writing each new sentence. That is attention with a KV cache: perfect recall, and a pile that grows forever. Or you could keep a one-page summary, updating it after every paragraph: underlining what matters, letting minor details fade. Your summary never grows, and updating it takes the same effort on page 5 and on page 500. That is a <strong>state space model</strong> (SSM). The price is that a detail you did not write down is gone.</p>
+
+<p>The problem SSMs solve is attention's cost on long sequences: compute that grows with the square of the length during training and prefill, and a KV cache that grows with every token during generation. Recurrent networks (<a href="04-cnns-rnns.html">module 04</a>) had a fixed-size state but could not be trained in parallel and forgot quickly. SSMs come from control theory, where a <em>state</em> summarises a system's history, and they found a way to have both: recurrent at inference, parallel in training.</p>
+
+<ul>
+  <li><strong>S4</strong> (Albert Gu and colleagues, 2021) used a carefully structured linear recurrence that could be computed either step by step or as one long convolution, and handled very long sequences well, but was weaker than attention on language.</li>
+  <li><strong>Mamba</strong> (Gu and Tri Dao, December 2023) made the recurrence <strong>selective</strong>: the parameters that decide how much to remember and how much to write depend on the current token. That let it ignore filler and keep what matters, closing much of the gap with transformers on language. Because selectivity breaks the convolution trick, Mamba trains with a hardware-aware parallel <em>scan</em>.</li>
+  <li><strong>Mamba-2</strong> (May 2024) showed that a restricted form of the selective SSM is mathematically a kind of masked linear attention ("state space duality"), which lets it run as chunked matrix multiplications on tensor cores, several times faster to train, with a larger state.</li>
+</ul>
+
+<figure class="anim">
+<figcaption class="anim-title">A state space model keeps a fixed-size state, while attention keeps every token</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="ssm-title">
+  <title id="ssm-title">Tokens arrive one at a time. Attention adds each token's keys and values to a growing cache. A selective state space model folds each token into a fixed grid of sixteen numbers, writing important tokens strongly and common ones weakly, so its memory never grows but details can be forgotten</title>
+  <text class="k-t-sm" x="14" y="40">tokens</text>
+  <g>
+    <rect class="k-ghost" x="120" y="22" width="40" height="26" rx="13" data-cls="1:k-pod-new;2:k-box"/>
+    <text class="k-t-mono k-t-c" x="140" y="39">The</text>
+  </g>
+  <g data-hl="7">
+    <rect class="k-ghost" x="166" y="22" width="54" height="26" rx="13" data-cls="1:k-ghost;2:k-pod-new;3:k-box"/>
+    <text class="k-t-mono k-t-c" x="193" y="39">storm</text>
+  </g>
+  <g>
+    <rect class="k-ghost" x="226" y="22" width="50" height="26" rx="13" data-cls="1:k-ghost;3:k-pod-new;4:k-box"/>
+    <text class="k-t-mono k-t-c" x="251" y="39">shell</text>
+  </g>
+  <g>
+    <rect class="k-ghost" x="282" y="22" width="58" height="26" rx="13" data-cls="1:k-ghost;4:k-pod-new;5:k-box"/>
+    <text class="k-t-mono k-t-c" x="311" y="39">jacket</text>
+  </g>
+  <g>
+    <rect class="k-ghost" x="346" y="22" width="46" height="26" rx="13" data-cls="1:k-ghost;5:k-pod-new;6:k-box"/>
+    <text class="k-t-mono k-t-c" x="369" y="39">kept</text>
+  </g>
+  <g>
+    <rect class="k-ghost" x="398" y="22" width="36" height="26" rx="13" data-cls="1:k-ghost;5:k-pod-new;6:k-box"/>
+    <text class="k-t-mono k-t-c" x="416" y="39">me</text>
+  </g>
+  <g>
+    <rect class="k-ghost" x="440" y="22" width="40" height="26" rx="13" data-cls="1:k-ghost;5:k-pod-new;6:k-box"/>
+    <text class="k-t-mono k-t-c" x="460" y="39">dry</text>
+  </g>
+  <g>
+    <rect class="k-ghost" x="486" y="22" width="26" height="26" rx="13" data-cls="1:k-ghost;5:k-pod-new;6:k-box"/>
+    <text class="k-t-mono k-t-c" x="499" y="39">.</text>
+  </g>
+  <rect class="k-panel" x="10" y="62" width="700" height="98" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="84">Attention: the KV cache grows</text>
+  <g data-show="1-">
+    <rect class="k-svc" x="120" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="138" y="120">K,V</text>
+  </g>
+  <g data-show="2-" data-hl="7">
+    <rect class="k-svc" x="164" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="182" y="120">K,V</text>
+  </g>
+  <g data-show="3-">
+    <rect class="k-svc" x="208" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="226" y="120">K,V</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-svc" x="252" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="270" y="120">K,V</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-svc" x="296" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="314" y="120">K,V</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-svc" x="340" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="358" y="120">K,V</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-svc" x="384" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="402" y="120">K,V</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-svc" x="428" y="98" width="36" height="36" rx="4"/>
+    <text class="k-t-sm k-t-c" x="446" y="120">K,V</text>
+  </g>
+  <text class="k-t k-t-b" x="490" y="112" data-text="1:1 token cached;2:2 tokens cached;3:3 tokens cached;4:4 tokens cached;5:8 tokens cached;6:1M tokens: gigabytes;7:exact look-back">1 token cached</text>
+  <text class="k-t-sm" x="490" y="130" data-text="1:each new token reads all of them;6:memory grows with every token;7:token 2 is still there, word for word">each new token reads all of them</text>
+  <rect class="k-panel" x="10" y="172" width="700" height="120" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="194">State space model: a fixed-size state</text>
+  <rect class="k-pod" x="120" y="206" width="18" height="18" rx="2" data-cls="1:k-pod;2:k-pod-new;3:k-pod;4:k-box;5:k-pod-new"/>
+  <rect class="k-pod-new" x="140" y="206" width="18" height="18" rx="2" data-cls="1:k-pod-new;2:k-box;3:k-pod-new;4:k-pod;5:k-box"/>
+  <rect class="k-pod-new" x="160" y="206" width="18" height="18" rx="2" data-cls="1:k-pod-new;2:k-box;3:k-pod-new"/>
+  <rect class="k-pod" x="180" y="206" width="18" height="18" rx="2" data-cls="1:k-pod;3:k-pod-new"/>
+  <rect class="k-box" x="120" y="226" width="18" height="18" rx="2" data-cls="1:k-box;2:k-pod;3:k-pod-new;4:k-box;5:k-pod-new"/>
+  <rect class="k-pod-new" x="140" y="226" width="18" height="18" rx="2" data-cls="1:k-pod-new;2:k-box;5:k-pod-new"/>
+  <rect class="k-box" x="160" y="226" width="18" height="18" rx="2" data-cls="1:k-box;3:k-pod;4:k-pod-new"/>
+  <rect class="k-pod-new" x="180" y="226" width="18" height="18" rx="2" data-cls="1:k-pod-new;2:k-box;3:k-pod-new;4:k-pod"/>
+  <rect class="k-pod-new" x="120" y="246" width="18" height="18" rx="2" data-cls="1:k-pod-new;2:k-box;3:k-pod-new;4:k-box;5:k-pod"/>
+  <rect class="k-box" x="140" y="246" width="18" height="18" rx="2" data-cls="1:k-box;3:k-pod-new;5:k-box"/>
+  <rect class="k-box" x="160" y="246" width="18" height="18" rx="2" data-cls="1:k-box;3:k-pod-new;4:k-pod;5:k-pod-new"/>
+  <rect class="k-box" x="180" y="246" width="18" height="18" rx="2" data-cls="1:k-box;3:k-pod-new;4:k-box;5:k-pod-new"/>
+  <rect class="k-box" x="120" y="266" width="18" height="18" rx="2" data-cls="1:k-box;2:k-pod-new;3:k-pod;4:k-box"/>
+  <rect class="k-pod" x="140" y="266" width="18" height="18" rx="2" data-cls="1:k-pod;4:k-box;5:k-pod"/>
+  <rect class="k-pod" x="160" y="266" width="18" height="18" rx="2" data-cls="1:k-pod;3:k-pod-new;5:k-box"/>
+  <rect class="k-pod-new" x="180" y="266" width="18" height="18" rx="2" data-cls="1:k-pod-new;3:k-box;4:k-pod;5:k-box"/>
+  <text class="k-t-sm" x="230" y="220">Δ = how strongly this token is written</text>
+  <rect class="k-box" x="230" y="228" width="160" height="12" rx="2"/>
+  <rect class="k-pod-new" x="230" y="228" width="40" height="12" rx="2" data-show="1-"/>
+  <rect class="k-pod-new" x="270" y="228" width="40" height="12" data-show="2-"/>
+  <rect class="k-pod-new" x="310" y="228" width="40" height="12" data-show="2,4-"/>
+  <rect class="k-pod-new" x="350" y="228" width="40" height="12" rx="2" data-show="2,4"/>
+  <text class="k-t k-t-b" x="420" y="222">state: 16 numbers</text>
+  <text class="k-t-sm" x="420" y="240">the same after 8 or 1M tokens</text>
+  <text class="k-t-sm" x="230" y="272" data-text="1:The is common: small Δ, the state barely changes;2:storm matters: large Δ, written strongly;3:shell is written moderately, older content fades a little;4:jacket is written strongly, older details fade;5:tokens 5 to 8 update the same 16 numbers;6:each step costs the same, however long the text;7:but what the state did not keep is gone for good">The is common: small Δ, the state barely changes</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The first token.</strong> Attention stores the token's key and value vectors in the KV cache. The state space model (SSM) instead updates a fixed grid of numbers, its <strong>state</strong> (16 cells here; a real Mamba layer keeps a state of 16 to 128 numbers per channel, for thousands of channels). In Mamba the update is <em>selective</em>: a step size Δ computed from the token decides how strongly it is written. &ldquo;The&rdquo; carries little information, so Δ is small.</li>
+  <li><strong>An important token.</strong> &ldquo;storm&rdquo; gets a large Δ: the state forgets more of its old content and writes more of the new token. That input-dependent choice, which older linear recurrences and the S4 model could not make, is what lets Mamba keep the useful and ignore the rest, the way you underline key words while reading.</li>
+  <li><strong>Every token, the same small update.</strong> The cache now holds three tokens; the state is still 16 numbers. Each update is a multiply-and-add over the state, so the cost per token is constant, whereas attention's cost per token grows with everything cached before it.</li>
+  <li><strong>Old content fades.</strong> &ldquo;jacket&rdquo; is written strongly too. The state is a summary that decays: each update multiplies the old state by a factor between 0 and 1 before adding the new token. Recent and important tokens dominate; unimportant old ones fade away.</li>
+  <li><strong>Long sequences.</strong> Four more tokens: the cache doubles, the state does not change size. During training, Mamba does not loop token by token; a parallel <em>scan</em> (Mamba) or a chunked matrix form (Mamba-2) processes the whole sequence at once on a GPU. The loop view is how it runs during generation.</li>
+  <li><strong>At a million tokens.</strong> A transformer layer's KV cache grows with every token: gigabytes per sequence for a large model at a million tokens, and every new token must read all of it. The SSM layer's state is the same few kilobytes at token 8 and at token 1,000,000, and each step costs the same. The lab measures exactly this difference.</li>
+  <li><strong>The catch.</strong> Ask &ldquo;what was the second word, exactly?&rdquo; Attention can look it up: the KV cache still holds it. The SSM only has whatever its 16 numbers kept, and a detail it did not keep is gone. Pure SSMs are weaker at copying and precise recall from long contexts, which is why production models use <strong>hybrids</strong>: mostly SSM or linear layers for cheap long-range mixing, plus a few attention layers for exact look-up.</li>
+</ol>
+</figure>
+
+<h3 id="ssm-maths">The recurrence in plain words</h3>
+
+<p>For each channel of the hidden state, a selective SSM keeps a small state vector <code>h</code> (16 numbers in Mamba, 64 to 128 in Mamba-2) and for each token <code>x_t</code> does three things:</p>
+
+<ol>
+  <li>Compute token-dependent controls: a step size <code>Δ_t</code> (how much this token matters), an input projection <code>B_t</code> (where to write it) and an output projection <code>C_t</code> (what to read out).</li>
+  <li>Update the state: <code>h_t = exp(Δ_t · A) * h_{t-1} + Δ_t · B_t · x_t</code>. Because <code>A</code> is negative, <code>exp(Δ_t · A)</code> is a decay factor between 0 and 1: a large <code>Δ_t</code> forgets more of the old state and writes more of the new token; a small one barely changes anything.</li>
+  <li>Read out: <code>y_t = C_t · h_t</code>.</li>
+</ol>
+
+<p>In NumPy-style PyTorch, one step for a model of width <code>D</code> with state size <code>N</code> is a handful of lines; the lab times it against attention:</p>
+
+<pre class="code" data-lang="Python"><code>import torch
+import torch.nn.functional as F
+
+D, N = 256, 16                               # channels, state size per channel
+A = -torch.exp(torch.randn(D, N) * 0.5)      # negative: the state decays
+W_delta = torch.randn(D, D) * 0.02           # learned in a real model
+W_B, W_C = torch.randn(N, D) * 0.1, torch.randn(N, D) * 0.1
+
+def ssm_step(h, x):                          # h: [D, N] state, x: [D] one token
+    delta = F.softplus(W_delta @ x)          # [D] how strongly to update, per channel
+    B, C = W_B @ x, W_C @ x                  # [N] each, chosen by the token
+    h = torch.exp(delta[:, None] * A) * h + (delta * x)[:, None] * B[None, :]
+    return h, h @ C                          # new state, output [D]
+
+h = torch.zeros(D, N)
+for x in torch.randn(1000, D):               # a 1,000-token sequence
+    h, y = ssm_step(h, x)
+print(h.shape)                               # torch.Size([256, 16]) after any number of tokens</code></pre>
+
+<p>A real Mamba block wraps this in more machinery: an input projection that widens the channels, a short convolution over the last few tokens, a gate, and the output projection back to <code>d_model</code>. During training the loop is replaced by the parallel scan or Mamba-2's chunked matrix form, so a whole sequence is processed at once on the GPU.</p>
+
+<table>
+  <thead><tr><th></th><th>Attention</th><th>State space model</th></tr></thead>
+  <tbody>
+    <tr><td>Memory while generating</td><td>Grows with every token (KV cache)</td><td>Fixed: the state</td></tr>
+    <tr><td>Work per new token</td><td>Grows with the context length</td><td>Constant</td></tr>
+    <tr><td>Training</td><td>Parallel; cost grows with length squared</td><td>Parallel scan or chunked matrices; cost grows linearly</td></tr>
+    <tr><td>Exact recall and copying from far back</td><td>Strong: everything is still there</td><td>Weaker: only what the state kept; shown in "Repeat After Me" (2024) and similar studies</td></tr>
+    <tr><td>In-context learning from examples in the prompt</td><td>Strong</td><td>Weaker on its own, recovered in hybrids</td></tr>
+  </tbody>
+</table>
+
+<p>Pure SSM language models exist, such as Mistral's Codestral Mamba (July 2024) and TII's Falcon Mamba 7B (2024), and they are fast at long contexts. But the recall weakness kept them from replacing transformers. The winning use of SSMs turned out to be inside hybrids, below.</p>
+
+<h3 id="linear-attention">Linear attention, RetNet, RWKV and DeltaNet</h3>
+
+<p>A parallel line of work reached a similar place from the attention side. Softmax attention cannot be rearranged, but if you replace the softmax with a simpler similarity, attention becomes a running sum: keep a state matrix <code>S</code> that adds up <code>v_t · k_t<sup>T</sup></code> for every token, and each query reads <code>S · q_t</code>. That is <strong>linear attention</strong> (Katharopoulos and colleagues, 2020: "Transformers are RNNs"), with a fixed-size state and constant work per token, just like an SSM. Plain linear attention forgets nothing and so gets muddled; the successors add ways to forget and overwrite:</p>
+
+<dl class="terms">
+  <dt>RetNet and gated linear attention (2023)</dt>
+  <dd>Multiply the state by a decay factor at each step (fixed in RetNet, learned and data-dependent in GLA), so old content fades, much like Mamba's <code>Δ</code>.</dd>
+  <dt>DeltaNet and Gated DeltaNet</dt>
+  <dd>Instead of only adding, the <strong>delta rule</strong> first reads what the state currently stores for key <code>k_t</code> and writes the <em>correction</em> towards <code>v_t</code>: <code>S = S + β (v_t − S k_t) k_t<sup>T</sup></code>. It updates a memory slot rather than piling on, which helps recall. Gated DeltaNet (NVIDIA and MIT, ICLR 2025) adds a decay gate. Alibaba uses Gated DeltaNet in Qwen3-Next and Qwen3.5; Moonshot's Kimi Delta Attention (KDA) in Kimi K3 is a refined variant.</dd>
+  <dt>Lightning attention</dt>
+  <dd>MiniMax's efficient implementation of linear attention, used in MiniMax-01 and MiniMax-M1 alongside a few softmax attention layers.</dd>
+  <dt>RWKV</dt>
+  <dd>A community-built family (now hosted by the Linux Foundation) that has been redesigning RNNs to train like transformers since 2023; its seventh generation (2025) adopts a generalised delta rule.</dd>
+  <dt>xLSTM</dt>
+  <dd>A 2024 revival of the LSTM by its original inventor's group, with exponential gating and a matrix memory, which also trains in parallel.</dd>
+</dl>
+
+<pre class="code" data-lang="Python"><code>import torch
+
+d = 64
+S = torch.zeros(d, d)                         # fixed-size state: a d x d matrix
+for t in range(1000):
+    q, k, v = torch.randn(3, d)
+    k = k / k.norm()                          # normalised key
+    beta, decay = 0.5, 0.99                   # learned and token-dependent in real models
+    S = decay * S                             # gate: let old memories fade
+    S = S + beta * torch.outer(v - S @ k, k)  # delta rule: correct what is stored for k
+    y = S @ q                                 # read: constant work per token
+print(S.shape)                                # torch.Size([64, 64]) after any length</code></pre>
+
+<p>The families have converged. Mamba-2's duality result shows that SSMs and gated linear attention are close relatives, and both are best thought of as <strong>linear-time sequence mixers</strong>: a fixed-size memory updated by gated, token-dependent rules. Which mixer wins is still an open research question; that some fixed-state mixer belongs in long-context models is now widely agreed.</p>
+
+<h2 id="hybrids">Hybrid models</h2>
+
+<p>A newsroom covering a long trial does not need every reporter to keep a verbatim transcript. Most keep running notes, and a couple keep the full record for when someone needs an exact quote. <strong>Hybrid models</strong> do the same with layers: most layers are cheap linear-time mixers (Mamba, Mamba-2, Gated DeltaNet, lightning attention) that carry the gist of a long context in a fixed-size state; a few are full attention layers that can look back exactly. Only the attention layers need a KV cache, so a model with one attention layer in ten needs about a tenth of the cache of a pure transformer, while keeping most of its recall.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 312" role="img" aria-labelledby="hyb-title hyb-desc">
+  <title id="hyb-title">Layer layouts of five hybrid models</title>
+  <desc id="hyb-desc">Five columns of stacked layers. Jamba has one attention layer per eight, the rest Mamba, with mixture of experts in every other layer. Granite 4.0-H has nine Mamba-2 layers per attention layer. Nemotron 3 Nano mixes Mamba-2 layers and mixture-of-experts layers with six attention layers in total. Qwen3-Next has three Gated DeltaNet layers per gated attention layer, each followed by a mixture of experts. MiniMax-M1 has seven lightning attention layers per softmax attention layer, with mixture of experts throughout.</desc>
+  <rect class="k-panel" x="10" y="8" width="132" height="268" rx="8"/>
+  <text class="k-t k-t-b" x="18" y="28">Jamba</text>
+  <text class="k-t-sm" x="18" y="44">AI21, March 2024</text>
+  <text class="k-t-sm k-t-b" x="18" y="60">1 attn : 7 Mamba</text>
+  <rect class="k-pod" x="18" y="70" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="82">Mamba</text>
+  <rect class="k-pod" x="18" y="90" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="102">Mamba</text>
+  <rect class="k-pod-new" x="116" y="91" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="18" y="110" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="122">Mamba</text>
+  <rect class="k-pod" x="18" y="130" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="142">Mamba</text>
+  <rect class="k-pod-new" x="116" y="131" width="14" height="14" rx="3"/>
+  <rect class="k-svc" x="18" y="150" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="162">attention</text>
+  <rect class="k-pod" x="18" y="170" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="182">Mamba</text>
+  <rect class="k-pod-new" x="116" y="171" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="18" y="190" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="202">Mamba</text>
+  <rect class="k-pod" x="18" y="210" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="64" y="222">Mamba</text>
+  <rect class="k-pod-new" x="116" y="211" width="14" height="14" rx="3"/>
+  <rect class="k-panel" x="150" y="8" width="132" height="268" rx="8"/>
+  <text class="k-t k-t-b" x="158" y="28">Granite 4.0-H</text>
+  <text class="k-t-sm" x="158" y="44">IBM, October 2025</text>
+  <text class="k-t-sm k-t-b" x="158" y="60">9 Mamba-2 : 1 attn</text>
+  <rect class="k-pod" x="158" y="70" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="82">Mamba-2</text>
+  <rect class="k-pod" x="158" y="90" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="102">Mamba-2</text>
+  <rect class="k-pod" x="158" y="110" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="122">Mamba-2</text>
+  <rect class="k-pod" x="158" y="130" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="142">Mamba-2</text>
+  <rect class="k-pod" x="158" y="150" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="162">Mamba-2</text>
+  <rect class="k-pod" x="158" y="170" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="182">Mamba-2</text>
+  <rect class="k-pod" x="158" y="190" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="202">Mamba-2</text>
+  <rect class="k-pod" x="158" y="210" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="222">Mamba-2</text>
+  <rect class="k-pod" x="158" y="230" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="242">Mamba-2</text>
+  <rect class="k-svc" x="158" y="250" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="204" y="262">attention</text>
+  <rect class="k-panel" x="290" y="8" width="132" height="268" rx="8"/>
+  <text class="k-t k-t-b" x="298" y="28">Nemotron 3 Nano</text>
+  <text class="k-t-sm" x="298" y="44">NVIDIA, Dec 2025</text>
+  <text class="k-t-sm k-t-b" x="298" y="60">Mamba-2, MoE, 6 attn</text>
+  <rect class="k-pod" x="298" y="70" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="82">Mamba-2</text>
+  <rect class="k-pod-new" x="298" y="90" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="102">MoE</text>
+  <rect class="k-pod" x="298" y="110" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="122">Mamba-2</text>
+  <rect class="k-pod-new" x="298" y="130" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="142">MoE</text>
+  <rect class="k-svc" x="298" y="150" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="162">attention</text>
+  <rect class="k-pod-new" x="298" y="170" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="182">MoE</text>
+  <rect class="k-pod" x="298" y="190" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="202">Mamba-2</text>
+  <rect class="k-pod-new" x="298" y="210" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="222">MoE</text>
+  <rect class="k-pod" x="298" y="230" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="242">Mamba-2</text>
+  <rect class="k-pod-new" x="298" y="250" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="344" y="262">MoE</text>
+  <rect class="k-panel" x="430" y="8" width="132" height="268" rx="8"/>
+  <text class="k-t k-t-b" x="438" y="28">Qwen3-Next</text>
+  <text class="k-t-sm" x="438" y="44">Alibaba, Sept 2025</text>
+  <text class="k-t-sm k-t-b" x="438" y="60">3 DeltaNet : 1 attn</text>
+  <rect class="k-pod" x="438" y="70" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="82">DeltaNet</text>
+  <rect class="k-pod-new" x="536" y="71" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="438" y="90" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="102">DeltaNet</text>
+  <rect class="k-pod-new" x="536" y="91" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="438" y="110" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="122">DeltaNet</text>
+  <rect class="k-pod-new" x="536" y="111" width="14" height="14" rx="3"/>
+  <rect class="k-svc" x="438" y="130" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="142">attention</text>
+  <rect class="k-pod-new" x="536" y="131" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="438" y="150" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="162">DeltaNet</text>
+  <rect class="k-pod-new" x="536" y="151" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="438" y="170" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="182">DeltaNet</text>
+  <rect class="k-pod-new" x="536" y="171" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="438" y="190" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="202">DeltaNet</text>
+  <rect class="k-pod-new" x="536" y="191" width="14" height="14" rx="3"/>
+  <rect class="k-svc" x="438" y="210" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="484" y="222">attention</text>
+  <rect class="k-pod-new" x="536" y="211" width="14" height="14" rx="3"/>
+  <rect class="k-panel" x="570" y="8" width="132" height="268" rx="8"/>
+  <text class="k-t k-t-b" x="578" y="28">MiniMax-M1</text>
+  <text class="k-t-sm" x="578" y="44">MiniMax, June 2025</text>
+  <text class="k-t-sm k-t-b" x="578" y="60">7 lightning : 1 attn</text>
+  <rect class="k-pod" x="578" y="70" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="82">lightning</text>
+  <rect class="k-pod-new" x="676" y="71" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="578" y="90" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="102">lightning</text>
+  <rect class="k-pod-new" x="676" y="91" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="578" y="110" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="122">lightning</text>
+  <rect class="k-pod-new" x="676" y="111" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="578" y="130" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="142">lightning</text>
+  <rect class="k-pod-new" x="676" y="131" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="578" y="150" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="162">lightning</text>
+  <rect class="k-pod-new" x="676" y="151" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="578" y="170" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="182">lightning</text>
+  <rect class="k-pod-new" x="676" y="171" width="14" height="14" rx="3"/>
+  <rect class="k-pod" x="578" y="190" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="202">lightning</text>
+  <rect class="k-pod-new" x="676" y="191" width="14" height="14" rx="3"/>
+  <rect class="k-svc" x="578" y="210" width="92" height="16" rx="3"/>
+  <text class="k-t-sm k-t-c" x="624" y="222">attention</text>
+  <rect class="k-pod-new" x="676" y="211" width="14" height="14" rx="3"/>
+  <rect class="k-svc" x="10" y="290" width="12" height="12" rx="2"/>
+  <text class="k-t-sm" x="28" y="300">attention layer</text>
+  <rect class="k-pod" x="130" y="290" width="12" height="12" rx="2"/>
+  <text class="k-t-sm" x="148" y="300">linear-time layer (Mamba, DeltaNet, lightning)</text>
+  <rect class="k-pod-new" x="430" y="290" width="12" height="12" rx="2"/>
+  <text class="k-t-sm" x="448" y="300">mixture-of-experts feed-forward</text>
+</svg>
+<figcaption>Five hybrid recipes, drawn as a repeating slice of each model's layer stack (the full models repeat the pattern many times). They differ in the cheap mixer (Mamba, Mamba-2, Gated DeltaNet, lightning attention), in how often a full attention layer appears, and in where the mixture-of-experts feed-forward blocks sit. Ratios are from the makers' papers and model cards.</figcaption>
+</figure>
+
+<p>The sizes behind the figure, as published: Jamba (AI21 Labs, March 2024, Apache 2.0) has 52 billion parameters with 12 billion active and a 256K context; IBM's Granite 4.0 hybrids (October 2025, Apache 2.0) include H-Small at 32 billion and H-Tiny at 7 billion total, both MoE; NVIDIA's Nemotron 3 Nano (December 2025) has 31.6 billion total and 3.2 billion active with a 1M context, and Nemotron 3 Ultra (June 2026) scales the design to 550 billion total and 55 billion active; Qwen3-Next-80B-A3B (September 2025, Apache 2.0) has 80 billion total and 3 billion active with a 262K context, and its design became the basis of Qwen3.5 (February 2026); MiniMax-M1 (June 2025, Apache 2.0) has 456 billion total and 45.9 billion active with a 1M context; Moonshot's Kimi K3 (July 2026) mixes Kimi Delta Attention with gated MLA at 2.8 trillion total and 104 billion active. The <a href="#notable-models">summary table</a> below puts them next to the pure transformers.</p>
+
+<p>Hybrids earn their keep where context is long or traffic is heavy: the smaller cache means more concurrent users per GPU and long conversations without running out of memory, and the linear layers make prefill of long documents cheaper. Their costs are engineering ones: serving engines need kernels for each mixer and must manage two kinds of per-sequence state (a KV cache for the attention layers and a fixed state for the others), which made support arrive later than for plain transformers. You can run a small hybrid yourself: <code>granite4:350m-h</code> in Ollama is a 366 MB hybrid Mamba-transformer, used in the optional lab step.</p>
+
+<h2 id="reasoning-models">Reasoning models: the same architecture, more thinking</h2>
+
+<p>A strong student and a careless one may have the same brain; the difference on a hard exam is that one writes out the working. <strong>Reasoning models</strong> such as OpenAI's o1 (September 2024) and o3, DeepSeek-R1 (20 January 2025), Qwen3 in thinking mode, gpt-oss and every 2026 frontier model are not a new architecture. They are the transformers of this module, dense, MoE or hybrid, trained to produce a long chain of intermediate "thinking" tokens before the final answer, and allowed to spend more of them on harder problems. DeepSeek-R1 used exactly the DeepSeek V3 architecture.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 262" role="img" aria-labelledby="rsn-title rsn-desc">
+  <title id="rsn-title">A reasoning model is the same architecture spending more tokens before it answers</title>
+  <desc id="rsn-desc">Two lanes use the same model. In the first, a question produces a short answer directly. In the second, the model first generates a long run of thinking tokens and then the answer. A panel below explains that the difference comes from reinforcement learning on checkable problems and from an effort setting, and that every thinking token costs a decode step and KV-cache memory.</desc>
+
+  <text class="k-t k-t-b" x="14" y="40">Instant answer</text>
+  <text class="k-t-sm" x="14" y="56">few output tokens</text>
+  <rect class="k-box" x="140" y="26" width="90" height="28" rx="14"/>
+  <text class="k-t-sm k-t-c" x="185" y="44">question</text>
+  <path class="k-line" d="M232 40 H248" marker-end="url(#k-arrow)"/>
+  <rect class="k-cp" x="252" y="20" width="110" height="40" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="307" y="45">same model</text>
+  <path class="k-line" d="M364 40 H380" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod" x="384" y="26" width="80" height="28" rx="14"/>
+  <text class="k-t-sm k-t-c" x="424" y="44">answer</text>
+  <text class="k-t-sm" x="490" y="44">tens of tokens, fast and cheap</text>
+
+  <text class="k-t-sm" x="384" y="88">thinking tokens (often hidden or summarised)</text>
+  <text class="k-t k-t-b" x="14" y="112">Reasoning</text>
+  <text class="k-t-sm" x="14" y="128">thinks first</text>
+  <rect class="k-box" x="140" y="98" width="90" height="28" rx="14"/>
+  <text class="k-t-sm k-t-c" x="185" y="116">question</text>
+  <path class="k-line" d="M232 112 H248" marker-end="url(#k-arrow)"/>
+  <rect class="k-cp" x="252" y="92" width="110" height="40" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="307" y="117">same model</text>
+  <path class="k-line" d="M364 112 H380" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="384" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="404" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="424" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="444" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="464" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="484" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="504" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="524" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="544" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="564" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-box" x="584" y="98" width="16" height="28" rx="8"/>
+  <rect class="k-pod" x="610" y="98" width="90" height="28" rx="14"/>
+  <text class="k-t-sm k-t-c" x="655" y="116">answer</text>
+  <text class="k-t-sm" x="384" y="144">hundreds to tens of thousands of tokens</text>
+
+  <rect class="k-panel" x="10" y="164" width="700" height="92" rx="10"/>
+  <use href="#i-gauge" x="22" y="178" width="34" height="34" class="i-helm"/>
+  <text class="k-t k-t-b" x="66" y="186">Same architecture, different training and budget</text>
+  <text class="k-t-sm" x="66" y="206">Trained with reinforcement learning on problems with checkable answers (module 08).</text>
+  <text class="k-t-sm" x="66" y="224">Effort settings (Claude 5.x, GPT-6, Gemini 4, gpt-oss) choose how long the model thinks.</text>
+  <text class="k-t-sm" x="66" y="242">Every thinking token is a decode step and a KV-cache entry, so cheap long context matters.</text>
+</svg>
+<figcaption>Nothing new is bolted on: a reasoning model is a transformer (dense, MoE or hybrid) that has learned to write out intermediate steps before its answer, and is allowed to spend more tokens on harder questions. The architecture work in this module, smaller KV caches, sparse and linear-time attention and faster decoding, is what makes those long thinking traces affordable.</figcaption>
+</figure>
+
+<p>What changes is training and budget. Reasoning behaviour comes from reinforcement learning on problems whose answers can be checked automatically (maths with known results, code with tests), with methods such as GRPO that <a href="08-training-llms.html">module 08</a> explains. At inference the model's thinking length is controlled by a setting: an <code>effort</code> level on Anthropic's Claude 5.x models, <code>reasoning_effort</code> on OpenAI's GPT-6 models, a thinking level on Gemini 4, low, medium or high reasoning on gpt-oss, and a thinking on or off switch on Qwen3's hybrid models. Spending more computation at answer time to get better answers is called <strong>test-time compute</strong>.</p>
+
+<p>That is where architecture matters again. A reasoning trace of 20,000 tokens is 20,000 decode steps, each reading the weights and a growing KV cache. Everything that makes long generation cheap makes reasoning cheap: GQA and MLA shrink the cache, sliding-window, sparse and linear-time layers cap it, MoE cuts the compute per step, and multi-token prediction (next section) speeds up decoding. It is no accident that the models built for long thinking, such as DeepSeek V4, Kimi K3 and Qwen3.5, are also the ones with the most aggressive attention and cache designs.</p>
+
+<h2 id="other-directions">Multi-token prediction and other directions</h2>
+
+<h3 id="multi-token-prediction">Multi-token prediction</h3>
+
+<p>Standard LLMs learn to predict one next token. <strong>Multi-token prediction</strong> (MTP) adds extra heads or small extra modules that also predict the token after next, and sometimes further. Meta researchers (2024) found this gives a richer training signal, especially for code. DeepSeek V3 trains with one extra MTP module that predicts a second token from the main model's hidden state and the first predicted token. At inference the extra prediction can be thrown away, or used as a built-in draft for <strong>speculative decoding</strong>: guess two tokens, verify both in one pass, and keep the guess when it is right, which DeepSeek reports is most of the time. <a href="10-inference-serving.html">Module 10</a> explains speculative decoding with separate draft models, Medusa and EAGLE.</p>
+
+<h3 id="diffusion-lms">Diffusion language models</h3>
+
+<p>Image models generate by starting from noise and refining the whole picture over a few dozen steps (<a href="07-generative-architectures.html">module 07</a>). <strong>Diffusion language models</strong> try the same with text: start from a sequence of masked or noisy tokens and fill in many positions in parallel over a number of denoising steps, instead of writing strictly left to right. Because each step updates many tokens at once, they can be much faster per answer, and they can revise earlier parts of a draft.</p>
+
+<ul>
+  <li><strong>Inception Mercury</strong> (February 2025) was the first commercial-scale diffusion LLM; Mercury 2 (24 February 2026) is a reasoning diffusion model with a 128K context that Inception says generates about 1,000 tokens per second.</li>
+  <li><strong>Gemini Diffusion</strong> was shown by Google DeepMind on 20 May 2025 and in late 2026 is still an experimental demo with no public API.</li>
+  <li><strong>LLaDA</strong> (Ant Group and Renmin University; 8B in 2025, LLaDA2.0 in November 2025 with a 100B MoE) and Google's <strong>DiffusionGemma</strong> (10 June 2026; a 26B MoE with 3.8B active, Apache 2.0) are open-weight examples. Google says DiffusionGemma's quality is below Gemma 4's.</li>
+</ul>
+
+<p>As of December 2026 diffusion LMs are fast and promising, but the best quality on hard reasoning still comes from autoregressive models; treat them as a direction to watch, and a good fit where latency matters more than the last points of quality.</p>
+
+<h3 id="experiments">Hyper-connections and other experiments</h3>
+
+<ul>
+  <li><strong>Hyper-connections.</strong> Instead of a single residual stream, keep several parallel streams and learn how layers read from and write to them (ByteDance researchers, ICLR 2025). DeepSeek V4 uses a constrained version, manifold-constrained hyper-connections (mHC), together with the Muon optimiser and FP4 expert weights.</li>
+  <li><strong>Byte- and patch-level models</strong> that drop the fixed tokeniser and group raw bytes dynamically, such as Meta's Byte Latent Transformer (December 2024), aimed at robustness to spelling and many languages.</li>
+  <li><strong>New fixed-state mixers</strong> (more delta-rule variants, test-time-training layers that update a small network as they read) are published monthly. Most will not survive; the ones that do usually appear first in a hybrid from a lab with its own serving stack.</li>
+</ul>
+
+<table>
+  <thead><tr><th>Technique</th><th>Status in December 2026</th><th>Evidence</th></tr></thead>
+  <tbody>
+    <tr><td>Pre-norm RMSNorm, SwiGLU, RoPE</td><td>Proven, near-universal</td><td>Every major open model family</td></tr>
+    <tr><td>Grouped-query attention</td><td>Proven, standard</td><td>Llama, Qwen, Mistral, Gemma, gpt-oss</td></tr>
+    <tr><td>FlashAttention-style kernels</td><td>Proven, standard</td><td>Default in PyTorch and every serving engine</td></tr>
+    <tr><td>Mixture of experts</td><td>Proven at the largest scale</td><td>Most large open models; Gemini 4 Argon's model card</td></tr>
+    <tr><td>Multi-head latent attention</td><td>Proven in production</td><td>DeepSeek V3, Kimi K2 and K3 (gated variant)</td></tr>
+    <tr><td>Sliding-window and local-global mixes</td><td>Proven</td><td>Gemma 3, gpt-oss, Llama 4</td></tr>
+    <tr><td>Learned sparse attention (DSA and others)</td><td>In production, still evolving</td><td>DeepSeek V3.2, GLM-5.3, DeepSeek V4, MiniMax-M3</td></tr>
+    <tr><td>SSM and linear-attention hybrids</td><td>In production, growing fast</td><td>Granite 4.0, Nemotron 3, Qwen3-Next and Qwen3.5, MiniMax-M1, Kimi K3</td></tr>
+    <tr><td>Multi-token prediction</td><td>In production</td><td>DeepSeek V3 and later</td></tr>
+    <tr><td>Diffusion language models</td><td>Early production, quality gap</td><td>Mercury 2, DiffusionGemma; Gemini Diffusion experimental</td></tr>
+    <tr><td>Pure SSMs, RWKV, xLSTM as full replacements</td><td>Experimental for frontier use</td><td>Competitive at small and mid sizes</td></tr>
+    <tr><td>Hyper-connections, byte-level models</td><td>Experimental, first production use</td><td>DeepSeek V4 (mHC); research models</td></tr>
+  </tbody>
+</table>
+
+<h2 id="anatomy">The anatomy of current open models</h2>
+
+<p>Open-weight models publish their architecture in a <code>config.json</code> next to the weights, so you can compare them layer by layer. The table lines up the choices that this module explained for the families that defined 2024 to 2025 open models. Numbers come from each model's published config and model card.</p>
+
+<table>
+  <thead><tr><th>Model</th><th>Layers and width</th><th>Attention</th><th>Positions and context</th><th>Feed-forward</th><th>Other details</th></tr></thead>
+  <tbody>
+    <tr><td>Llama 3.1 8B (Meta, July 2024)</td><td>32 layers, <code>d_model</code> 4,096</td><td>GQA: 32 query heads, 8 KV heads, head dimension 128; full attention in every layer</td><td>RoPE, base 500,000, "llama3" scaling from 8K; 128K</td><td>Dense SwiGLU, width 14,336</td><td>Pre-norm RMSNorm; vocabulary 128,256 tokens</td></tr>
+    <tr><td>Mixtral 8x7B (Mistral, December 2023)</td><td>32 layers, <code>d_model</code> 4,096</td><td>GQA: 32 query heads, 8 KV heads</td><td>RoPE; 32K</td><td>MoE: 8 experts, top-2</td><td>46.7B total, 12.9B active; Apache 2.0</td></tr>
+    <tr><td>DeepSeek V3 (DeepSeek, December 2024)</td><td>61 layers, <code>d_model</code> 7,168</td><td>MLA: 128 heads, cached latent of 512 plus a 64-dimension RoPE key</td><td>RoPE with YaRN; 128K</td><td>First 3 layers dense; then MoE with 256 routed experts (top-8) and 1 shared</td><td>Multi-token prediction module; sigmoid routing with bias-based balancing; trained in FP8</td></tr>
+    <tr><td>Qwen3-235B-A22B (Alibaba, April 2025)</td><td>94 layers, <code>d_model</code> 4,096</td><td>GQA: 64 query heads, 4 KV heads; QK-norm</td><td>RoPE, base 1,000,000; 32K native, 128K with YaRN</td><td>MoE: 128 experts, top-8, no shared expert</td><td>No biases in attention; hybrid thinking and non-thinking modes</td></tr>
+    <tr><td>Llama 4 Maverick (Meta, April 2025)</td><td>Not restated here; see the model card</td><td>GQA</td><td>iRoPE: RoPE layers interleaved with layers without positional encoding; 1M</td><td>Dense and MoE layers alternate; MoE: 128 routed experts, 1 per token, plus a shared expert</td><td>Early-fusion multimodal (text and images in one token stream)</td></tr>
+    <tr><td>gpt-oss-120b (OpenAI, August 2025)</td><td>36 layers, <code>d_model</code> 2,880</td><td>GQA: 64 query heads, 8 KV heads, head dimension 64; full and 128-token banded layers alternate; learned attention sinks</td><td>RoPE with YaRN; 128K</td><td>MoE: 128 experts, top-4</td><td>Expert weights in 4-bit MXFP4; fits one 80 GB GPU; Apache 2.0</td></tr>
+    <tr><td>Gemma 3 27B (Google, March 2025)</td><td>62 layers, <code>d_model</code> 5,376</td><td>GQA: 32 query heads, 16 KV heads; 5 sliding-window layers (1,024 tokens) per global layer; QK-norm</td><td>RoPE; 128K</td><td>Dense gated feed-forward</td><td>Vocabulary 262,144 tokens; vision encoder for images</td></tr>
+    <tr><td>Qwen3-Next-80B-A3B (Alibaba, September 2025)</td><td>48 layers, <code>d_model</code> 2,048</td><td>Hybrid: 3 Gated DeltaNet layers per gated attention layer (16 query heads, 2 KV heads)</td><td>RoPE in the attention layers; 262K native</td><td>MoE in every layer: 512 experts, 10 routed plus 1 shared</td><td>80B total, 3B active; the basis of Qwen3.5</td></tr>
+  </tbody>
+</table>
+
+<p>Read across a row and you can predict how a model behaves in production. Llama 3.1 8B is the plain reference design: easy to serve anywhere, with a sizeable KV cache at long context. gpt-oss-120b combines four of this module's ideas (MoE, GQA, banded attention and sinks) plus aggressive quantisation to put a 117B model on one GPU. DeepSeek V3 spends complexity on MLA and fine-grained MoE to make a 671B model cheap per token. Qwen3-Next and the 2026 models after it move most layers to linear-time mixers. The 2026 releases go further still: DeepSeek V4 replaces MLA with a hybrid of compressed sparse attention and heavily compressed attention and adds hyper-connections; Kimi K3 mixes Kimi Delta Attention with gated MLA; Gemma 4 (April 2026, Apache 2.0) offers both dense (31B and the small E2B and E4B) and MoE (26B-A4B) sizes.</p>
+
+<h3 id="reading-configs">Reading a model's config</h3>
+
+<p>You do not need a paper to know a model's architecture: its <code>config.json</code> on Hugging Face says most of it. Here are the key fields from Llama 3.1 8B's published config:</p>
+
+<pre class="code" data-lang="JSON"><code>{
+  "architectures": ["LlamaForCausalLM"],
+  "hidden_size": 4096,
+  "intermediate_size": 14336,
+  "num_hidden_layers": 32,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 8,
+  "hidden_act": "silu",
+  "max_position_embeddings": 131072,
+  "rope_theta": 500000.0,
+  "rope_scaling": {
+    "rope_type": "llama3",
+    "factor": 8.0,
+    "low_freq_factor": 1.0,
+    "high_freq_factor": 4.0,
+    "original_max_position_embeddings": 8192
+  },
+  "rms_norm_eps": 1e-05,
+  "vocab_size": 128256,
+  "torch_dtype": "bfloat16"
+}</code></pre>
+
+<p>And the MoE and attention fields that make DeepSeek V3 different:</p>
+
+<pre class="code" data-lang="JSON"><code>{
+  "num_hidden_layers": 61,
+  "hidden_size": 7168,
+  "num_attention_heads": 128,
+  "kv_lora_rank": 512,
+  "q_lora_rank": 1536,
+  "qk_rope_head_dim": 64,
+  "qk_nope_head_dim": 128,
+  "v_head_dim": 128,
+  "n_routed_experts": 256,
+  "n_shared_experts": 1,
+  "num_experts_per_tok": 8,
+  "moe_intermediate_size": 2048,
+  "first_k_dense_replace": 3,
+  "num_nextn_predict_layers": 1
+}</code></pre>
+
+<table>
+  <thead><tr><th>Field (names vary by family)</th><th>Tells you</th><th>Why you care</th></tr></thead>
+  <tbody>
+    <tr><td><code>num_attention_heads</code> and <code>num_key_value_heads</code></td><td>MHA if equal, GQA if KV heads are fewer, MQA if 1</td><td>KV-cache size: multiply by layers, head dimension, 2 and bytes per value</td></tr>
+    <tr><td><code>kv_lora_rank</code>, <code>qk_rope_head_dim</code></td><td>Multi-head latent attention and its cached sizes</td><td>MLA caches <code>kv_lora_rank + qk_rope_head_dim</code> numbers per token per layer</td></tr>
+    <tr><td><code>sliding_window</code>, <code>layer_types</code></td><td>Window size and which layers are local or full attention</td><td>Only full-attention layers keep the whole context in cache</td></tr>
+    <tr><td><code>num_experts</code> or <code>n_routed_experts</code>, <code>num_experts_per_tok</code>, <code>n_shared_experts</code></td><td>MoE layout: how many experts, how many per token</td><td>Total parameters set memory; active ones set speed</td></tr>
+    <tr><td><code>max_position_embeddings</code>, <code>rope_theta</code>, <code>rope_scaling</code></td><td>Context length and how it was extended (YaRN, llama3, linear)</td><td>Whether long context is native or stretched, and how much to trust it</td></tr>
+    <tr><td><code>intermediate_size</code>, <code>moe_intermediate_size</code>, <code>hidden_act</code></td><td>Feed-forward width and activation (silu means SwiGLU in these families)</td><td>Where most dense parameters live</td></tr>
+    <tr><td><code>num_nextn_predict_layers</code></td><td>Multi-token prediction modules</td><td>Built-in drafts for speculative decoding</td></tr>
+    <tr><td><code>tie_word_embeddings</code></td><td>Whether the input and output embeddings share weights</td><td>Parameter count, especially in small models</td></tr>
+  </tbody>
+</table>
+
+<h2 id="notable-models">Architecture of notable 2025 to 2026 models</h2>
+
+<p>The summary below lists architecture facts the makers have published, as of December 2026. "Not published" means the vendor has not disclosed it; ignore rumoured numbers. <a href="11-language-models.html">Module 11</a> compares these families on capabilities and licences, and covers how to choose, and the <a href="models.html">AI model catalog</a> lists more than 300 models with their architecture, size and licence.</p>
+
+<table>
+  <thead><tr><th>Model</th><th>Developer</th><th>Open or proprietary</th><th>Architecture</th><th>Size and context</th><th>Released</th><th>Best for</th></tr></thead>
+  <tbody>
+    <tr><td>gpt-oss-120b, gpt-oss-20b</td><td>OpenAI</td><td>Open weights (Apache 2.0)</td><td>MoE (128 or 32 experts, top-4), GQA, alternating banded and full attention, attention sinks</td><td>117B total, 5.1B active; 21B total, 3.6B active; 128K</td><td>5 August 2025</td><td>Open reasoning on one 80 GB GPU (120b) or a 16 GB machine (20b)</td></tr>
+    <tr><td>DeepSeek V3 and R1</td><td>DeepSeek</td><td>Open weights (MIT)</td><td>MLA, DeepSeekMoE (256 routed, 1 shared, top-8), multi-token prediction</td><td>671B total, 37B active; 128K</td><td>December 2024 and 20 January 2025</td><td>Strong open general model (V3) and open reasoning (R1)</td></tr>
+    <tr><td>DeepSeek V3.2</td><td>DeepSeek</td><td>Open weights (MIT)</td><td>V3 design plus DeepSeek Sparse Attention</td><td>671B total, 37B active; 128K</td><td>Late 2025</td><td>Cheaper long-context use of the V3 family</td></tr>
+    <tr><td>DeepSeek V4-Pro and V4-Flash</td><td>DeepSeek</td><td>Open weights (MIT)</td><td>MoE with FP4 experts, hybrid compressed sparse and heavily compressed attention, manifold-constrained hyper-connections</td><td>1.6T total, 49B active; 284B total, 13B active; 1M</td><td>24 April 2026</td><td>Open frontier-class work at million-token context</td></tr>
+    <tr><td>Llama 4 Scout and Maverick</td><td>Meta</td><td>Open weights (Llama 4 Community Licence)</td><td>MoE (16 experts; 128 routed plus shared), iRoPE, early-fusion multimodal</td><td>109B total, 17B active, 10M; 400B total, 17B active, 1M</td><td>5 April 2025</td><td>Multimodal and very long context</td></tr>
+    <tr><td>Muse Spark Open</td><td>Meta</td><td>Open weights (Muse Model License, limited commercial terms)</td><td>MoE: 256 experts, top-8</td><td>816B total, 42B active; 1M</td><td>15 October 2026</td><td>Meta's open model after the move from Llama to Muse</td></tr>
+    <tr><td>Qwen3 family</td><td>Alibaba</td><td>Open weights (Apache 2.0)</td><td>Dense (0.6B to 32B) and MoE (30B-A3B, 235B-A22B), GQA, QK-norm, hybrid thinking</td><td>Up to 235B total, 22B active; 32K native, 128K with YaRN</td><td>29 April 2025</td><td>General purpose at every size, including laptops</td></tr>
+    <tr><td>Qwen3-Next-80B-A3B</td><td>Alibaba</td><td>Open weights (Apache 2.0)</td><td>Gated DeltaNet and gated attention 3:1, 512-expert MoE</td><td>80B total, 3B active; 262K</td><td>11 September 2025</td><td>Very fast long-context inference</td></tr>
+    <tr><td>Qwen3.5</td><td>Alibaba</td><td>Open weights</td><td>Qwen3-Next design, natively multimodal, MoE and dense</td><td>Up to 397B total, 17B active; dense 0.8B to 27B; 262K</td><td>February 2026</td><td>General open family with vision</td></tr>
+    <tr><td>Gemma 4</td><td>Google</td><td>Open weights (Apache 2.0)</td><td>Dense (E2B, E4B, 31B) and MoE (26B-A4B); multimodal input</td><td>Up to 31B; 128K or 256K</td><td>2 April 2026</td><td>On-device to single-GPU deployments</td></tr>
+    <tr><td>Mistral Small 4</td><td>Mistral AI</td><td>Open weights (Apache 2.0)</td><td>MoE</td><td>119B total; 256K</td><td>March 2026</td><td>Efficient open model for self-hosting</td></tr>
+    <tr><td>Mistral Large 4</td><td>Mistral AI</td><td>Open weights (custom Mistral licence; hosting it as a service needs a licence)</td><td>MoE: 128 experts, 4 active plus 1 shared</td><td>1T total, 49B active; 1M</td><td>October 2026</td><td>Large European open-weight model</td></tr>
+    <tr><td>Kimi K2 and K3</td><td>Moonshot AI</td><td>Open weights (modified MIT; custom K3 licence)</td><td>K2: MLA and fine-grained MoE; K3: Kimi Delta Attention and gated MLA hybrid, MoE</td><td>1T total, 32B active; 2.8T total, 104B active, 1M</td><td>July 2025; July 2026</td><td>Agentic coding and tool use</td></tr>
+    <tr><td>GLM-4.5 and GLM-5.3</td><td>Zhipu AI (Z.ai)</td><td>Open weights (MIT; custom GLM-5.3 licence)</td><td>MoE; GLM-5.3 adds DeepSeek Sparse Attention</td><td>355B total, 32B active; 753B total</td><td>July 2025; August 2026</td><td>Agents and coding</td></tr>
+    <tr><td>MiniMax-M1 and M3</td><td>MiniMax</td><td>Open weights (Apache 2.0; minimax-community)</td><td>M1: lightning and softmax attention 7:1, MoE; M3: MiniMax Sparse Attention, MoE</td><td>456B total, 45.9B active; 428B total, about 23B active; both 1M</td><td>June 2025; June 2026</td><td>Long-context reasoning</td></tr>
+    <tr><td>Granite 4.0</td><td>IBM</td><td>Open weights (Apache 2.0)</td><td>Mamba-2 and attention 9:1; MoE in H-Small and H-Tiny</td><td>32B and 7B total, smaller sizes too</td><td>2 October 2025</td><td>Low-memory enterprise and local use</td></tr>
+    <tr><td>Nemotron 3 Nano and Ultra</td><td>NVIDIA</td><td>Open weights (NVIDIA licence, reported; OpenMDW 1.1)</td><td>Mamba-2, MoE and a few attention layers</td><td>31.6B total, 3.2B active, 1M; 550B total, 55B active</td><td>15 December 2025; 4 June 2026</td><td>Fast agents; large open hybrid</td></tr>
+    <tr><td>Command A+</td><td>Cohere</td><td>Open weights (Apache 2.0)</td><td>MoE</td><td>218B total, 25B active; 128K</td><td>20 May 2026</td><td>Enterprise RAG and agents</td></tr>
+    <tr><td>Ergo</td><td>Amazon</td><td>Open weights (Amazon Ergo Open-Weights Licence)</td><td>MoE, always reasons</td><td>1.1T total, 55B active; 1M</td><td>1 December 2026</td><td>Amazon's open frontier-class model</td></tr>
+    <tr><td>Olmo 3</td><td>Ai2</td><td>Fully open (Apache 2.0, with data, code and checkpoints)</td><td>Dense transformer</td><td>7B and 32B</td><td>November 2025</td><td>Research and full transparency</td></tr>
+    <tr><td>MAI-Thinking-1</td><td>Microsoft</td><td>Proprietary (public preview in Foundry)</td><td>MoE; Microsoft's first reasoning model</td><td>35B active, total not published; 256K</td><td>Preview 12 August 2026</td><td>Reasoning inside Microsoft's platform</td></tr>
+    <tr><td>Gemini 4 (Argon, Carbon, Neon, Hydrogen)</td><td>Google</td><td>Proprietary</td><td>Argon's model card describes a sparse MoE; others not published</td><td>Not published; 1M context for Argon and Neon</td><td>Autumn 2026</td><td>Frontier reasoning (Carbon) to fast and cheap (Hydrogen)</td></tr>
+    <tr><td>Claude 5.x (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5)</td><td>Anthropic</td><td>Proprietary</td><td>Not published</td><td>Not published; 1M context</td><td>September to November 2026</td><td>Frontier reasoning, coding and agents</td></tr>
+    <tr><td>GPT-6 family (Luna, Terra, Sol, Astra)</td><td>OpenAI</td><td>Proprietary</td><td>Not published</td><td>Not published; 1.05M context</td><td>September to December 2026</td><td>Frontier reasoning, agents, multimodal input</td></tr>
+    <tr><td>Grok 4.7</td><td>xAI</td><td>Proprietary</td><td>Not published</td><td>Not published; 500K context</td><td>21 September 2026</td><td>General frontier use</td></tr>
+  </tbody>
+</table>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Technique</th><th>Fixes</th><th>Costs or risks</th><th>Used by (examples)</th></tr></thead>
+  <tbody>
+    <tr><td>SwiGLU, RMSNorm, pre-norm, QK-norm</td><td>Quality per parameter, training stability</td><td>Nothing significant</td><td>Nearly every modern LLM</td></tr>
+    <tr><td>Grouped-query attention</td><td>KV-cache size, decode speed</td><td>Slight quality loss against MHA</td><td>Llama 3 and 4, Qwen3, Mistral, Gemma, gpt-oss</td></tr>
+    <tr><td>Multi-head latent attention</td><td>KV cache, many times smaller</td><td>Complex kernels and serving support</td><td>DeepSeek V3, Kimi K2</td></tr>
+    <tr><td>Sliding-window and local-global layouts</td><td>Cost and cache growth with length</td><td>Weaker exact recall unless some layers stay global</td><td>Gemma 3, gpt-oss, Mistral 7B</td></tr>
+    <tr><td>Learned sparse attention</td><td>Attention cost at very long context</td><td>New kernels; still evolving</td><td>DeepSeek V3.2 and V4, GLM-5.3, MiniMax-M3</td></tr>
+    <tr><td>FlashAttention</td><td>Memory traffic and memory use of attention</td><td>None for the user; exact result</td><td>Every training and serving stack</td></tr>
+    <tr><td>RoPE scaling, YaRN, long-context training</td><td>Context beyond the pretraining length</td><td>Effective context can trail the advertised one</td><td>Llama 3.1, Qwen3, DeepSeek V3, gpt-oss</td></tr>
+    <tr><td>Mixture of experts</td><td>Compute per token for a given capacity</td><td>Memory for all experts, load balancing, all-to-all communication</td><td>DeepSeek, Qwen3, Llama 4, gpt-oss, Kimi, Mistral Large 4</td></tr>
+    <tr><td>State space and linear-attention layers</td><td>Constant memory and work per token</td><td>Weaker exact recall on their own</td><td>Mamba, RWKV; inside hybrids</td></tr>
+    <tr><td>Hybrids</td><td>Long context and throughput with most of attention's recall</td><td>Two kinds of state to serve; newer tooling</td><td>Granite 4.0, Nemotron 3, Qwen3-Next, Qwen3.5, MiniMax-M1, Kimi K3</td></tr>
+    <tr><td>Reasoning (test-time compute)</td><td>Accuracy on hard, checkable problems</td><td>Many more output tokens: latency and cost</td><td>o-series, DeepSeek-R1, gpt-oss, all 2026 frontier models</td></tr>
+    <tr><td>Multi-token prediction</td><td>Training signal and decode speed</td><td>Extra modules to train</td><td>DeepSeek V3 and later</td></tr>
+    <tr><td>Diffusion language models</td><td>Generation speed, parallel decoding</td><td>Quality gap on hard reasoning</td><td>Mercury 2, DiffusionGemma, LLaDA</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: build a mixture-of-experts layer, grouped-query attention and a state space recurrence</h2>
+<p class="lab-goal">Goal: implement the three mechanisms at the heart of this module in PyTorch on your CPU and measure them. You build a top-2 mixture-of-experts layer with 8 experts, watch a skewed router collapse and a load-balancing loss fix it, and compare total and active parameters; you implement grouped-query attention, check it against PyTorch's built-in version, and compute KV-cache sizes from published configs; and you run a selective state space recurrence token by token and time it against attention as the context grows. An optional last step runs a small hybrid Mamba-transformer in Ollama. You need Python 3.12 or 3.13 and about 1 GB of disk for PyTorch; no GPU. It takes about 30 minutes. The pins are <code>torch==2.15.0</code> and <code>numpy==2.5.5</code>; every output below was produced with exactly these on Python 3.12, and timings will differ on your machine.</p>
+<ol class="steps">
+<li>
+<p>Create the lab folder and a virtual environment, and install the pinned packages. On macOS, PyTorch wheels need macOS 14 or later. On Linux, install PyTorch from its CPU-only index, which is a much smaller download than the default build with GPU libraries.</p>
+<pre class="shell"><code>mkdir -p ~/ai-lab/06 &amp;&amp; cd ~/ai-lab/06
+python3 -m venv .venv
+source .venv/bin/activate
+pip install numpy==2.5.5
+# macOS
+pip install torch==2.15.0
+# Linux: the CPU-only build instead
+pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+python -c "import torch, numpy; print(torch.__version__, numpy.__version__)"</code></pre>
+<pre class="output"><code>2.15.0 2.5.5</code></pre>
+</li>
+<li>
+<p>Write the mixture-of-experts layer. Each expert is a small SwiGLU block (<code>d_model</code> 64, width 256); the router is one linear layer that scores 8 experts; each token goes to its top 2, with the two scores rescaled to sum to 1. The layer also returns the Switch Transformer load-balancing loss, <code>N × Σ f_i × P_i</code>. The script runs a batch of 4 sequences of 256 tokens through it, then deliberately skews the router towards expert 0, then trains only the router on the balancing loss for 200 steps, printing a routing histogram each time. Finally it counts parameters.</p>
+<pre class="shell"><code>cat &gt; moe.py &lt;&lt;'EOF'
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.manual_seed(0)
+D_MODEL, D_FF, N_EXPERTS, TOP_K = 64, 256, 8, 2
+
+
+class Expert(nn.Module):
+    # One expert is an ordinary SwiGLU feed-forward block.
+    def __init__(self):
+        super().__init__()
+        self.gate = nn.Linear(D_MODEL, D_FF, bias=False)
+        self.up = nn.Linear(D_MODEL, D_FF, bias=False)
+        self.down = nn.Linear(D_FF, D_MODEL, bias=False)
+
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+
+class MoE(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.router = nn.Linear(D_MODEL, N_EXPERTS, bias=False)
+        self.experts = nn.ModuleList(Expert() for _ in range(N_EXPERTS))
+
+    def forward(self, x):
+        # x: [tokens, d_model]. The router scores every expert for every token.
+        probs = F.softmax(self.router(x), dim=-1)
+        weights, chosen = probs.topk(TOP_K, dim=-1)
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+        out = torch.zeros_like(x)
+        for e, expert in enumerate(self.experts):
+            rows, slot = (chosen == e).nonzero(as_tuple=True)
+            if rows.numel():
+                out[rows] += weights[rows, slot, None] * expert(x[rows])
+        # Load-balancing loss (Switch Transformer style): N * sum(f_i * P_i).
+        f = F.one_hot(chosen, N_EXPERTS).float().sum(dim=1).mean(dim=0) / TOP_K
+        p = probs.mean(dim=0)
+        aux = N_EXPERTS * (f * p).sum()
+        return out, chosen, aux
+
+
+def histogram(chosen, title):
+    counts = torch.bincount(chosen.flatten(), minlength=N_EXPERTS)
+    print(title)
+    for e, c in enumerate(counts.tolist()):
+        print(f"  expert {e}: {c:5d} {'#' * (c // 20)}")
+
+
+moe = MoE()
+# Real hidden states share common directions, so add one to every token.
+shared = torch.randn(D_MODEL)
+x = torch.randn(4, 256, D_MODEL) + 0.5 * shared
+tokens = x.reshape(-1, D_MODEL)
+out, chosen, aux = moe(tokens)
+print("input", tuple(x.shape), "-&gt; tokens", tuple(tokens.shape), "-&gt; output", tuple(out.shape))
+histogram(chosen, f"routing of {tokens.shape[0]} tokens x top-{TOP_K} (random router), aux loss {aux.item():.3f}")
+
+# Make the router lazy: push most tokens towards expert 0.
+with torch.no_grad():
+    moe.router.weight[0] += 0.5 * shared / shared.norm()
+_, chosen, aux = moe(tokens)
+histogram(chosen, f"skewed router, aux loss {aux.item():.3f}")
+
+# Train the router on the balancing loss alone for 200 steps.
+opt = torch.optim.Adam(moe.router.parameters(), lr=0.01)
+for step in range(200):
+    _, chosen, aux = moe(tokens)
+    opt.zero_grad()
+    aux.backward()
+    opt.step()
+_, chosen, aux = moe(tokens)
+histogram(chosen, f"after 200 balancing steps, aux loss {aux.item():.3f}")
+
+# Parameter counts: total versus active per token.
+expert_params = sum(p.numel() for p in moe.experts[0].parameters())
+router_params = moe.router.weight.numel()
+total = sum(p.numel() for p in moe.parameters())
+active = TOP_K * expert_params + router_params
+print(f"\none dense SwiGLU block (same size as one expert): {expert_params:,} parameters")
+print(f"MoE layer total: {total:,}  active per token: {active:,} ({active / total:.0%})")
+for name, t, a in [("gpt-oss-120b", 117, 5.1), ("DeepSeek V3", 671, 37),
+                   ("Llama 4 Maverick", 400, 17), ("Qwen3-235B-A22B", 235, 22)]:
+    print(f"{name:17s} {t:4d}B total, {a:5.1f}B active = {a / t:5.1%} of the weights per token")
+EOF
+python moe.py</code></pre>
+<pre class="output"><code>input (4, 256, 64) -&gt; tokens (1024, 64) -&gt; output (1024, 64)
+routing of 1024 tokens x top-2 (random router), aux loss 1.051
+  expert 0:   232 ###########
+  expert 1:   438 #####################
+  expert 2:   241 ############
+  expert 3:   219 ##########
+  expert 4:   277 #############
+  expert 5:   321 ################
+  expert 6:   182 #########
+  expert 7:   138 ######
+skewed router, aux loss 2.199
+  expert 0:   997 #################################################
+  expert 1:   315 ###############
+  expert 2:   114 #####
+  expert 3:   119 #####
+  expert 4:   137 ######
+  expert 5:   203 ##########
+  expert 6:    90 ####
+  expert 7:    73 ###
+after 200 balancing steps, aux loss 1.000
+  expert 0:   255 ############
+  expert 1:   257 ############
+  expert 2:   258 ############
+  expert 3:   257 ############
+  expert 4:   252 ############
+  expert 5:   256 ############
+  expert 6:   257 ############
+  expert 7:   256 ############
+
+one dense SwiGLU block (same size as one expert): 49,152 parameters
+MoE layer total: 393,728  active per token: 98,816 (25%)
+gpt-oss-120b       117B total,   5.1B active =  4.4% of the weights per token
+DeepSeek V3        671B total,  37.0B active =  5.5% of the weights per token
+Llama 4 Maverick   400B total,  17.0B active =  4.2% of the weights per token
+Qwen3-235B-A22B    235B total,  22.0B active =  9.4% of the weights per token</code></pre>
+<p>Read the three histograms. With a random router the 2,048 routing slots (1,024 tokens × 2) are spread unevenly but tolerably, and the auxiliary loss is close to its minimum of 1.0. The skewed router sends 997 of the 1,024 tokens to expert 0 (an expert can be chosen at most once per token) and the loss jumps to 2.2: this is the collapse the balancing loss exists to prevent. After 200 steps that minimise only the balancing loss, every expert gets about 256 slots and the loss is back to 1.000. In real training the balancing term is added to the language-modelling loss with a small weight, so it nudges rather than dictates.</p>
+<p>The parameter counts are the "total versus active" story in miniature: the layer holds 8 experts' worth of parameters (393,728) but each token uses 2 experts plus the tiny router (98,816, 25%). The last four lines do the same division for real models from their published total and active sizes.</p>
+</li>
+<li>
+<p>Change the design and predict the result before you run it. Double the experts to 16 while keeping top-2: the memory for the layer doubles, the compute per token does not. The <code>sed</code> command edits the settings line and keeps a backup.</p>
+<pre class="shell"><code>sed -i.bak 's/64, 256, 8, 2/64, 256, 16, 2/' moe.py
+python moe.py | grep -A1 "one dense"
+mv moe.py.bak moe.py</code></pre>
+<pre class="output"><code>one dense SwiGLU block (same size as one expert): 49,152 parameters
+MoE layer total: 787,456  active per token: 99,328 (13%)</code></pre>
+<p>Total parameters doubled; active parameters grew only by the router's extra 512 weights. That is how MoE models reach a trillion parameters while each token costs about as much as a 30B to 50B dense model.</p>
+</li>
+<li>
+<p>Now grouped-query attention. The script projects 8 query heads but only 2 key and value heads, shares each key and value head across a group of 4 query heads, and checks the result against PyTorch's own GQA path (<code>enable_gqa=True</code>). Then it computes KV-cache sizes with the formula from the attention-variants section, using the published configurations of Llama 3.1 8B and DeepSeek V3.</p>
+<pre class="shell"><code>cat &gt; gqa.py &lt;&lt;'EOF'
+import torch
+import torch.nn.functional as F
+
+torch.manual_seed(0)
+B, T, D_MODEL, H_Q, H_KV = 1, 16, 512, 8, 2
+HEAD = D_MODEL // H_Q
+GROUP = H_Q // H_KV
+
+x = torch.randn(B, T, D_MODEL)
+wq = torch.nn.Linear(D_MODEL, H_Q * HEAD, bias=False)
+wk = torch.nn.Linear(D_MODEL, H_KV * HEAD, bias=False)
+wv = torch.nn.Linear(D_MODEL, H_KV * HEAD, bias=False)
+
+# Shapes: [batch, heads, tokens, head_dim]. Only 2 K and V heads are computed.
+q = wq(x).view(B, T, H_Q, HEAD).transpose(1, 2)
+k = wk(x).view(B, T, H_KV, HEAD).transpose(1, 2)
+v = wv(x).view(B, T, H_KV, HEAD).transpose(1, 2)
+print("q", tuple(q.shape), " k", tuple(k.shape), " v", tuple(v.shape))
+
+# Grouped-query attention: each K/V head is shared by GROUP query heads.
+k_shared = k.repeat_interleave(GROUP, dim=1)
+v_shared = v.repeat_interleave(GROUP, dim=1)
+out = F.scaled_dot_product_attention(q, k_shared, v_shared, is_causal=True)
+builtin = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+print("output", tuple(out.shape), " matches PyTorch's enable_gqa:", torch.allclose(out, builtin, atol=1e-5))
+
+
+def kv_cache_bytes(layers, kv_heads, head_dim, tokens, bytes_per_value=2):
+    # Two tensors (K and V) per layer, each kv_heads x head_dim per token.
+    return 2 * layers * kv_heads * head_dim * tokens * bytes_per_value
+
+
+GiB = 1024 ** 3
+ctx = 131072
+print(f"\nLlama 3.1 8B (32 layers, 32 query heads, head dim 128), BF16, {ctx:,} tokens:")
+for name, kv_heads in [("multi-head (32 KV heads)", 32), ("grouped-query (8 KV heads, published)", 8),
+                       ("multi-query (1 KV head)", 1)]:
+    per_token = kv_cache_bytes(32, kv_heads, 128, 1)
+    total = kv_cache_bytes(32, kv_heads, 128, ctx)
+    print(f"  {name:38s} {per_token // 1024:4d} KiB per token  {total / GiB:5.1f} GiB per sequence")
+
+# DeepSeek V3 caches one compressed latent (512) plus a RoPE key (64) per layer.
+mla = 61 * (512 + 64) * 2
+mha = 61 * 128 * (192 + 128) * 2
+print(f"\nDeepSeek V3 (61 layers, 128 heads), BF16:")
+print(f"  full K and V per token:      {mha / 1024:7.1f} KiB")
+print(f"  multi-head latent attention: {mla / 1024:7.1f} KiB  ({mha / mla:.0f}x smaller)")
+EOF
+python gqa.py</code></pre>
+<pre class="output"><code>q (1, 8, 16, 64)  k (1, 2, 16, 64)  v (1, 2, 16, 64)
+output (1, 8, 16, 64)  matches PyTorch's enable_gqa: True
+
+Llama 3.1 8B (32 layers, 32 query heads, head dim 128), BF16, 131,072 tokens:
+  multi-head (32 KV heads)                512 KiB per token   64.0 GiB per sequence
+  grouped-query (8 KV heads, published)   128 KiB per token   16.0 GiB per sequence
+  multi-query (1 KV head)                  16 KiB per token    2.0 GiB per sequence
+
+DeepSeek V3 (61 layers, 128 heads), BF16:
+  full K and V per token:       4880.0 KiB
+  multi-head latent attention:    68.6 KiB  (71x smaller)</code></pre>
+<p>Only the 2 key and value heads would be cached, which is the point: the output still has 8 heads. For Llama 3.1 8B at its full 131,072-token context, the published 8-KV-head design needs 16 GiB of cache per sequence in BF16, against 64 GiB if it had used multi-head attention and 2 GiB with multi-query attention. That 16 GiB is per conversation: serving ten long conversations at once needs 160 GiB of cache on top of the 16 GB of weights, which is why servers page and share the cache (<a href="10-inference-serving.html">module 10</a>). DeepSeek V3's latent attention caches about 69 KiB per token across all 61 layers, roughly 71 times less than full per-head keys and values would need.</p>
+</li>
+<li>
+<p>Finally the state space model. <code>ssm.py</code> implements the selective update from the state space section and runs 1,000 tokens through it, then times one decoding step of attention (reading a cache of <em>n</em> tokens) against one step of the SSM as <em>n</em> grows from 1,000 to 256,000. It also prints the memory each needs for this single layer.</p>
+<pre class="shell"><code>cat &gt; ssm.py &lt;&lt;'EOF'
+import time
+import torch
+import torch.nn.functional as F
+
+torch.manual_seed(0)
+D, N = 256, 16
+# A is negative so the state decays. W_delta, W_B and W_C make the update depend on the token.
+A = -torch.exp(torch.randn(D, N) * 0.5)
+W_delta = torch.randn(D, D) * 0.02
+W_B = torch.randn(N, D) * 0.1
+W_C = torch.randn(N, D) * 0.1
+
+
+def ssm_step(h, x):
+    # Selective state-space update, as in Mamba, for one token x of shape [D].
+    delta = F.softplus(W_delta @ x)
+    B, C = W_B @ x, W_C @ x
+    h = torch.exp(delta[:, None] * A) * h + (delta * x)[:, None] * B[None, :]
+    return h, h @ C
+
+
+def attention_step(K, V, q):
+    # One decoding step of attention: the new query looks at every cached key.
+    w = torch.softmax(K @ q / D ** 0.5, dim=0)
+    return w @ V
+
+
+h = torch.zeros(D, N)
+for x in torch.randn(1000, D):
+    h, y = ssm_step(h, x)
+print(f"after 1,000 tokens the SSM state is {tuple(h.shape)} = {h.numel() * 4 / 1024:.0f} KiB, output {tuple(y.shape)}")
+
+
+def per_step_ms(fn, repeats=30):
+    fn()
+    start = time.perf_counter()
+    for _ in range(repeats):
+        fn()
+    return (time.perf_counter() - start) / repeats * 1000
+
+
+print(f"\n{'tokens so far':&gt;13} {'attention step':&gt;15} {'SSM step':&gt;9} {'KV cache':&gt;9} {'SSM state':&gt;10}")
+x = torch.randn(D)
+for n in [1_000, 4_000, 16_000, 64_000, 256_000]:
+    K, V = torch.randn(n, D), torch.randn(n, D)
+    t_attn = per_step_ms(lambda: attention_step(K, V, x))
+    t_ssm = per_step_ms(lambda: ssm_step(h, x))
+    kv_mb = 2 * n * D * 4 / 1e6
+    print(f"{n:13,d} {t_attn:12.3f} ms {t_ssm:6.3f} ms {kv_mb:6.0f} MB {h.numel() * 4 / 1024:7.0f} KiB")
+EOF
+python ssm.py</code></pre>
+<pre class="output"><code>after 1,000 tokens the SSM state is (256, 16) = 16 KiB, output (256,)
+
+tokens so far  attention step  SSM step  KV cache  SSM state
+        1,000        0.012 ms  0.032 ms      2 MB      16 KiB
+        4,000        0.036 ms  0.035 ms      8 MB      16 KiB
+       16,000        0.236 ms  0.036 ms     33 MB      16 KiB
+       64,000        0.697 ms  0.035 ms    131 MB      16 KiB
+      256,000        2.479 ms  0.034 ms    524 MB      16 KiB</code></pre>
+<p>Your times will differ, but the shape will not. The attention step's time grows in proportion to the number of cached tokens, and its cache for this one small layer reaches half a gigabyte at 256,000 tokens; a real model has dozens of layers and much wider ones. The SSM step costs the same at every length and its state stays at 16 KiB. At 1,000 tokens attention is actually faster, because the matrix multiply is tiny and well optimised: SSMs win only as contexts get long, which is exactly where hybrids use them. What the timing does not show is the price: the SSM's 16 KiB cannot hold 256,000 tokens' worth of detail, while the KV cache holds every token exactly.</p>
+</li>
+<li>
+<p>Optional, if you installed Ollama in <a href="01-what-is-ai.html#lab">module 01</a>: run a real hybrid. <code>granite4:350m-h</code> is IBM's smallest Granite 4.0 hybrid of Mamba-2 and attention layers (366 MB download). Look at the architecture and context length lines of <code>ollama show</code>, compare them with <code>llama3.2:3b</code>, and ask it a question.</p>
+<pre class="shell"><code>ollama pull granite4:350m-h
+ollama show granite4:350m-h
+ollama run granite4:350m-h "In two sentences, why does a hybrid Mamba-transformer need less memory for long documents?"</code></pre>
+<p>The architecture line names a Granite hybrid architecture rather than <code>llama</code>, and the model has about a ninth of the parameters of <code>llama3.2:3b</code>. Small models like this one are fast but limited: expect a fluent answer that may be only partly right, which is a good reminder that architecture sets the cost, while scale and training set the quality.</p>
+</li>
+<li>
+<p>Clean up: leave the virtual environment, delete the lab folder, and remove the Granite model if you pulled it.</p>
+<pre class="shell"><code>deactivate
+cd ~ &amp;&amp; rm -r ~/ai-lab/06
+ollama rm granite4:350m-h</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 -m venv .venv</code></td><td>Create a virtual environment for the lab.</td></tr>
+    <tr><td><code>pip install numpy==2.5.5</code></td><td>Install the pinned NumPy.</td></tr>
+    <tr><td><code>pip install torch==2.15.0</code></td><td>Install the pinned PyTorch on macOS.</td></tr>
+    <tr><td><code>pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu</code></td><td>Install the small CPU-only PyTorch build on Linux.</td></tr>
+    <tr><td><code>python -c "import torch, numpy; print(torch.__version__, numpy.__version__)"</code></td><td>Check the installed versions.</td></tr>
+    <tr><td><code>python moe.py</code></td><td>Run the mixture-of-experts layer: routing histograms, balancing loss, total and active parameters.</td></tr>
+    <tr><td><code>sed -i.bak 's/64, 256, 8, 2/64, 256, 16, 2/' moe.py</code></td><td>Change the layer to 16 experts, keeping a backup of the script.</td></tr>
+    <tr><td><code>python gqa.py</code></td><td>Run grouped-query attention and compute KV-cache sizes for published configs.</td></tr>
+    <tr><td><code>python ssm.py</code></td><td>Run the selective state space recurrence and time it against attention.</td></tr>
+    <tr><td><code>ollama pull granite4:350m-h</code></td><td>Download IBM's small hybrid Mamba-transformer.</td></tr>
+    <tr><td><code>ollama show granite4:350m-h</code></td><td>Show the model's architecture, parameters and context length.</td></tr>
+    <tr><td><code>ollama run granite4:350m-h "your question"</code></td><td>Ask the hybrid model a question.</td></tr>
+    <tr><td><code>ollama rm granite4:350m-h</code></td><td>Delete the model.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A model card says "400B total parameters, 17B active". How much memory do its weights need at 8 bits per parameter, and how does its speed per token compare with a dense 17B model and a dense 400B model?</summary>
+  <div><p>About 400 GB, because every expert must be loaded: any token can be routed to any expert. That means a multi-GPU server, not one card. Its compute per token is close to a dense 17B model (roughly 2 × 17 billion operations), about 23 times less than a dense 400B model, so at small batch sizes it generates about as fast as a model of 17B active parameters on hardware that can hold it. At large batches the all-to-all communication between GPUs and the balance of load across experts also matter.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>You serve Llama 3.1 8B (32 layers, 8 KV heads, head dimension 128) in BF16 with 32 concurrent conversations of 32,768 tokens each. How big is the KV cache, and what would it be if the model used multi-head attention with 32 KV heads?</summary>
+  <div><p>Per token: 2 × 32 layers × 8 heads × 128 × 2 bytes = 131,072 bytes (128 KiB). Per conversation: 128 KiB × 32,768 = 4 GiB. For 32 conversations: 128 GiB, eight times the 16 GB of weights. With 32 KV heads every number is four times larger: 512 GiB, which no single server holds in GPU memory. This is why grouped-query attention, quantised caches and paged cache management (<a href="10-inference-serving.html">module 10</a>) matter so much.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A colleague proposes replacing every attention layer with Mamba-2 layers to make the model's memory constant. What will probably go wrong, and what do production hybrids do instead?</summary>
+  <div><p>The model would lose much of its ability to recall and copy exact details from far back in the context, and some of its in-context learning, because a fixed-size state can only keep a lossy summary. Production hybrids keep a minority of full attention layers (one in four in Qwen3-Next, one in ten in Granite 4.0, one in eight in Jamba and MiniMax-M1, a handful in Nemotron 3 Nano) for exact look-up, and use linear-time layers for the rest. Only the attention layers need a KV cache, so memory still drops several times over.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>FlashAttention and sliding-window attention both reduce memory at long context. Which one changes what the model computes, and why does that matter when you swap one into an existing model?</summary>
+  <div><p>Sliding-window attention changes the computation: each query sees only the last <em>w</em> tokens, so a model trained with full attention would behave differently (and usually worse) if you switched it on afterwards; it must be trained that way. FlashAttention computes exactly the same output as standard attention, up to rounding, by tiling the work in on-chip memory and never storing the <code>n × n</code> matrix. You can switch kernels freely; you cannot switch attention patterns without retraining.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A model advertises a 1-million-token context. In your tests it finds facts reliably at 50,000 tokens but misses many at 400,000, especially in the middle of the document. Is the vendor wrong, and what should you do?</summary>
+  <div><p>Not necessarily: "accepts a million tokens" and "uses a million tokens well" are different claims. Effective context often trails the advertised window, and models use the beginning and end of the input better than the middle. Measure retrieval and reasoning on your own documents at the lengths you need, keep requests well inside the range that works, put the most important material at the start or end, and consider retrieval (<a href="16-rag.html">module 16</a>) so you send the relevant 20 pages instead of the whole archive, which is also far cheaper.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>During MoE training, the monitoring dashboard shows two experts in each layer receiving most tokens and several receiving almost none. What is happening, why is it bad, and how is it usually fixed?</summary>
+  <div><p>Router collapse: experts that won early got more tokens, learned faster and kept winning. It wastes the starved experts' parameters, and on real hardware the overloaded experts' GPUs become a bottleneck or drop tokens over capacity. Fixes: an auxiliary load-balancing loss (<code>N × Σ f_i P_i</code>, minimum 1.0 when balanced), capacity limits per expert, a router z-loss for stability, or DeepSeek V3's bias-based balancing, which adjusts a per-expert routing bias up for idle experts and down for busy ones.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Is a reasoning model such as DeepSeek-R1 a new architecture? Why do attention and cache designs matter even more for reasoning models?</summary>
+  <div><p>No: DeepSeek-R1 uses the DeepSeek V3 architecture. What differs is post-training (reinforcement learning on problems with checkable answers) and the budget it is allowed at inference. Because a reasoning model may generate thousands to tens of thousands of thinking tokens per answer, each one a decode step that reads the weights and a growing KV cache, everything that makes long generation cheap (GQA or MLA, sliding-window, sparse or linear-time layers, MoE, multi-token prediction for speculative decoding) directly lowers the cost and latency of reasoning.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A config has <code>num_hidden_layers: 36</code>, <code>num_attention_heads: 64</code>, <code>num_key_value_heads: 8</code> and a head dimension of 64. Which attention variant is it, and how big is its KV cache per token in BF16?</summary>
+  <div><p>Grouped-query attention with groups of 8 query heads per KV head. Per token: 2 × 36 × 8 × 64 × 2 bytes = 73,728 bytes, 72 KiB. These are gpt-oss-120b's numbers; because half of its layers use a 128-token banded window, at long context only the full-attention half keeps every token, so its cache grows at roughly half that rate once the conversation is longer than the window.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Modern LLMs keep the transformer's chassis but replace most parts: pre-norm RMSNorm, SwiGLU, RoPE, and attention and feed-forward designs chosen to cut compute and memory per token.</li>
+  <li>The KV cache, not the weights, often limits long contexts and large batches. Grouped-query attention shrinks it by sharing key and value heads; multi-head latent attention compresses it into a small latent per token.</li>
+  <li>Sliding-window, sink and learned sparse attention limit which earlier tokens each query sees; production models mix them with some full-attention layers to keep exact recall. FlashAttention computes exact attention with far less memory traffic.</li>
+  <li>Long context comes from RoPE scaling (Position Interpolation, NTK-aware, YaRN, llama3) plus long-context training, and the effective context is often shorter than the advertised one: measure it.</li>
+  <li>Mixture of experts separates capacity from compute: memory follows total parameters, speed follows active ones. Routers pick the top-k experts per token per layer, shared and fine-grained experts are now standard, and load balancing keeps every expert busy.</li>
+  <li>State space models (Mamba, Mamba-2) and linear-attention relatives (Gated DeltaNet, lightning attention, RWKV) keep a fixed-size state with constant work per token but weaker exact recall, so they shine inside hybrids with a few attention layers.</li>
+  <li>Reasoning models are the same architectures trained to think longer; their long outputs make cache-efficient attention, MoE and multi-token prediction more valuable. Diffusion language models are a fast, still-maturing alternative to left-to-right decoding.</li>
+  <li>A model's <code>config.json</code> tells you its attention variant, KV heads, experts, windows and context scaling: from those few numbers you can estimate its memory, speed and long-context behaviour before you download it.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

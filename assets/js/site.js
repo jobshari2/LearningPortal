@@ -276,6 +276,343 @@
       summary: 'A decision method, then the best-fit databases for APIs, AI apps, SaaS, e-commerce, fintech, gaming, IoT, analytics, mobile and edge, and a polyglot data tier for the whole shop.' }
   ];
 
+  /* Platform Engineering track: internal developer platforms, golden paths,
+     platform teams and ways of working, maturity models, cloud and AI. */
+  var PE_STAGES = [
+    { id: 'pe-foundations', title: 'Foundations', color: 'var(--pe-foundations)',
+      desc: 'What platform engineering is, the problem it solves, and how it relates to DevOps, SRE, cloud computing and the PaaS products that came before it.' },
+    { id: 'pe-people', title: 'Product and people', color: 'var(--pe-people)',
+      desc: 'Run the platform as a product for developers, then organise the teams around it: Team Topologies, roles, operating models, funding and the different ways of working.' },
+    { id: 'pe-build', title: 'Build the platform', color: 'var(--pe-build)',
+      desc: 'The reference architecture of an internal developer platform, developer portals such as Backstage, golden paths and self-service, and the infrastructure control planes underneath.' },
+    { id: 'pe-run', title: 'Run the platform', color: 'var(--pe-run)',
+      desc: 'Deliver software through the platform with CI/CD, GitOps and environments, build in security, compliance and cost guardrails, and operate the platform itself reliably.' },
+    { id: 'pe-measure', title: 'Measure and mature', color: 'var(--pe-measure)',
+      desc: 'Prove the platform is working with DORA, SPACE and developer experience metrics, then use the CNCF and Microsoft maturity models to see where you are and plan the next level.' },
+    { id: 'pe-cloud-ai', title: 'Cloud and AI', color: 'var(--pe-cloud-ai)',
+      desc: 'Build platforms on AWS, Azure and Google Cloud with their native services, and use platform engineering both to serve AI workloads and to put AI agents to work safely.' },
+    { id: 'pe-capstone', title: 'Capstone', color: 'var(--pe-capstone)',
+      desc: 'Build a small but complete internal developer platform for the shop on a laptop, and plan its first year from a single golden path to a product the whole company uses.' }
+  ];
+
+  var PE_MODULES = [
+    { n: '01', id: 'what-is-platform-engineering', stage: 'pe-foundations', title: 'What is platform engineering?',
+      summary: 'Cognitive load and the "you build it, you run it" problem, internal developer platforms, golden paths, platform teams, a short history, common myths and when you need a platform.' },
+    { n: '02', id: 'devops-sre-cloud', stage: 'pe-foundations', title: 'DevOps, SRE, cloud and platform engineering',
+      summary: 'How platform engineering grows out of DevOps and SRE, what the cloud changed, PaaS and its limits, shifting left versus shifting down, and how the roles compare.' },
+    { n: '03', id: 'platform-as-a-product', stage: 'pe-people', title: 'Platform as a product',
+      summary: 'Developers as customers, the platform product manager, discovery and user research, the thinnest viable platform, roadmaps, adoption without mandates, documentation and support.' },
+    { n: '04', id: 'teams-ways-of-working', stage: 'pe-people', title: 'Teams, roles and ways of working',
+      summary: 'Team Topologies, interaction modes, platform team shapes and sizes, roles, operating and funding models, InnerSource contributions, ways of working day to day and the anti-patterns to avoid.' },
+    { n: '05', id: 'platform-architecture', stage: 'pe-build', title: 'Internal developer platform architecture',
+      summary: 'The planes of an internal developer platform, the CNCF platform capabilities, interfaces and platform APIs, portal-first and API-first approaches, build, buy or assemble, and reference stacks.' },
+    { n: '06', id: 'developer-portals', stage: 'pe-build', title: 'Developer portals and Backstage',
+      summary: 'Software catalogs, ownership and scorecards, software templates, TechDocs and plugins in Backstage, and how Port, Cortex, OpsLevel, Compass, Roadie and Red Hat Developer Hub compare.' },
+    { n: '07', id: 'golden-paths', stage: 'pe-build', title: 'Golden paths and self-service',
+      summary: 'Golden paths and paved roads, service templates, workload specifications such as Score, platform orchestrators, ephemeral environments and day-2 self-service, without building a cage.' },
+    { n: '08', id: 'infrastructure-control-planes', stage: 'pe-build', title: 'Infrastructure as code and control planes',
+      summary: 'Terraform, OpenTofu, Pulumi and Bicep, Kubernetes as a universal control plane, Crossplane compositions, landing zones, cluster fleets, multi-tenancy and drift.' },
+    { n: '09', id: 'delivery-gitops-environments', stage: 'pe-run', title: 'Delivery, GitOps and environments',
+      summary: 'Reusable CI pipelines, GitOps with Argo CD and Flux, environment promotion, progressive delivery, preview environments, feature flags and release management as platform services.' },
+    { n: '10', id: 'security-governance-finops', stage: 'pe-run', title: 'Security, governance and cost guardrails',
+      summary: 'Guardrails instead of gates, secure-by-default golden paths, policy as code, supply chain security, secrets and identity, compliance as code, and FinOps with showback and chargeback.' },
+    { n: '11', id: 'platform-operations', stage: 'pe-run', title: 'Operating the platform',
+      summary: 'SLOs for the platform itself, observability as a service, on-call and incidents, upgrades and versioning, support and communication, and keeping toil and platform sprawl under control.' },
+    { n: '12', id: 'measuring-platforms', stage: 'pe-measure', title: 'Measuring platform success',
+      summary: 'DORA\'s five delivery metrics, SPACE, the DevEx framework, DX Core 4, adoption and satisfaction, developer surveys, and building the business case and return on investment.' },
+    { n: '13', id: 'maturity-models', stage: 'pe-measure', title: 'Platform engineering maturity models',
+      summary: 'The CNCF maturity model\'s five aspects and four levels, Microsoft\'s capability model, assessing your organisation, and a roadmap for moving up one level at a time.' },
+    { n: '14', id: 'cloud-platforms', stage: 'pe-cloud-ai', title: 'Platform engineering on AWS, Azure and Google Cloud',
+      summary: 'Landing zones, managed Kubernetes and serverless as platform foundations, each cloud\'s developer self-service services, managed portals, and multi-cloud and hybrid platform strategies.' },
+    { n: '15', id: 'ai-platform-engineering', stage: 'pe-cloud-ai', title: 'Platform engineering and AI',
+      summary: 'Platforms for AI (GPUs, model serving, LLM gateways, evaluation) and AI for platforms (assistants, MCP servers, agents as platform users), with the guardrails that keep both safe.' },
+    { n: '16', id: 'capstone-platform', stage: 'pe-capstone', title: 'Capstone: build the shop\'s platform',
+      summary: 'Build a working internal developer platform on kind with a golden path, GitOps, policies and a catalog, then plan its first year from one team to the whole company.' }
+  ];
+
+  /* Cloud track: AWS, Microsoft Azure and Google Cloud side by side, every
+     service category compared, the major cloud design patterns and complete
+     reference architectures from the edge to the database. */
+  var CL_STAGES = [
+    { id: 'cl-foundations', title: 'Foundations', color: 'var(--cl-foundations)',
+      desc: 'What the cloud is, how AWS, Azure and Google Cloud are organised, and the identity, security and governance model every other service sits inside.' },
+    { id: 'cl-services', title: 'Core services compared', color: 'var(--cl-services)',
+      desc: 'Compute, networking and content delivery, storage and databases, integration, analytics and AI, and operations: what each cloud calls every building block and how they differ.' },
+    { id: 'cl-architecture', title: 'Patterns and architectures', color: 'var(--cl-architecture)',
+      desc: 'The major cloud design patterns, then complete reference architectures traced end to end on all three clouds: CDN, WAF, application gateways, Kubernetes, firewalls, databases and more.' },
+    { id: 'cl-strategy', title: 'Strategy and capstone', color: 'var(--cl-strategy)',
+      desc: 'Choose a cloud, migrate to it, run on more than one, and put the whole track together by designing the shop on AWS, Azure and Google Cloud.' },
+    { id: 'cl-deep', title: 'Deep dives', color: 'var(--cl-deep)',
+      desc: 'Go further on two subjects every cloud team lives with: network architecture, explained in detail on Azure, and the tools that provision infrastructure on every cloud.' }
+  ];
+
+  var CL_MODULES = [
+    { n: '01', id: 'cloud-fundamentals', stage: 'cl-foundations', title: 'Cloud fundamentals and the big three',
+      summary: 'Service and deployment models, shared responsibility, regions and availability zones, how AWS, Azure and Google Cloud organise accounts, subscriptions and projects, pricing models and how to read a cloud bill.' },
+    { n: '02', id: 'identity-security-governance', stage: 'cl-foundations', title: 'Identity, security and governance',
+      summary: 'AWS IAM, Microsoft Entra ID with Azure RBAC, and Google Cloud IAM side by side, workload identities, guardrail policies, keys and secrets, security posture services and landing zones.' },
+    { n: '03', id: 'compute', stage: 'cl-services', title: 'Compute: VMs, containers, Kubernetes and serverless',
+      summary: 'Virtual machines and scale sets, containers without servers, EKS, AKS and GKE, functions, application platforms, batch, GPUs and Arm, and how to choose the right compute for each job.' },
+    { n: '04', id: 'networking', stage: 'cl-services', title: 'Networking and content delivery',
+      summary: 'VPCs and VNets, subnets, routing, security groups and firewalls, NAT, private endpoints, hub and spoke, hybrid links, DNS, load balancers, application gateways, CDNs, WAF and DDoS protection.' },
+    { n: '05', id: 'storage-databases', stage: 'cl-services', title: 'Storage and databases',
+      summary: 'Object, block and file storage with their tiers, managed relational, NoSQL, in-memory and analytical databases on each cloud, backup and data protection, and which store fits which job.' },
+    { n: '06', id: 'integration-data-ai', stage: 'cl-services', title: 'Integration, analytics and AI',
+      summary: 'Queues, pub/sub, event buses and streams, workflows and API management, data pipelines and lakehouses, and the AI platforms: Amazon Bedrock, Microsoft Foundry and the Gemini Enterprise Agent Platform.' },
+    { n: '07', id: 'operations-devops-cost', stage: 'cl-services', title: 'Operations, DevOps and cost',
+      summary: 'Monitoring, logging and tracing, infrastructure as code, CI/CD, backup and disaster recovery services, cost management and FinOps, and the Well-Architected frameworks of all three clouds.' },
+    { n: '08', id: 'cloud-design-patterns', stage: 'cl-architecture', title: 'Cloud design patterns',
+      summary: 'The major cloud patterns with the services that implement them on each cloud: scaling, messaging, data, resilience, gateways, security, deployment stamps and cells, and modernisation.' },
+    { n: '09', id: 'reference-architectures', stage: 'cl-architecture', title: 'Reference architectures end to end',
+      summary: 'Complete architectures traced request by request on AWS, Azure and Google Cloud: CDN, WAF, application gateway, Kubernetes, firewall and database; hub and spoke; serverless; event-driven; data; AI; multi-region; hybrid.' },
+    { n: '10', id: 'migration-multicloud-capstone', stage: 'cl-strategy', title: 'Migration, multi-cloud and the capstone',
+      summary: 'Choosing a cloud, the migration strategies and tools, multi-cloud and hybrid without the pain, and a capstone that designs, prices and secures the shop on all three clouds.' },
+    { n: '11', id: 'azure-network-architectures', stage: 'cl-deep', title: 'Network architectures in depth, on Azure',
+      summary: 'Network topologies from first principles, then built on Azure: single VNet, hub and spoke, Virtual WAN, Virtual Network Manager, perimeter designs with Azure Firewall, Application Gateway and Front Door, private endpoints and DNS at scale, ExpressRoute and VPN, AKS networking and multi-region, with the AWS and Google Cloud equivalents.' },
+    { n: '12', id: 'infrastructure-provisioning', stage: 'cl-deep', title: 'Infrastructure provisioning and IaC tools',
+      summary: 'Every way to provision cloud infrastructure, from the portal and CLI scripts to CloudFormation and CDK, Bicep, Terraform and OpenTofu, Pulumi, Crossplane, Ansible and Packer: one stack written in each, state, pipelines with OIDC, testing, policy checks, drift and choosing a tool.' }
+  ];
+
+  /* Software Architecture track: principles, quality attributes, every major
+     architecture style, domain, data and AI architecture, documenting and
+     governing architecture, and enterprise architecture with TOGAF. */
+  var ARCH_STAGES = [
+    { id: 'arch-foundations', title: 'Foundations', color: 'var(--arch-foundations)',
+      desc: 'What software architecture is and what architects do, the design principles good structures share, and the quality attributes every architecture trades against each other.' },
+    { id: 'arch-app', title: 'Application architecture', color: 'var(--arch-app)',
+      desc: 'How one application is organised inside: monoliths, layers and tiers, hexagonal, onion and clean architecture, user interface patterns from MVC to micro-frontends, and the classic styles from pipelines to plug-ins.' },
+    { id: 'arch-distributed', title: 'Distributed architecture', color: 'var(--arch-distributed)',
+      desc: 'Styles for systems made of many deployable parts: SOA, microservices and serverless, event-driven, reactive and space-based systems, integration patterns, and cloud-native architecture.' },
+    { id: 'arch-domain', title: 'Domain, data and AI', color: 'var(--arch-domain)',
+      desc: 'Shape software around the business with domain-driven design, organise data from one shared database to a data mesh, and place models, retrieval and agents inside real applications.' },
+    { id: 'arch-practice', title: 'Architecture in practice', color: 'var(--arch-practice)',
+      desc: 'Describe an architecture with views, C4, arc42, UML and diagrams as code, make and record decisions, evaluate designs, and keep the architecture healthy as it evolves.' },
+    { id: 'arch-enterprise', title: 'Enterprise architecture', color: 'var(--arch-enterprise)',
+      desc: 'Architecture across a whole organisation: TOGAF and its Architecture Development Method in depth, then Zachman, ArchiMate, the other frameworks, capability maps, portfolio management and the tools enterprise architects use.' },
+    { id: 'arch-capstone', title: 'Capstone', color: 'var(--arch-capstone)',
+      desc: 'Architect the shop end to end: requirements and quality attributes, the styles it uses and why, C4 diagrams as code, decision records, fitness functions and a TOGAF-style roadmap.' }
+  ];
+
+  var ARCH_MODULES = [
+    { n: '01', id: 'what-is-software-architecture', stage: 'arch-foundations', title: 'What is software architecture?',
+      summary: 'Definitions, architecture versus design, the kinds of architect, stakeholders and architecturally significant requirements, Conway\'s law, technical debt and a short history of the field.' },
+    { n: '02', id: 'design-principles', stage: 'arch-foundations', title: 'Design principles and patterns',
+      summary: 'Modularity, coupling, cohesion and connascence, SOLID, DRY, KISS and YAGNI, component principles, the classic design patterns with examples, and the anti-patterns that rot a codebase.' },
+    { n: '03', id: 'quality-attributes', stage: 'arch-foundations', title: 'Quality attributes and trade-offs',
+      summary: 'ISO/IEC 25010, quality attribute scenarios, utility trees, architectural tactics for performance, availability, security and modifiability, and how to reason about trade-offs.' },
+    { n: '04', id: 'monoliths-layers-tiers', stage: 'arch-app', title: 'Monoliths, layers and tiers',
+      summary: 'Client-server, two-tier, three-tier and n-tier, layered architecture, the monolith and the modular monolith, with code layouts, real examples and when each one fits.' },
+    { n: '05', id: 'hexagonal-clean-onion', stage: 'arch-app', title: 'Hexagonal, onion and clean architecture',
+      summary: 'Ports and adapters, onion and clean architecture, the dependency rule, vertical slices and functional core, imperative shell, each shown on the same checkout code.' },
+    { n: '06', id: 'presentation-patterns', stage: 'arch-app', title: 'User interface architecture: MVC, MVVM and beyond',
+      summary: 'MVC, MVP, MVVM and MVI, Flux and unidirectional data flow, component architecture, SPA, SSR, static and island rendering, mobile app architecture, backends for frontends and micro-frontends.' },
+    { n: '07', id: 'classic-styles', stage: 'arch-app', title: 'Pipelines, plug-ins and other classic styles',
+      summary: 'Pipes and filters, microkernel and plug-in architecture, blackboard, interpreter and rules engines, broker, primary-replica, peer-to-peer and shared-repository styles, with real systems that use each.' },
+    { n: '08', id: 'service-architectures', stage: 'arch-distributed', title: 'SOA, microservices and serverless',
+      summary: 'Service-oriented architecture and the ESB, service-based architecture, microservices and how to size them, serverless and functions, the distributed monolith, and real migrations in both directions.' },
+    { n: '09', id: 'event-driven-reactive', stage: 'arch-distributed', title: 'Event-driven, reactive and space-based architecture',
+      summary: 'Broker and mediator topologies, the four meanings of event-driven, choreography and orchestration, the Reactive Manifesto, the actor model, stream processing and space-based architecture.' },
+    { n: '10', id: 'integration-architecture', stage: 'arch-distributed', title: 'Integration architecture and enterprise integration patterns',
+      summary: 'The four integration styles, enterprise integration patterns with examples, ESB, iPaaS and API-led connectivity, workflow engines, anti-corruption layers and B2B integration.' },
+    { n: '11', id: 'cloud-native-architecture', stage: 'arch-distributed', title: 'Cloud-native architecture and well-architected frameworks',
+      summary: 'The twelve-factor app, container design patterns, serverless-first designs, multi-tenant SaaS, cell-based and multi-region architecture, edge computing, and the AWS, Azure and Google Cloud well-architected frameworks.' },
+    { n: '12', id: 'domain-driven-design', stage: 'arch-domain', title: 'Domain-driven design',
+      summary: 'Subdomains, bounded contexts, ubiquitous language and context maps, then entities, value objects, aggregates, domain events and repositories, with Event Storming and the shop\'s domain as the example.' },
+    { n: '13', id: 'data-architecture', stage: 'arch-domain', title: 'Data architecture: from shared databases to data mesh',
+      summary: 'Shared database and database per service, polyglot persistence, warehouses, lakes and lakehouses, the medallion layout, Lambda and Kappa architectures, data mesh and data fabric.' },
+    { n: '14', id: 'ai-system-architecture', stage: 'arch-domain', title: 'Architecture for AI-powered systems',
+      summary: 'Where models sit in an application: LLM gateways, retrieval-augmented generation, tool use, MCP and agent architectures, guardrails, evaluation and observability, and the architecture of classic machine learning systems.' },
+    { n: '15', id: 'documenting-architecture', stage: 'arch-practice', title: 'Documenting architecture: views, C4, arc42 and UML',
+      summary: 'Views and viewpoints from ISO/IEC/IEEE 42010, the 4+1 view model, the C4 model, the arc42 template, the UML diagrams worth knowing, and diagrams as code with Structurizr, PlantUML, Mermaid and D2.' },
+    { n: '16', id: 'decisions-evaluation', stage: 'arch-practice', title: 'Architecture decisions, evaluation and governance',
+      summary: 'Architecture decision records, RFCs and design documents, trade-off analysis, ATAM and lightweight evaluations, risk storming and katas, review boards and the advice process.' },
+    { n: '17', id: 'evolutionary-architecture', stage: 'arch-practice', title: 'Evolutionary architecture, fitness functions and modernisation',
+      summary: 'Fitness functions and architecture tests, technical debt, the strangler fig and branch by abstraction, the 7 Rs of migration, socio-technical architecture and Team Topologies.' },
+    { n: '18', id: 'togaf', stage: 'arch-enterprise', title: 'Enterprise architecture and TOGAF',
+      summary: 'What enterprise architecture is for, the TOGAF Standard 10th Edition, every phase of the Architecture Development Method, building blocks, the Enterprise Continuum and repository, and TOGAF applied to the shop.' },
+    { n: '19', id: 'ea-frameworks-tools', stage: 'arch-enterprise', title: 'Zachman, ArchiMate and other frameworks and tools',
+      summary: 'The Zachman Framework, ArchiMate, FEAF, DoDAF and NAF, industry reference models, capability maps and portfolio management, SAFe architecture roles, and the modelling and enterprise architecture tools teams use.' },
+    { n: '20', id: 'capstone-shop-architecture', stage: 'arch-capstone', title: 'Capstone: architect the shop end to end',
+      summary: 'Take the shop from requirements to a reviewed architecture: quality attribute scenarios, style choices, a context map, C4 diagrams as code, decision records, fitness functions and a transition roadmap.' }
+  ];
+
+  /* Artificial Intelligence track: from what AI is to the architectures inside
+     every kind of model (text, vision, speech, multimodal and more), how models
+     are trained and served, RAG and agents, safety, and real-world systems. */
+  var AI_STAGES = [
+    { id: 'ai-foundations', title: 'Foundations', color: 'var(--ai-foundations)',
+      desc: 'What artificial intelligence is and where it came from, how machines learn from data, and how neural networks learn by gradient descent.' },
+    { id: 'ai-architectures', title: 'Model architectures', color: 'var(--ai-architectures)',
+      desc: 'The designs inside every model: convolutional and recurrent networks, the transformer layer by layer, mixture of experts, state space and hybrid models, and the generative architectures behind images, video and audio.' },
+    { id: 'ai-building', title: 'Training and serving', color: 'var(--ai-building)',
+      desc: 'How large models are pretrained and aligned, how to adapt them with fine-tuning and LoRA, and how to run them fast and cheaply with quantisation, batching and the right hardware.' },
+    { id: 'ai-modalities', title: 'Model types', color: 'var(--ai-modalities)',
+      desc: 'Every kind of model, proprietary and open: language, vision, image and video generation, speech and audio, multimodal, and the models for time series, tables, recommendations, science and robots.' },
+    { id: 'ai-applications', title: 'Building AI applications', color: 'var(--ai-applications)',
+      desc: 'Prompt and context engineering, retrieval-augmented generation from naive to agentic, AI agents with tools and MCP, and the evaluation, safety and governance that keep them trustworthy.' },
+    { id: 'ai-production', title: 'Real-world architectures', color: 'var(--ai-production)',
+      desc: 'How the best AI systems in production are put together, then a capstone that builds the shop\'s AI assistant end to end.' }
+  ];
+
+  var AI_MODULES = [
+    { n: '01', id: 'what-is-ai', stage: 'ai-foundations', title: 'What is artificial intelligence?',
+      summary: 'AI, machine learning, deep learning and generative AI, seventy years of history from Turing to reasoning models, the main kinds of AI and of model, how a model is built and used, and the vocabulary for the rest of the track.' },
+    { n: '02', id: 'machine-learning', stage: 'ai-foundations', title: 'Machine learning fundamentals',
+      summary: 'Supervised, unsupervised, self-supervised and reinforcement learning, features and labels, training and test data, loss and gradient descent, overfitting, the classic algorithms from linear regression to gradient boosting, and how to measure a model.' },
+    { n: '03', id: 'neural-networks', stage: 'ai-foundations', title: 'Neural networks and deep learning',
+      summary: 'Neurons, activation functions and layers, the forward pass and backpropagation, optimisers such as Adam, normalisation and regularisation, embeddings, tensors and why GPUs made deep learning possible.' },
+    { n: '04', id: 'cnns-rnns', stage: 'ai-architectures', title: 'Convolutional and recurrent networks',
+      summary: 'Convolutions, pooling and the CNN family from LeNet to ResNet and ConvNeXt, recurrent networks, LSTMs and GRUs, sequence-to-sequence models and the attention mechanism that led to the transformer.' },
+    { n: '05', id: 'transformers', stage: 'ai-architectures', title: 'Transformers, layer by layer',
+      summary: 'Tokens and embeddings, positional encodings and RoPE, self-attention with queries, keys and values, multi-head attention, feed-forward blocks, normalisation and residuals, and the encoder, decoder and encoder-decoder families.' },
+    { n: '06', id: 'modern-architectures', stage: 'ai-architectures', title: 'Modern LLM architectures: MoE, state space and hybrids',
+      summary: 'What changed after the original transformer: grouped-query and latent attention, long context, FlashAttention, mixture of experts, Mamba and other state space models, hybrid models, and how today\'s open models are built.' },
+    { n: '07', id: 'generative-architectures', stage: 'ai-architectures', title: 'Generative architectures: VAEs, GANs, diffusion and flow matching',
+      summary: 'Autoencoders and VAEs, generative adversarial networks, diffusion and latent diffusion, U-Nets and diffusion transformers, flow matching, consistency models, and autoregressive image and audio tokens.' },
+    { n: '08', id: 'training-llms', stage: 'ai-building', title: 'How large language models are trained',
+      summary: 'Data and tokenisers, pretraining and scaling laws, distributed training across thousands of GPUs, supervised fine-tuning, RLHF, DPO and GRPO, reinforcement learning with verifiable rewards, reasoning models and distillation.' },
+    { n: '09', id: 'fine-tuning', stage: 'ai-building', title: 'Fine-tuning and adapting models',
+      summary: 'When to prompt, retrieve or fine-tune, full fine-tuning, LoRA and QLoRA, preparing data, preference tuning, distillation and model merging, and the tools and managed services that do it.' },
+    { n: '10', id: 'inference-serving', stage: 'ai-building', title: 'Inference, optimisation and serving',
+      summary: 'Prefill and decode, sampling, the KV cache, paged attention and continuous batching, speculative decoding, quantisation, serving engines such as vLLM and llama.cpp, GPUs and accelerators, latency and cost.' },
+    { n: '11', id: 'language-models', stage: 'ai-modalities', title: 'Language models, proprietary and open',
+      summary: 'The GPT, Claude, Gemini, Grok, Llama, DeepSeek, Qwen, Mistral, Gemma and other families with their architectures, reasoning models, small and code models, embedding and reranking models, licences, and how to choose.' },
+    { n: '12', id: 'vision-models', stage: 'ai-modalities', title: 'Vision models: understanding and generating images and video',
+      summary: 'Classification, detection and segmentation, CLIP and vision encoders, vision-language models, OCR and document AI, image generation and editing, video generation, and 3D and world models.' },
+    { n: '13', id: 'speech-audio-models', stage: 'ai-modalities', title: 'Speech, voice and audio models',
+      summary: 'How sound becomes something a model can read, speech recognition from Whisper onwards, text-to-speech and voice cloning, real-time speech-to-speech, voice agent pipelines, and music and sound generation.' },
+    { n: '14', id: 'multimodal-other-models', stage: 'ai-modalities', title: 'Multimodal and other model types',
+      summary: 'Native multimodal and any-to-any models, then the models beyond chat: time series, tabular data, recommender systems, graph neural networks, science and weather, robotics and vision-language-action models, and game-playing agents.' },
+    { n: '15', id: 'prompt-context-engineering', stage: 'ai-applications', title: 'Prompt and context engineering',
+      summary: 'Prompts that work, few-shot examples and chain of thought, system prompts, structured output, tool calling, context windows, prompt caching, and context engineering for long-running tasks.' },
+    { n: '16', id: 'rag', stage: 'ai-applications', title: 'Retrieval-augmented generation (RAG)',
+      summary: 'Why models need retrieval, the RAG pipeline step by step, chunking, embeddings, hybrid search and reranking, query transformation, GraphRAG, agentic and corrective RAG, long context versus RAG, and evaluating a RAG system.' },
+    { n: '17', id: 'agents', stage: 'ai-applications', title: 'AI agents, tools and MCP',
+      summary: 'Workflows versus agents, the agent loop, tool calling, planning and memory, multi-agent patterns, the Model Context Protocol and Agent2Agent, coding and computer-use agents, frameworks, and keeping agents safe.' },
+    { n: '18', id: 'evaluation-safety', stage: 'ai-applications', title: 'Evaluation, safety and governance',
+      summary: 'Benchmarks and what they really measure, evals for your own app, LLM-as-judge, hallucination, prompt injection and the OWASP lists, guardrails, observability, alignment and interpretability, and the EU AI Act, NIST and ISO 42001.' },
+    { n: '19', id: 'real-world-architectures', stage: 'ai-production', title: 'AI architectures in the real world',
+      summary: 'How the best AI systems are built: chat assistants, enterprise search, coding agents, voice agents, recommendation and ranking, fraud detection, document processing, AI gateways and model routing, and the MLOps and LLMOps lifecycle.' },
+    { n: '20', id: 'capstone-ai-assistant', stage: 'ai-production', title: 'Capstone: build the shop\'s AI assistant',
+      summary: 'Design, build, evaluate, secure and deploy the shop\'s AI shopping assistant with a local model: retrieval over products and reviews, tools for orders, guardrails, evals and a Kubernetes deployment.' }
+  ];
+
+  /* Engineering Leadership track: what engineering managers and a Head of
+     Platform Engineering need, from Agile, Scrum and SAFe to estimation,
+     roadmaps, budgets, people and the annual plan. */
+  var LD_STAGES = [
+    { id: 'ld-foundations', title: 'The leader\'s job', color: 'var(--ld-foundations)',
+      desc: 'What engineering managers, directors and a Head of Platform Engineering actually do, how the job changes at each level, and how to start well in a new leadership role.' },
+    { id: 'ld-agile', title: 'Agile ways of working', color: 'var(--ld-agile)',
+      desc: 'The Agile and Lean ideas behind every framework, Scrum and Kanban in practice, the other team-level methods, and scaling agile across many teams with SAFe, LeSS and the alternatives.' },
+    { id: 'ld-planning', title: 'Plan, estimate and measure', color: 'var(--ld-planning)',
+      desc: 'Estimate and forecast honestly, plan capacity across roadmap work, keeping the lights on and interrupts, prioritise with evidence, and set goals with OKRs and engineering metrics.' },
+    { id: 'ld-strategy', title: 'Strategy and roadmaps', color: 'var(--ld-strategy)',
+      desc: 'Write an engineering strategy that makes real choices, turn it into a roadmap people trust, and build a platform engineering roadmap step by step.' },
+    { id: 'ld-finance', title: 'Budgets and money', color: 'var(--ld-finance)',
+      desc: 'Plan and defend an engineering budget, understand OpEx, CapEx and capitalisation, model headcount and cloud costs, build business cases with ROI and NPV, and choose and manage vendors.' },
+    { id: 'ld-people', title: 'People and organisation', color: 'var(--ld-people)',
+      desc: 'Hire, grow and lead teams, manage performance and careers, work with stakeholders and lead change, and run the organisation\'s operating rhythm, risks and governance.' },
+    { id: 'ld-platform', title: 'Leading platform engineering', color: 'var(--ld-platform)',
+      desc: 'Bring it all together as Head of Platform Engineering, then build the shop\'s platform plan for 2027: strategy, roadmap, OKRs, budget, headcount and the leadership pack.' }
+  ];
+
+  var LD_MODULES = [
+    { n: '01', id: 'leadership-roles', stage: 'ld-foundations', title: 'The engineering leader\'s job',
+      summary: 'Engineering manager, senior manager, director, Head of Platform Engineering and VP: what each does, from maker to multiplier, managers, tech leads and staff engineers, the five areas of the job, and your first 90 days.' },
+    { n: '02', id: 'agile-lean', stage: 'ld-agile', title: 'Agile and Lean foundations',
+      summary: 'Waterfall and why it struggled, the Agile Manifesto\'s values and principles, Lean thinking and the wastes of software, flow and Little\'s law, Cynefin, the agile frameworks at a glance, and cargo-cult agile.' },
+    { n: '03', id: 'scrum', stage: 'ld-agile', title: 'Scrum in practice',
+      summary: 'The Scrum Guide\'s accountabilities, events and artifacts, backlogs and user stories, sprint goals and the definition of done, velocity and burn charts, Scrum for platform teams with interrupts, and the anti-patterns.' },
+    { n: '04', id: 'kanban-flow', stage: 'ld-agile', title: 'Kanban, flow and other team methods',
+      summary: 'The Kanban method, boards, WIP limits and classes of service, flow metrics and cumulative flow diagrams, Extreme Programming, Shape Up and Scrumban, and choosing a way of working for each kind of team.' },
+    { n: '05', id: 'scaling-agile-safe', stage: 'ld-agile', title: 'Scaling agile: SAFe, LeSS and the alternatives',
+      summary: 'SAFe\'s configurations, Agile Release Trains and PI Planning step by step, WSJF, Lean portfolio management and Lean budgets, platform teams inside SAFe, then LeSS, Nexus, Scrum@Scale, the Spotify model, Flight Levels and the criticism.' },
+    { n: '06', id: 'estimation-forecasting', stage: 'ld-planning', title: 'Estimation and forecasting',
+      summary: 'Estimates, targets and commitments, the cone of uncertainty, story points and planning poker, T-shirt sizes, three-point and PERT estimates, reference classes, #NoEstimates, and Monte Carlo forecasts with confidence levels.' },
+    { n: '07', id: 'capacity-prioritisation', stage: 'ld-planning', title: 'Planning, capacity and prioritisation',
+      summary: 'Quarterly and annual planning, team capacity and allocations for roadmap, keeping the lights on, tech debt and interrupts, dependencies, MoSCoW, RICE, WSJF, Kano and cost of delay, intake and saying no.' },
+    { n: '08', id: 'okrs-metrics', stage: 'ld-planning', title: 'Goals, OKRs and engineering metrics',
+      summary: 'Outcomes versus outputs, OKRs with committed and aspirational goals, scoring and cadence, KPIs and North Star metrics, platform OKR examples, engineering metrics and dashboards for leaders, and the anti-patterns.' },
+    { n: '09', id: 'engineering-strategy', stage: 'ld-strategy', title: 'Engineering strategy and vision',
+      summary: 'Vision, mission, strategy and plan, Rumelt\'s kernel of good strategy, writing an engineering strategy, Wardley maps, technology radars, build or buy, narratives and PR/FAQs, and getting a strategy adopted.' },
+    { n: '10', id: 'roadmaps', stage: 'ld-strategy', title: 'Roadmaps: types, anatomy and tools',
+      summary: 'What a roadmap is and is not, audiences, timeline, now/next/later, outcome, theme and technology roadmaps, horizons and confidence, the anatomy of a good roadmap, visual formats, tools and the classic mistakes.' },
+    { n: '11', id: 'platform-roadmap', stage: 'ld-strategy', title: 'Building a platform engineering roadmap',
+      summary: 'A step-by-step method for a platform roadmap: discovery and baselines, themes and outcomes, sequencing foundations first, capacity, fixed dates and migrations, maturity-driven planning, review, publishing and keeping it alive.' },
+    { n: '12', id: 'budgeting', stage: 'ld-finance', title: 'Budgeting and financial planning',
+      summary: 'The annual budget cycle, OpEx and CapEx, capitalising software, fully loaded headcount costs, cloud, licence and vendor budgets, forecasting and variance, unit economics, chargeback and presenting to finance.' },
+    { n: '13', id: 'business-cases-vendors', stage: 'ld-finance', title: 'Business cases, ROI and vendors',
+      summary: 'Writing a business case, ROI, NPV, payback and total cost of ownership, build or buy, vendor selection and RFPs, contracts and negotiation, cloud commitments and licence management, and saying it to a CFO.' },
+    { n: '14', id: 'building-teams', stage: 'ld-people', title: 'Hiring, growing and leading teams',
+      summary: 'Hiring with scorecards and structured interviews, onboarding, one-to-ones, feedback and coaching, delegation, psychological safety, performance reviews and calibration, career ladders, managing managers and remote teams.' },
+    { n: '15', id: 'stakeholders-communication', stage: 'ld-people', title: 'Stakeholders, communication and change',
+      summary: 'Stakeholder maps, RACI and DACI, decision making, managing up and status reports, writing for executives, running meetings, negotiating priorities, saying no, and leading change with Kotter and ADKAR.' },
+    { n: '16', id: 'operating-cadence', stage: 'ld-people', title: 'Running the organisation: cadence, risk and governance',
+      summary: 'The operating rhythm from weekly staff meetings to quarterly business reviews, delivery and programme management, RAID logs and risk matrices, dependencies, incidents and postmortems, compliance and audits, and reporting.' },
+    { n: '17', id: 'head-of-platform', stage: 'ld-platform', title: 'Leading a platform engineering organisation',
+      summary: 'The Head of Platform Engineering\'s job: charter and mandate, funding and org design, platform product management, internal service levels, migrations at scale, executive sponsorship, proving value, AI in the organisation, and the first year.' },
+    { n: '18', id: 'capstone-annual-plan', stage: 'ld-platform', title: 'Capstone: the platform\'s 2027 plan',
+      summary: 'Build the shop\'s platform plan for 2027 end to end: diagnosis, strategy, roadmap, OKRs, capacity and estimates, budget and business case, headcount and hiring, risks, operating rhythm and the leadership presentation.' }
+  ];
+
+  /* Software Lifecycle track: every phase of the software development
+     lifecycle from idea to retirement, the lifecycle models, and the gates
+     between phases (stage gates and automated quality gates). */
+  var LC_STAGES = [
+    { id: 'lc-foundations', title: 'Foundations', color: 'var(--lc-foundations)',
+      desc: 'What the software lifecycle is, its phases, artefacts, roles, standards and gates, and the lifecycle models from waterfall and the V-model to spiral, agile and DevOps.' },
+    { id: 'lc-define', title: 'Discover and define', color: 'var(--lc-define)',
+      desc: 'Find the problem worth solving, test feasibility and win funding, then elicit, write and manage requirements and turn them into specifications everyone can test against.' },
+    { id: 'lc-build', title: 'Design and build', color: 'var(--lc-build)',
+      desc: 'Design the solution, write and review the code with branching, pull requests and test-driven development, and integrate it continuously behind automated quality gates.' },
+    { id: 'lc-verify', title: 'Verify and validate', color: 'var(--lc-verify)',
+      desc: 'Test levels, types and design techniques, the defect lifecycle, test automation, performance, security and accessibility testing, and the quality model behind them.' },
+    { id: 'lc-run', title: 'Release, operate and retire', color: 'var(--lc-run)',
+      desc: 'Release and deploy safely, hand over to operations, maintain and evolve the software, and finally deprecate and decommission it without breaking anyone.' },
+    { id: 'lc-govern', title: 'Gates and governance', color: 'var(--lc-govern)',
+      desc: 'Stage gates and quality gates in full, secure development and compliance, traceability from requirement to release, lifecycle tools and the metrics that show where work waits.' },
+    { id: 'lc-capstone', title: 'Capstone', color: 'var(--lc-capstone)',
+      desc: 'Take the shop\'s click and collect feature from first idea to the retirement of the feature it replaces, through every phase, artefact and gate.' }
+  ];
+
+  var LC_MODULES = [
+    { n: '01', id: 'what-is-sdlc', stage: 'lc-foundations', title: 'What is the software lifecycle?',
+      summary: 'The phases from idea to retirement, the artefacts that flow between them, the roles, SDLC versus product and application lifecycles, the standards behind it, gates at a glance and why problems found late cost more.' },
+    { n: '02', id: 'lifecycle-models', stage: 'lc-foundations', title: 'Lifecycle models',
+      summary: 'Code-and-fix, waterfall, the V-model, incremental and iterative development, prototyping, the spiral model, RAD, the Rational Unified Process, agile, DevOps and continuous delivery, hybrids, and how to choose.' },
+    { n: '03', id: 'discovery-feasibility', stage: 'lc-define', title: 'Discovery, feasibility and inception',
+      summary: 'Where work comes from, problem statements, product discovery and opportunity trees, the Lean Canvas, vision and scope, feasibility studies, rough sizing and the business case, and the idea and investment gates.' },
+    { n: '04', id: 'requirements-engineering', stage: 'lc-define', title: 'Requirements engineering',
+      summary: 'Levels and types of requirements, elicitation techniques, use cases and user stories, quality attributes, what makes a requirement good, EARS, measurable quality requirements, validation, baselines and change control.' },
+    { n: '05', id: 'specifications', stage: 'lc-define', title: 'Specifications',
+      summary: 'PRDs, software requirements specifications, interface and API specs, acceptance criteria, behaviour-driven development and Gherkin, specification by example, formal methods, design by contract, spec-driven AI development and the requirements baseline gate.' },
+    { n: '06', id: 'design', stage: 'lc-build', title: 'Design',
+      summary: 'High-level and low-level design, design documents and RFCs, designing for testability, operability, security and cost, data and UX design, threat modelling, spikes, design reviews and the design approval gate.' },
+    { n: '07', id: 'implementation', stage: 'lc-build', title: 'Implementation',
+      summary: 'The inner loop, coding standards, branching strategies from trunk-based development to GitFlow, commits, pull requests and code review, pairing, test-driven development, refactoring, static analysis, the definition of done and AI coding assistants.' },
+    { n: '08', id: 'build-integration', stage: 'lc-build', title: 'Build and continuous integration',
+      summary: 'Build systems, continuous integration practices, pipeline stages and pipeline as code, artifacts and versioning, reproducible builds, SBOMs and signing, the automated quality gates in CI, branch protection and merge queues.' },
+    { n: '09', id: 'testing-fundamentals', stage: 'lc-verify', title: 'Testing fundamentals',
+      summary: 'Verification and validation, the seven testing principles, test levels and types, reviews, equivalence partitions, boundary values, decision tables and state transitions, test plans, entry and exit criteria, and the defect lifecycle.' },
+    { n: '10', id: 'test-automation-quality', stage: 'lc-verify', title: 'Test automation and quality',
+      summary: 'The test pyramid and its rivals, test doubles, contract and end-to-end tests, flaky tests, performance, security and accessibility testing, mutation and property-based testing, shift-left and shift-right, ISO/IEC 25010 and quality metrics.' },
+    { n: '11', id: 'release-deployment', stage: 'lc-run', title: 'Release and deployment',
+      summary: 'Release versus deployment, release cadences, environments and promotion, release notes, blue-green, canary and feature-flag releases, database migrations, change management and CABs, rollback, hypercare and the go/no-go gate.' },
+    { n: '12', id: 'operations-maintenance', stage: 'lc-run', title: 'Operations and maintenance',
+      summary: 'Handover to operations, runbooks and production readiness, incidents and problem management, support tiers, the four kinds of maintenance, Lehman\'s laws, patching and end-of-life tracking, and the post-implementation review.' },
+    { n: '13', id: 'evolution-retirement', stage: 'lc-run', title: 'Evolution and retirement',
+      summary: 'Compatibility promises and long-term support, modernisation options, portfolio decisions with the TIME model, deprecation policies and Sunset headers, decommissioning step by step, data retention and the retirement gate.' },
+    { n: '14', id: 'gates', stage: 'lc-govern', title: 'Gates: stage gates and quality gates',
+      summary: 'The anatomy of a gate, Stage-Gate and its agile hybrids, entry and exit criteria, quality gates in pipelines, policy as code, deployment approvals, CABs versus automation, risk-based gating, gate metrics and gate anti-patterns.' },
+    { n: '15', id: 'secure-sdlc-compliance', stage: 'lc-govern', title: 'Secure development and compliance',
+      summary: 'Microsoft SDL, NIST SSDF, OWASP SAMM and BSIMM, security activities in every phase, security champions, supply chain, vulnerability disclosure, privacy by design, ISO 27001, SOC 2, PCI DSS, the Cyber Resilience Act and regulated lifecycles.' },
+    { n: '16', id: 'traceability-alm-metrics', stage: 'lc-govern', title: 'Traceability, ALM and lifecycle metrics',
+      summary: 'Application lifecycle management tools, the requirements traceability matrix, impact analysis, configuration management and baselines, documentation, value stream mapping, lifecycle metrics, process improvement and tailoring.' },
+    { n: '17', id: 'capstone-click-and-collect', stage: 'lc-capstone', title: 'Capstone: click and collect, idea to retirement',
+      summary: 'Take the shop\'s click and collect feature through every phase and gate with every artefact, then build a lifecycle pack: linted requirements, a Gherkin spec, tested code, a gated pipeline, a traceability matrix and a go/no-go check.' }
+  ];
+
   /* Tracks: every subject in the guide. A module page names its track with
      <body data-track="ID">; pages without one belong to Kubernetes. */
   var TRACKS = [
@@ -304,13 +641,52 @@
       desc: 'Estimation, load balancing, caching, databases, replication and sharding, consistency, messaging, microservices, resilience and operations, then a full design traced end to end.',
       stages: SD_STAGES, modules: SD_MODULES,
       shelves: [] },
+    { id: 'architecture', title: 'Software Architecture', home: 'architecture.html', dir: 'architecture', icon: 'column', color: 'var(--track-arch)', bright: '#a3e36b',
+      tagline: 'From first principles to enterprise architecture',
+      desc: 'Design principles and quality attributes, every major style from layers and MVC to hexagonal, microservices, event-driven and cloud-native, domain-driven design, data and AI architecture, C4 and decision records, evolutionary architecture, and TOGAF, ArchiMate and the enterprise frameworks.',
+      stages: ARCH_STAGES, modules: ARCH_MODULES,
+      shelves: [
+        { title: 'Architecture tool catalog', href: 'architecture/19-ea-frameworks-tools.html#tool-catalog', note: 'Diagramming, diagrams as code, EA repositories, decision records and architecture tests, with what each is best for' }
+      ] },
     { id: 'databases', title: 'Databases', home: 'databases.html', dir: 'databases', icon: 'cylinder', color: 'var(--track-db)', bright: '#b69cff',
       tagline: 'Every kind of database, and when to use it',
       desc: 'Relational, distributed SQL, key-value, document, wide-column, graph, time-series, search, analytical, serverless and vector databases, including Supabase, Neon and the other new platforms, and which one fits APIs, AI and every other job.',
       stages: DB_STAGES, modules: DB_MODULES,
       shelves: [
         { title: 'Database catalog', href: 'databases/catalog.html', note: 'More than 100 databases by type, licence and delivery model, with what each is best for' }
-      ] }
+      ] },
+    { id: 'platform-engineering', title: 'Platform Engineering', home: 'platform-engineering.html', dir: 'platform-engineering', icon: 'road', color: 'var(--track-pe)', bright: '#ffd04d',
+      tagline: 'Golden paths for every developer',
+      desc: 'Internal developer platforms, platform as a product, Team Topologies and ways of working, Backstage, golden paths, infrastructure control planes, GitOps, guardrails, metrics, maturity models, the big clouds and AI.',
+      stages: PE_STAGES, modules: PE_MODULES,
+      shelves: [
+        { title: 'Platform engineering toolbox', href: 'platform-engineering/toolbox.html', note: 'Portals, orchestrators, IaC, GitOps, policy and metrics tools by platform capability, with what each is best for' }
+      ] },
+    { id: 'cloud', title: 'Cloud', home: 'cloud.html', dir: 'cloud', icon: 'cloudy', color: 'var(--track-cloud)', bright: '#6cc6ff',
+      tagline: 'AWS, Azure and Google Cloud, side by side',
+      desc: 'Every service category compared across AWS, Microsoft Azure and Google Cloud, identity, security and networking in depth, the major cloud design patterns, complete reference architectures from the CDN to the database, network architectures on Azure and the tools that provision it all.',
+      stages: CL_STAGES, modules: CL_MODULES,
+      shelves: [
+        { title: 'Cloud services compared', href: 'cloud/services.html', note: 'Every AWS, Azure and Google Cloud service by category, with what each one is called and does on the other two clouds' },
+        { title: 'Cloud security checklist', href: 'cloud/security-checklist.html', note: 'Security best practices for every kind of cloud resource, with the setting or service that enforces each one on AWS, Azure and Google Cloud' }
+      ] },
+    { id: 'ai', title: 'Artificial Intelligence', home: 'ai.html', dir: 'ai', icon: 'neuron', color: 'var(--track-ai)', bright: '#e879f9',
+      tagline: 'From first neuron to production AI systems',
+      desc: 'How machines learn, the architectures inside every model from CNNs and transformers to mixture of experts, diffusion and Mamba, text, vision, speech and multimodal models both proprietary and open, training and serving, RAG, agents and MCP, safety, and the AI systems that run in the real world.',
+      stages: AI_STAGES, modules: AI_MODULES,
+      shelves: [
+        { title: 'AI model catalog', href: 'ai/models.html', note: 'More than 300 proprietary and open models by type, with architecture, size, context, licence and what each is best for' }
+      ] },
+    { id: 'leadership', title: 'Engineering Leadership', home: 'leadership.html', dir: 'leadership', icon: 'summit', color: 'var(--track-lead)', bright: '#ff7a66',
+      tagline: 'Agile, roadmaps, budgets and people for engineering leaders',
+      desc: 'What engineering managers and a Head of Platform Engineering need: Agile, Scrum, Kanban and SAFe, estimation and forecasting, capacity and prioritisation, OKRs, strategy and roadmaps, budgets and business cases, hiring and growing teams, stakeholders, and the operating rhythm.',
+      stages: LD_STAGES, modules: LD_MODULES,
+      shelves: [] },
+    { id: 'lifecycle', title: 'Software Lifecycle', home: 'lifecycle.html', dir: 'lifecycle', icon: 'loop', color: 'var(--track-lc)', bright: '#4ade80',
+      tagline: 'From first idea to retirement, gate by gate',
+      desc: 'Every phase of the software development lifecycle: discovery and feasibility, requirements and specifications, design, implementation, continuous integration, testing, release, operations, maintenance and retirement, the lifecycle models from waterfall to DevOps, and the stage gates and quality gates between the phases.',
+      stages: LC_STAGES, modules: LC_MODULES,
+      shelves: [] }
   ];
   TRACKS.forEach(function (t) {
     t.modules.forEach(function (m) { m.file = m.n + '-' + m.id + '.html'; m.track = t.id; });
@@ -445,6 +821,20 @@
       '<ellipse cx="16" cy="7.2" rx="10.5" ry="3.9"/><path d="M5.5 7.2v17.6c0 2.2 4.7 3.9 10.5 3.9s10.5-1.7 10.5-3.9V7.2"/>' +
       '<path d="M5.5 13.1c0 2.2 4.7 3.9 10.5 3.9s10.5-1.7 10.5-3.9M5.5 19c0 2.2 4.7 3.9 10.5 3.9s10.5-1.7 10.5-3.9"/></g>' +
       '<circle cx="21.6" cy="14.7" r="1.5" fill="#f2b705"/><circle cx="21.6" cy="20.6" r="1.5" fill="#f2b705"/><circle cx="21.6" cy="26.4" r="1.5" fill="#f2b705"/></svg>',
+    column: '<svg viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="#f2b705" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M4 10.5L16 3.6l12 6.9z"/><path d="M5.5 13.5h21M5.5 26.5h21M3.5 29.2h25"/><path d="M9 16.5v7M16 16.5v7M23 16.5v7"/></g></svg>',
+    road: '<svg viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="#f2b705" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M11.5 3.5L4 28.5M20.5 3.5l7.5 25"/></g><path d="M16 5.5v3.2M16 12.6v4.2M16 21v6.5" fill="none" stroke="#f2b705" stroke-width="2.6" stroke-linecap="round"/></svg>',
+    cloudy: '<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9.2 23.5a6 6 0 0 1-.6-11.9 8 8 0 0 1 15.3 2.2 4.9 4.9 0 0 1-.4 9.7z" fill="none" stroke="#f2b705" stroke-width="2.2" stroke-linejoin="round"/>' +
+      '<circle cx="11" cy="28" r="1.6" fill="#f2b705"/><circle cx="16" cy="28" r="1.6" fill="#f2b705"/><circle cx="21" cy="28" r="1.6" fill="#f2b705"/>' +
+      '<path d="M11 23.5v3M16 23.5v3M21 23.5v3" stroke="#f2b705" stroke-width="1.8"/></svg>',
+    neuron: '<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9.5L16 5.5M6 9.5L16 16M6 9.5L16 26.5M6 22.5L16 5.5M6 22.5L16 16M6 22.5L16 26.5M16 5.5L26.5 16M16 16H26.5M16 26.5L26.5 16" fill="none" stroke="#f2b705" stroke-width="1.6" stroke-linecap="round"/>' +
+      '<g fill="#f2b705"><circle cx="6" cy="9.5" r="2.7"/><circle cx="6" cy="22.5" r="2.7"/><circle cx="16" cy="5.5" r="2.7"/><circle cx="16" cy="16" r="2.7"/><circle cx="16" cy="26.5" r="2.7"/><circle cx="26.5" cy="16" r="3.2"/></g></svg>',
+    summit: '<svg viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="#f2b705" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M2.5 28.5L12.5 12l4.6 7.2 3.4-4.9 9 14.2z"/><path d="M12.5 12V3.5"/></g><path d="M12.5 3.5h8.5l-2.2 2.7 2.2 2.7h-8.5z" fill="#f2b705"/></svg>',
+    loop: '<svg viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="#f2b705" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M26.6 12.6A11 11 0 0 0 7.2 9"/><path d="M5.4 19.4A11 11 0 0 0 24.8 23"/><path d="M7.2 4v5h5"/><path d="M24.8 28v-5h-5"/></g>' +
+      '<path d="M16 10.6l5.4 5.4-5.4 5.4-5.4-5.4z" fill="#f2b705"/></svg>',
     shield: '<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3.2l10.5 3.9v7.6c0 6.7-4.5 11.5-10.5 13.3C10 26.2 5.5 21.4 5.5 14.7V7.1z" fill="none" stroke="#f2b705" stroke-width="2.2" stroke-linejoin="round"/>' +
       '<rect x="11.2" y="14.2" width="9.6" height="7.6" rx="1.4" fill="#f2b705"/><path d="M13.2 14.2v-2.2a2.8 2.8 0 0 1 5.6 0v2.2" fill="none" stroke="#f2b705" stroke-width="2"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>',
@@ -1085,9 +1475,13 @@
      --------------------------------------------------------------------- */
   function buildTableFilter() {
     $all('input[data-filter-table]').forEach(function (input) {
-      var table = document.getElementById(input.getAttribute('data-filter-table'));
-      if (!table) return;
-      var rows = $all('tbody tr', table);
+      /* data-filter-table may list several table ids separated by spaces; a
+         table inside [data-filter-group] hides that group when none of its
+         rows match. */
+      var tables = input.getAttribute('data-filter-table').split(/\s+/)
+        .map(function (id) { return document.getElementById(id); }).filter(Boolean);
+      if (!tables.length) return;
+      var rows = [].concat.apply([], tables.map(function (t) { return $all('tbody tr', t); }));
       var countEl = input.getAttribute('data-count') ? document.getElementById(input.getAttribute('data-count')) : null;
       var chips = $all('[data-filter-value]');
       var extra = '';
@@ -1098,6 +1492,10 @@
         rows.forEach(function (r) {
           var ok = terms.every(function (t) { return r._text.indexOf(t) !== -1; });
           r.hidden = !ok; if (ok) shown++;
+        });
+        tables.forEach(function (t) {
+          var group = t.closest('[data-filter-group]');
+          if (group) group.hidden = !$all('tbody tr', t).some(function (r) { return !r.hidden; });
         });
         if (countEl) countEl.textContent = shown + ' of ' + rows.length + ' ' + (input.getAttribute('data-noun') || 'projects');
       }
@@ -1358,7 +1756,64 @@
     robot: '<path d="M12 6.5V3.8"/><circle cx="12" cy="3" r="1.2"/><rect x="4.5" y="6.5" width="15" height="12.5" rx="3" class="i-fill"/>' +
       '<circle cx="9.3" cy="11.8" r="1.2" fill="currentColor"/><circle cx="14.7" cy="11.8" r="1.2" fill="currentColor"/><path d="M9.5 15.6h5M2.5 11.5v3.5M21.5 11.5v3.5"/>',
     branch: '<path d="M6 7.4v9.2M18 10.4c0 4.6-7.6 3.4-11.2 7"/><circle cx="6" cy="5" r="2.4" class="i-fill"/><circle cx="6" cy="19" r="2.4" class="i-fill"/><circle cx="18" cy="8" r="2.4" class="i-fill"/>',
-    sync: '<path d="M19.5 9.5A8 8 0 0 0 5.2 7.6M4.5 14.5a8 8 0 0 0 14.3 1.9"/><path d="M5 3.5v4.4h4.4M19 20.5v-4.4h-4.4"/>'
+    sync: '<path d="M19.5 9.5A8 8 0 0 0 5.2 7.6M4.5 14.5a8 8 0 0 0 14.3 1.9"/><path d="M5 3.5v4.4h4.4M19 20.5v-4.4h-4.4"/>',
+    team: '<circle cx="5" cy="9" r="2.3" class="i-fill"/><circle cx="19" cy="9" r="2.3" class="i-fill"/><path d="M1.5 18.5a3.8 3.8 0 0 1 5-3.6M22.5 18.5a3.8 3.8 0 0 0-5-3.6"/>' +
+      '<circle cx="12" cy="7" r="3" class="i-fill"/><path d="M6.5 20a5.5 5.5 0 0 1 11 0z" class="i-fill"/>',
+    road: '<path d="M9 3L3.5 21M15 3l5.5 18"/><path d="M12 4v2.4M12 9.6v3.2M12 16v4.6"/>',
+    rocket: '<path d="M12 2.5c3.4 2.4 4.9 6 4.4 10.4L14.6 15H9.4l-1.8-2.1C7.1 8.5 8.6 4.9 12 2.5z" class="i-fill"/><circle cx="12" cy="8.8" r="1.7"/>' +
+      '<path d="M7.6 12.6L5 16.4l3.6.2M16.4 12.6l2.6 3.8-3.6.2M10.4 18l1.6 3.3 1.6-3.3"/>',
+    coin: '<circle cx="12" cy="12" r="8.5" class="i-fill"/><path d="M14.8 9.4c-.5-1-1.6-1.6-2.8-1.6-1.6 0-2.8.9-2.8 2 0 2.8 5.8 1.5 5.8 4.4 0 1.2-1.3 2.1-3 2.1-1.3 0-2.5-.6-3-1.6M12 5.9v1.9M12 16.3v1.9"/>',
+    book: '<path d="M3 5h6a3 3 0 0 1 3 3v12.5a2.5 2.5 0 0 0-2.5-2.5H3z" class="i-fill"/><path d="M21 5h-6a3 3 0 0 0-3 3v12.5a2.5 2.5 0 0 1 2.5-2.5H21z" class="i-fill"/>',
+    hexagon: '<path d="M7 3.5h10l5 8.5-5 8.5H7l-5-8.5z" class="i-fill"/><path d="M9.6 8h4.8l2.3 4-2.3 4H9.6L7.3 12z"/>',
+    puzzle: '<path d="M4 7h4.3a2.6 2.6 0 0 1 5.2 0H18v4.3a2.6 2.6 0 0 1 0 5.2V21H4z" class="i-fill"/>',
+    scale: '<path d="M12 4.5V20M7.5 20.5h9M4.5 7h15"/><circle cx="12" cy="4.3" r="1.4"/><path d="M4.5 7.5L2 13a2.5 2.5 0 0 0 5 0z" class="i-fill"/><path d="M19.5 7.5L17 13a2.5 2.5 0 0 0 5 0z" class="i-fill"/>',
+    building: '<path d="M4 21V5.5l8-2.8V21z" class="i-fill"/><path d="M12 9h8v12h-8z" class="i-fill"/><path d="M2.5 21h19M7 7.8h2M7 11.3h2M7 14.8h2M15 12.5h2M15 16h2"/>',
+    column: '<path d="M3 8.2L12 3l9 5.2z" class="i-fill"/><path d="M4 10.5h16M6.8 13v5.5M12 13v5.5M17.2 13v5.5M4 20.5h16"/>',
+    decision: '<path d="M12 2.5l9.5 9.5-9.5 9.5L2.5 12z" class="i-fill"/><path d="M9.9 9.6a2.2 2.2 0 1 1 3.3 1.9c-.8.5-1.2 1-1.2 1.9M12 15.7v.2"/>',
+    gauge: '<path d="M3.5 17a8.5 8.5 0 0 1 17 0z" class="i-fill"/><path d="M12 17l4.4-5.4M6.2 17h1.4M16.4 17h1.4M12 9.6V11"/><circle cx="12" cy="17" r="1.4" fill="currentColor"/>',
+    template: '<rect x="4" y="3" width="16" height="18" rx="1.6" class="i-fill"/><path d="M7.5 7h9M7.5 10.5h5.5"/><rect x="7.5" y="13.5" width="9" height="4.2" rx="0.8" stroke-dasharray="2 1.6"/>',
+    layers: '<path d="M12 3l9 4.5-9 4.5-9-4.5z" class="i-fill"/><path d="M3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5"/>',
+    vm: '<rect x="2.5" y="3.5" width="19" height="13" rx="1.6" class="i-fill"/><rect x="6" y="6.8" width="12" height="6.4" rx="0.8" stroke-dasharray="2 1.5"/><path d="M8.5 20.5h7M12 16.5v4"/>',
+    container: '<rect x="2.5" y="6" width="19" height="12.5" rx="1.2" class="i-fill"/><path d="M6.3 8.6v7.3M10.1 8.6v7.3M13.9 8.6v7.3M17.7 8.6v7.3"/>',
+    function: '<rect x="3" y="3" width="18" height="18" rx="3.5" class="i-fill"/><path d="M8 6.5h1.3c.8 0 1.3.4 1.6 1.1L16.5 17.5M12.1 10.6L7.6 17.5"/>',
+    bucket: '<path d="M4 6.5l1.9 12.8c.2 1 2.9 1.8 6.1 1.8s5.9-.8 6.1-1.8L20 6.5" class="i-fill"/><ellipse cx="12" cy="6.5" rx="8" ry="2.7" class="i-fill"/>',
+    disk: '<rect x="3" y="3.5" width="18" height="17" rx="2" class="i-fill"/><circle cx="12" cy="11" r="4.3"/><circle cx="12" cy="11" r="1" fill="currentColor"/><path d="M6.5 17.5h3.5"/>',
+    cdn: '<path d="M6.3 7.3l3.4 2.9M17.7 7.3l-3.4 2.9M6.3 16.7l3.4-2.9M17.7 16.7l-3.4-2.9"/><circle cx="12" cy="12" r="3.4" class="i-fill"/>' +
+      '<circle cx="4.6" cy="5.7" r="2.3" class="i-fill"/><circle cx="19.4" cy="5.7" r="2.3" class="i-fill"/><circle cx="4.6" cy="18.3" r="2.3" class="i-fill"/><circle cx="19.4" cy="18.3" r="2.3" class="i-fill"/>',
+    router: '<circle cx="12" cy="12" r="9.2" class="i-fill"/><path d="M7 9.5h9.5M14 7l2.5 2.5L14 12M17 14.5H7.5M10 12l-2.5 2.5L10 17"/>',
+    k8s: '<path d="M12 2.4l7.7 3.7 1.9 8.3-5.3 6.7H7.7l-5.3-6.7 1.9-8.3z" class="i-fill"/><circle cx="12" cy="12.2" r="2.6"/>' +
+      '<path d="M12 6.3v3.3M12 14.8v3.3M6.5 10.4l3 1M14.5 13l3 1M8.2 17.1l2.1-2.6M13.7 9.9l2.1-2.6M8.2 7.3l2.1 2.6M13.7 14.5l2.1 2.6"/>',
+    datacenter: '<path d="M4 21V6l8-3 8 3v15z" class="i-fill"/><path d="M8 9h2.5M13.5 9H16M8 12.5h2.5M13.5 12.5H16M8 16h2.5M13.5 16H16M2.5 21h19"/>',
+    /* AI track icons */
+    brain: '<path d="M12 5.2a3.3 3.3 0 0 0-6 1.3 3.2 3.2 0 0 0-2 5.2 3.3 3.3 0 0 0 1.4 5.2A3.4 3.4 0 0 0 12 19.5a3.4 3.4 0 0 0 6.6-2.6A3.3 3.3 0 0 0 20 11.7a3.2 3.2 0 0 0-2-5.2 3.3 3.3 0 0 0-6-1.3z" class="i-fill"/>' +
+      '<path d="M12 5.2v14.3M8.5 9.5c1.2.3 2 1 2.3 2.2M15.5 9.5c-1.2.3-2 1-2.3 2.2M8 15c1.3-.2 2.4.3 3 1.3M16 15c-1.3-.2-2.4.3-3 1.3"/>',
+    neuron: '<path d="M5 7L12 4M5 7L12 12M5 7L12 20M5 17L12 4M5 17L12 12M5 17L12 20M12 4L19 12M12 12H19M12 20L19 12"/>' +
+      '<circle cx="5" cy="7" r="2.1" class="i-fill"/><circle cx="5" cy="17" r="2.1" class="i-fill"/><circle cx="12" cy="4" r="2.1" class="i-fill"/>' +
+      '<circle cx="12" cy="12" r="2.1" class="i-fill"/><circle cx="12" cy="20" r="2.1" class="i-fill"/><circle cx="19" cy="12" r="2.4" class="i-fill"/>',
+    mic: '<rect x="8.5" y="2.8" width="7" height="11.5" rx="3.5" class="i-fill"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v3.5M8.5 21h7"/>',
+    speaker: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" class="i-fill"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>',
+    wave: '<path d="M3 12h1.5M6 9v6M9 6v12M12 9.5v5M15 4v16M18 8v8M19.5 12H21"/>',
+    image: '<rect x="3" y="4.5" width="18" height="15" rx="2" class="i-fill"/><circle cx="8.5" cy="9.5" r="1.8"/><path d="M3.5 17.5l5-5 4 4 3-3 5 5"/>',
+    video: '<rect x="2.8" y="6" width="13" height="12" rx="2" class="i-fill"/><path d="M15.8 10.5l5.4-3v9l-5.4-3z" class="i-fill"/>',
+    chat: '<path d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5v-3.5H4A1.5 1.5 0 0 1 2.5 16V7A1.5 1.5 0 0 1 4 5.5z" class="i-fill"/><path d="M7 10h10M7 13.5h6.5"/>',
+    target: '<circle cx="12" cy="12" r="9" class="i-fill"/><circle cx="12" cy="12" r="5.5"/><circle cx="12" cy="12" r="2" fill="currentColor"/>',
+    dice: '<rect x="4" y="4" width="16" height="16" rx="3" class="i-fill"/><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor"/><circle cx="15.5" cy="8.5" r="1.3" fill="currentColor"/>' +
+      '<circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1.3" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1.3" fill="currentColor"/>',
+    label: '<path d="M3.5 12.2V4.5a1 1 0 0 1 1-1h7.7l8.3 8.3a1.5 1.5 0 0 1 0 2.1l-6.1 6.1a1.5 1.5 0 0 1-2.1 0z" class="i-fill"/><circle cx="8" cy="8" r="1.6"/>',
+    /* Engineering Leadership track icons */
+    calendar: '<rect x="3" y="4.5" width="18" height="16.5" rx="2" class="i-fill"/><path d="M3 9.5h18M8 2.5v4M16 2.5v4M7 13h2.5M11 13h2.5M15 13h2M7 16.5h2.5M11 16.5h2.5"/>',
+    compass: '<circle cx="12" cy="12" r="9.2" class="i-fill"/><path d="M15.8 8.2l-2.2 5.4-5.4 2.2 2.2-5.4z"/><circle cx="12" cy="12" r="0.9" fill="currentColor"/><path d="M12 2.8v1.6M12 19.6v1.6M2.8 12h1.6M19.6 12h1.6"/>',
+    megaphone: '<path d="M3.5 9.5v5h3.2l9.3 4.8V4.7L6.7 9.5z" class="i-fill"/><path d="M6.7 14.5l1.4 5.3h2.7l-1.1-4.4M19 9.3a3.2 3.2 0 0 1 0 5.4"/>',
+    ladder: '<rect x="6" y="2.5" width="12" height="19" rx="1" class="i-fill"/><path d="M6 2.5v19M18 2.5v19M6 6.5h12M6 10.5h12M6 14.5h12M6 18.5h12"/>',
+    /* Software Lifecycle track icons */
+    gate: '<rect x="3" y="8" width="3.6" height="13" rx="1" class="i-fill"/><path d="M1.8 21h6"/><rect x="6.6" y="8.6" width="15" height="3.8" rx="1.2" class="i-fill"/>' +
+      '<path d="M10.4 8.6l-2.3 3.8M14.6 8.6l-2.3 3.8M18.8 8.6l-2.3 3.8M20 12.4V21M18 21h4"/>',
+    flask: '<path d="M10 3v6.2L4.7 18.4A1.7 1.7 0 0 0 6.2 21h11.6a1.7 1.7 0 0 0 1.5-2.6L14 9.2V3z" class="i-fill"/><path d="M8.4 3h7.2M7.4 15h9.2"/>',
+    link: '<path d="M10 14a4.2 4.2 0 0 0 6 0l3.2-3.2a4.2 4.2 0 0 0-6-6l-1.3 1.3"/><path d="M14 10a4.2 4.2 0 0 0-6 0l-3.2 3.2a4.2 4.2 0 0 0 6 6l1.3-1.3"/>',
+    checklist: '<rect x="4.5" y="4" width="15" height="17.5" rx="2" class="i-fill"/><rect x="8.5" y="2.5" width="7" height="3.6" rx="1" class="i-fill"/>' +
+      '<path d="M7.5 10.6l1.4 1.4 2.4-2.6M13 11h4M7.5 15.6l1.4 1.4 2.4-2.6M13 16h4"/>',
+    wrench: '<path d="M14.8 3.3a5.1 5.1 0 0 0-6 6.8l-5.3 5.3a2.1 2.1 0 0 0 3 3l5.3-5.3a5.1 5.1 0 0 0 6.8-6l-3.1 3.1-2.7-.6-.6-2.7z" class="i-fill"/>',
+    archive: '<path d="M4.5 8.5V19a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5V8.5" class="i-fill"/><rect x="3" y="4" width="18" height="4.5" rx="1" class="i-fill"/><path d="M10 12.5h4"/>'
   };
   function iconSymbols() {
     return Object.keys(ICON_PATHS).map(function (k) {
@@ -1523,7 +1978,7 @@
     }
   }
 
-  window.K8SFG = { TRACKS: TRACKS, STAGES: STAGES, MODULES: MODULES, SEC_STAGES: SEC_STAGES, SEC_MODULES: SEC_MODULES, API_STAGES: API_STAGES, API_MODULES: API_MODULES, SD_STAGES: SD_STAGES, SD_MODULES: SD_MODULES, DB_STAGES: DB_STAGES, DB_MODULES: DB_MODULES, CNCF_PAGES: CNCF_PAGES };
+  window.K8SFG = { TRACKS: TRACKS, STAGES: STAGES, MODULES: MODULES, SEC_STAGES: SEC_STAGES, SEC_MODULES: SEC_MODULES, API_STAGES: API_STAGES, API_MODULES: API_MODULES, SD_STAGES: SD_STAGES, SD_MODULES: SD_MODULES, DB_STAGES: DB_STAGES, DB_MODULES: DB_MODULES, PE_STAGES: PE_STAGES, PE_MODULES: PE_MODULES, CL_STAGES: CL_STAGES, CL_MODULES: CL_MODULES, ARCH_STAGES: ARCH_STAGES, ARCH_MODULES: ARCH_MODULES, AI_STAGES: AI_STAGES, AI_MODULES: AI_MODULES, LD_STAGES: LD_STAGES, LD_MODULES: LD_MODULES, LC_STAGES: LC_STAGES, LC_MODULES: LC_MODULES, CNCF_PAGES: CNCF_PAGES };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();
 })();

@@ -1,0 +1,1561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hexagonal, onion and clean architecture | Software Architecture | Field Guide</title>
+<meta name="description" content="Ports and adapters (hexagonal architecture), onion architecture and clean architecture on one checkout codebase: driving and driven ports, the dependency rule, how the three styles relate, vertical slices, functional core and imperative shell, testing with in-memory adapters, Spring Boot, ASP.NET Core and NestJS examples, and a lab that enforces the boundaries with import-linter.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="architecture" data-module="hexagonal-clean-onion">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">05</p>
+  <h1>Hexagonal, onion and clean architecture</h1>
+  <p class="plate-lede">Put the business rules at the centre and make the database, the web framework and the payment provider plug into them, so you can test checkout in milliseconds and swap SQLite for an in-memory store without touching a rule.</p>
+</header>
+
+<p class="lede">Layered architecture (module <a href="04-monoliths-layers-tiers.html">04</a>) points every dependency down, towards the database. Ports and adapters, onion and clean architecture turn that around: dependencies point <em>inwards</em>, towards the domain, and everything technical becomes a replaceable detail on the outside. The three styles were named years apart by different people and draw different pictures, but they rest on one idea, and once you see it in one small codebase you can read any of them.</p>
+
+<p>This module uses one running example throughout: the shop's checkout. A <code>place_order</code> use case builds an <code>Order</code>, charges the customer through a <code>PaymentGateway</code> port and saves the order through an <code>OrderRepository</code> port. Around it sit adapters: an HTTP handler, a command-line tool, a SQLite repository, an in-memory repository and a fake payment provider. The same code appears in every section and in the lab, so you can compare the styles on equal terms. It builds on the dependency inversion principle from <a href="02-design-principles.html">Design principles and patterns</a>. The shop's dates and numbers in this module are illustrative.</p>
+
+<h2 id="analogy">Sockets and travel adapters: an analogy</h2>
+
+<p>Your laptop has one power socket, shaped the way its maker decided. It does not care which country you are in. When you travel you carry a small adapter: on one side it fits the laptop's plug, on the other it fits whatever is in the wall, British, European or American. At a repair bench, the technician plugs the laptop into a lab power supply instead of the wall, to test it under controlled conditions. The laptop never changes; only the adapters do.</p>
+
+<p>In hexagonal architecture the laptop is your <strong>application core</strong> (the business rules), the socket shape is a <strong>port</strong> (an interface the core defines, in its own terms), and the travel adapters are <strong>adapters</strong>: small pieces of code that connect one specific technology (HTTP, SQLite, a payment provider's API) to a port. The repair bench is your test suite, plugging in in-memory adapters to test the core without a database or a network.</p>
+
+<h2 id="why-not-layers">The problem with pointing down</h2>
+
+<p>In the layered shop from module 04, the service layer imports the repository. That looks harmless, but it means the most valuable code in the system, the business rules, depends on the most volatile code, the persistence technology. Three symptoms follow:</p>
+
+<ul>
+  <li><strong>Testing the rules needs a database</strong>, because the service constructs or imports a real repository. Tests are slower and flakier than they need to be, so people write fewer of them.</li>
+  <li><strong>Technology leaks upward.</strong> ORM annotations, SQL exceptions and HTTP status codes drift into the service layer, and a change of database or framework becomes a change to the rules.</li>
+  <li><strong>The rules cannot be driven any other way.</strong> Adding a command-line tool, a message consumer or a batch job means going through the web layer or duplicating logic.</li>
+</ul>
+
+<p>The fix is the dependency inversion principle: the core <em>declares</em> what it needs as an interface, and the technical code <em>implements</em> that interface. The source-code dependency now points from the database code to the core, even though at run time the core still calls the database code.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Layered: rules depend on persistence</h4>
+<pre class="code" data-lang="Python"><code># services.py
+from shop.repository import Repository
+
+class OrderService:
+    def __init__(self) -&gt; None:
+        self.repo = Repository("shop.db")</code></pre>
+  </div>
+  <div class="panel">
+    <h4>Inverted: persistence depends on the rules</h4>
+<pre class="code" data-lang="Python"><code># app.py: the core names what it needs
+from checkout.ports import OrderRepository
+
+class CheckoutService:
+    def __init__(self, orders: OrderRepository) -&gt; None:
+        self.orders = orders</code></pre>
+  </div>
+</div>
+
+<p>On the right, <code>CheckoutService</code> has no idea whether orders live in SQLite, PostgreSQL or a Python dictionary. Somebody else, the <strong>composition root</strong>, decides which implementation to pass in.</p>
+
+<h2 id="hexagonal">Ports and adapters (hexagonal architecture)</h2>
+
+<p>Alistair Cockburn described the pattern in 2005 under the name <strong>ports and adapters</strong>, with the stated goal of letting an application "equally be driven by users, programs, automated test or batch scripts, and to be developed and tested in isolation from its eventual run-time devices and databases". He drew the application as a hexagon. The six sides mean nothing in particular; the shape simply leaves room to draw several ports around the edge, and it broke the habit of drawing applications as a top-to-bottom stack. The nickname <strong>hexagonal architecture</strong> stuck.</p>
+
+<p>The pattern has an inside and an outside, and two kinds of port:</p>
+
+<dl class="terms">
+  <dt>Application core</dt>
+  <dd>The domain model and the use cases. It contains no HTTP, no SQL, no framework code and no reading of environment variables. In the shop: <code>Order</code>, <code>Money</code> and <code>CheckoutService</code>.</dd>
+  <dt>Driving port (primary port)</dt>
+  <dd>The API through which the outside world <em>drives</em> the application: its use cases. In the shop: <code>place_order(customer, items)</code> and <code>get_order(order_id)</code>.</dd>
+  <dt>Driven port (secondary port)</dt>
+  <dd>An interface the core needs and that something outside must provide, written in the core's language, not the provider's. In the shop: <code>OrderRepository</code> and <code>PaymentGateway</code>.</dd>
+  <dt>Driving adapter (primary adapter)</dt>
+  <dd>Turns an outside event into a call on a driving port: an HTTP handler, a CLI, a message consumer, a scheduled job, a test.</dd>
+  <dt>Driven adapter (secondary adapter)</dt>
+  <dd>Implements a driven port with real technology: a SQLite or PostgreSQL repository, a payment provider client, an email sender, or an in-memory fake.</dd>
+  <dt>Composition root</dt>
+  <dd>The one place, outside the core, that picks the adapters and plugs them in, usually at program start-up. In the shop: <code>bootstrap.py</code>.</dd>
+</dl>
+
+<p>Follow one request through the hexagon, then watch the test suite reuse the same core:</p>
+
+<figure class="anim" data-autoplay data-interval="3600">
+<figcaption class="anim-title">A checkout request through ports and adapters, then the same core under test</figcaption>
+<svg viewBox="0 0 720 336" role="img" aria-labelledby="m05-hex-title">
+  <title id="m05-hex-title">An HTTP request enters the HTTP adapter, crosses the place_order driving port into the core, which calls the PaymentGateway and OrderRepository driven ports implemented by a fake payment adapter and a SQLite adapter; in a test, unittest drives the same port and an in-memory adapter replaces SQLite</title>
+
+  <text class="k-t-sm k-t-b k-t-c" x="91" y="30">driving adapters</text>
+  <text class="k-t-sm k-t-b k-t-c" x="629" y="30">driven adapters</text>
+
+  <polygon class="k-node" points="240,170 300,66 420,66 480,170 420,274 300,274"/>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="90">application core</text>
+  <text class="k-t-sm k-t-c" x="360" y="106">use cases</text>
+  <polygon class="k-pod" points="304,170 332,121.5 388,121.5 416,170 388,218.5 332,218.5" data-hl="3"/>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="166">domain</text>
+  <text class="k-t-sm k-t-c" x="360" y="184">Order, Money</text>
+
+  <rect class="k-pod-new" x="186" y="158" width="104" height="24" rx="5" data-hl="2"/>
+  <text class="k-t-mono k-t-c" x="238" y="174">place_order</text>
+  <path class="k-line" d="M290 170 H302" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-pod-new" x="404" y="112" width="120" height="24" rx="5" data-hl="5"/>
+  <text class="k-t-mono k-t-c" x="464" y="128">OrderRepository</text>
+  <rect class="k-pod-new" x="404" y="204" width="120" height="24" rx="5" data-hl="4"/>
+  <text class="k-t-mono k-t-c" x="464" y="220">PaymentGateway</text>
+  <path class="k-line" d="M416 170 L438 138" marker-end="url(#k-arrow)" data-cls="5:k-line-helm;6:"/>
+  <path class="k-line" d="M416 170 L438 202" marker-end="url(#k-arrow)" data-cls="4:k-line-helm;5:"/>
+
+  <rect class="k-box" x="16" y="60" width="150" height="44" rx="8" data-hl="1,6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="91" y="80">HTTP adapter</text>
+  <text class="k-t-mono k-t-c" x="91" y="96">POST /orders</text>
+  <rect class="k-box" x="16" y="126" width="150" height="44" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="91" y="146">CLI adapter</text>
+  <text class="k-t-mono k-t-c" x="91" y="162">place alice mug=2</text>
+  <path class="k-line" d="M166 82 L184 158" marker-end="url(#k-arrow)" data-cls="2:k-line-helm;3:;6:k-line-helm;7:"/>
+  <path class="k-line" d="M166 148 L184 166" marker-end="url(#k-arrow)"/>
+  <g data-show="7">
+    <rect class="k-pod-new" x="16" y="236" width="150" height="44" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="91" y="256">unittest</text>
+    <text class="k-t-sm k-t-c" x="91" y="272">drives the same port</text>
+    <path class="k-line-helm" d="M166 258 L184 182" marker-end="url(#k-arrow-helm)"/>
+  </g>
+
+  <rect class="k-store" x="554" y="102" width="150" height="44" rx="8" data-hl="5,7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="629" y="122" data-text="1:SQLite adapter;7:in-memory adapter">SQLite adapter</text>
+  <text class="k-t-sm k-t-c" x="629" y="138" data-text="1:rows in checkout.db;7:a dict, gone on exit">rows in checkout.db</text>
+  <rect class="k-box" x="554" y="196" width="150" height="44" rx="8" data-hl="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="629" y="216">fake payments</text>
+  <text class="k-t-sm k-t-c" x="629" y="232">approves up to 100.00</text>
+  <path class="k-line" d="M524 124 H552" marker-end="url(#k-arrow)" data-cls="5:k-line-helm;6:"/>
+  <path class="k-line" d="M524 216 H552" marker-end="url(#k-arrow)" data-cls="4:k-line-helm;5:"/>
+
+  <text class="k-t-sm k-t-c" x="360" y="318" data-text="1:A POST /orders request arrives. The HTTP adapter parses the JSON. It knows HTTP, not the rules of checkout.;2:The adapter calls the driving port, place_order(customer, items), with plain values.;3:Inside the core, the domain builds the Order, checks quantities and works out the total: 30.50 EUR.;4:The core charges through the PaymentGateway port. The fake payment adapter approves and returns pay_42.;5:The core saves through the OrderRepository port. The SQLite adapter turns the Order into rows.;6:The Order travels back out, and the HTTP adapter turns it into JSON with status 201 Created.;7:In a test, unittest drives the same port and an in-memory adapter replaces SQLite. The core is unchanged.">A POST /orders request arrives. The HTTP adapter parses the JSON. It knows HTTP, not the rules of checkout.</text>
+</svg>
+<ol class="anim-steps">
+  <li>Alice's browser sends <code>POST /orders</code> with <code>{"customer": "alice", "items": {"mug": 2, "towel": 1}}</code>. The <strong>HTTP adapter</strong> (a driving adapter) parses the JSON. It knows about HTTP and JSON, and nothing about what makes an order valid.</li>
+  <li>The adapter calls the <strong>driving port</strong>, <code>place_order(customer, items)</code>, with plain Python values. No request object crosses the boundary.</li>
+  <li>Inside the core, the <strong>domain</strong> builds an <code>Order</code> from <code>OrderLine</code>s, checks that there is at least one line and that quantities are between 1 and 10, and computes the total as <code>Money</code>: 30.50 EUR.</li>
+  <li>The core needs the customer charged, so it calls the <strong>driven port</strong> <code>PaymentGateway.charge()</code>. Plugged into that port is the fake payment adapter, which approves anything up to 100.00 and returns the reference <code>pay_42</code>.</li>
+  <li>The core marks the order paid and calls <code>OrderRepository.save()</code>. The SQLite adapter maps the <code>Order</code> to rows in two tables inside one transaction. The core never sees a table.</li>
+  <li>The saved <code>Order</code> travels back through the driving port, and the HTTP adapter turns it into JSON with status <code>201 Created</code>. The CLI adapter could have driven exactly the same use case.</li>
+  <li>Now the test suite runs. <code>unittest</code> is just another driving adapter, and the composition root of the test plugs in an <strong>in-memory adapter</strong> instead of SQLite. The core, unchanged, runs hundreds of checks in milliseconds.</li>
+</ol>
+</figure>
+
+<h3 id="hex-example">The checkout in code</h3>
+
+<p>The <strong>domain</strong> is plain Python: data classes and rules, no imports beyond the standard library's <code>dataclasses</code>. Here is the heart of it (the lab has the full file):</p>
+
+<pre class="code" data-lang="Python"><code># checkout/domain.py (excerpt)
+@dataclass
+class Order:
+    id: str
+    customer: str
+    lines: list[OrderLine]
+    status: str = "NEW"
+    payment_ref: str | None = None
+
+    @classmethod
+    def create(cls, order_id: str, customer: str, lines: list[OrderLine]) -&gt; "Order":
+        if not lines:
+            raise CheckoutError("an order needs at least one line")
+        if any(not 1 &lt;= line.qty &lt;= 10 for line in lines):
+            raise CheckoutError("quantity must be between 1 and 10")
+        return cls(order_id, customer, lines)
+
+    def mark_paid(self, payment_ref: str) -&gt; None:
+        if self.status != "NEW":
+            raise CheckoutError(f"cannot pay an order that is {self.status}")
+        self.status, self.payment_ref = "PAID", payment_ref</code></pre>
+
+<p>The <strong>driven ports</strong> say what the core needs, in the core's own words. Python's <code>typing.Protocol</code> describes an interface by shape, so adapters do not even have to inherit from it:</p>
+
+<pre class="code" data-lang="Python"><code># checkout/ports.py
+@dataclass(frozen=True)
+class PaymentResult:
+    approved: bool
+    reference: str
+
+
+class PaymentGateway(Protocol):
+    def charge(self, customer: str, amount: Money, order_id: str) -&gt; PaymentResult: ...
+
+
+class OrderRepository(Protocol):
+    def next_id(self) -&gt; str: ...
+    def save(self, order: Order) -&gt; None: ...
+    def get(self, order_id: str) -&gt; Order | None: ...</code></pre>
+
+<p>Notice what the payment port does <em>not</em> say: nothing about card tokens, idempotency keys, webhooks or a vendor's error codes. Those belong to the adapter for that vendor. A port shaped like the vendor's API is a common mistake, because it makes switching vendors a change to the core.</p>
+
+<p>The <strong>use case</strong> is the driving port. It orchestrates domain objects and driven ports and contains the application's workflow:</p>
+
+<pre class="code" data-lang="Python"><code># checkout/app.py
+class CheckoutService:
+    def __init__(self, orders: OrderRepository, payments: PaymentGateway) -&gt; None:
+        self.orders = orders
+        self.payments = payments
+
+    def place_order(self, customer: str, items: dict[str, int]) -&gt; Order:
+        unknown = sorted(set(items) - set(PRICES))
+        if unknown:
+            raise CheckoutError(f"unknown product {', '.join(unknown)}")
+        lines = [OrderLine(sku, qty, PRICES[sku]) for sku, qty in items.items()]
+        order = Order.create(self.orders.next_id(), customer, lines)
+        result = self.payments.charge(customer, order.total, order.id)
+        if result.approved:
+            order.mark_paid(result.reference)
+        else:
+            order.mark_payment_failed()
+        self.orders.save(order)
+        return order</code></pre>
+
+<p>A <strong>driven adapter</strong> implements a port with one technology and maps between the core's objects and that technology's shapes. The SQLite adapter's <code>save</code> turns one <code>Order</code> into rows in two tables:</p>
+
+<pre class="code" data-lang="Python"><code># checkout/adapters/sqlite.py (excerpt)
+class SqliteOrderRepository:
+    def save(self, order: Order) -&gt; None:
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO orders VALUES (?, ?, ?, ?)",
+                              (order.id, order.customer, order.status, order.payment_ref))
+            self.conn.execute("DELETE FROM order_lines WHERE order_id = ?", (order.id,))
+            self.conn.executemany(
+                "INSERT INTO order_lines VALUES (?, ?, ?, ?, ?)",
+                [(order.id, l.sku, l.qty, l.unit_price.cents, l.unit_price.currency)
+                 for l in order.lines])</code></pre>
+
+<p>Finally, the <strong>composition root</strong> chooses the adapters. It is the only module that knows about every concrete class, and it sits outside the core:</p>
+
+<pre class="code" data-lang="Python"><code># checkout/bootstrap.py
+def build() -&gt; CheckoutService:
+    storage = os.environ.get("CHECKOUT_STORAGE", "memory")
+    if storage == "sqlite":
+        orders = SqliteOrderRepository(os.environ.get("CHECKOUT_DB", "checkout.db"))
+    else:
+        orders = InMemoryOrderRepository()
+    return CheckoutService(orders=orders, payments=FakePaymentProvider())</code></pre>
+
+<p>The resulting folder layout makes the boundary visible. Everything under <code>adapters/</code> may import the core; nothing in the core may import <code>adapters/</code> or <code>bootstrap.py</code>, a rule the lab enforces with a tool:</p>
+
+<pre class="diagram">checkout/
+  domain.py           core: Order, OrderLine, Money, CheckoutError
+  ports.py            core: driven ports (OrderRepository, PaymentGateway)
+  app.py              core: use cases = driving port (CheckoutService)
+  bootstrap.py        composition root: picks adapters
+  adapters/
+    http.py           driving: HTTP and JSON
+    cli.py            driving: command line
+    presenter.py      shared by driving adapters: Order to plain data
+    sqlite.py         driven: OrderRepository on SQLite
+    memory.py         driven: OrderRepository in a dict
+    payments.py       driven: PaymentGateway, fake provider
+tests/
+  test_checkout.py    a driving adapter too</pre>
+
+<h3 id="hex-real">Real systems</h3>
+
+<ul>
+  <li><strong>Netflix.</strong> In "Ready for changes with Hexagonal Architecture" (Netflix Technology Blog, 2020), the team behind a studio application explained that they built it with ports and adapters because they knew the data sources would change. When they had to move a data source to a different service, the change was confined to an adapter, with no change to the business logic.</li>
+  <li><strong>Java and .NET enterprise teams</strong> widely use the style with Spring Boot and ASP.NET Core, often with ArchUnit or separate projects checking the boundaries (examples below).</li>
+  <li><strong>Domain-driven design teams</strong> often use it as the internal structure of each bounded context, because it keeps the domain model free of infrastructure (module <a href="12-domain-driven-design.html">12</a>).</li>
+</ul>
+
+<h3 id="hex-when">When to use it, and trade-offs</h3>
+
+<p>Ports and adapters pays off when the business rules are valuable and change for business reasons, while the technology around them changes for technical reasons: payment providers get replaced, a database is migrated, a REST API gains a message-queue twin. It also pays off whenever fast, reliable tests of the rules matter. It is overkill for a thin form-over-database application, where the "core" would be a set of pass-through methods and every port would have exactly one adapter forever.</p>
+
+<table>
+  <thead><tr><th>Quality attribute</th><th>Layered</th><th>Ports and adapters</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Testability of business rules</td><td>Medium</td><td>High</td><td>The core runs with in-memory adapters; no database or network in unit tests.</td></tr>
+    <tr><td>Replaceability of technology</td><td>Low</td><td>High</td><td>A new database or provider is a new adapter; the core does not change.</td></tr>
+    <tr><td>Simplicity</td><td>High</td><td>Medium</td><td>More files, interfaces and mapping code; newcomers must learn the vocabulary.</td></tr>
+    <tr><td>Speed of simple CRUD features</td><td>High</td><td>Low</td><td>A new field crosses the HTTP adapter, the core, the port and the database adapter.</td></tr>
+    <tr><td>Performance</td><td>Medium</td><td>Medium</td><td>Extra mapping costs little in-process; leaky abstractions over the database can cost more (see mistakes).</td></tr>
+  </tbody>
+</table>
+
+<h3 id="hex-mistakes">Common mistakes</h3>
+
+<ul>
+  <li><strong>Ports shaped like a vendor's API.</strong> A <code>PaymentGateway</code> with <code>create_payment_intent()</code> and <code>confirm_payment_intent()</code> is one provider's model, and the next provider will not fit it. Name ports after what the core needs (<code>charge</code>, <code>refund</code>).</li>
+  <li><strong>Business logic in adapters.</strong> A discount computed in the HTTP handler, or an "only if status is NEW" check in the SQL adapter, hides rules where tests of the core cannot see them.</li>
+  <li><strong>The core importing an adapter</strong> "just this once" for convenience. The lab shows how a tool catches this while every unit test stays green.</li>
+  <li><strong>An interface for everything.</strong> Ports are for things outside the core that you may want to swap or fake. Domain classes, value objects and pure helper functions inside the core do not need interfaces.</li>
+  <li><strong>Adapters calling adapters.</strong> If the HTTP adapter talks straight to the SQLite adapter, the core is bypassed. Adapters should only talk to ports.</li>
+  <li><strong>Leaky repositories.</strong> A port method that returns a lazy ORM query lets callers trigger database work from the core. Return domain objects or plain values.</li>
+</ul>
+
+<h2 id="onion">Onion architecture</h2>
+
+<p>An onion is layers all the way down, but the layers wrap <em>around</em> the centre rather than sitting on top of each other. Jeffrey Palermo named the <strong>onion architecture</strong> in a series of blog posts in 2008, aimed at .NET teams whose layered applications had become coupled to their data-access code. It keeps the idea of layers but redraws them as concentric rings with the domain model in the middle:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 350" role="img" aria-labelledby="m05-onion-title m05-onion-desc">
+  <title id="m05-onion-title">Onion architecture rings</title>
+  <desc id="m05-onion-desc">Four concentric rings. At the centre is the domain model, with Order and Money. Around it are domain services, then application services, and in the outermost ring the user interface, infrastructure and tests. An arrow from the outer ring points inward to show that all coupling points toward the centre. A panel on the right lists Palermo's four tenets: the application is built around an independent object model; inner layers define interfaces and outer layers implement them; coupling points toward the centre; and the application core can be compiled and run without its infrastructure.</desc>
+
+  <ellipse class="k-box" cx="200" cy="176" rx="188" ry="160"/>
+  <ellipse class="k-cp" cx="200" cy="176" rx="146" ry="122"/>
+  <ellipse class="k-node" cx="200" cy="176" rx="104" ry="84"/>
+  <ellipse class="k-pod" cx="200" cy="176" rx="62" ry="46"/>
+
+  <text class="k-t-sm k-t-b k-t-c" x="200" y="42">infrastructure</text>
+  <text class="k-t-sm k-t-b k-t-c" x="33" y="180">UI</text>
+  <text class="k-t-sm k-t-b k-t-c" x="367" y="180">tests</text>
+  <text class="k-t-sm k-t-b k-t-c" x="200" y="78">application services</text>
+  <text class="k-t-sm k-t-b k-t-c" x="200" y="116">domain services</text>
+  <text class="k-t k-t-b k-t-c" x="200" y="172">domain model</text>
+  <text class="k-t-sm k-t-c" x="200" y="190">Order, Money</text>
+  <path class="k-line-helm" d="M200 330 V226" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-panel" x="420" y="16" width="288" height="318" rx="10"/>
+  <text class="k-t k-t-b" x="436" y="42">Palermo's tenets, 2008</text>
+  <text class="k-t-sm" x="436" y="74">1. The application is built around an</text>
+  <text class="k-t-sm" x="450" y="90">independent object model.</text>
+  <text class="k-t-sm" x="436" y="118">2. Inner layers define interfaces;</text>
+  <text class="k-t-sm" x="450" y="134">outer layers implement them.</text>
+  <text class="k-t-sm" x="436" y="162">3. Coupling points toward the centre.</text>
+  <text class="k-t-sm" x="436" y="190">4. The application core can be</text>
+  <text class="k-t-sm" x="450" y="206">compiled and run without its</text>
+  <text class="k-t-sm" x="450" y="222">infrastructure.</text>
+  <text class="k-t-sm k-t-b" x="436" y="262">In the shop</text>
+  <text class="k-t-sm" x="436" y="282">OrderRepository is declared in the</text>
+  <text class="k-t-sm" x="436" y="298">core and implemented by the SQLite</text>
+  <text class="k-t-sm" x="436" y="314">adapter in the outer ring.</text>
+</svg>
+<figcaption>The onion: coupling points toward the centre (blue arrow). Data access is not a layer underneath the domain; it is part of the outermost ring, alongside the user interface and the tests, and it implements interfaces that inner rings declare.</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>Domain model</dt><dd>Entities and value objects with their behaviour: <code>Order</code>, <code>OrderLine</code>, <code>Money</code>. Depends on nothing.</dd>
+  <dt>Domain services</dt><dd>Domain logic that does not belong to one entity, and the interfaces the domain needs, such as <code>OrderRepository</code>.</dd>
+  <dt>Application services</dt><dd>Use cases that coordinate the domain: <code>CheckoutService.place_order</code>.</dd>
+  <dt>Outer ring</dt><dd>User interface, infrastructure (databases, file systems, web services) and tests. Everything here is replaceable.</dd>
+</dl>
+
+<p>Compared with ports and adapters, onion says more about the <em>inside</em> of the core (it splits it into rings) and less about the outside (it does not distinguish driving from driven). In the shop's code the mapping is direct: <code>domain.py</code> is the domain model, <code>ports.py</code> sits in the domain services ring, <code>app.py</code> is an application service, and <code>adapters/</code> plus <code>tests/</code> form the outer ring.</p>
+
+<h2 id="clean">Clean architecture</h2>
+
+<p>Robert C. Martin published "The Clean Architecture" as a blog post in 2012 and expanded it into the book <em>Clean Architecture</em> in 2017. He presented it as a synthesis of hexagonal, onion and similar ideas, under one rule that he called the <strong>dependency rule</strong>: <em>source code dependencies can only point inwards</em>. Nothing in an inner circle may name anything in an outer circle: not a class, a function, a variable or a data format.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="m05-clean-title m05-clean-desc">
+  <title id="m05-clean-title">Clean architecture circles and the dependency rule</title>
+  <desc id="m05-clean-desc">Left: four concentric circles, from the centre outward entities, use cases, interface adapters, and frameworks and drivers. An arrow from the outside points inward, showing that source code dependencies only point inward. Right: how a request crosses a boundary. A controller in the interface adapters circle calls an input port; the use case interactor implements the input port and calls an output port; a presenter in the interface adapters circle implements the output port. Solid arrows are calls, dashed arrows are implementations, and both kinds point toward the use cases.</desc>
+
+  <ellipse class="k-box" cx="186" cy="176" rx="176" ry="156"/>
+  <ellipse class="k-cp" cx="186" cy="176" rx="136" ry="118"/>
+  <ellipse class="k-node" cx="186" cy="176" rx="96" ry="80"/>
+  <ellipse class="k-pod" cx="186" cy="176" rx="52" ry="42"/>
+  <text class="k-t-sm k-t-b k-t-c" x="186" y="44">frameworks and drivers</text>
+  <text class="k-t-sm k-t-b k-t-c" x="186" y="82">interface adapters</text>
+  <text class="k-t-sm k-t-b k-t-c" x="186" y="120">use cases</text>
+  <text class="k-t k-t-b k-t-c" x="186" y="174">entities</text>
+  <text class="k-t-sm k-t-c" x="186" y="192">Order, Money</text>
+  <text class="k-t-sm k-t-c" x="186" y="244">place_order</text>
+  <text class="k-t-sm k-t-c" x="186" y="272">controllers, gateways</text>
+  <text class="k-t-sm k-t-c" x="186" y="314">web, DB, UI, devices</text>
+  <path class="k-line-helm" d="M14 176 H130" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-panel" x="390" y="16" width="318" height="318" rx="10"/>
+  <text class="k-t k-t-b" x="406" y="42">Crossing a boundary</text>
+  <path class="k-line k-dash" d="M556 58 V286"/>
+  <rect class="k-box" x="406" y="64" width="132" height="36" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="472" y="86">Controller</text>
+  <rect class="k-ghost" x="572" y="64" width="124" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="634" y="86">input port</text>
+  <rect class="k-pod" x="572" y="154" width="124" height="36" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="634" y="176">Interactor</text>
+  <rect class="k-ghost" x="572" y="244" width="124" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="634" y="266">output port</text>
+  <rect class="k-box" x="406" y="244" width="132" height="36" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="472" y="266">Presenter</text>
+  <path class="k-line" d="M538 82 H570" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M634 154 V102" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M634 190 V242" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M538 262 H570" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="472" y="310">interface adapters</text>
+  <text class="k-t-sm k-t-c" x="634" y="310">use cases</text>
+</svg>
+<figcaption>Left: the four circles, with every source dependency pointing inward (blue arrow). Right: control flows from the controller through the use case to the presenter, outward again, yet both adapter classes depend on interfaces owned by the use-case circle. Solid arrows are calls; dashed arrows mean "implements".</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>Entities</dt><dd>Enterprise-wide business rules: the objects that would exist even without this application. <code>Order</code>, <code>Money</code>.</dd>
+  <dt>Use cases</dt><dd>Application-specific business rules: <code>place_order</code>. Martin calls the class that implements a use case an <em>interactor</em>.</dd>
+  <dt>Interface adapters</dt><dd>Convert data between the form convenient for use cases and the form convenient for external agents: controllers, presenters, gateways (repository implementations).</dd>
+  <dt>Frameworks and drivers</dt><dd>The web framework, the database, the UI toolkit. Martin's advice is to keep them at arm's length: "details".</dd>
+</dl>
+
+<p>Clean architecture adds a detail the other two leave open: how data and control cross a boundary. The controller packs request data into a simple input structure and calls the use case's <strong>input port</strong>. The interactor does its work and hands a simple output structure to an <strong>output port</strong>, which a presenter implements to produce a view model. Control flows outward to the presenter, but no inner code names an outer class. Many teams use a lighter version in which the use case simply returns a result object and the controller formats it, which is what the shop's <code>CheckoutService</code> and <code>presenter.py</code> do.</p>
+
+<h2 id="how-they-relate">How the three relate</h2>
+
+<p>All three are <strong>dependency inversion applied at the scale of an application</strong>: put the domain at the centre, let it declare the interfaces it needs, and push frameworks, databases and delivery mechanisms to the edge where they implement or call those interfaces. They differ in emphasis and vocabulary:</p>
+
+<table>
+  <thead><tr><th></th><th>Ports and adapters</th><th>Onion</th><th>Clean</th></tr></thead>
+  <tbody>
+    <tr><td>Named by, year</td><td>Alistair Cockburn, 2005</td><td>Jeffrey Palermo, 2008</td><td>Robert C. Martin, 2012 (book 2017)</td></tr>
+    <tr><td>Picture</td><td>Hexagon with ports on its edges</td><td>Concentric rings</td><td>Concentric circles</td></tr>
+    <tr><td>Main emphasis</td><td>Inside versus outside; driving versus driven sides</td><td>Rings inside the core; data access moved to the outer ring</td><td>The dependency rule; how data crosses boundaries</td></tr>
+    <tr><td>Structure of the core</td><td>Unspecified</td><td>Domain model, domain services, application services</td><td>Entities, use cases</td></tr>
+    <tr><td>Name for the outside pieces</td><td>Adapters (primary, secondary)</td><td>Infrastructure, UI, tests</td><td>Interface adapters; frameworks and drivers</td></tr>
+  </tbody>
+</table>
+
+<p>In practice teams mix the vocabularies freely: "ports and adapters with an onion-style core" describes most real implementations, including the shop's. What matters is not which picture you draw but whether the core really is independent: can you compile and test it with every adapter deleted? Domain-driven design (module <a href="12-domain-driven-design.html">12</a>) supplies the modelling inside the centre; these styles supply the walls around it.</p>
+
+<h2 id="testing">Testing with in-memory adapters</h2>
+
+<p>The biggest everyday payoff of the style is in tests. Because the core only knows ports, a test can plug in adapters that are fast, deterministic and inspectable. The shop's tests drive <code>CheckoutService</code> through its port with an in-memory repository and the fake payment provider, and then check both the result and what the fakes recorded:</p>
+
+<pre class="code" data-lang="Python"><code># tests/test_checkout.py (excerpt)
+class PlaceOrderTest(unittest.TestCase):
+    def setUp(self):
+        self.orders = InMemoryOrderRepository()
+        self.payments = FakePaymentProvider(limit_cents=10_000)
+        self.checkout = CheckoutService(self.orders, self.payments)
+
+    def test_declined_payment_is_recorded(self):
+        order = self.checkout.place_order("bob", {"teapot": 3})
+        self.assertEqual(order.status, "PAYMENT_FAILED")
+        self.assertEqual(self.payments.charges, [("bob", Money(13500))])
+
+    def test_empty_order_never_reaches_the_payment_provider(self):
+        with self.assertRaises(CheckoutError):
+            self.checkout.place_order("alice", {})
+        self.assertEqual(self.payments.charges, [])</code></pre>
+
+<p>Fakes raise a fair question: how do you know the in-memory repository behaves like the SQLite one? Answer it with <strong>contract tests</strong>: one set of tests for the port, run against every adapter that implements it. If both adapters pass the same contract, a core test that passes with the fake will behave the same with the real thing, at least for everything the contract covers:</p>
+
+<pre class="code" data-lang="Python"><code>class OrderRepositoryContract:
+    """Every OrderRepository adapter must pass these, whatever it stores orders in."""
+
+    def make_repository(self):
+        raise NotImplementedError
+
+    def test_round_trip(self):
+        repo = self.make_repository()
+        order = Order.create(repo.next_id(), "alice", [OrderLine("mug", 2, Money(1200))])
+        order.mark_paid("pay_42")
+        repo.save(order)
+        self.assertEqual(repo.get("ord_42"), order)
+
+
+class InMemoryRepositoryTest(OrderRepositoryContract, unittest.TestCase):
+    def make_repository(self):
+        return InMemoryOrderRepository()
+
+
+class SqliteRepositoryTest(OrderRepositoryContract, unittest.TestCase):
+    def make_repository(self):
+        return SqliteOrderRepository(":memory:")</code></pre>
+
+<p>The resulting test suite has three kinds of test, each cheap where it should be: many fast core tests with fakes; a contract suite per port, run against the fakes and the real adapters (the real ones against a local or containerised database); and a handful of end-to-end tests through a real driving adapter. In the lab the whole suite, including the SQLite contract tests, runs in a few milliseconds.</p>
+
+<div class="callout tip">
+  <strong>Fakes, not mocks, at the ports</strong>
+  <p>A <em>fake</em> is a small working implementation (a dictionary-backed repository). A <em>mock</em> is an object you program with expected calls. Tests written against fakes check outcomes ("the order was saved as PAID") and survive refactoring; tests full of mocks check call sequences and break whenever the core's internals change. Ports make good fakes easy to write.</p>
+</div>
+
+<h2 id="framework-examples">In Spring Boot, ASP.NET Core and NestJS</h2>
+
+<p>None of the big frameworks requires the style, and all of them can host it. The common shape is: the core is plain code with no framework annotations, ports are interfaces in the core, adapters are framework components, and the framework's dependency injection container acts as the composition root.</p>
+
+<p>In <strong>Spring Boot</strong> the port is a plain Java interface, the adapter is a Spring bean, and ArchUnit's built-in onion rule checks the dependency direction:</p>
+
+<pre class="code" data-lang="Java"><code>// domain/port/PaymentGateway.java: a driven port, plain Java
+public interface PaymentGateway {
+    PaymentResult charge(String customer, Money amount, String orderId);
+}
+
+// adapter/payments/HttpPaymentGateway.java: a driven adapter
+@Component
+class HttpPaymentGateway implements PaymentGateway {
+    private final RestClient client;
+
+    HttpPaymentGateway(RestClient.Builder builder) {
+        this.client = builder.baseUrl("https://payments.internal.example").build();
+    }
+
+    @Override
+    public PaymentResult charge(String customer, Money amount, String orderId) {
+        var reply = client.post().uri("/charges")
+            .body(new ChargeRequest(customer, amount.cents(), orderId))
+            .retrieve()
+            .body(ChargeReply.class);
+        return new PaymentResult(reply.approved(), reply.reference());
+    }
+}
+
+// src/test/java/com/shop/OnionTest.java  (com.tngtech.archunit:archunit-junit5:1.4.1)
+@AnalyzeClasses(packages = "com.shop.checkout")
+class OnionTest {
+    @ArchTest
+    static final ArchRule onion = onionArchitecture()
+        .domainModels("..domain.model..")
+        .domainServices("..domain.port..")
+        .applicationServices("..application..")
+        .adapter("web", "..adapter.web..")
+        .adapter("persistence", "..adapter.persistence..")
+        .adapter("payments", "..adapter.payments..");
+}</code></pre>
+
+<p>ArchUnit's onion rule also forbids adapters from depending on each other, which matches the "adapters only talk to ports" rule above. In <strong>ASP.NET Core</strong> the usual layout is one project per ring, so the compiler enforces the direction: a project can only use what it references.</p>
+
+<pre class="diagram">Shop.Checkout.sln
+  src/
+    Checkout.Domain/           Order, Money; no project references
+    Checkout.Application/      CheckoutService, IOrderRepository, IPaymentGateway
+                               references: Domain
+    Checkout.Infrastructure/   SqlOrderRepository (EF Core), HttpPaymentGateway
+                               references: Application, Domain
+    Checkout.Api/              minimal API endpoints, Program.cs (composition root)
+                               references: Application, Infrastructure
+  tests/
+    Checkout.Application.Tests/   references: Application, Domain</pre>
+
+<pre class="code" data-lang="C#"><code>// Checkout.Api/Program.cs: the composition root and a driving adapter
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddScoped&lt;IOrderRepository, SqlOrderRepository&gt;();
+builder.Services.AddScoped&lt;IPaymentGateway, HttpPaymentGateway&gt;();
+builder.Services.AddScoped&lt;CheckoutService&gt;();
+var app = builder.Build();
+
+app.MapPost("/orders", async (PlaceOrderRequest req, CheckoutService checkout) =&gt;
+{
+    var order = await checkout.PlaceOrderAsync(req.Customer, req.Items);
+    return Results.Created($"/orders/{order.Id}", OrderResponse.From(order));
+});
+
+app.Run();</code></pre>
+
+<p>If someone adds <code>using Microsoft.EntityFrameworkCore;</code> to the Application project, the build fails, because Application does not reference EF Core. In <strong>NestJS</strong> (TypeScript), interfaces disappear at run time, so a port is identified by an injection token, and the module wires the adapter to it:</p>
+
+<pre class="code" data-lang="TypeScript"><code>// checkout/ports.ts: a driven port and its token
+export interface OrderRepository {
+  nextId(): Promise&lt;string&gt;;
+  save(order: Order): Promise&lt;void&gt;;
+}
+export const ORDER_REPOSITORY = Symbol("OrderRepository");
+
+// checkout/checkout.service.ts: the use case
+@Injectable()
+export class CheckoutService {
+  constructor(@Inject(ORDER_REPOSITORY) private readonly orders: OrderRepository) {}
+}
+
+// checkout/checkout.module.ts: the composition root for this module
+@Module({
+  controllers: [OrdersController],
+  providers: [
+    CheckoutService,
+    { provide: ORDER_REPOSITORY, useClass: PostgresOrderRepository },
+  ],
+})
+export class CheckoutModule {}</code></pre>
+
+<p>The NestJS version shows a common compromise: the use case carries framework decorators (<code>@Injectable</code>, <code>@Inject</code>), so the core is not entirely framework-free. Purists register the core classes with a factory instead; many teams accept the decorators as a small, visible cost.</p>
+
+<h2 id="vertical-slices">Vertical slice architecture</h2>
+
+<p>A supermarket can be organised by <em>activity</em> (one team does all the shelf-stacking, another all the pricing, another all the ordering) or by <em>aisle</em> (the bakery team stacks, prices and orders bread). Layers organise code by activity. Jimmy Bogard's <strong>vertical slice architecture</strong> (named in a 2018 post) organises it by aisle: each request the system handles, such as "place order" or "show order history", is a <em>slice</em> containing everything it needs, from the handler down to the data access, in one place. The goal he stated is to minimise coupling between slices and maximise coupling within a slice.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">Layers against vertical slices: where one change lands</figcaption>
+<svg viewBox="0 0 720 316" role="img" aria-labelledby="m05-slice-title">
+  <title id="m05-slice-title">The same four features organised by layer and then by vertical slice; a change to order history touches four layer folders but only one slice, slices can have different internal structure, and shared code is extracted on purpose</title>
+
+  <text class="k-t k-t-b" x="20" y="30" data-text="1:Grouped by layer;3:Grouped by feature (vertical slices)">Grouped by layer</text>
+  <text class="k-t-sm k-t-b k-t-c" x="203" y="44">place order</text>
+  <text class="k-t-sm k-t-b k-t-c" x="321" y="44">cancel order</text>
+  <text class="k-t-sm k-t-b k-t-c" x="439" y="44">order history</text>
+  <text class="k-t-sm k-t-b k-t-c" x="557" y="44">product page</text>
+  <text class="k-t-sm k-t-b" x="20" y="84">web</text>
+  <text class="k-t-sm k-t-b" x="20" y="138">application</text>
+  <text class="k-t-sm k-t-b" x="20" y="192">domain</text>
+  <text class="k-t-sm k-t-b" x="20" y="246">data access</text>
+
+  <g data-show="1-2">
+    <rect class="k-panel" x="140" y="54" width="480" height="52" rx="8"/>
+    <rect class="k-panel" x="140" y="108" width="480" height="52" rx="8"/>
+    <rect class="k-panel" x="140" y="162" width="480" height="52" rx="8"/>
+    <rect class="k-panel" x="140" y="216" width="480" height="52" rx="8"/>
+  </g>
+  <g data-show="3-">
+    <rect class="k-panel" x="146" y="52" width="114" height="218" rx="8"/>
+    <rect class="k-panel" x="264" y="52" width="114" height="218" rx="8"/>
+    <rect class="k-panel" x="382" y="52" width="114" height="218" rx="8"/>
+    <rect class="k-panel" x="500" y="52" width="114" height="218" rx="8"/>
+  </g>
+
+  <rect class="k-box" x="150" y="58" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="150" y="112" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="150" y="166" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="150" y="220" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="268" y="58" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="268" y="112" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="268" y="166" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="268" y="220" width="106" height="44" rx="6"/>
+  <rect class="k-pod-new" x="386" y="58" width="106" height="44" rx="6" data-hl="2,4"/>
+  <rect class="k-pod-new" x="386" y="112" width="106" height="44" rx="6" data-hl="2,4" data-show="1-4"/>
+  <rect class="k-pod-new" x="386" y="166" width="106" height="44" rx="6" data-hl="2,4" data-show="1-4"/>
+  <rect class="k-pod-new" x="386" y="220" width="106" height="44" rx="6" data-hl="2,4"/>
+  <rect class="k-box" x="504" y="58" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="504" y="112" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="504" y="166" width="106" height="44" rx="6"/>
+  <rect class="k-box" x="504" y="220" width="106" height="44" rx="6"/>
+
+  <text class="k-t-sm k-t-c" x="439" y="84" data-show="5-">handler</text>
+  <text class="k-t-sm k-t-c" x="439" y="246" data-show="5-">one SQL query</text>
+
+  <g data-show="6">
+    <rect class="k-pod" x="150" y="166" width="224" height="44" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="262" y="192">Order: shared on purpose</text>
+  </g>
+
+  <g data-show="2,4">
+    <text class="k-t-sm k-t-c" x="668" y="110">folders</text>
+    <text class="k-t-sm k-t-c" x="668" y="126">touched</text>
+    <text class="k-t-lg k-t-c" x="668" y="162" data-text="1:4;2:4;4:1">4</text>
+  </g>
+
+  <text class="k-t-sm k-t-c" x="360" y="300" data-text="1:Grouped by layer: each folder holds one technical layer, and every feature has a piece in each folder.;2:Adding a field to order history touches four folders, and four teams if teams own layers.;3:Grouped by feature: each slice holds everything one request needs, from handler to query.;4:The same change to order history now stays inside one slice.;5:Slices differ: order history is a handler plus one SQL query, place order a rich domain model.;6:Code that slices truly share, like the Order model, is extracted on purpose rather than by default.">Grouped by layer: each folder holds one technical layer, and every feature has a piece in each folder.</text>
+</svg>
+<ol class="anim-steps">
+  <li>Grouped by layer: four folders (web, application, domain, data access), and each of the four features has a piece in every folder.</li>
+  <li>Product asks for the order date on the order history page. The change touches four folders, and if teams own layers, four teams.</li>
+  <li>The same code grouped by feature: each <strong>vertical slice</strong> holds the handler, logic and data access for one request.</li>
+  <li>The same change now stays inside the order history slice. Slices are coupled to each other as little as possible.</li>
+  <li>Slices do not have to look alike. Order history is a read: a handler and one SQL query, no domain model, no repository. Place order keeps its rich domain model because it has rules worth protecting.</li>
+  <li>When slices genuinely share something, such as the <code>Order</code> model used by placing and cancelling orders, it is extracted deliberately, not shared by default because a layer exists.</li>
+</ol>
+</figure>
+
+<p>In the shop, the order history page becomes one file. It needs no repository and no domain objects; it is a query that returns exactly what the page shows:</p>
+
+<pre class="code" data-lang="Python"><code># features/order_history.py: one slice, from request to SQL, in one file.
+import sqlite3
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class OrderSummary:
+    id: str
+    status: str
+    total: str
+
+
+QUERY = """
+SELECT o.id, o.status, printf('%.2f', SUM(l.qty * l.unit_cents) / 100.0)
+FROM orders o JOIN order_lines l ON l.order_id = o.id
+WHERE o.customer = ?
+GROUP BY o.id ORDER BY o.id
+"""
+
+
+def handle(conn: sqlite3.Connection, customer: str) -&gt; list[OrderSummary]:
+    # A read-only slice needs no domain model and no repository: just the query.
+    return [OrderSummary(*row) for row in conn.execute(QUERY, (customer,))]</code></pre>
+
+<p>Run against the database the lab creates, <code>handle(conn, "alice")</code> returns:</p>
+
+<pre class="output"><code>[OrderSummary(id='ord_42', status='PAID', total='30.50')]</code></pre>
+
+<p>Vertical slices and ports and adapters are not rivals. A slice with real business rules can contain its own small hexagon, and a hexagonal application can organise its use cases as one class per request. The question vertical slices answer is "how do I group code so that a change stays local"; hexagonal architecture answers "which way do dependencies point". In .NET, the MediatR library (also by Bogard) popularised one handler class per request as the unit of a slice.</p>
+
+<table>
+  <thead><tr><th>Quality attribute</th><th>Layered</th><th>Vertical slices</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Change locality (one feature)</td><td>Low</td><td>High</td><td>A feature lives in one folder.</td></tr>
+    <tr><td>Consistency across features</td><td>High</td><td>Medium</td><td>Each slice may choose its own structure; reviews must keep the variety sensible.</td></tr>
+    <tr><td>Avoiding duplication</td><td>Medium</td><td>Low</td><td>Similar slices repeat small pieces of code until someone extracts them.</td></tr>
+    <tr><td>Simplicity of simple features</td><td>Low</td><td>High</td><td>A read is just a query, with no pass-through layers (no sinkhole).</td></tr>
+  </tbody>
+</table>
+
+<p><strong>Common mistakes:</strong> slices that call each other's internals (now they are a tangle with feature names); a "shared" folder that quietly grows into a layer again; and no rule at all about when to extract shared code. A reasonable rule: duplicate once, extract on the third occurrence, and extract to a module with an owner.</p>
+
+<h2 id="functional-core">Functional core, imperative shell</h2>
+
+<p>A good chef plans a dish on paper first: given these ingredients and this oven, here is what to do. Then the kitchen staff do the shopping, the chopping and the cooking. Planning has no side effects and can be checked by reading; doing has all the side effects and very few decisions. Gary Bernhardt's <strong>functional core, imperative shell</strong> (from his 2012 screencast and his talk "Boundaries" the same year) applies this split to code. The <em>core</em> is pure functions that take values and return values: all the decisions. The <em>shell</em> is a thin layer of imperative code that gathers inputs, calls the core and carries out its decision: all the input and output (I/O).</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="m05-fcis-title m05-fcis-desc">
+  <title id="m05-fcis-title">Functional core and imperative shell</title>
+  <desc id="m05-fcis-desc">An outer imperative shell reads the cart from HTTP, stock from the database and the current time from the clock, and passes those values into a pure functional core, decide, which returns a Decision value. The shell then carries out the decision: charging the card, saving the order and sending a confirmation. Below, a note says the shell has few decisions and lots of I/O and is tested with a few integration tests, while the core has many decisions and no I/O and is tested with fast unit tests that need no fakes.</desc>
+  <rect class="k-panel" x="12" y="12" width="696" height="226" rx="10"/>
+  <text class="k-t-sm k-t-b" x="28" y="34">imperative shell: I/O, time and side effects</text>
+
+  <rect class="k-box" x="32" y="56" width="170" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="117" y="80">read cart (HTTP)</text>
+  <rect class="k-store" x="32" y="110" width="170" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="117" y="134">read stock (database)</text>
+  <rect class="k-box" x="32" y="164" width="170" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="117" y="188">read the clock</text>
+
+  <rect class="k-pod" x="262" y="56" width="196" height="148" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="82">functional core</text>
+  <text class="k-t-mono k-t-c" x="360" y="106">decide(items, stock,</text>
+  <text class="k-t-mono k-t-c" x="360" y="122">prices, now)</text>
+  <text class="k-t-mono k-t-c" x="360" y="138">-&gt; Decision</text>
+  <text class="k-t-sm k-t-c" x="360" y="166">pure: values in,</text>
+  <text class="k-t-sm k-t-c" x="360" y="182">a value out</text>
+
+  <rect class="k-box" x="518" y="56" width="170" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="603" y="80">charge the card</text>
+  <rect class="k-store" x="518" y="110" width="170" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="603" y="134">save the order</text>
+  <rect class="k-box" x="518" y="164" width="170" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="603" y="188">send confirmation</text>
+
+  <path class="k-line" d="M202 76 L260 108" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M202 130 H260" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M202 184 L260 152" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M458 108 L516 76" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M458 130 H516" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M458 152 L516 184" marker-end="url(#k-arrow)"/>
+
+  <text class="k-t-sm k-t-b" x="28" y="264">Shell: few decisions, lots of I/O.</text>
+  <text class="k-t-sm" x="28" y="282">Test it with a few integration tests.</text>
+  <text class="k-t-sm k-t-b" x="380" y="264">Core: many decisions, no I/O.</text>
+  <text class="k-t-sm" x="380" y="282">Test it with fast unit tests that need no fakes.</text>
+</svg>
+<figcaption>The shell gathers values, the core decides, the shell acts. Even the current time is an input, so the core is deterministic: the same inputs always give the same decision.</figcaption>
+</figure>
+
+<p>In the shop, the decision "can we accept this order, what do we charge, and when does it ship?" becomes one pure function. Delivery is free from 50.00, and orders placed after 14:00 ship the next day:</p>
+
+<pre class="code" data-lang="Python"><code>from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+
+
+@dataclass(frozen=True)
+class Decision:
+    accept: bool
+    reason: str = ""
+    charge_cents: int = 0
+    ships_on: date | None = None
+
+
+def decide(items: dict[str, int], stock: dict[str, int],
+           prices: dict[str, int], now: datetime) -&gt; Decision:
+    """Functional core: values in, a value out. No database, no clock, no network."""
+    short = [sku for sku, qty in items.items() if stock.get(sku, 0) &lt; qty]
+    if short:
+        return Decision(False, reason=f"out of stock: {', '.join(short)}")
+    subtotal = sum(prices[sku] * qty for sku, qty in items.items())
+    delivery = 0 if subtotal &gt;= 5000 else 495
+    ships_on = now.date() if now.hour &lt; 14 else now.date() + timedelta(days=1)
+    return Decision(True, charge_cents=subtotal + delivery, ships_on=ships_on)
+
+
+def place_order(customer, items, db, payments, clock):
+    """Imperative shell: gather inputs, ask the core, carry out the decision."""
+    stock = db.stock_levels(list(items))
+    prices = db.prices(list(items))
+    decision = decide(items, stock, prices, clock.now())
+    if not decision.accept:
+        return decision
+    payments.charge(customer, decision.charge_cents)
+    db.save_order(customer, items, decision)
+    return decision</code></pre>
+
+<p>Testing the core needs no setup at all; there is nothing to fake. Three calls and their real results:</p>
+
+<pre class="code" data-lang="Python"><code>decide({"mug": 2}, {"mug": 5}, {"mug": 1200}, datetime(2026, 12, 17, 15, 0))
+decide({"mug": 2, "teapot": 1}, {"mug": 5, "teapot": 0}, {"mug": 1200, "teapot": 4500}, datetime(2026, 12, 17, 9, 30))
+decide({"teapot": 2}, {"teapot": 3}, {"teapot": 4500}, datetime(2026, 12, 17, 9, 30))</code></pre>
+<pre class="output"><code>Decision(accept=True, reason='', charge_cents=2895, ships_on=datetime.date(2026, 12, 18))
+Decision(accept=False, reason='out of stock: teapot', charge_cents=0, ships_on=None)
+Decision(accept=True, reason='', charge_cents=9000, ships_on=datetime.date(2026, 12, 17))</code></pre>
+
+<p>Functional core, imperative shell is ports and adapters pushed one step further: instead of the core <em>calling</em> ports, it receives everything it needs as values and returns what should happen as a value. Not every workflow fits (a decision that depends on the answer to a payment call needs two core calls with the shell in between), but the more of your rules you can phrase this way, the less of your test suite needs fakes. The same idea shows up in Elm and Redux reducers on the front end (module <a href="06-presentation-patterns.html">06</a>).</p>
+
+<h2 id="costs">What these styles cost</h2>
+
+<p>None of this is free, and the costs fall on exactly the code bases that need the style least:</p>
+
+<ul>
+  <li><strong>Indirection.</strong> To follow a request you jump from the HTTP adapter to a port, to a use case, to another port and to its adapter, often across five files. IDEs help, but newcomers find it harder to read than a three-layer app.</li>
+  <li><strong>Mapping.</strong> The same order exists as a JSON body, a request object, a domain <code>Order</code>, a row and a response object, with code to convert between each. In a CRUD application this mapping can be most of the code.</li>
+  <li><strong>Speculative ports.</strong> A port with one adapter, which will never have another, is ceremony. Keep ports for real boundaries: external systems, persistence and anything you want to fake in tests.</li>
+  <li><strong>Leaky abstractions.</strong> Hiding the database behind a repository can hide what makes it fast. Bulk updates, streaming large results and carefully tuned queries sometimes need ports shaped around them, or a vertical slice that talks to the database directly.</li>
+  <li><strong>Debates about vocabulary.</strong> Teams can spend weeks arguing about whether something is a domain service or an application service. The dependency direction matters; the ring names mostly do not.</li>
+</ul>
+
+<p>A practical rule: use the style where the domain is rich and long-lived (checkout, pricing, payments), and use simpler structures, such as plain layers or slices that query the database directly, for administration screens and reports. One application can do both.</p>
+
+<h2 id="going-deeper">Going deeper</h2>
+
+<h3 id="composition-root">The composition root and dependency injection</h3>
+
+<p>Something has to create the adapters and hand them to the core. Doing it in one place at start-up, the <strong>composition root</strong>, keeps that knowledge out of everything else. In Python, a plain function like the shop's <code>build()</code> is enough ("pure" dependency injection, no library). Spring, ASP.NET Core and NestJS give you a container that does the same job from registrations. Either way, two rules keep the design honest: only the composition root names concrete adapter classes, and the core never asks a global registry for its dependencies at run time (the <em>service locator</em> anti-pattern), because that hides them from the constructor and from tests.</p>
+
+<h3 id="transactions-across-ports">Transactions across ports</h3>
+
+<p>The shop's <code>save</code> writes two tables in one transaction inside the SQLite adapter. When a use case must change two aggregates through two repositories atomically, a transaction can no longer hide in one adapter. The usual answer is a <strong>unit of work</strong> port: the use case opens a unit of work, uses repositories obtained from it, and commits; the SQL adapter maps that to a database transaction, and the in-memory adapter to a simple copy-and-swap. If you find yourself needing many cross-aggregate transactions, it is often a sign that the aggregate boundaries are wrong (module <a href="12-domain-driven-design.html">12</a>), or that an event should carry the second change.</p>
+
+<h3 id="port-granularity">How big should a port be?</h3>
+
+<p>One port per external system (<code>PaymentGateway</code>), one repository port per aggregate (<code>OrderRepository</code>) and one driving port per use case or small group of use cases is a sensible default. Ports that are too wide (one <code>Database</code> port with forty methods) turn every fake into a large project; ports that are too narrow (one interface per method) scatter the design. Reads deserve a thought of their own: screens and reports often need data shaped differently from the aggregates, and a separate read port, or a read-only vertical slice, avoids bending the domain model to fit them.</p>
+
+<h3 id="hexagons-and-services">Hexagons inside services</h3>
+
+<p>Ports and adapters is an application-level style, so it combines naturally with service architectures: each service is its own hexagon. A message consumer is one more driving adapter; publishing an event is a driven port. When one service has to talk to a system with a different model, such as a legacy ERP, the adapter that translates between models is the <a href="../system-design/11-architecture-styles.html#anti-corruption-layer">anti-corruption layer</a>: the foreign model stops at the adapter and never reaches the domain. This is also why extracting a service from a well-built hexagonal module is easier: the driving ports already define its API (module <a href="08-service-architectures.html">08</a>).</p>
+
+<h3 id="screaming-architecture">Screaming architecture</h3>
+
+<p>Robert C. Martin's phrase for a related test: look at the top-level folders. Do they "scream" what the system does (<code>checkout/</code>, <code>inventory/</code>, <code>payments/</code>), or what framework it uses (<code>controllers/</code>, <code>models/</code>, <code>views/</code>)? Ports and adapters, onion and clean architecture all push the framework to the edge, so the domain can name the folders. Combined with the modular monolith from module <a href="04-monoliths-layers-tiers.html">04</a>, a well-organised shop has business modules at the top level and a small hexagon inside each module that needs one.</p>
+
+<h3 id="checking-the-rules">Checking the rules automatically</h3>
+
+<p>Like layers, the dependency rule erodes unless something checks it. The tools are the same family: import-linter's <code>forbidden</code> and <code>independence</code> contracts in Python (the lab), ArchUnit's <code>onionArchitecture()</code> in Java, project references in .NET, and dependency-cruiser rules in TypeScript. Two checks catch most violations: the core imports nothing from adapters or the composition root, and the core imports no I/O libraries at all. The second check, which import-linter can express by forbidding standard-library modules such as <code>sqlite3</code>, also catches the indirect case where the core imports an innocent-looking module that itself imports a database driver.</p>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Style</th><th>Core idea</th><th>Use when</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>Ports and adapters (hexagonal)</td><td>Core defines driving and driven ports; adapters plug technology in from outside</td><td>Valuable rules, changing technology, need for fast tests</td><td>Vendor-shaped ports, logic in adapters, ports nobody needs</td></tr>
+    <tr><td>Onion</td><td>Concentric rings around the domain model; coupling points to the centre</td><td>Rich domain in an enterprise application</td><td>Arguments about ring names instead of dependencies</td></tr>
+    <tr><td>Clean</td><td>The dependency rule; entities, use cases, interface adapters, frameworks</td><td>Long-lived systems that must outlive their frameworks</td><td>Boilerplate: input and output ports and models for every use case</td></tr>
+    <tr><td>Vertical slices</td><td>Group code by request; each slice from handler to data</td><td>Many independent features, especially reads</td><td>Slices calling each other, duplicated rules</td></tr>
+    <tr><td>Functional core, imperative shell</td><td>Pure decisions inside, I/O outside, values in between</td><td>Decision-heavy logic: pricing, eligibility, scheduling</td><td>Workflows that need answers from I/O mid-decision</td></tr>
+  </tbody>
+</table>
+<section class="lab">
+<h2 id="lab">Lab: checkout with ports and adapters</h2>
+<p class="lab-goal">Goal: build the checkout core (domain, ports and use case) and five adapters around it, drive the same core from a command line, from HTTP and from tests, swap an in-memory store for SQLite with one environment variable, and then let import-linter guard the dependency rule: a shortcut from the core to an adapter fails the check even though every test still passes. You need Python 3.11 or later, <code>curl</code>, <code>git</code> and, optionally, the <code>sqlite3</code> shell. It takes about 40 minutes, and everything lives in <code>~/arch-labs/05</code>.</p>
+<ol class="steps">
+<li>
+<p>Create the folders and write the domain model. It imports only <code>dataclasses</code>: no I/O, no framework. <code>Money</code> refuses to add different currencies, and <code>Order</code> protects its own rules (at least one line, quantities from 1 to 10, only a new order can be paid).</p>
+<pre class="shell"><code>mkdir -p ~/arch-labs/05/checkout/adapters ~/arch-labs/05/tests &amp;&amp; cd ~/arch-labs/05
+touch checkout/__init__.py checkout/adapters/__init__.py tests/__init__.py
+cat &gt; checkout/domain.py &lt;&lt;'EOF'
+"""Domain model: pure Python, no I/O, no frameworks."""
+from dataclasses import dataclass
+
+
+class CheckoutError(Exception):
+    """A business rule was broken."""
+
+
+@dataclass(frozen=True)
+class Money:
+    cents: int
+    currency: str = "EUR"
+
+    def __add__(self, other: "Money") -&gt; "Money":
+        if other.currency != self.currency:
+            raise CheckoutError("cannot add different currencies")
+        return Money(self.cents + other.cents, self.currency)
+
+    def __mul__(self, n: int) -&gt; "Money":
+        return Money(self.cents * n, self.currency)
+
+    def __str__(self) -&gt; str:
+        return f"{self.cents / 100:.2f} {self.currency}"
+
+
+@dataclass(frozen=True)
+class OrderLine:
+    sku: str
+    qty: int
+    unit_price: Money
+
+    @property
+    def total(self) -&gt; Money:
+        return self.unit_price * self.qty
+
+
+@dataclass
+class Order:
+    id: str
+    customer: str
+    lines: list[OrderLine]
+    status: str = "NEW"
+    payment_ref: str | None = None
+
+    @classmethod
+    def create(cls, order_id: str, customer: str, lines: list[OrderLine]) -&gt; "Order":
+        if not lines:
+            raise CheckoutError("an order needs at least one line")
+        if any(not 1 &lt;= line.qty &lt;= 10 for line in lines):
+            raise CheckoutError("quantity must be between 1 and 10")
+        return cls(order_id, customer, lines)
+
+    @property
+    def total(self) -&gt; Money:
+        total = Money(0)
+        for line in self.lines:
+            total = total + line.total
+        return total
+
+    def mark_paid(self, payment_ref: str) -&gt; None:
+        if self.status != "NEW":
+            raise CheckoutError(f"cannot pay an order that is {self.status}")
+        self.status, self.payment_ref = "PAID", payment_ref
+
+    def mark_payment_failed(self) -&gt; None:
+        self.status = "PAYMENT_FAILED"
+
+
+# Prices are a constant to keep the lab short; the real shop asks a Catalog port.
+PRICES = {"mug": Money(1200), "towel": Money(650), "teapot": Money(4500)}
+EOF</code></pre>
+</li>
+<li>
+<p>Write the driven ports and the use case. The ports describe what the core needs in its own words; <code>CheckoutService</code> is the driving port, and it only knows the ports, never an implementation.</p>
+<pre class="shell"><code>cat &gt; checkout/ports.py &lt;&lt;'EOF'
+"""Driven ports: what the core needs from the outside world, in its own words."""
+from dataclasses import dataclass
+from typing import Protocol
+
+from checkout.domain import Money, Order
+
+
+@dataclass(frozen=True)
+class PaymentResult:
+    approved: bool
+    reference: str
+
+
+class PaymentGateway(Protocol):
+    def charge(self, customer: str, amount: Money, order_id: str) -&gt; PaymentResult: ...
+
+
+class OrderRepository(Protocol):
+    def next_id(self) -&gt; str: ...
+    def save(self, order: Order) -&gt; None: ...
+    def get(self, order_id: str) -&gt; Order | None: ...
+EOF
+cat &gt; checkout/app.py &lt;&lt;'EOF'
+"""Application core: the use cases. This class is the driving port."""
+from checkout.domain import PRICES, CheckoutError, Order, OrderLine
+from checkout.ports import OrderRepository, PaymentGateway
+
+
+class CheckoutService:
+    def __init__(self, orders: OrderRepository, payments: PaymentGateway) -&gt; None:
+        self.orders = orders
+        self.payments = payments
+
+    def place_order(self, customer: str, items: dict[str, int]) -&gt; Order:
+        unknown = sorted(set(items) - set(PRICES))
+        if unknown:
+            raise CheckoutError(f"unknown product {', '.join(unknown)}")
+        lines = [OrderLine(sku, qty, PRICES[sku]) for sku, qty in items.items()]
+        order = Order.create(self.orders.next_id(), customer, lines)
+        result = self.payments.charge(customer, order.total, order.id)
+        if result.approved:
+            order.mark_paid(result.reference)
+        else:
+            order.mark_payment_failed()
+        self.orders.save(order)
+        return order
+
+    def get_order(self, order_id: str) -&gt; Order:
+        order = self.orders.get(order_id)
+        if order is None:
+            raise CheckoutError(f"no order {order_id}")
+        return order
+EOF</code></pre>
+</li>
+<li>
+<p>Add the two simplest driven adapters: an in-memory repository (it deep-copies orders, so callers cannot change stored state by accident, just as a real database would not let them) and a fake payment provider that approves charges up to 100.00 and records every charge for tests to inspect.</p>
+<pre class="shell"><code>cat &gt; checkout/adapters/memory.py &lt;&lt;'EOF'
+"""Driven adapter: keeps orders in a dict. For tests and demos."""
+import copy
+
+from checkout.domain import Order
+
+
+class InMemoryOrderRepository:
+    def __init__(self) -&gt; None:
+        self._orders: dict[str, Order] = {}
+
+    def next_id(self) -&gt; str:
+        return f"ord_{42 + len(self._orders)}"
+
+    def save(self, order: Order) -&gt; None:
+        self._orders[order.id] = copy.deepcopy(order)
+
+    def get(self, order_id: str) -&gt; Order | None:
+        order = self._orders.get(order_id)
+        return copy.deepcopy(order) if order else None
+EOF
+cat &gt; checkout/adapters/payments.py &lt;&lt;'EOF'
+"""Driven adapter: a fake payment provider that behaves like a sandbox."""
+from checkout.domain import Money
+from checkout.ports import PaymentResult
+
+
+class FakePaymentProvider:
+    """Approves any charge up to 100.00; declines bigger ones."""
+
+    def __init__(self, limit_cents: int = 10_000) -&gt; None:
+        self.limit_cents = limit_cents
+        self.charges: list[tuple[str, Money]] = []
+
+    def charge(self, customer: str, amount: Money, order_id: str) -&gt; PaymentResult:
+        self.charges.append((customer, amount))
+        if amount.cents &gt; self.limit_cents:
+            return PaymentResult(approved=False, reference="")
+        return PaymentResult(approved=True, reference=f"pay_{order_id.removeprefix('ord_')}")
+EOF</code></pre>
+</li>
+<li>
+<p>Add the SQLite adapter. It implements the same <code>OrderRepository</code> port, and all the mapping between the domain's objects and two tables lives here.</p>
+<pre class="shell"><code>cat &gt; checkout/adapters/sqlite.py &lt;&lt;'EOF'
+"""Driven adapter: stores orders in SQLite and maps rows to domain objects."""
+import sqlite3
+
+from checkout.domain import Money, Order, OrderLine
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY, customer TEXT NOT NULL,
+    status TEXT NOT NULL, payment_ref TEXT);
+CREATE TABLE IF NOT EXISTS order_lines (
+    order_id TEXT NOT NULL REFERENCES orders(id), sku TEXT NOT NULL,
+    qty INTEGER NOT NULL, unit_cents INTEGER NOT NULL, currency TEXT NOT NULL);
+"""
+
+
+class SqliteOrderRepository:
+    def __init__(self, path: str = "checkout.db") -&gt; None:
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn.executescript(SCHEMA)
+
+    def next_id(self) -&gt; str:
+        (count,) = self.conn.execute("SELECT COUNT(*) FROM orders").fetchone()
+        return f"ord_{42 + count}"
+
+    def save(self, order: Order) -&gt; None:
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO orders VALUES (?, ?, ?, ?)",
+                              (order.id, order.customer, order.status, order.payment_ref))
+            self.conn.execute("DELETE FROM order_lines WHERE order_id = ?", (order.id,))
+            self.conn.executemany(
+                "INSERT INTO order_lines VALUES (?, ?, ?, ?, ?)",
+                [(order.id, l.sku, l.qty, l.unit_price.cents, l.unit_price.currency)
+                 for l in order.lines])
+
+    def get(self, order_id: str) -&gt; Order | None:
+        row = self.conn.execute(
+            "SELECT customer, status, payment_ref FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if row is None:
+            return None
+        lines = [OrderLine(sku, qty, Money(cents, cur)) for sku, qty, cents, cur in
+                 self.conn.execute("SELECT sku, qty, unit_cents, currency FROM order_lines "
+                                   "WHERE order_id = ? ORDER BY rowid", (order_id,))]
+        return Order(order_id, row[0], lines, status=row[1], payment_ref=row[2])
+EOF</code></pre>
+</li>
+<li>
+<p>Add the composition root, which picks a repository from the <code>CHECKOUT_STORAGE</code> environment variable, a small presenter shared by the driving adapters, and the first driving adapter: a command-line interface.</p>
+<pre class="shell"><code>cat &gt; checkout/bootstrap.py &lt;&lt;'EOF'
+"""Composition root: the one place that picks adapters and plugs them into the core."""
+import os
+
+from checkout.adapters.memory import InMemoryOrderRepository
+from checkout.adapters.payments import FakePaymentProvider
+from checkout.adapters.sqlite import SqliteOrderRepository
+from checkout.app import CheckoutService
+
+
+def build() -&gt; CheckoutService:
+    storage = os.environ.get("CHECKOUT_STORAGE", "memory")
+    if storage == "sqlite":
+        orders = SqliteOrderRepository(os.environ.get("CHECKOUT_DB", "checkout.db"))
+    else:
+        orders = InMemoryOrderRepository()
+    return CheckoutService(orders=orders, payments=FakePaymentProvider())
+EOF
+cat &gt; checkout/adapters/presenter.py &lt;&lt;'EOF'
+"""Shared by the driving adapters: turn a domain Order into plain data."""
+from checkout.domain import Order
+
+
+def order_to_dict(order: Order) -&gt; dict:
+    return {"id": order.id, "customer": order.customer, "status": order.status,
+            "payment_ref": order.payment_ref, "total": str(order.total),
+            "lines": [{"sku": l.sku, "qty": l.qty} for l in order.lines]}
+EOF
+cat &gt; checkout/adapters/cli.py &lt;&lt;'EOF'
+"""Driving adapter: the same use cases from the command line."""
+import argparse
+import json
+
+from checkout.adapters.presenter import order_to_dict
+from checkout.bootstrap import build
+from checkout.domain import CheckoutError
+
+
+def main() -&gt; int:
+    parser = argparse.ArgumentParser(prog="checkout")
+    sub = parser.add_subparsers(dest="command", required=True)
+    place = sub.add_parser("place", help="place an order: place alice mug=2")
+    place.add_argument("customer")
+    place.add_argument("items", nargs="+", help="sku=qty")
+    show = sub.add_parser("show", help="show an order: show ord_42")
+    show.add_argument("order_id")
+    args = parser.parse_args()
+
+    service = build()
+    try:
+        if args.command == "place":
+            items = {sku: int(qty) for sku, qty in (i.split("=") for i in args.items)}
+            order = service.place_order(args.customer, items)
+        else:
+            order = service.get_order(args.order_id)
+    except CheckoutError as e:
+        print("error:", e)
+        return 1
+    print(json.dumps(order_to_dict(order), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+EOF</code></pre>
+</li>
+<li>
+<p>Add the second driving adapter, HTTP on port 8082. It calls exactly the same <code>build()</code> and the same use cases as the CLI.</p>
+<pre class="shell"><code>cat &gt; checkout/adapters/http.py &lt;&lt;'EOF'
+"""Driving adapter: HTTP and JSON in front of the core."""
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from checkout.adapters.presenter import order_to_dict
+from checkout.bootstrap import build
+from checkout.domain import CheckoutError
+
+service = build()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self, status: int, body: dict) -&gt; None:
+        data = json.dumps(body).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if self.path != "/orders":
+            return self.send_json(404, {"error": "no route"})
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        try:
+            order = service.place_order(body["customer"], body["items"])
+            self.send_json(201, order_to_dict(order))
+        except CheckoutError as e:
+            self.send_json(422, {"error": str(e)})
+
+    def do_GET(self):
+        try:
+            order = service.get_order(self.path.removeprefix("/orders/"))
+            self.send_json(200, order_to_dict(order))
+        except CheckoutError as e:
+            self.send_json(404, {"error": str(e)})
+
+    def log_message(self, fmt, *args):
+        print("http adapter:", fmt % args, flush=True)
+
+
+if __name__ == "__main__":
+    print("checkout listening on http://127.0.0.1:8082", flush=True)
+    try:
+        ThreadingHTTPServer(("127.0.0.1", 8082), Handler).serve_forever()
+    except KeyboardInterrupt:
+        print("checkout stopped", flush=True)
+EOF</code></pre>
+</li>
+<li>
+<p>Drive the core from the command line. With no environment variable set, the composition root plugs in the in-memory repository, so the order exists only while that one process runs: asking for it from a second process fails.</p>
+<pre class="shell"><code>python3 -m checkout.adapters.cli place alice mug=2 towel=1
+python3 -m checkout.adapters.cli show ord_42</code></pre>
+<pre class="output"><code>{
+  "id": "ord_42",
+  "customer": "alice",
+  "status": "PAID",
+  "payment_ref": "pay_42",
+  "total": "30.50 EUR",
+  "lines": [
+    {
+      "sku": "mug",
+      "qty": 2
+    },
+    {
+      "sku": "towel",
+      "qty": 1
+    }
+  ]
+}
+error: no order ord_42</code></pre>
+</li>
+<li>
+<p>Write the tests. <code>unittest</code> is one more driving adapter: it builds the core with in-memory adapters, and the contract tests run the same checks against both repository adapters. Then run them.</p>
+<pre class="shell"><code>cat &gt; tests/test_checkout.py &lt;&lt;'EOF'
+"""Tests drive the core through its port, with in-memory adapters plugged in."""
+import unittest
+
+from checkout.adapters.memory import InMemoryOrderRepository
+from checkout.adapters.payments import FakePaymentProvider
+from checkout.adapters.sqlite import SqliteOrderRepository
+from checkout.app import CheckoutService
+from checkout.domain import CheckoutError, Money, Order, OrderLine
+
+
+class PlaceOrderTest(unittest.TestCase):
+    def setUp(self):
+        self.orders = InMemoryOrderRepository()
+        self.payments = FakePaymentProvider(limit_cents=10_000)
+        self.checkout = CheckoutService(self.orders, self.payments)
+
+    def test_paid_order_is_saved(self):
+        order = self.checkout.place_order("alice", {"mug": 2})
+        self.assertEqual(order.status, "PAID")
+        self.assertEqual(str(order.total), "24.00 EUR")
+        self.assertEqual(self.orders.get("ord_42").payment_ref, "pay_42")
+
+    def test_declined_payment_is_recorded(self):
+        order = self.checkout.place_order("bob", {"teapot": 3})
+        self.assertEqual(order.status, "PAYMENT_FAILED")
+        self.assertEqual(self.payments.charges, [("bob", Money(13500))])
+
+    def test_empty_order_never_reaches_the_payment_provider(self):
+        with self.assertRaises(CheckoutError):
+            self.checkout.place_order("alice", {})
+        self.assertEqual(self.payments.charges, [])
+
+    def test_unknown_product_is_rejected(self):
+        with self.assertRaisesRegex(CheckoutError, "unknown product kettle"):
+            self.checkout.place_order("alice", {"kettle": 1})
+
+
+class OrderRepositoryContract:
+    """Every OrderRepository adapter must pass these, whatever it stores orders in."""
+
+    def make_repository(self):
+        raise NotImplementedError
+
+    def test_round_trip(self):
+        repo = self.make_repository()
+        order = Order.create(repo.next_id(), "alice", [OrderLine("mug", 2, Money(1200))])
+        order.mark_paid("pay_42")
+        repo.save(order)
+        self.assertEqual(repo.get("ord_42"), order)
+
+    def test_missing_order_is_none(self):
+        self.assertIsNone(self.make_repository().get("ord_404"))
+
+
+class InMemoryRepositoryTest(OrderRepositoryContract, unittest.TestCase):
+    def make_repository(self):
+        return InMemoryOrderRepository()
+
+
+class SqliteRepositoryTest(OrderRepositoryContract, unittest.TestCase):
+    def make_repository(self):
+        return SqliteOrderRepository(":memory:")
+
+
+if __name__ == "__main__":
+    unittest.main()
+EOF
+python3 -m unittest -v</code></pre>
+<pre class="output"><code>test_missing_order_is_none (tests.test_checkout.InMemoryRepositoryTest.test_missing_order_is_none) ... ok
+test_round_trip (tests.test_checkout.InMemoryRepositoryTest.test_round_trip) ... ok
+test_declined_payment_is_recorded (tests.test_checkout.PlaceOrderTest.test_declined_payment_is_recorded) ... ok
+test_empty_order_never_reaches_the_payment_provider (tests.test_checkout.PlaceOrderTest.test_empty_order_never_reaches_the_payment_provider) ... ok
+test_paid_order_is_saved (tests.test_checkout.PlaceOrderTest.test_paid_order_is_saved) ... ok
+test_unknown_product_is_rejected (tests.test_checkout.PlaceOrderTest.test_unknown_product_is_rejected) ... ok
+test_missing_order_is_none (tests.test_checkout.SqliteRepositoryTest.test_missing_order_is_none) ... ok
+test_round_trip (tests.test_checkout.SqliteRepositoryTest.test_round_trip) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.001s
+
+OK</code></pre>
+</li>
+<li>
+<p>Now switch the storage adapter without touching the core. In a first terminal, start the HTTP adapter with SQLite and leave it running:</p>
+<pre class="shell"><code>cd ~/arch-labs/05
+CHECKOUT_STORAGE=sqlite python3 -m checkout.adapters.http</code></pre>
+<pre class="output"><code>checkout listening on http://127.0.0.1:8082</code></pre>
+</li>
+<li>
+<p>In a second terminal, place a paid order, an order over the fake provider's limit, and an empty order, then read the first one back.</p>
+<pre class="shell"><code>cd ~/arch-labs/05
+curl -s -X POST localhost:8082/orders -H 'Content-Type: application/json' -d '{"customer": "alice", "items": {"mug": 2, "towel": 1}}'
+curl -s -X POST localhost:8082/orders -H 'Content-Type: application/json' -d '{"customer": "bob", "items": {"teapot": 3}}'
+curl -s -X POST localhost:8082/orders -H 'Content-Type: application/json' -d '{"customer": "bob", "items": {}}'
+curl -s localhost:8082/orders/ord_42</code></pre>
+<pre class="output"><code>{"id": "ord_42", "customer": "alice", "status": "PAID", "payment_ref": "pay_42", "total": "30.50 EUR", "lines": [{"sku": "mug", "qty": 2}, {"sku": "towel", "qty": 1}]}
+{"id": "ord_43", "customer": "bob", "status": "PAYMENT_FAILED", "payment_ref": null, "total": "135.00 EUR", "lines": [{"sku": "teapot", "qty": 3}]}
+{"error": "an order needs at least one line"}
+{"id": "ord_42", "customer": "alice", "status": "PAID", "payment_ref": "pay_42", "total": "30.50 EUR", "lines": [{"sku": "mug", "qty": 2}, {"sku": "towel", "qty": 1}]}</code></pre>
+<p>The first terminal shows each request as the HTTP adapter saw it:</p>
+<pre class="output"><code>http adapter: "POST /orders HTTP/1.1" 201 -
+http adapter: "POST /orders HTTP/1.1" 201 -
+http adapter: "POST /orders HTTP/1.1" 422 -
+http adapter: "GET /orders/ord_42 HTTP/1.1" 200 -</code></pre>
+<p>The declined payment did not raise an error: the core recorded the outcome as <code>PAYMENT_FAILED</code>, a business state, and the HTTP adapter reported it. The empty order never reached the payment provider.</p>
+</li>
+<li>
+<p>Two driving adapters, one core, one store: read bob's order through the CLI with the same storage setting, and look at the rows the SQLite adapter wrote.</p>
+<pre class="shell"><code>CHECKOUT_STORAGE=sqlite python3 -m checkout.adapters.cli show ord_43
+sqlite3 -header -column checkout.db "SELECT * FROM orders;"
+sqlite3 -header -column checkout.db "SELECT * FROM order_lines;"</code></pre>
+<pre class="output"><code>{
+  "id": "ord_43",
+  "customer": "bob",
+  "status": "PAYMENT_FAILED",
+  "payment_ref": null,
+  "total": "135.00 EUR",
+  "lines": [
+    {
+      "sku": "teapot",
+      "qty": 3
+    }
+  ]
+}
+  id    customer      status      payment_ref
+------  --------  --------------  -----------
+ord_42  alice     PAID            pay_42
+ord_43  bob       PAYMENT_FAILED
+order_id   sku    qty  unit_cents  currency
+--------  ------  ---  ----------  --------
+ord_42    mug       2        1200  EUR
+ord_42    towel     1         650  EUR
+ord_43    teapot    3        4500  EUR</code></pre>
+</li>
+<li>
+<p>Install import-linter in a virtual environment in the second terminal.</p>
+<pre class="shell"><code>python3 -m venv .venv
+source .venv/bin/activate
+pip install --quiet import-linter==2.18
+lint-imports --version</code></pre>
+<pre class="output"><code>import-linter 2.18</code></pre>
+</li>
+<li>
+<p>Write the architecture as three contracts. The first two are <code>forbidden</code> contracts on the core (<code>domain</code>, <code>ports</code> and <code>app</code>): it may not import adapters or the composition root, and, with <code>include_external_packages</code> switched on, it may not import I/O libraries from the standard library either. The third is an <code>independence</code> contract: the driven adapters may not import each other.</p>
+<pre class="shell"><code>cat &gt; .importlinter &lt;&lt;'EOF'
+[importlinter]
+root_package = checkout
+include_external_packages = True
+
+[importlinter:contract:core-knows-no-adapters]
+name = The core never imports adapters or the composition root
+type = forbidden
+source_modules =
+    checkout.domain
+    checkout.ports
+    checkout.app
+forbidden_modules =
+    checkout.adapters
+    checkout.bootstrap
+
+[importlinter:contract:core-has-no-io]
+name = The core never imports I/O libraries
+type = forbidden
+source_modules =
+    checkout.domain
+    checkout.ports
+    checkout.app
+forbidden_modules =
+    sqlite3
+    http
+    urllib
+    socket
+
+[importlinter:contract:adapters-independent]
+name = Adapters do not depend on each other
+type = independence
+modules =
+    checkout.adapters.memory
+    checkout.adapters.sqlite
+    checkout.adapters.payments
+EOF
+lint-imports --no-logo</code></pre>
+<pre class="output"><code>---------
+Contracts
+---------
+
+Analyzed 20 files, 28 dependencies.
+-----------------------------------
+
+The core never imports adapters or the composition root KEPT
+The core never imports I/O libraries KEPT
+Adapters do not depend on each other KEPT
+
+Contracts: 3 kept, 0 broken.</code></pre>
+</li>
+<li>
+<p>Commit this state, so you can break it and come back. If git asks who you are, run the two <code>git config</code> commands it suggests and commit again.</p>
+<pre class="shell"><code>printf '%s\n' .venv/ '*.db' .import_linter_cache/ __pycache__/ &gt; .gitignore
+git init -q
+git add .
+git commit -q -m "Checkout with ports and adapters"</code></pre>
+</li>
+<li>
+<p>Take the shortcut. Someone writing a script wants a ready-wired service and adds a helper to the core that builds SQLite and payment adapters directly. Run the linter, then the tests.</p>
+<pre class="shell"><code>cat &gt;&gt; checkout/app.py &lt;&lt;'EOF'
+
+# Convenience for scripts: a ready-wired service, no bootstrap needed.
+from checkout.adapters.payments import FakePaymentProvider
+from checkout.adapters.sqlite import SqliteOrderRepository
+
+
+def default_service() -&gt; CheckoutService:
+    return CheckoutService(SqliteOrderRepository(), FakePaymentProvider())
+EOF
+lint-imports --no-logo
+python3 -m unittest 2&gt;&amp;1 | tail -3</code></pre>
+<pre class="output"><code>---------
+Contracts
+---------
+
+Analyzed 20 files, 30 dependencies.
+-----------------------------------
+
+The core never imports adapters or the composition root BROKEN
+The core never imports I/O libraries BROKEN
+Adapters do not depend on each other KEPT
+
+Contracts: 1 kept, 2 broken.
+
+
+----------------
+Broken contracts
+----------------
+
+The core never imports adapters or the composition root
+-------------------------------------------------------
+
+checkout.app is not allowed to import checkout.adapters:
+
+-   checkout.app -&gt; checkout.adapters.payments (l.32)
+
+-   checkout.app -&gt; checkout.adapters.sqlite (l.33)
+
+
+The core never imports I/O libraries
+------------------------------------
+
+checkout.app is not allowed to import sqlite3:
+
+-   checkout.app -&gt; checkout.adapters.sqlite (l.33)
+    checkout.adapters.sqlite -&gt; sqlite3 (l.2)
+
+
+Ran 8 tests in 0.001s
+
+OK</code></pre>
+<p>Both core contracts broke, and the second one shows the indirect path: <code>checkout.app</code> now reaches <code>sqlite3</code> through the SQLite adapter. Meanwhile all eight tests still pass. Tests check behaviour; only an architecture check notices that the core can no longer be compiled and run without its infrastructure, Palermo's fourth tenet.</p>
+</li>
+<li>
+<p>Fix it: wiring belongs in the composition root, which already offers <code>build()</code>. Remove the helper and check again.</p>
+<pre class="shell"><code>git restore checkout/app.py
+lint-imports --no-logo | tail -1</code></pre>
+<pre class="output"><code>Contracts: 3 kept, 0 broken.</code></pre>
+</li>
+<li>
+<p>Clean up. Stop the HTTP adapter in the first terminal with Ctrl+C, then leave the virtual environment and delete the lab folder.</p>
+<pre class="shell"><code>deactivate
+cd ~
+rm -rf ~/arch-labs/05</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 -m checkout.adapters.cli place alice mug=2 towel=1</code></td><td>Drive the core through the CLI adapter (in-memory storage by default).</td></tr>
+    <tr><td><code>CHECKOUT_STORAGE=sqlite python3 -m checkout.adapters.cli show ord_43</code></td><td>Set an environment variable for one command, so the composition root plugs in SQLite.</td></tr>
+    <tr><td><code>CHECKOUT_STORAGE=sqlite python3 -m checkout.adapters.http</code></td><td>Start the HTTP adapter on port 8082 with the SQLite repository.</td></tr>
+    <tr><td><code>curl -s -X POST localhost:8082/orders -H 'Content-Type: application/json' -d '{"customer": "bob", "items": {"teapot": 3}}'</code></td><td>Place an order through the HTTP adapter.</td></tr>
+    <tr><td><code>python3 -m unittest -v</code></td><td>Discover and run every test under the current folder, one line per test.</td></tr>
+    <tr><td><code>sqlite3 -header -column checkout.db "SELECT * FROM order_lines;"</code></td><td>Look at the rows the SQLite adapter wrote.</td></tr>
+    <tr><td><code>pip install import-linter==2.18</code></td><td>Install the pinned import-linter version into the active virtual environment.</td></tr>
+    <tr><td><code>lint-imports --no-logo</code></td><td>Check the forbidden and independence contracts; exit status 1 if any is broken.</td></tr>
+    <tr><td><code>lint-imports --no-logo | tail -1</code></td><td>Show only the summary line.</td></tr>
+    <tr><td><code>git restore checkout/app.py</code></td><td>Throw away the shortcut and return to the committed version.</td></tr>
+    <tr><td><code>rm -rf ~/arch-labs/05</code></td><td>Delete the lab folder.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>In the shop's checkout, name one driving adapter, one driving port, one driven port and one driven adapter.</summary>
+  <div><p>Driving adapter: the HTTP handler (or the CLI, or the unit tests). Driving port: <code>CheckoutService.place_order</code>. Driven ports: <code>OrderRepository</code> and <code>PaymentGateway</code>. Driven adapters: <code>SqliteOrderRepository</code>, <code>InMemoryOrderRepository</code> and <code>FakePaymentProvider</code>. Driving adapters call into the core; the core calls out through driven ports to driven adapters.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>At run time the core calls the SQLite adapter. Why do we still say the dependency points from the adapter to the core?</summary>
+  <div><p>Because "dependency" here means source code dependency: which module names which. The core names only the <code>OrderRepository</code> protocol, which it owns. The SQLite adapter imports the core's <code>Order</code> and implements its port. The flow of control goes out, but the source dependency points in. That inversion is what lets you delete or replace the adapter without touching the core.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A colleague designs the payment port with methods <code>create_payment_intent</code>, <code>confirm_payment_intent</code> and <code>attach_payment_method</code>, copied from the provider's SDK. What is wrong, and what would you suggest?</summary>
+  <div><p>The port is shaped like one vendor's API, so the core now speaks that vendor's language and a change of provider becomes a change to the core. A port should express what checkout needs, such as <code>charge(customer, amount, order_id)</code> and <code>refund(payment_ref, amount)</code>, and the provider-specific sequence of calls belongs inside that provider's adapter.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>How are hexagonal, onion and clean architecture related, and what is the one property they all require?</summary>
+  <div><p>They are three formulations of the same idea, dependency inversion at application scale, named by Cockburn (2005), Palermo (2008) and Martin (2012). Hexagonal emphasises inside versus outside and driving versus driven sides; onion splits the core into rings; clean states the dependency rule and how data crosses boundaries. All require that source dependencies point toward the domain, so the core can be compiled and tested with every adapter removed.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>In the lab, the shortcut in <code>app.py</code> broke two contracts but all eight tests still passed. Why is that not a contradiction?</summary>
+  <div><p>Tests check behaviour, and the behaviour did not change. The contracts check structure: the core now imports adapters and, indirectly, <code>sqlite3</code>, so it can no longer be built or tested without infrastructure, and the next shortcut will be easier. Behavioural tests and architecture checks answer different questions, so you need both.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your team's admin screens are pure create, read, update and delete over twenty tables, and each screen currently has a controller, a use case, a port, a repository adapter and four mapping classes. What would you change?</summary>
+  <div><p>That is ceremony without benefit: there are no business rules to protect and every port has one adapter. Use a simpler structure for that area, such as vertical slices that query the database directly or a plain layered module, and keep ports and adapters for the parts with real rules, such as checkout and pricing. One application can use different structures in different modules.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why does the functional core in this module take <code>now</code> as a parameter instead of calling <code>datetime.now()</code>?</summary>
+  <div><p>Reading the clock is input, and input belongs in the shell. With the time passed in, <code>decide</code> is deterministic: the same inputs always give the same <code>Decision</code>, so a test can check "orders after 14:00 ship tomorrow" with a fixed datetime and no clock fake or monkey-patching.</p></div>
+</details>
+
+<h2 id="takeaways">Takeaways</h2>
+
+<ul class="takeaways">
+  <li>Ports and adapters, onion and clean architecture all put the domain at the centre and make source dependencies point inward; technology becomes a replaceable detail at the edge.</li>
+  <li>Driving ports are the use cases the outside calls; driven ports are interfaces the core needs, written in the core's own words. Adapters connect one technology to one port.</li>
+  <li>A composition root picks the adapters; the core never constructs or looks up its own infrastructure.</li>
+  <li>The biggest everyday win is testing: in-memory adapters make core tests fast, and contract tests keep fakes honest.</li>
+  <li>Vertical slices group code by request so a change stays local; functional core, imperative shell moves decisions into pure functions that need no fakes at all.</li>
+  <li>The styles cost indirection and mapping. Use them where the rules are rich and long-lived, and simpler structures for thin CRUD areas.</li>
+  <li>Tests check behaviour, not structure. Guard the dependency rule with a tool such as import-linter, ArchUnit or project references.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

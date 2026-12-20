@@ -1,0 +1,1416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How large language models are trained | Artificial Intelligence | Field Guide</title>
+<meta name="description" content="How large language models are trained, step by step: collecting, filtering, deduplicating and mixing trillions of tokens, training a BPE tokeniser, next-token pretraining, Kaplan and Chinchilla scaling laws and compute budgets, data, tensor, pipeline and expert parallelism with ZeRO and FSDP, mixed precision, then supervised fine-tuning, RLHF with PPO, DPO, Constitutional AI, GRPO and reinforcement learning with verifiable rewards, reasoning models, test-time compute and distillation, with a CPU-only lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="ai" data-module="training-llms">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">08</p>
+  <h1>How large language models are trained</h1>
+  <p class="plate-lede">Follow a large language model from raw web pages to a released assistant: how trillions of tokens are collected, cleaned and mixed, how a tokeniser is trained, what pretraining computes on thousands of GPUs, how scaling laws set the budget, and how supervised fine-tuning, RLHF, DPO, GRPO and reinforcement learning with verifiable rewards turn a text predictor into a helpful, careful and reasoning model.</p>
+</header>
+
+<p class="lede">Nobody writes the rules a language model follows. Its abilities come from what it is trained on and how, in two very different phases: months of <em>pretraining</em> on a large part of the written internet, then weeks of <em>post-training</em> that shape how it behaves. Knowing what happens in each phase tells you why models know what they know, why they make the mistakes they make, what a model card is really telling you, and when it is worth adapting a model yourself.</p>
+
+<p>This module assumes the transformer from <a href="05-transformers.html">Transformers, layer by layer</a> and the architectural changes in <a href="06-modern-architectures.html">Modern LLM architectures</a>. Adapting an existing model with LoRA, DPO in practice and distillation recipes belong to <a href="09-fine-tuning.html">Fine-tuning and adapting models</a>, running trained models to <a href="10-inference-serving.html">Inference, optimisation and serving</a>, and the model families themselves to <a href="11-language-models.html">Language models, proprietary and open</a>. Images and video are trained differently; see <a href="07-generative-architectures.html">Generative architectures</a>. The running example is the shop assistant from the track's home page, and dev-kim's question "could we train our own model?". Facts are as of December 2026, the shop's numbers are illustrative, and the sizes, costs and compute figures here are <strong>orders of magnitude</strong>: vendors publish few exact numbers, and proprietary vendors publish almost none.</p>
+
+<dl class="terms">
+  <dt>Token</dt><dd>The unit a language model reads and writes: a word, part of a word, a punctuation mark or a byte. English text averages roughly three-quarters of a word per token with current tokenisers.</dd>
+  <dt>Pretraining</dt><dd>Training a model from random weights to predict the next token on a huge, broad dataset. The result is a <em>base model</em>.</dd>
+  <dt>Post-training</dt><dd>Everything after pretraining that turns a base model into an assistant: supervised fine-tuning, preference tuning, reinforcement learning and safety training.</dd>
+  <dt>FLOPs</dt><dd>Floating-point operations, the unit of training compute. Not to be confused with FLOP/s (per second), the speed of a chip.</dd>
+  <dt>Policy</dt><dd>In reinforcement learning, the model being trained, seen as a rule for choosing actions (here, tokens).</dd>
+  <dt>Reward</dt><dd>A score for an output, from a person, a trained reward model or an automatic checker, that reinforcement learning tries to increase.</dd>
+</dl>
+
+<h2 id="big-picture">The whole journey in one picture</h2>
+
+<p>Think of how a doctor is made. First years of reading everything: textbooks, papers, notes, a vast and unfocused input that builds broad knowledge. Then supervised practice, copying how experienced colleagues handle real cases. Then feedback on their own work ("this explanation was clearer than that one"), and finally drills with an answer key, where every diagnosis can be checked. A large language model goes through the same stages, in the same order and for the same reasons.</p>
+
+<table>
+  <thead><tr><th>Stage</th><th>What goes in</th><th>What it teaches</th><th>Share of compute</th><th>Section</th></tr></thead>
+  <tbody>
+    <tr><td>Pretraining</td><td>Trillions of tokens of web text, code, maths, books and papers</td><td>Language, facts, reasoning patterns, code: everything the model knows</td><td>By far the most: well over 90% for most models</td><td><a href="#pretraining">Pretraining</a></td></tr>
+    <tr><td>Mid-training and annealing</td><td>Hundreds of billions of tokens of high-quality and long-context data</td><td>Sharper skills, longer context</td><td>Small</td><td><a href="#mid-training">Mid-training</a></td></tr>
+    <tr><td>Supervised fine-tuning (SFT)</td><td>Tens of thousands to millions of example conversations</td><td>The chat format, following instructions, the house style</td><td>Tiny</td><td><a href="#sft">SFT</a></td></tr>
+    <tr><td>Preference tuning</td><td>Pairs of answers ranked by people or by AI</td><td>Which answers people prefer: helpful, honest, harmless</td><td>Small</td><td><a href="#rlhf">RLHF and DPO</a></td></tr>
+    <tr><td>Reinforcement learning with verifiable rewards</td><td>Maths, code and other tasks with automatic checkers</td><td>Reasoning: long chains of thought that reach correct answers</td><td>Growing fast since 2025</td><td><a href="#grpo">GRPO and RLVR</a></td></tr>
+    <tr><td>Safety training and evaluation</td><td>Red-team prompts, policies, evaluation suites</td><td>When to refuse, when not to, and evidence for the model card</td><td>Small</td><td><a href="#safety-tuning">Safety</a></td></tr>
+  </tbody>
+</table>
+
+<p>Two things follow from this table. Almost all of a model's <strong>knowledge</strong> comes from pretraining, so post-training cannot teach it your product catalog reliably (that is what <a href="16-rag.html">retrieval</a> is for). And almost all of its <strong>behaviour</strong> (tone, format, refusals, whether it thinks before answering) comes from post-training, which is far cheaper, and which is why the same base model can become very different assistants.</p>
+
+<h2 id="pretraining-data">Pretraining data: from the web to a training mixture</h2>
+
+<p>Imagine filling a library by photocopying every page you can find on the internet: shop pages, forums, spam, ten thousand copies of the same cookie banner, and somewhere in there excellent textbooks and code. Before anyone reads it, you throw most of it away. Modern pretraining datasets are built by exactly that kind of aggressive cleaning, and data quality turned out to matter as much as model size.</p>
+
+<figure class="anim" data-autoplay data-interval="3800">
+<figcaption class="anim-title">The data pipeline: from a web crawl to a training mixture</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="g8-data-title">
+  <title id="g8-data-title">Seven stages turn crawled web pages into a training mixture: crawl, extract text, identify language, filter for quality, remove duplicates, mask personal data, and mix with code, maths, books and other sources. An example page is cleaned at each stage, and a bar chart shows the share of documents kept falling from 100 percent to about 10 percent.</title>
+  <text class="k-t k-t-b" x="12" y="22">From web crawl to training mixture</text>
+  <rect class="k-box" x="12" y="36" width="88" height="50" rx="8" data-hl="1"/>
+  <text class="k-t-sm k-t-b k-t-c" x="56" y="56">Crawl</text><text class="k-t-sm k-t-c" x="56" y="72">web pages</text>
+  <path class="k-line" d="M101 61 H110" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="113" y="36" width="88" height="50" rx="8" data-hl="2"/>
+  <text class="k-t-sm k-t-b k-t-c" x="157" y="56">Extract</text><text class="k-t-sm k-t-c" x="157" y="72">main text</text>
+  <path class="k-line" d="M202 61 H211" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="214" y="36" width="88" height="50" rx="8" data-hl="3"/>
+  <text class="k-t-sm k-t-b k-t-c" x="258" y="56">Language</text><text class="k-t-sm k-t-c" x="258" y="72">identify</text>
+  <path class="k-line" d="M303 61 H312" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="315" y="36" width="88" height="50" rx="8" data-hl="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="359" y="56">Quality</text><text class="k-t-sm k-t-c" x="359" y="72">filter</text>
+  <path class="k-line" d="M404 61 H413" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="416" y="36" width="88" height="50" rx="8" data-hl="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="460" y="56">Dedupe</text><text class="k-t-sm k-t-c" x="460" y="72">near-copies</text>
+  <path class="k-line" d="M505 61 H514" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="517" y="36" width="88" height="50" rx="8" data-hl="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="561" y="56">Personal</text><text class="k-t-sm k-t-c" x="561" y="72">data masked</text>
+  <path class="k-line" d="M606 61 H615" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="618" y="36" width="88" height="50" rx="8" data-hl="7"/>
+  <text class="k-t-sm k-t-b k-t-c" x="662" y="56">Mix</text><text class="k-t-sm k-t-c" x="662" y="72">+ code, maths</text>
+
+  <rect class="k-panel" x="12" y="104" width="360" height="146" rx="8"/>
+  <text class="k-t-sm k-t-b" x="26" y="126" data-text="1:one page, as crawled;2:main text extracted;3:language identification;4:quality filtering;5:deduplication;6:personal data and opt-outs;7:the training mixture">one page, as crawled</text>
+  <text class="k-t-sm k-t-mono" x="26" y="154" data-text="1:&lt;nav&gt;Home | Sale | Login&lt;/nav&gt;;2:These trail shoes run half a size;3:fastText-style language ID:;4:this review: quality 0.81, keep;5:MinHash: 91% similar to a page;6:Questions? Mail [EMAIL] or;7:tokenise everything, then sample">&lt;nav&gt;Home | Sale | Login&lt;/nav&gt;</text>
+  <text class="k-t-sm k-t-mono" x="26" y="176" data-text="1:&lt;p&gt;These trail shoes run half a;2:small. Great grip on wet rock,;3:English 0.98, English bucket;4:BUY CHEAP SHOES!!! x200: 0.02;5:already kept, so drop this copy;6:call [PHONE]. Server [IP_ADDR];7:sources by weight: web, code,">&lt;p&gt;These trail shoes run half a</text>
+  <text class="k-t-sm k-t-mono" x="26" y="198" data-text="1:size small. Great grip...&lt;/p&gt;;2:but the laces are too short.;3:other languages get their own;4:rules: length, symbols, repeats;5:exact hashes catch identical;6:plus opt-outs (robots.txt) and;7:maths, books, papers, other">size small. Great grip...&lt;/p&gt;</text>
+  <text class="k-t-sm k-t-mono" x="26" y="220" data-text="1:&lt;footer&gt;Cookies | Terms&lt;/footer&gt;;2:(menus, ads, footers removed);3:buckets, filters and quotas;4:model: a 'useful text' classifier;5:lines such as cookie banners;6:blocklists of unsafe sites;7:languages, synthetic data">&lt;footer&gt;Cookies | Terms&lt;/footer&gt;</text>
+
+  <rect class="k-panel" x="384" y="104" width="324" height="146" rx="8"/>
+  <text class="k-t-sm k-t-b" x="396" y="126">documents kept (illustrative)</text>
+  <g data-show="1-"><rect class="k-dot-helm" x="402" y="147" width="32" height="85"/><text class="k-t-sm k-t-c" x="418" y="143">100%</text><text class="k-t-sm k-t-c" x="418" y="246">crawl</text></g>
+  <g data-show="2-"><rect class="k-dot-helm" x="452" y="155" width="32" height="77"/><text class="k-t-sm k-t-c" x="468" y="151">90%</text><text class="k-t-sm k-t-c" x="468" y="246">extract</text></g>
+  <g data-show="3-"><rect class="k-dot-helm" x="502" y="194" width="32" height="38"/><text class="k-t-sm k-t-c" x="518" y="190">45%</text><text class="k-t-sm k-t-c" x="518" y="246">lang</text></g>
+  <g data-show="4-"><rect class="k-dot-helm" x="552" y="215" width="32" height="17"/><text class="k-t-sm k-t-c" x="568" y="211">20%</text><text class="k-t-sm k-t-c" x="568" y="246">quality</text></g>
+  <g data-show="5-"><rect class="k-dot-helm" x="602" y="223" width="32" height="9"/><text class="k-t-sm k-t-c" x="618" y="219">10%</text><text class="k-t-sm k-t-c" x="618" y="246">dedupe</text></g>
+  <g data-show="6-"><rect class="k-dot-helm" x="652" y="223" width="32" height="9"/><text class="k-t-sm k-t-c" x="668" y="219">10%</text><text class="k-t-sm k-t-c" x="668" y="246">PII</text></g>
+
+  <g data-show="7">
+    <rect class="s-trust" x="12" y="262" width="348" height="22"/>
+    <text class="k-t-sm k-t-c" x="186" y="277">general knowledge 50%</text>
+    <rect class="k-svc" x="360" y="262" width="174" height="22"/>
+    <text class="k-t-sm k-t-c" x="447" y="277">maths and reasoning 25%</text>
+    <rect class="k-pod" x="534" y="262" width="118" height="22"/>
+    <text class="k-t-sm k-t-c" x="593" y="277">code 17%</text>
+    <rect class="s-secret" x="652" y="262" width="56" height="22"/>
+    <text class="k-t-sm k-t-c" x="680" y="277">8%</text>
+  </g>
+  <text class="k-t-sm" x="12" y="308" data-text="1:Crawlers such as Common Crawl fetch billions of pages: HTML, menus, ads and all.;2:Text extraction keeps the main content and drops markup, navigation and boilerplate.;3:A fast classifier labels each document's language. Most pipelines bucket by language.;4:Rules and a model-based quality classifier drop spam and low-value pages.;5:Exact and near-duplicate removal (hashes, MinHash) drops repeated text.;6:Emails, phone numbers and IP addresses are masked, and opt-outs are honoured.;7:Then mix by weight. The bar shows Llama 3's published mix, 8% of it multilingual.">Crawlers such as Common Crawl fetch billions of pages: HTML, menus, ads and all.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Crawl.</strong> Labs run their own crawlers and use public crawls such as <strong>Common Crawl</strong>, a non-profit archive that has published regular snapshots of billions of web pages since 2008. Raw pages are mostly markup, menus, adverts and boilerplate around a little useful text.</li>
+  <li><strong>Extract.</strong> Tools such as trafilatura or resiliparse find the main content of each page and drop the rest. Extraction quality matters: a bad extractor leaves "Home | Sale | Login" in millions of documents, and the model learns to write it.</li>
+  <li><strong>Identify the language.</strong> A small, fast classifier (fastText-style language ID is common) labels each document. English-heavy pipelines keep only English; multilingual ones route each language into its own bucket with its own filters and its own share of the final mixture.</li>
+  <li><strong>Filter for quality.</strong> Hand-written rules (from DeepMind's Gopher and Google's C4 work) drop pages that are too short, mostly symbols, full of repeated lines or on blocklists. Then a <strong>model-based classifier</strong> scores the rest; Hugging Face's FineWeb-Edu (2024), for example, kept pages that a classifier trained on a large model's ratings judged educational. This step removes most of what remains.</li>
+  <li><strong>Deduplicate.</strong> The web repeats itself: syndicated reviews, mirrors, templates. Exact duplicates are found with hashes; near-duplicates with <strong>MinHash</strong>, which estimates the overlap of two documents' word sequences cheaply. Duplicates waste compute and make models memorise and regurgitate text.</li>
+  <li><strong>Remove personal and unwanted data.</strong> Pipelines mask email addresses, phone numbers and IP addresses, honour <code>robots.txt</code> and other opt-outs, drop unsafe sites, and remove benchmark questions so evaluation scores stay honest (<em>decontamination</em>).</li>
+  <li><strong>Mix.</strong> Web text is combined with code, maths, books, scientific papers, other languages and increasingly synthetic data, each sampled with a chosen weight. Meta's Llama 3 paper (July 2024) reported a final mix of roughly 50% general knowledge, 25% maths and reasoning, 17% code and 8% multilingual tokens. The percentages in the bar chart above are illustrative; every lab's are different and most are not published.</li>
+</ol>
+</figure>
+
+<h3 id="datasets">Open datasets you can inspect</h3>
+
+<p>Proprietary labs do not publish their data, but several open datasets document every step, and reading their reports is the best way to see what "data work" means:</p>
+
+<table>
+  <thead><tr><th>Dataset</th><th>From</th><th>What it is</th></tr></thead>
+  <tbody>
+    <tr><td>FineWeb and FineWeb-Edu (2024)</td><td>Hugging Face</td><td>About 15 trillion tokens of filtered, deduplicated English web text from Common Crawl, and an educational subset of about 1.3 trillion tokens selected by a quality classifier</td></tr>
+    <tr><td>DCLM (2024)</td><td>DataComp for Language Models, a multi-institution project</td><td>A benchmark for data recipes: fixed model and training code, compete on the data, with a strong filtered baseline</td></tr>
+    <tr><td>Dolma and its successors</td><td>AI2 (Allen Institute for AI)</td><td>The open pretraining data for the OLMo models, released with the tools that built it</td></tr>
+    <tr><td>RedPajama-V2 (2023)</td><td>Together AI</td><td>A raw web corpus of about 30 trillion tokens with quality signals attached, so you choose your own filters</td></tr>
+    <tr><td>The Stack v2 (2024)</td><td>BigCode (Hugging Face and ServiceNow)</td><td>Source code from Software Heritage, with licence filtering and opt-outs, used for code models</td></tr>
+  </tbody>
+</table>
+
+<p>AI2's Olmo 3 models (November to December 2025) are released with their data, training code and intermediate checkpoints, which is why they are widely described as meeting the OSI's Open Source AI Definition, unlike most "open" models, which publish weights only (<a href="11-language-models.html">module 11</a> explains the difference).</p>
+
+<h3 id="data-scale">How much data: from billions to tens of trillions of tokens</h3>
+
+<p>The amount of text used for pretraining has grown about a hundredfold in five years:</p>
+
+<table>
+  <thead><tr><th>Model</th><th>Released</th><th>Parameters</th><th>Pretraining tokens (published)</th></tr></thead>
+  <tbody>
+    <tr><td>GPT-3</td><td>2020</td><td>175B</td><td>About 300 billion</td></tr>
+    <tr><td>Chinchilla</td><td>March 2022</td><td>70B</td><td>1.4 trillion</td></tr>
+    <tr><td>Llama 2</td><td>July 2023</td><td>7B to 70B</td><td>2 trillion</td></tr>
+    <tr><td>Llama 3</td><td>April 2024</td><td>8B and 70B (405B in July)</td><td>Over 15 trillion</td></tr>
+    <tr><td>Qwen2.5</td><td>September 2024</td><td>0.5B to 72B</td><td>18 trillion</td></tr>
+    <tr><td>DeepSeek-V3</td><td>December 2024</td><td>671B total, 37B active (MoE)</td><td>14.8 trillion</td></tr>
+    <tr><td>Qwen3</td><td>April 2025</td><td>0.6B to 235B</td><td>About 36 trillion</td></tr>
+    <tr><td>GPT, Claude and Gemini frontier models</td><td>2025 to 2026</td><td>Not published</td><td>Not published</td></tr>
+  </tbody>
+</table>
+
+<p>For scale: 15 trillion tokens of English is roughly 11 trillion words, about a hundred million books. The high-quality text on the public web is finite, which is one reason labs repeat their best data for several passes, add more code and maths, buy licensed data, and generate synthetic data.</p>
+
+<h3 id="synthetic-data">Synthetic data</h3>
+
+<p>Synthetic data is text written by a model for training another (or the same) model. It is now part of most recipes, in a few distinct forms:</p>
+
+<ul>
+  <li><strong>Rephrasing</strong>: rewriting noisy web pages as clean explanations or question-and-answer pairs, so the same facts come in a more learnable form.</li>
+  <li><strong>Textbook-style data</strong>: Microsoft's Phi models ("Textbooks Are All You Need", 2023) showed that small models trained heavily on generated, textbook-like material punch above their size.</li>
+  <li><strong>Verified generation</strong>: maths solutions and code that are checked automatically (by the answer or by running tests) before they are kept. This is the bridge to <a href="#grpo">reinforcement learning with verifiable rewards</a>.</li>
+  <li><strong>Distillation data</strong>: answers and reasoning traces from a stronger model, used to train a smaller one (<a href="#distillation">below</a>).</li>
+</ul>
+
+<p>The risk is <strong>model collapse</strong>: a model trained repeatedly on its own unfiltered outputs gradually loses the rare, varied parts of the real distribution and drifts towards bland, repetitive text. Mixing synthetic data with fresh human data, filtering it hard and verifying it where possible keeps that in check.</p>
+
+<h3 id="data-provenance">Copyright, consent and provenance</h3>
+
+<p>Most pretraining text was written by people who never agreed to train AI models. Lawsuits by authors, news publishers, artists and music labels against AI developers are working through courts in several countries, opt-out mechanisms such as <code>robots.txt</code> rules for AI crawlers have spread, and some labs now license data from publishers. In the EU, providers of general-purpose AI models have had obligations since 2 August 2025 under the AI Act, including a public summary of the content used for training and a policy to respect copyright opt-outs. The practical lesson for dev-kim: when you choose a model, read its model card's data section and licence, and prefer providers that document provenance. <a href="18-evaluation-safety.html">Module 18</a> covers the law in more depth.</p>
+
+<h2 id="tokeniser-training">Training the tokeniser</h2>
+
+<p>A court stenographer cannot write every word in full, so they learn shorthand: frequent words and phrases get a short symbol, rare words are spelled out from smaller pieces. The more often a phrase occurs in court, the more likely it gets its own symbol. A <strong>tokeniser</strong> is the model's shorthand, and it is learned from data, once, before pretraining starts. <a href="05-transformers.html">Module 05</a> shows how a trained tokeniser is used; this section shows how one is made.</p>
+
+<p>The choice of units is a trade-off. Single characters (or bytes) can spell anything but make sequences long, and attention cost grows with length. Whole words make sequences short but need millions of entries and still meet words they have never seen ("ultralight", "bivvy", a new product name). <strong>Subword</strong> tokenisers sit in between: common words become one token, rare words are split into familiar pieces, and nothing is ever unknown.</p>
+
+<h3 id="bpe">Byte-pair encoding, step by step</h3>
+
+<p><strong>Byte-pair encoding</strong> (BPE) began as a 1994 compression algorithm and was adapted for machine translation in 2016. Training it is a simple greedy loop: start with every word split into single characters, count every adjacent pair across the training text, merge the most frequent pair into a new token, and repeat until the vocabulary is as large as you want. Here it is on a tiny corpus of review words:</p>
+
+<figure class="anim" data-interval="3400">
+<figcaption class="anim-title">Training a BPE tokeniser: count pairs, merge the most frequent, repeat</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="g8-bpe-title">
+  <title id="g8-bpe-title">The words small (5 times), tall (2 times) and smell (once) start as single characters. Counting adjacent pairs weighted by word frequency, l plus l is most frequent and becomes the token ll, then a plus ll becomes all, then s plus m becomes sm, then sm plus all becomes small. New text is encoded by applying the merges in the same order.</title>
+  <rect class="k-panel" x="12" y="30" width="356" height="236" rx="8"/>
+  <text class="k-t-sm k-t-b" x="24" y="50">training text: words and their counts</text>
+  <text class="k-t-sm k-t-b" x="24" y="82">×5</text>
+  <text class="k-t-sm k-t-b" x="24" y="130">×2</text>
+  <text class="k-t-sm k-t-b" x="24" y="178">×1</text>
+  <g data-show="1-2">
+  <rect class="k-ctr" x="56" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="81">s</text>
+  <rect class="k-ctr" x="79" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="88.5" y="81">m</text>
+  <rect class="k-ctr" x="102" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="111.5" y="81">a</text>
+  <rect class="k-ctr" x="125" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="134.5" y="81">l</text>
+  <rect class="k-ctr" x="148" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="157.5" y="81">l</text>
+  </g>
+  <g data-show="3">
+  <rect class="k-ctr" x="56" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="81">s</text>
+  <rect class="k-ctr" x="79" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="88.5" y="81">m</text>
+  <rect class="k-ctr" x="102" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="111.5" y="81">a</text>
+  <rect class="k-svc" x="125" y="66" width="26" height="22" rx="5"/><text class="k-t-mono k-t-c" x="138" y="81">ll</text>
+  </g>
+  <g data-show="4">
+  <rect class="k-ctr" x="56" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="81">s</text>
+  <rect class="k-ctr" x="79" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="88.5" y="81">m</text>
+  <rect class="k-svc" x="102" y="66" width="33" height="22" rx="5"/><text class="k-t-mono k-t-c" x="118.5" y="81">all</text>
+  </g>
+  <g data-show="5">
+  <rect class="k-svc" x="56" y="66" width="26" height="22" rx="5"/><text class="k-t-mono k-t-c" x="69" y="81">sm</text>
+  <rect class="s-trust" x="86" y="66" width="33" height="22" rx="5"/><text class="k-t-mono k-t-c" x="102.5" y="81">all</text>
+  </g>
+  <g data-show="6-7">
+  <rect class="k-svc" x="56" y="66" width="47" height="22" rx="5" data-cls="6:k-svc;7:s-trust"/><text class="k-t-mono k-t-c" x="79.5" y="81">small</text>
+  </g>
+  <g data-show="1-2">
+  <rect class="k-ctr" x="56" y="114" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="129">t</text>
+  <rect class="k-ctr" x="79" y="114" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="88.5" y="129">a</text>
+  <rect class="k-ctr" x="102" y="114" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="111.5" y="129">l</text>
+  <rect class="k-ctr" x="125" y="114" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="134.5" y="129">l</text>
+  </g>
+  <g data-show="3">
+  <rect class="k-ctr" x="56" y="114" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="129">t</text>
+  <rect class="k-ctr" x="79" y="114" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="88.5" y="129">a</text>
+  <rect class="k-svc" x="102" y="114" width="26" height="22" rx="5"/><text class="k-t-mono k-t-c" x="115" y="129">ll</text>
+  </g>
+  <g data-show="4-7">
+  <rect class="k-ctr" x="56" y="114" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="129">t</text>
+  <rect class="k-svc" x="79" y="114" width="33" height="22" rx="5" data-cls="4:k-svc;5:s-trust"/><text class="k-t-mono k-t-c" x="95.5" y="129">all</text>
+  </g>
+  <g data-show="1-2">
+  <rect class="k-ctr" x="56" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="177">s</text>
+  <rect class="k-ctr" x="79" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="88.5" y="177">m</text>
+  <rect class="k-ctr" x="102" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="111.5" y="177">e</text>
+  <rect class="k-ctr" x="125" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="134.5" y="177">l</text>
+  <rect class="k-ctr" x="148" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="157.5" y="177">l</text>
+  </g>
+  <g data-show="3-4">
+  <rect class="k-ctr" x="56" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="65.5" y="177">s</text>
+  <rect class="k-ctr" x="79" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="88.5" y="177">m</text>
+  <rect class="k-ctr" x="102" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="111.5" y="177">e</text>
+  <rect class="k-svc" x="125" y="162" width="26" height="22" rx="5" data-cls="3:k-svc;4:s-trust"/><text class="k-t-mono k-t-c" x="138" y="177">ll</text>
+  </g>
+  <g data-show="5-7">
+  <rect class="k-svc" x="56" y="162" width="26" height="22" rx="5" data-cls="5:k-svc;6:s-trust"/><text class="k-t-mono k-t-c" x="69" y="177">sm</text>
+  <rect class="k-ctr" x="86" y="162" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="95.5" y="177">e</text>
+  <rect class="s-trust" x="109" y="162" width="26" height="22" rx="5"/><text class="k-t-mono k-t-c" x="122" y="177">ll</text>
+  </g>
+  <text class="k-t-sm" x="24" y="240" data-text="1:vocabulary: a e l m s t;3:vocabulary: a e l m s t ll;4:vocabulary: a e l m s t ll all;5:vocabulary: a e l m s t ll all sm;6:vocabulary: a e l m s t ll all sm small">vocabulary: a e l m s t</text>
+  <text class="k-t-sm" x="24" y="256">(byte-level BPE starts from all 256 bytes)</text>
+  <rect class="k-panel" x="380" y="30" width="328" height="236" rx="8"/>
+  <text class="k-t-sm k-t-b" x="392" y="50" data-text="1:pair counts (next step);2:most frequent pairs;7:encoding new text">pair counts (next step)</text>
+  <g data-show="2">
+  <text class="k-t-sm k-t-mono" x="392" y="72">l + l</text><rect class="k-dot" x="470" y="62" width="144" height="11"/><text class="k-t-sm" x="620" y="72">8</text>
+  <text class="k-t-sm k-t-mono" x="392" y="96">a + l</text><rect class="k-dot-helm" x="470" y="86" width="126" height="11"/><text class="k-t-sm" x="602" y="96">7</text>
+  <text class="k-t-sm k-t-mono" x="392" y="120">s + m</text><rect class="k-dot-helm" x="470" y="110" width="108" height="11"/><text class="k-t-sm" x="584" y="120">6</text>
+  <text class="k-t-sm k-t-mono" x="392" y="144">m + a</text><rect class="k-dot-helm" x="470" y="134" width="90" height="11"/><text class="k-t-sm" x="566" y="144">5</text>
+  </g>
+  <g data-show="3">
+  <text class="k-t-sm k-t-mono" x="392" y="72">a + ll</text><rect class="k-dot" x="470" y="62" width="126" height="11"/><text class="k-t-sm" x="602" y="72">7</text>
+  <text class="k-t-sm k-t-mono" x="392" y="96">s + m</text><rect class="k-dot-helm" x="470" y="86" width="108" height="11"/><text class="k-t-sm" x="584" y="96">6</text>
+  <text class="k-t-sm k-t-mono" x="392" y="120">m + a</text><rect class="k-dot-helm" x="470" y="110" width="90" height="11"/><text class="k-t-sm" x="566" y="120">5</text>
+  <text class="k-t-sm k-t-mono" x="392" y="144">t + a</text><rect class="k-dot-helm" x="470" y="134" width="36" height="11"/><text class="k-t-sm" x="512" y="144">2</text>
+  </g>
+  <g data-show="4">
+  <text class="k-t-sm k-t-mono" x="392" y="72">s + m</text><rect class="k-dot" x="470" y="62" width="108" height="11"/><text class="k-t-sm" x="584" y="72">6</text>
+  <text class="k-t-sm k-t-mono" x="392" y="96">m + all</text><rect class="k-dot-helm" x="470" y="86" width="90" height="11"/><text class="k-t-sm" x="566" y="96">5</text>
+  <text class="k-t-sm k-t-mono" x="392" y="120">t + all</text><rect class="k-dot-helm" x="470" y="110" width="36" height="11"/><text class="k-t-sm" x="512" y="120">2</text>
+  <text class="k-t-sm k-t-mono" x="392" y="144">m + e</text><rect class="k-dot-helm" x="470" y="134" width="18" height="11"/><text class="k-t-sm" x="494" y="144">1</text>
+  </g>
+  <g data-show="5">
+  <text class="k-t-sm k-t-mono" x="392" y="72">sm + all</text><rect class="k-dot" x="470" y="62" width="90" height="11"/><text class="k-t-sm" x="566" y="72">5</text>
+  <text class="k-t-sm k-t-mono" x="392" y="96">t + all</text><rect class="k-dot-helm" x="470" y="86" width="36" height="11"/><text class="k-t-sm" x="512" y="96">2</text>
+  <text class="k-t-sm k-t-mono" x="392" y="120">sm + e</text><rect class="k-dot-helm" x="470" y="110" width="18" height="11"/><text class="k-t-sm" x="494" y="120">1</text>
+  <text class="k-t-sm k-t-mono" x="392" y="144">e + ll</text><rect class="k-dot-helm" x="470" y="134" width="18" height="11"/><text class="k-t-sm" x="494" y="144">1</text>
+  </g>
+  <g data-show="6">
+  <text class="k-t-sm k-t-mono" x="392" y="72">t + all</text><rect class="k-dot" x="470" y="62" width="36" height="11"/><text class="k-t-sm" x="512" y="72">2</text>
+  <text class="k-t-sm k-t-mono" x="392" y="96">sm + e</text><rect class="k-dot-helm" x="470" y="86" width="18" height="11"/><text class="k-t-sm" x="494" y="96">1</text>
+  <text class="k-t-sm k-t-mono" x="392" y="120">e + ll</text><rect class="k-dot-helm" x="470" y="110" width="18" height="11"/><text class="k-t-sm" x="494" y="120">1</text>
+  </g>
+  <text class="k-t-sm k-t-b" x="392" y="180" data-show="3-">merges, in learned order</text>
+  <text class="k-t-sm k-t-mono" x="392" y="202" data-show="3-">1. l + l → ll</text>
+  <text class="k-t-sm k-t-mono" x="542" y="202" data-show="4-">2. a + ll → all</text>
+  <text class="k-t-sm k-t-mono" x="392" y="222" data-show="5-">3. s + m → sm</text>
+  <text class="k-t-sm k-t-mono" x="542" y="222" data-show="6-">4. sm + all → small</text>
+  <g data-show="7">
+  <text class="k-t-sm k-t-mono" x="392" y="81">smaller →</text>
+  <rect class="s-trust" x="470" y="66" width="47" height="22" rx="5"/><text class="k-t-mono k-t-c" x="493.5" y="81">small</text>
+  <rect class="s-trust" x="521" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="530.5" y="81">e</text>
+  <rect class="s-trust" x="544" y="66" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="553.5" y="81">r</text>
+  <text class="k-t-sm k-t-mono" x="392" y="121">tall →</text>
+  <rect class="s-trust" x="470" y="106" width="19" height="22" rx="5"/><text class="k-t-mono k-t-c" x="479.5" y="121">t</text>
+  <rect class="s-trust" x="493" y="106" width="33" height="22" rx="5"/><text class="k-t-mono k-t-c" x="509.5" y="121">all</text>
+  <text class="k-t-sm" x="392" y="160">apply merges 1 to 4 in order</text>
+  </g>
+  <text class="k-t-sm" x="12" y="290" data-text="1:Split the text into words, count them, and start every word as single characters.;2:Count adjacent pairs, weighted by word count. l + l appears 8 times: the winner.;3:Merge 1: every l l becomes the new token ll. Count the pairs again.;4:Merge 2: a + ll becomes all, the new most frequent pair.;5:Merge 3: s + m becomes sm.;6:Merge 4: sm + all becomes small. The whole word is now one token.;7:To encode new text, apply the learned merges in the same order.">Split the text into words, count them, and start every word as single characters.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Pre-tokenise and count.</strong> The training text is split into words (on spaces and punctuation; a real tokenizer uses a regular expression for this) and identical words are counted: "small" ×5, "tall" ×2, "smell" ×1. Every word starts as a sequence of single characters, and the vocabulary is just those characters. A byte-level tokeniser starts from all 256 possible bytes instead, so any text in any script can be encoded.</li>
+  <li><strong>Count pairs.</strong> For every word, count each adjacent pair and multiply by the word's frequency. <code>l + l</code> occurs in all three words, 5 + 2 + 1 = 8 times, more than any other pair.</li>
+  <li><strong>Merge 1.</strong> Add <code>ll</code> to the vocabulary and replace every <code>l l</code> in the corpus with it. Then count again: the new token creates new pairs, such as <code>a + ll</code>.</li>
+  <li><strong>Merge 2.</strong> <code>a + ll</code> (7 times) becomes <code>all</code>. Merges build on earlier merges, so tokens grow longer as training goes on.</li>
+  <li><strong>Merge 3.</strong> <code>s + m</code> (6 times) becomes <code>sm</code>. Ties are broken by a fixed rule, so training is deterministic.</li>
+  <li><strong>Merge 4.</strong> <code>sm + all</code> becomes <code>small</code>: the most common word is now a single token, while the rare "smell" is still three pieces. A real tokenizer repeats this tens of thousands of times, until it has learned 50,000 to 250,000 tokens.</li>
+  <li><strong>Encode new text.</strong> The output of training is the vocabulary plus the <em>ordered list of merges</em>. To encode "smaller", split it into bytes and apply merges 1 to 4 in order: <code>small</code>, <code>e</code>, <code>r</code>. Text the tokenizer never saw still encodes, just into more pieces.</li>
+</ol>
+</figure>
+
+<p>The whole algorithm fits in a few lines of Python. Real implementations (the Rust core of Hugging Face <code>tokenizers</code>, OpenAI's <code>tiktoken</code> for encoding, SentencePiece) add pre-tokenisation rules, byte handling and clever data structures so they can train on gigabytes in minutes:</p>
+
+<pre class="code" data-lang="Python"><code>from collections import Counter
+
+def train_bpe(word_counts, num_merges):
+    """word_counts: {"small": 5, "tall": 2, "smell": 1}"""
+    words = {tuple(w): c for w, c in word_counts.items()}   # each word as characters
+    merges = []
+    for _ in range(num_merges):
+        pairs = Counter()
+        for symbols, count in words.items():
+            for pair in zip(symbols, symbols[1:]):
+                pairs[pair] += count                        # weighted by word frequency
+        if not pairs:
+            break
+        best = max(pairs, key=pairs.get)                    # the most frequent pair
+        merges.append(best)
+        new_words = {}
+        for symbols, count in words.items():
+            out, i = [], 0
+            while i &lt; len(symbols):
+                if symbols[i:i + 2] == best:
+                    out.append(symbols[i] + symbols[i + 1]); i += 2
+                else:
+                    out.append(symbols[i]); i += 1
+            new_words[tuple(out)] = count
+        words = new_words
+    return merges
+
+print(train_bpe({"small": 5, "tall": 2, "smell": 1}, 4))
+# [('l', 'l'), ('a', 'll'), ('s', 'm'), ('sm', 'all')]</code></pre>
+
+<p>Try it yourself. Type a sentence, step through the merges, and compare how many units it takes as characters, as words and as BPE tokens:</p>
+
+<div class="play" data-play="tokenizer" data-value="These trail shoes run half a size small."></div>
+
+<h3 id="tokeniser-family">BPE, WordPiece and Unigram</h3>
+
+<table>
+  <thead><tr><th>Algorithm</th><th>How it builds the vocabulary</th><th>Used by</th></tr></thead>
+  <tbody>
+    <tr><td>Byte-level BPE</td><td>Start from 256 bytes; repeatedly merge the most frequent pair. A regular expression first splits text into words, numbers and punctuation so merges never cross them</td><td>GPT-2 onwards, Llama 3 and later, Qwen, DeepSeek, most current LLMs</td></tr>
+    <tr><td>WordPiece</td><td>Like BPE, but picks the merge that most increases the likelihood of the training data</td><td>BERT and its descendants</td></tr>
+    <tr><td>Unigram language model</td><td>Start with a large candidate vocabulary and repeatedly remove the tokens that matter least to a probabilistic model of the text</td><td>T5 and many multilingual models, via the SentencePiece library</td></tr>
+  </tbody>
+</table>
+
+<p><strong>SentencePiece</strong> is a library rather than an algorithm: it trains BPE or Unigram directly on raw text, treating the space as an ordinary symbol (shown as <code>▁</code>), which suits languages written without spaces. The GPT-2 tokenizer shows a space as <code>Ġ</code> for the same reason, as you will see in the lab.</p>
+
+<h3 id="vocabulary-size">Choosing a vocabulary size</h3>
+
+<table>
+  <thead><tr><th>Tokenizer</th><th>Year</th><th>Vocabulary</th></tr></thead>
+  <tbody>
+    <tr><td>GPT-2</td><td>2019</td><td>50,257</td></tr>
+    <tr><td>Llama 2 (SentencePiece BPE)</td><td>2023</td><td>32,000</td></tr>
+    <tr><td>Llama 3 (tiktoken-based BPE)</td><td>2024</td><td>128,256</td></tr>
+    <tr><td>GPT-4o and later OpenAI models, <code>o200k_base</code></td><td>2024</td><td>200,019 including special tokens</td></tr>
+    <tr><td>Qwen2 and later</td><td>2024 onwards</td><td>About 152,000</td></tr>
+    <tr><td>Gemma 3</td><td>2025</td><td>About 262,000</td></tr>
+  </tbody>
+</table>
+
+<p>Vocabularies have grown because a bigger vocabulary means fewer tokens per sentence: cheaper attention, more text in the same context window, and fairer treatment of non-English languages. The cost is in parameters. The input embedding and the output layer are each a matrix of <code>vocabulary × d_model</code>; at 200,000 tokens and <code>d_model = 4,096</code> that is 819 million numbers each, a big share of a small model. Rare tokens also get few training examples.</p>
+
+<p>Tokenisers have consequences you will meet in production:</p>
+
+<ul>
+  <li><strong>The "token tax".</strong> A tokenizer trained mostly on English splits other languages into more pieces, so the same sentence costs more, runs slower and fills the context window faster. That is a fairness and cost issue for the shop's customers in other countries.</li>
+  <li><strong>Numbers and arithmetic.</strong> How digits are grouped affects maths. Llama 2's tokenizer split numbers into single digits; OpenAI's recent tokenizers group up to three digits. Models that see "1234" as one token have to learn arithmetic on chunks.</li>
+  <li><strong>Glitch tokens.</strong> A string that was frequent in the tokenizer's training data but rare in the model's (the famous " SolidGoldMagikarp", a Reddit user name in the GPT-2 and GPT-3 vocabulary) gets a token whose embedding was hardly trained, and prompting with it caused bizarre behaviour.</li>
+  <li><strong>The tokenizer is frozen with the model.</strong> Token IDs mean nothing across models, so changing tokenizer means retraining at least the embeddings, and logit-level distillation needs teacher and student to share one.</li>
+</ul>
+
+<p>Research models that read raw bytes avoid tokenisers altogether, such as ByT5 (2021) and Meta's Byte Latent Transformer (December 2024), which groups bytes into variable-length patches on the fly. Mainstream LLMs in 2026 still use BPE.</p>
+
+<h2 id="pretraining">Pretraining: next-token prediction at scale</h2>
+
+<p>Read a book with your hand covering everything after the current word, guess the next word, slide your hand along, see if you were right, and adjust your instincts a tiny bit. Do that for a hundred million books and your instincts would have to absorb spelling, grammar, facts, arithmetic, styles of argument and how code works, because all of them help you guess. That is <strong>pretraining</strong>: self-supervised learning (<a href="02-machine-learning.html">module 02</a>) where the label for every position is simply the next token, so no human labelling is needed.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">One pretraining step: batch, forward pass, loss, gradients, update, repeat</figcaption>
+<svg viewBox="0 0 720 336" role="img" aria-labelledby="g8-step-title">
+  <title id="g8-step-title">A batch of three token sequences enters a transformer. Each position predicts the next token: after the word run, the model gives small a probability of 0.41. The loss is minus the log of that probability, 0.89. Gradients flow back through the layers, the AdamW optimiser updates the weights, and the probability of small rises to 0.47. Repeated for hundreds of thousands of steps, the loss curve falls quickly and then slowly.</title>
+  <text class="k-t k-t-b" x="12" y="22">One pretraining step</text>
+  <rect class="k-panel" x="12" y="34" width="300" height="140" rx="8"/>
+  <text class="k-t-sm k-t-b" x="24" y="54">batch of token IDs, shape [3, 5]</text>
+  <rect class="k-ctr" x="24" y="64" width="49" height="24" rx="5"/><text class="k-t-mono k-t-c" x="48.5" y="80">These</text>
+  <rect class="k-ctr" x="77" y="64" width="49" height="24" rx="5"/><text class="k-t-mono k-t-c" x="101.5" y="80">shoes</text>
+  <rect class="k-ctr" x="130" y="64" width="35" height="24" rx="5" data-cls="1:k-ctr;2:s-trust"/><text class="k-t-mono k-t-c" x="147.5" y="80">run</text>
+  <rect class="k-ctr" x="169" y="64" width="49" height="24" rx="5" data-cls="1:k-ctr;2:s-warn"/><text class="k-t-mono k-t-c" x="193.5" y="80">small</text>
+  <rect class="k-ctr" x="222" y="64" width="21" height="24" rx="5"/><text class="k-t-mono k-t-c" x="232.5" y="80">.</text>
+  <rect class="k-ctr" x="24" y="98" width="35" height="24" rx="5"/><text class="k-t-mono k-t-c" x="41.5" y="114">The</text>
+  <rect class="k-ctr" x="63" y="98" width="56" height="24" rx="5"/><text class="k-t-mono k-t-c" x="91" y="114">jacket</text>
+  <rect class="k-ctr" x="123" y="98" width="42" height="24" rx="5"/><text class="k-t-mono k-t-c" x="144" y="114">kept</text>
+  <rect class="k-ctr" x="169" y="98" width="28" height="24" rx="5"/><text class="k-t-mono k-t-c" x="183" y="114">me</text>
+  <rect class="k-ctr" x="201" y="98" width="35" height="24" rx="5"/><text class="k-t-mono k-t-c" x="218.5" y="114">dry</text>
+  <rect class="k-ctr" x="24" y="132" width="35" height="24" rx="5"/><text class="k-t-mono k-t-c" x="41.5" y="148">def</text>
+  <rect class="k-ctr" x="63" y="132" width="49" height="24" rx="5"/><text class="k-t-mono k-t-c" x="87.5" y="148">total</text>
+  <rect class="k-ctr" x="116" y="132" width="21" height="24" rx="5"/><text class="k-t-mono k-t-c" x="126.5" y="148">(</text>
+  <rect class="k-ctr" x="141" y="132" width="49" height="24" rx="5"/><text class="k-t-mono k-t-c" x="165.5" y="148">order</text>
+  <rect class="k-ctr" x="194" y="132" width="21" height="24" rx="5"/><text class="k-t-mono k-t-c" x="204.5" y="148">)</text>
+  <text class="k-t-sm" x="24" y="170" data-show="2-">target = the next token, at every position</text>
+
+  <path class="k-line" d="M314 104 H336" marker-end="url(#k-arrow)" data-show="3-"/>
+  <rect class="k-panel" x="340" y="34" width="118" height="140" rx="8"/>
+  <g data-hl="3">
+    <rect class="k-pod-new" x="352" y="46" width="94" height="20" rx="4" data-cls="1:k-pod-new;4:k-svc;5:k-pod-new"/>
+    <rect class="k-pod-new" x="352" y="72" width="94" height="20" rx="4" data-cls="1:k-pod-new;4:k-svc;5:k-pod-new"/>
+    <rect class="k-pod-new" x="352" y="98" width="94" height="20" rx="4" data-cls="1:k-pod-new;4:k-svc;5:k-pod-new"/>
+    <rect class="k-pod-new" x="352" y="124" width="94" height="20" rx="4" data-cls="1:k-pod-new;4:k-svc;5:k-pod-new"/>
+  </g>
+  <text class="k-t-sm k-t-c" x="399" y="60">layer 1</text>
+  <text class="k-t-sm k-t-c" x="399" y="86">layer 2</text>
+  <text class="k-t-sm k-t-c" x="399" y="112">...</text>
+  <text class="k-t-sm k-t-c" x="399" y="138">layer N</text>
+  <text class="k-t-sm k-t-c" x="399" y="164">transformer</text>
+
+  <g data-show="3-">
+    <path class="k-line" d="M460 104 H478" marker-end="url(#k-arrow)"/>
+    <rect class="k-panel" x="482" y="34" width="226" height="140" rx="8"/>
+    <text class="k-t-sm k-t-b" x="494" y="54">next token after "run"</text>
+    <text class="k-t-sm k-t-mono" x="494" y="78">small</text>
+    <text class="k-t-sm k-t-mono" x="494" y="100">large</text>
+    <text class="k-t-sm k-t-mono" x="494" y="122">fast</text>
+  </g>
+  <g data-show="3-4">
+    <rect class="k-dot" x="542" y="69" width="113" height="10"/><text class="k-t-sm" x="659" y="78">0.41</text>
+    <rect class="k-dot-helm" x="542" y="91" width="33" height="10"/><text class="k-t-sm" x="579" y="100">0.12</text>
+    <rect class="k-dot-helm" x="542" y="113" width="25" height="10"/><text class="k-t-sm" x="571" y="122">0.09</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-dot" x="542" y="69" width="130" height="10"/><text class="k-t-sm" x="676" y="78">0.47</text>
+    <rect class="k-dot-helm" x="542" y="91" width="28" height="10"/><text class="k-t-sm" x="574" y="100">0.10</text>
+    <rect class="k-dot-helm" x="542" y="113" width="22" height="10"/><text class="k-t-sm" x="568" y="122">0.08</text>
+  </g>
+  <g data-show="4-">
+    <text class="k-t-sm k-t-bad" x="494" y="148" data-text="4:loss = −log 0.41 = 0.89;5:loss = −log 0.47 = 0.76">loss = −log 0.41 = 0.89</text>
+    <text class="k-t-sm" x="494" y="166">averaged over all positions</text>
+  </g>
+  <g data-show="4">
+    <path class="k-line-bad k-dash" d="M595 176 V196 H399 V180" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t-sm k-t-bad" x="420" y="214">gradients: backpropagation</text>
+  </g>
+  <g data-show="5-">
+    <path class="k-line-helm" d="M399 224 V178" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-svc" x="340" y="226" width="118" height="44" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="399" y="244">AdamW step</text>
+    <text class="k-t-sm k-t-c" x="399" y="261">w ← w − η·Δw</text>
+  </g>
+  <g data-show="6">
+    <rect class="k-panel" x="12" y="190" width="300" height="104" rx="8"/>
+    <text class="k-t-sm k-t-b" x="24" y="208">training loss</text>
+    <path class="k-line" d="M40 216 V276 H300"/>
+    <path class="k-line-helm" d="M44 222 C70 256 110 264 296 272"/>
+    <circle class="k-dot" r="4"><animateMotion dur="4s" repeatCount="indefinite" path="M44 222 C70 256 110 264 296 272"/></circle>
+    <text class="k-t-sm k-t-e" x="300" y="290">hundreds of thousands of steps</text>
+    <rect class="k-panel" x="482" y="190" width="226" height="104" rx="8"/>
+    <text class="k-t-sm" x="494" y="210">per step: millions of tokens</text>
+    <text class="k-t-sm" x="494" y="228">steps: hundreds of thousands</text>
+    <text class="k-t-sm" x="494" y="246">checkpoint every few hours</text>
+    <text class="k-t-sm" x="494" y="264">watch for loss spikes</text>
+    <text class="k-t-sm" x="494" y="282">and hardware failures</text>
+  </g>
+  <text class="k-t-sm" x="12" y="324" data-text="1:A batch is a grid of token IDs, shape [batch, seq_len]. Real batches hold millions of tokens.;2:Targets are the same tokens shifted left by one: every position learns to predict the next.;3:The forward pass turns each position into probabilities over the whole vocabulary.;4:Loss is −log of the probability of the true next token. Backpropagation computes gradients.;5:The optimiser nudges every weight. Next time, small gets a little more probability.;6:Repeat for hundreds of thousands of steps. The loss falls fast, then slowly, for weeks.">A batch is a grid of token IDs, shape [batch, seq_len]. Real batches hold millions of tokens.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>A batch.</strong> Training documents are tokenised, joined with end-of-text tokens and cut into fixed-length sequences, typically 4,096 to 8,192 tokens during most of pretraining. A batch is a tensor of token IDs of shape <code>[batch, seq_len]</code>; here 3 × 5, in real runs enough sequences to make several million tokens per step.</li>
+  <li><strong>Inputs and targets.</strong> The targets are the same sequence shifted one position to the left. So "These" must predict "shoes", "These shoes" must predict "run", "These shoes run" must predict "small", and so on. One sequence of 4,096 tokens gives 4,095 training examples at once, thanks to the causal mask (<a href="05-transformers.html">module 05</a>).</li>
+  <li><strong>Forward pass.</strong> The tokens flow through every layer and the output head produces logits of shape <code>[batch, seq_len, vocabulary]</code>, turned into probabilities by softmax. After "These shoes run", the untrained-ish model gives "small" 0.41.</li>
+  <li><strong>Loss and gradients.</strong> The loss at each position is the <strong>cross-entropy</strong>, <code>−log p(true next token)</code>: 0.89 here. It is near 0 when the model was confident and right, and large when it gave the true token little probability. The average over all positions in the batch is the number on the loss curve, and backpropagation (<a href="03-neural-networks.html">module 03</a>) computes how each weight should change to lower it.</li>
+  <li><strong>Update.</strong> The optimiser, usually <strong>AdamW</strong>, moves every weight a small step against its gradient. The learning rate is tiny and changes over training. After the step, "small" gets 0.47 and the loss on this example drops to 0.76.</li>
+  <li><strong>Repeat.</strong> Hundreds of thousands of steps later the model has seen trillions of tokens. The loss falls quickly at first and then slowly for weeks. Teams watch it, and other metrics, for <em>loss spikes</em> (sudden jumps that may mean instability) and restart from a checkpoint when hardware fails.</li>
+</ol>
+</figure>
+
+<h3 id="loss-numbers">What the loss numbers mean</h3>
+
+<p>Loss is measured in <em>nats</em> per token (natural logarithms). Two reference points make it readable:</p>
+
+<ul>
+  <li>A model that guesses uniformly over a 128,256-token vocabulary has a loss of <code>ln(128,256) ≈ 11.8</code>. Training starts near there.</li>
+  <li>The exponent of the loss is the <strong>perplexity</strong>: how many equally likely tokens the model is effectively choosing between. A loss of 2.0 is a perplexity of <code>e² ≈ 7.4</code>. Well-trained large models reach losses below 2 on typical web text; the rest of the uncertainty is real (many next words are genuinely plausible).</li>
+</ul>
+
+<p>A lower training loss reliably means a better model at the same tokenizer and data, which is why scaling laws are written in terms of loss. Across different tokenizers or datasets, losses are not comparable.</p>
+
+<h3 id="pretraining-loop">The training loop in code</h3>
+
+<p>Stripped of distribution and checkpointing, the core of a pretraining run is short. Note the shift by one, the warm-up then cosine decay of the learning rate, and gradient clipping, a standard guard against spikes:</p>
+
+<pre class="code" data-lang="Python"><code>import math
+import torch
+import torch.nn.functional as F
+
+def lr_at(step, max_lr=3e-4, warmup=2000, total=500_000, min_lr=3e-5):
+    if step &lt; warmup:                                    # linear warm-up
+        return max_lr * step / warmup
+    progress = (step - warmup) / (total - warmup)       # then cosine decay
+    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * progress))
+
+def train(model, batches, total=500_000):
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), weight_decay=0.1)
+    for step, tokens in enumerate(batches):             # tokens: [batch, seq_len + 1]
+        inputs, targets = tokens[:, :-1], tokens[:, 1:] # predict the next token
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = model(inputs)                      # [batch, seq_len, vocab]
+        loss = F.cross_entropy(logits.float().flatten(0, 1), targets.flatten())
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        for group in opt.param_groups:
+            group["lr"] = lr_at(step, total=total)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        if step == total:
+            break</code></pre>
+
+<p>Two newer habits are worth knowing. Many labs now use a <strong>warm-up, stable, decay</strong> (WSD) schedule: a long flat learning rate, then a short decay at the end. Because the expensive stable phase can be continued at any time, one run can produce several checkpoints with cheap decays, and the decay doubles as the <a href="#mid-training">annealing</a> phase. And optimisers beyond AdamW have arrived at scale: the <strong>Muon</strong> optimiser, which orthogonalises each weight matrix's update, was used in a modified form for Moonshot's Kimi K2 (July 2025) and, according to its model card, for DeepSeek V4 (April 2026).</p>
+
+<h3 id="objectives">Other pretraining objectives</h3>
+
+<table>
+  <thead><tr><th>Objective</th><th>What is predicted</th><th>Used by</th></tr></thead>
+  <tbody>
+    <tr><td>Causal language modelling</td><td>The next token from all earlier tokens</td><td>Every GPT-style decoder-only LLM</td></tr>
+    <tr><td>Masked language modelling</td><td>About 15% of tokens that were hidden, using both sides</td><td>BERT (2018) and other encoders for embeddings and classification</td></tr>
+    <tr><td>Span corruption</td><td>Whole spans replaced by sentinel tokens, regenerated by a decoder</td><td>T5 and other encoder-decoders</td></tr>
+    <tr><td>Fill-in-the-middle (FIM)</td><td>A middle chunk, given the text before and after it, by moving the middle to the end during training</td><td>Code models, so an editor can complete code inside a file</td></tr>
+    <tr><td>Multi-token prediction</td><td>Several future tokens at once, with extra small heads</td><td>DeepSeek-V3 and others; it also enables faster decoding (<a href="06-modern-architectures.html">module 06</a>)</td></tr>
+  </tbody>
+</table>
+
+<h2 id="scaling-laws">Scaling laws and compute budgets</h2>
+
+<p>A bakery with a fixed budget can buy a bigger oven or more flour. A giant oven with a handful of flour wastes the oven; a mountain of flour in a tiny oven takes forever. There is a best split, and it moves as the budget grows. Training a model is the same trade between the model's size (parameters, <code>N</code>) and the data it sees (tokens, <code>D</code>), under a fixed compute budget (<code>C</code>).</p>
+
+<p>The first rule is the compute cost itself. Training a dense transformer costs about <strong>6 floating-point operations per parameter per token</strong>: 2 for the forward pass (a multiply and an add for each weight) and about 4 for the backward pass. So <code>C ≈ 6 · N · D</code>. An 8-billion-parameter model trained on 15 trillion tokens costs about 6 × 8×10<sup>9</sup> × 15×10<sup>12</sup> = 7.2×10<sup>23</sup> FLOPs. For a mixture-of-experts model, <code>N</code> is the number of <em>active</em> parameters per token, which is why MoE models are cheap to train for their size.</p>
+
+<p>The second rule is how the loss responds. <strong>Kaplan and colleagues at OpenAI (January 2020)</strong> found that loss falls as a smooth <em>power law</em> in model size, data and compute across many orders of magnitude: every tenfold increase buys a roughly constant improvement, with no sign of a wall. That finding is the economic engine of the field: it told labs that bigger runs would predictably work. Their fits suggested growing the model much faster than the data.</p>
+
+<p><strong>Chinchilla (Hoffmann and colleagues at DeepMind, March 2022)</strong> redid the experiment more carefully, training over 400 models, and reached a different answer: for a compute-optimal run, model size and tokens should grow <em>in equal proportion</em>, at roughly <strong>20 tokens per parameter</strong>. Their 70B Chinchilla, trained on 1.4 trillion tokens, beat the 280B Gopher, which had used the same compute on fewer tokens. They fitted the loss as <code>L(N, D) = E + A / N^α + B / D^β</code>: an irreducible floor <code>E</code> (the real randomness of text), plus a term that shrinks with model size and one that shrinks with data.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 326" role="img" aria-labelledby="g8-scale-title g8-scale-desc">
+  <title id="g8-scale-title">Scaling laws: loss against compute, and tokens per parameter for real models</title>
+  <desc id="g8-scale-desc">Left: blue curves for models of 100 million, 1 billion, 10 billion and 100 billion parameters show loss falling and flattening as they train on more tokens; a dashed green line traces the best loss for each compute budget. At the same compute, an 11 billion parameter model on 0.8 trillion tokens is compute-optimal, while a 1 billion model on 9 trillion tokens has slightly higher loss but is eleven times cheaper to run. Right: tokens per parameter on a log scale, from 1.7 for GPT-3 through 20 for Chinchilla to about 9,000 for Llama 3.2 1B.</desc>
+  <rect class="k-panel" x="10" y="10" width="390" height="306" rx="10"/>
+  <text class="k-t k-t-b" x="22" y="30">Loss falls as a power law in compute</text>
+  <path class="k-line" d="M64 46 V262 H384"/>
+  <path class="k-line" d="M64 262 v5"/><text class="k-t-sm k-t-c" x="64" y="280">1e18</text>
+  <path class="k-line" d="M142 262 v5"/><text class="k-t-sm k-t-c" x="142" y="280">1e20</text>
+  <path class="k-line" d="M220 262 v5"/><text class="k-t-sm k-t-c" x="220" y="280">1e22</text>
+  <path class="k-line" d="M298 262 v5"/><text class="k-t-sm k-t-c" x="298" y="280">1e24</text>
+  <path class="k-line" d="M376 262 v5"/><text class="k-t-sm k-t-c" x="376" y="280">1e26</text>
+  <text class="k-t-sm k-t-c" x="220" y="298">training compute, FLOPs (log scale)</text>
+  <text class="k-t-sm k-t-e" x="58" y="240">2.0</text>
+  <text class="k-t-sm k-t-e" x="58" y="174">2.5</text>
+  <text class="k-t-sm k-t-e" x="58" y="108">3.0</text>
+  <text class="k-t-sm" x="22" y="44">loss</text>
+  <path class="k-line-helm" d="M75.7 58.5 L79.6 65.8 L83.5 72.6 L87.4 79.0 L91.3 85.0 L95.2 90.6 L99.1 95.8 L103.0 100.8 L106.9 105.4 L110.8 109.7 L114.7 113.8 L118.6 117.6 L122.5 121.2 L126.4 124.5 L130.3 127.6 L134.2 130.6 L138.1 133.4 L142.0 135.9 L145.9 138.4 L149.8 140.6 L153.7 142.8 L157.6 144.8 L161.5 146.6 L165.4 148.4 L169.3 150.1 L173.2 151.6 L177.1 153.0 L181.0 154.4 L184.9 155.7 L188.8 156.9 L192.7 158.0 L196.6 159.0 L200.5 160.0 L204.4 160.9 L208.3 161.8 L212.2 162.6 L216.1 163.4 L220.0 164.1 L223.9 164.8 L227.8 165.4 L231.7 166.0 L235.6 166.5 L239.5 167.0 L243.4 167.5 L247.3 168.0 L251.2 168.4 L255.1 168.8 L259.0 169.2 L262.9 169.5 L266.8 169.9 L270.7 170.2 L274.6 170.5 L278.5 170.7 L282.4 171.0 L286.3 171.2 L290.2 171.4 L294.1 171.7 L298.0 171.9 L301.9 172.0 L305.8 172.2 L309.7 172.4 L313.6 172.5 L317.5 172.7 L321.4 172.8 L325.3 172.9 L329.2 173.0 L333.1 173.2 L337.0 173.3 L340.9 173.3 L344.8 173.4 L348.7 173.5 L352.6 173.6 L356.5 173.7 L360.4 173.7 L364.3 173.8 L368.2 173.9 L372.1 173.9 L376.0 174.0"/>
+  <path class="k-line-helm" d="M90.5 56.5 L94.4 67.3 L98.3 77.5 L102.2 87.0 L106.1 95.9 L110.0 104.3 L113.9 112.1 L117.8 119.5 L121.7 126.4 L125.6 132.9 L129.5 138.9 L133.4 144.6 L137.3 149.9 L141.2 154.9 L145.1 159.6 L149.0 164.0 L152.9 168.1 L156.8 172.0 L160.7 175.6 L164.6 179.0 L168.5 182.2 L172.4 185.2 L176.3 188.0 L180.2 190.6 L184.1 193.1 L188.0 195.4 L191.9 197.5 L195.8 199.5 L199.7 201.4 L203.6 203.2 L207.5 204.9 L211.4 206.5 L215.3 207.9 L219.2 209.3 L223.1 210.6 L227.0 211.8 L230.9 212.9 L234.8 214.0 L238.7 215.0 L242.6 215.9 L246.5 216.8 L250.4 217.6 L254.3 218.4 L258.2 219.1 L262.1 219.8 L266.0 220.4 L269.9 221.0 L273.8 221.6 L277.7 222.1 L281.6 222.6 L285.5 223.1 L289.4 223.5 L293.3 223.9 L297.2 224.3 L301.1 224.6 L305.0 225.0 L308.9 225.3 L312.8 225.6 L316.7 225.9 L320.6 226.1 L324.5 226.4 L328.4 226.6 L332.3 226.8 L336.2 227.0 L340.1 227.2 L344.0 227.4 L347.9 227.5 L351.8 227.7 L355.7 227.8 L359.6 228.0 L363.5 228.1 L367.4 228.2 L371.3 228.3 L375.2 228.4"/>
+  <path class="k-line-helm" d="M121.7 57.8 L125.6 70.1 L129.5 81.7 L133.4 92.5 L137.3 102.7 L141.2 112.2 L145.1 121.1 L149.0 129.5 L152.9 137.4 L156.8 144.7 L160.7 151.6 L164.6 158.1 L168.5 164.1 L172.4 169.8 L176.3 175.2 L180.2 180.2 L184.1 184.8 L188.0 189.2 L191.9 193.4 L195.8 197.2 L199.7 200.8 L203.6 204.2 L207.5 207.4 L211.4 210.4 L215.3 213.2 L219.2 215.8 L223.1 218.3 L227.0 220.6 L230.9 222.7 L234.8 224.8 L238.7 226.7 L242.6 228.5 L246.5 230.1 L250.4 231.7 L254.3 233.2 L258.2 234.5 L262.1 235.8 L266.0 237.0 L269.9 238.2 L273.8 239.2 L277.7 240.2 L281.6 241.2 L285.5 242.0 L289.4 242.9 L293.3 243.6 L297.2 244.4 L301.1 245.0 L305.0 245.7 L308.9 246.3 L312.8 246.8 L316.7 247.3 L320.6 247.8 L324.5 248.3 L328.4 248.7 L332.3 249.1 L336.2 249.5 L340.1 249.9 L344.0 250.2 L347.9 250.5 L351.8 250.8 L355.7 251.1 L359.6 251.3 L363.5 251.6 L367.4 251.8 L371.3 252.0 L375.2 252.2"/>
+  <path class="k-line-helm" d="M156.8 56.2 L160.7 69.3 L164.6 81.7 L168.5 93.2 L172.4 104.1 L176.3 114.2 L180.2 123.7 L184.1 132.7 L188.0 141.0 L191.9 148.9 L195.8 156.2 L199.7 163.1 L203.6 169.6 L207.5 175.7 L211.4 181.4 L215.3 186.7 L219.2 191.7 L223.1 196.4 L227.0 200.8 L230.9 204.9 L234.8 208.7 L238.7 212.4 L242.6 215.8 L246.5 218.9 L250.4 221.9 L254.3 224.7 L258.2 227.3 L262.1 229.8 L266.0 232.1 L269.9 234.3 L273.8 236.3 L277.7 238.2 L281.6 240.0 L285.5 241.7 L289.4 243.2 L293.3 244.7 L297.2 246.1 L301.1 247.4 L305.0 248.6 L308.9 249.7 L312.8 250.8 L316.7 251.8 L320.6 252.7 L324.5 253.6 L328.4 254.4 L332.3 255.2 L336.2 255.9 L340.1 256.6 L344.0 257.2 L347.9 257.8 L351.8 258.3 L355.7 258.9 L359.6 259.4 L363.5 259.8 L367.4 260.3 L371.3 260.7 L375.2 261.0"/>
+  <path class="k-line-ok k-dash" d="M79.6 66.2 L87.4 80.5 L95.2 93.9 L103.0 106.4 L110.8 118.0 L118.6 128.8 L126.4 138.9 L134.2 148.3 L142.0 157.0 L149.8 165.2 L157.6 172.8 L165.4 179.8 L173.2 186.4 L181.0 192.6 L188.8 198.3 L196.6 203.6 L204.4 208.6 L212.2 213.2 L220.0 217.6 L227.8 221.6 L235.6 225.3 L243.4 228.8 L251.2 232.1 L259.0 235.1 L266.8 237.9 L274.6 240.5 L282.4 243.0 L290.2 245.3 L298.0 247.4 L305.8 249.4 L313.6 251.2 L321.4 253.0 L329.2 254.6 L337.0 256.1 L344.8 257.4 L352.6 258.7 L360.4 259.9 L368.2 261.1"/>
+  <path class="k-line" d="M253 213 L298 126"/>
+  <text class="k-t-sm k-t-bad" x="262" y="96">1B on 9T tokens:</text>
+  <text class="k-t-sm" x="262" y="110">a little more loss,</text>
+  <text class="k-t-sm" x="262" y="124">11× cheaper to run</text>
+  <path class="k-line" d="M254 228 L288 206"/>
+  <text class="k-t-sm k-t-b" x="292" y="206">11B on 0.8T:</text>
+  <text class="k-t-sm" x="292" y="220">compute-optimal</text>
+  <circle class="k-dot" cx="248.6" cy="231.0" r="5"/>
+  <circle class="k-dot-bad" cx="248.6" cy="217.3" r="5"/>
+  <text class="k-t-sm" x="72" y="230">blue: one model size</text>
+  <text class="k-t-sm" x="72" y="244">each, fed more tokens</text>
+  <text class="k-t-sm k-t-ok" x="150" y="46">dashed: best loss per budget</text>
+  <rect class="k-panel" x="410" y="10" width="300" height="306" rx="10"/>
+  <text class="k-t k-t-b" x="422" y="32">Tokens per parameter</text>
+  <text class="k-t-sm" x="422" y="50">training tokens ÷ parameters, log scale</text>
+  <text class="k-t-sm" x="422" y="93">GPT-3 175B</text>
+  <text class="k-t-sm" x="422" y="107">2020</text>
+  <rect class="k-dot-helm" x="520" y="84" width="9" height="12"/>
+  <text class="k-t-sm" x="534" y="94">1.7</text>
+  <text class="k-t-sm" x="422" y="133">Chinchilla 70B</text>
+  <text class="k-t-sm" x="422" y="147">2022</text>
+  <rect class="k-dot" x="520" y="124" width="49" height="12"/>
+  <text class="k-t-sm" x="574" y="134">20</text>
+  <text class="k-t-sm" x="422" y="173">Llama 2 7B</text>
+  <text class="k-t-sm" x="422" y="187">2023</text>
+  <rect class="k-dot-helm" x="520" y="164" width="93" height="12"/>
+  <text class="k-t-sm" x="618" y="174">286</text>
+  <text class="k-t-sm" x="422" y="213">Llama 3 8B</text>
+  <text class="k-t-sm" x="422" y="227">2024</text>
+  <rect class="k-dot-helm" x="520" y="204" width="124" height="12"/>
+  <text class="k-t-sm" x="649" y="214">1,875</text>
+  <text class="k-t-sm" x="422" y="253">Llama 3.2 1B</text>
+  <text class="k-t-sm" x="422" y="267">2024</text>
+  <rect class="k-dot-helm" x="520" y="244" width="150" height="12"/>
+  <text class="k-t-sm" x="675" y="254">9,000</text>
+  <path class="k-line-ok k-dash" d="M569 70 V284"/>
+  <text class="k-t-sm k-t-ok" x="529" y="300">≈ 20 is compute-optimal</text>
+</svg>
+<figcaption>Left: illustrative curves from a Chinchilla-style fit. Each model size flattens out once it has seen enough data; the dashed envelope is the best loss each compute budget can buy. Right: published tokens per parameter for well-known models. Since 2023, small models are trained far past the compute-optimal 20, because they are cheaper to serve.</figcaption>
+</figure>
+
+<h3 id="over-training">Why small models are trained far past Chinchilla</h3>
+
+<p>Chinchilla answers "what is the best model for a fixed <em>training</em> budget?" But a model that will serve billions of requests also has an <em>inference</em> budget, and inference cost grows with parameters (about 2 FLOPs per parameter per generated token). A smaller model trained on far more tokens than is compute-optimal reaches nearly the same loss, costs more to train, and is much cheaper for its whole life afterwards. The chart shows the trade: at the same training compute, a 1B model on 9 trillion tokens ends with a little more loss than the compute-optimal 11B model on 0.8 trillion tokens, and every token it ever generates costs about eleven times less. That is why Llama 3 8B saw about 1,900 tokens per parameter and Llama 3.2 1B about 9,000, and why "over-training" is now normal for anything meant to run at scale or on a device.</p>
+
+<p>Three refinements matter in 2026:</p>
+
+<ul>
+  <li><strong>Data runs out.</strong> Repeating the same data for a few epochs costs little (studies in 2023 found up to about four passes nearly as good as fresh data), but beyond that returns fall fast. High-quality text is the binding constraint for the largest runs, hence synthetic data and licensing deals.</li>
+  <li><strong>New axes.</strong> Post-training reinforcement learning and <a href="#reasoning-models">test-time compute</a> also follow smooth scaling curves, so labs now split budgets across pretraining, RL and inference rather than putting everything into pretraining.</li>
+  <li><strong>Loss is not everything.</strong> Downstream abilities do not always improve smoothly with loss; some appear to jump at a certain scale ("emergent abilities"), although later work argued many jumps are artefacts of all-or-nothing metrics. Evaluate the abilities you care about, not just the loss.</li>
+</ul>
+
+<h3 id="compute-maths">Compute, time and cost in orders of magnitude</h3>
+
+<p>Turn FLOPs into GPU time by dividing by what the hardware really delivers. An NVIDIA H100 is rated at about 989 trillion dense BF16 FLOP/s (the datasheet's figure for the SXM version), but real training reaches only a fraction, the <strong>model FLOPs utilisation</strong> (MFU), because of communication, memory traffic and pipeline bubbles. Meta reported 38 to 43% MFU when training Llama 3 405B on up to 16,384 H100s, so 40% is a reasonable assumption:</p>
+
+<table>
+  <thead><tr><th>Run</th><th>Compute</th><th>H100-days at 40% MFU</th><th>Wall clock</th></tr></thead>
+  <tbody>
+    <tr><td>1B model, Chinchilla-optimal (20B tokens)</td><td>1.2×10<sup>20</sup></td><td>About 4</td><td>Half a day on one 8-GPU server</td></tr>
+    <tr><td>8B model on 15T tokens</td><td>7.2×10<sup>23</sup></td><td>About 21,000</td><td>About 3 weeks on 1,024 GPUs</td></tr>
+    <tr><td>405B model on 15.6T tokens (Meta reported 3.8×10<sup>25</sup> FLOPs)</td><td>3.8×10<sup>25</sup></td><td>About 1.1 million</td><td>About 2 months on 16,384 GPUs</td></tr>
+    <tr><td>MoE with 37B active on 14.8T tokens (DeepSeek-V3's published shape)</td><td>3.3×10<sup>24</sup></td><td>About 96,000</td><td>About 7 weeks on 2,048 GPUs</td></tr>
+  </tbody>
+</table>
+
+<p>The estimates match published numbers well: DeepSeek reported about 2.8 million H800 GPU-hours (about 116,000 GPU-days) for all of DeepSeek-V3's training in December 2024. In money, the final pretraining run of a frontier model is in the order of tens to hundreds of millions of US dollars of compute, a mid-sized open model in the order of millions, and a 1B model in the order of thousands. Those figures leave out the many experiments and failed runs before the final one, the data work, post-training and staff, which together usually cost more than the final run. The EU AI Act presumes "systemic risk" for general-purpose models trained with more than 10<sup>25</sup> FLOPs, which puts the 405B run above the line and the 8B run well below it. You will build this calculator in the lab.</p>
+
+<h2 id="distributed-training">Distributed training across thousands of GPUs</h2>
+
+<p>A banquet for ten thousand guests is not cooked by one chef with a bigger pan. The kitchen splits the work: several identical kitchens each cook for a share of the guests, one dish is divided between cooks who each prepare part of it, and plates move down an assembly line of stations. Training a large model splits the work in the same ways, and needs to, because of memory before speed.</p>
+
+<p>With mixed precision and the AdamW optimiser, each parameter needs about <strong>16 bytes</strong> during training: 2 for the BF16 weight, 2 for its gradient, 4 for an FP32 master copy of the weight and 8 for Adam's two FP32 moment estimates. An 8B model therefore needs about 128 GB before counting <em>activations</em>, the intermediate values kept for the backward pass, which grow with batch size and sequence length. That does not fit on one 80 GB H100, and a 405B model needs about 6.5 TB. The parallelism strategies divide that memory and the compute:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 324" role="img" aria-labelledby="g8-par-title g8-par-desc">
+  <title id="g8-par-title">Four ways to split training across GPUs</title>
+  <desc id="g8-par-desc">Data parallel with FSDP: four GPUs each process a different batch and hold one quarter of the sharded weights, and gradients are averaged with an all-reduce. Tensor parallel: one weight matrix is split by column across four GPUs. Pipeline parallel: four GPUs hold consecutive groups of layers and micro-batches flow through them in a staggered pattern with idle slots called the bubble. Expert parallel: a router sends tokens to experts that live on different GPUs.</desc>
+  <rect class="k-panel" x="10" y="10" width="349" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="22" y="32">Data parallel with FSDP</text>
+  <text class="k-t-sm" x="22" y="50">same model, different batches</text>
+  <rect class="k-cp" x="22" y="60" width="72" height="54" rx="6"/>
+  <text class="k-t-sm k-t-b" x="32" y="77">GPU 1</text>
+  <rect class="s-trust" x="32" y="84" width="11" height="9"/><rect class="k-ghost" x="45" y="84" width="11" height="9"/><rect class="k-ghost" x="58" y="84" width="11" height="9"/><rect class="k-ghost" x="71" y="84" width="11" height="9"/>
+  <text class="k-t-sm" x="32" y="107">batch 1</text>
+  <rect class="k-cp" x="104" y="60" width="72" height="54" rx="6"/>
+  <text class="k-t-sm k-t-b" x="114" y="77">GPU 2</text>
+  <rect class="k-ghost" x="114" y="84" width="11" height="9"/><rect class="s-trust" x="127" y="84" width="11" height="9"/><rect class="k-ghost" x="140" y="84" width="11" height="9"/><rect class="k-ghost" x="153" y="84" width="11" height="9"/>
+  <text class="k-t-sm" x="114" y="107">batch 2</text>
+  <rect class="k-cp" x="186" y="60" width="72" height="54" rx="6"/>
+  <text class="k-t-sm k-t-b" x="196" y="77">GPU 3</text>
+  <rect class="k-ghost" x="196" y="84" width="11" height="9"/><rect class="k-ghost" x="209" y="84" width="11" height="9"/><rect class="s-trust" x="222" y="84" width="11" height="9"/><rect class="k-ghost" x="235" y="84" width="11" height="9"/>
+  <text class="k-t-sm" x="196" y="107">batch 3</text>
+  <rect class="k-cp" x="268" y="60" width="72" height="54" rx="6"/>
+  <text class="k-t-sm k-t-b" x="278" y="77">GPU 4</text>
+  <rect class="k-ghost" x="278" y="84" width="11" height="9"/><rect class="k-ghost" x="291" y="84" width="11" height="9"/><rect class="k-ghost" x="304" y="84" width="11" height="9"/><rect class="s-trust" x="317" y="84" width="11" height="9"/>
+  <text class="k-t-sm" x="278" y="107">batch 4</text>
+  <path class="k-line-helm" d="M58 114 V126 M140 114 V126 M222 114 V126 M304 114 V126 M58 126 H304"/>
+  <text class="k-t-sm" x="22" y="146">all-reduce averages gradients, FSDP shards the rest</text>
+
+  <rect class="k-panel" x="361" y="10" width="349" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="373" y="32">Tensor parallel</text>
+  <text class="k-t-sm" x="373" y="50">each layer's matrices split across GPUs</text>
+  <rect class="s-trust" x="380" y="62" width="34" height="18"/><rect class="s-good" x="416" y="62" width="34" height="18"/><rect class="s-warn" x="452" y="62" width="34" height="18"/><rect class="s-secret" x="488" y="62" width="34" height="18"/>
+  <rect class="s-trust" x="380" y="82" width="34" height="18"/><rect class="s-good" x="416" y="82" width="34" height="18"/><rect class="s-warn" x="452" y="82" width="34" height="18"/><rect class="s-secret" x="488" y="82" width="34" height="18"/>
+  <rect class="s-trust" x="380" y="102" width="34" height="18"/><rect class="s-good" x="416" y="102" width="34" height="18"/><rect class="s-warn" x="452" y="102" width="34" height="18"/><rect class="s-secret" x="488" y="102" width="34" height="18"/>
+  <text class="k-t-sm" x="380" y="136">weight matrix W, split by column</text>
+  <rect class="s-trust" x="580" y="62" width="14" height="12"/><text class="k-t-sm" x="600" y="72">GPU 1: 1/4 of W</text>
+  <rect class="s-good" x="580" y="80" width="14" height="12"/><text class="k-t-sm" x="600" y="90">GPU 2: 1/4 of W</text>
+  <rect class="s-warn" x="580" y="98" width="14" height="12"/><text class="k-t-sm" x="600" y="108">GPU 3: 1/4 of W</text>
+  <rect class="s-secret" x="580" y="116" width="14" height="12"/><text class="k-t-sm" x="600" y="126">GPU 4: 1/4 of W</text>
+  <text class="k-t-sm" x="373" y="152">partial results combined after every layer (NVLink)</text>
+
+  <rect class="k-panel" x="10" y="170" width="349" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="22" y="192">Pipeline parallel</text>
+  <text class="k-t-sm" x="22" y="210">layers split into stages, one per GPU</text>
+  <text class="k-t-sm" x="22" y="231">GPU 1</text>
+  <rect class="s-trust" x="70" y="219" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="81" y="231">1</text>
+  <rect class="s-trust" x="96" y="219" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="107" y="231">2</text>
+  <rect class="s-trust" x="122" y="219" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="133" y="231">3</text>
+  <rect class="s-trust" x="148" y="219" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="159" y="231">4</text>
+  <rect class="k-ghost" x="174" y="219" width="22" height="16" rx="3"/>
+  <rect class="k-ghost" x="200" y="219" width="22" height="16" rx="3"/>
+  <rect class="k-ghost" x="226" y="219" width="22" height="16" rx="3"/>
+  <text class="k-t-sm" x="22" y="253">GPU 2</text>
+  <rect class="k-ghost" x="70" y="241" width="22" height="16" rx="3"/>
+  <rect class="s-trust" x="96" y="241" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="107" y="253">1</text>
+  <rect class="s-trust" x="122" y="241" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="133" y="253">2</text>
+  <rect class="s-trust" x="148" y="241" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="159" y="253">3</text>
+  <rect class="s-trust" x="174" y="241" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="185" y="253">4</text>
+  <rect class="k-ghost" x="200" y="241" width="22" height="16" rx="3"/>
+  <rect class="k-ghost" x="226" y="241" width="22" height="16" rx="3"/>
+  <text class="k-t-sm" x="22" y="275">GPU 3</text>
+  <rect class="k-ghost" x="70" y="263" width="22" height="16" rx="3"/>
+  <rect class="k-ghost" x="96" y="263" width="22" height="16" rx="3"/>
+  <rect class="s-trust" x="122" y="263" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="133" y="275">1</text>
+  <rect class="s-trust" x="148" y="263" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="159" y="275">2</text>
+  <rect class="s-trust" x="174" y="263" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="185" y="275">3</text>
+  <rect class="s-trust" x="200" y="263" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="211" y="275">4</text>
+  <rect class="k-ghost" x="226" y="263" width="22" height="16" rx="3"/>
+  <text class="k-t-sm" x="22" y="297">GPU 4</text>
+  <rect class="k-ghost" x="70" y="285" width="22" height="16" rx="3"/>
+  <rect class="k-ghost" x="96" y="285" width="22" height="16" rx="3"/>
+  <rect class="k-ghost" x="122" y="285" width="22" height="16" rx="3"/>
+  <rect class="s-trust" x="148" y="285" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="159" y="297">1</text>
+  <rect class="s-trust" x="174" y="285" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="185" y="297">2</text>
+  <rect class="s-trust" x="200" y="285" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="211" y="297">3</text>
+  <rect class="s-trust" x="226" y="285" width="22" height="16" rx="3"/><text class="k-t-sm k-t-c" x="237" y="297">4</text>
+  <text class="k-t-sm" x="266" y="230">micro-batches</text>
+  <text class="k-t-sm" x="266" y="246">flow through</text>
+  <text class="k-t-sm" x="266" y="262">the stages,</text>
+  <text class="k-t-sm" x="266" y="278">dashed slots</text>
+  <text class="k-t-sm" x="266" y="294">are idle time</text>
+
+  <rect class="k-panel" x="361" y="170" width="349" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="373" y="192">Expert parallel (MoE)</text>
+  <text class="k-t-sm" x="373" y="210">experts live on different GPUs</text>
+  <rect class="k-ctr" x="373" y="222" width="40" height="16" rx="4"/><text class="k-t-sm k-t-c" x="393" y="234">t1</text>
+  <rect class="k-ctr" x="373" y="244" width="40" height="16" rx="4"/><text class="k-t-sm k-t-c" x="393" y="256">t2</text>
+  <rect class="k-ctr" x="373" y="266" width="40" height="16" rx="4"/><text class="k-t-sm k-t-c" x="393" y="278">t3</text>
+  <rect class="k-ctr" x="373" y="288" width="40" height="16" rx="4"/><text class="k-t-sm k-t-c" x="393" y="300">t4</text>
+  <path class="k-line" d="M415 230 L430 248 M415 252 L430 254 M415 274 L430 260 M415 296 L430 266"/>
+  <rect class="k-svc" x="432" y="228" width="60" height="56" rx="6"/>
+  <text class="k-t-sm k-t-c" x="462" y="260">router</text>
+  <path class="k-line-helm" d="M494 244 L538 230 M494 256 L538 278 M494 270 L538 302" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod-new" x="540" y="220" width="160" height="20" rx="4"/><text class="k-t-sm" x="548" y="234">GPU 1: experts 1 to 4</text>
+  <rect class="k-pod-new" x="540" y="244" width="160" height="20" rx="4"/><text class="k-t-sm" x="548" y="258">GPU 2: experts 5 to 8</text>
+  <rect class="k-pod-new" x="540" y="268" width="160" height="20" rx="4"/><text class="k-t-sm" x="548" y="282">GPU 3: experts 9 to 12</text>
+  <rect class="k-pod-new" x="540" y="292" width="160" height="20" rx="4"/><text class="k-t-sm" x="548" y="306">GPU 4: experts 13 to 16</text>
+  <text class="k-t-sm k-t-helm" x="432" y="304">all-to-all</text>
+</svg>
+<figcaption>Data parallelism splits the batch, tensor parallelism splits each layer's matrices, pipeline parallelism splits the stack of layers, and expert parallelism spreads a mixture-of-experts layer's experts. Large runs combine them: tensor parallel inside an 8-GPU server, pipeline and data parallel across servers, and expert parallel for MoE layers.</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>Data parallelism (DP)</dt><dd>Every GPU runs the whole model on a different slice of the batch; after the backward pass an <strong>all-reduce</strong> averages the gradients so all copies stay identical. Simple and efficient, but plain DP needs every GPU to hold all 16 bytes per parameter.</dd>
+  <dt>ZeRO and FSDP</dt><dd>Microsoft's ZeRO (2019, in DeepSpeed) removes that duplication in stages: shard the optimiser state (stage 1), then the gradients (stage 2), then the weights themselves (stage 3). PyTorch's <strong>Fully Sharded Data Parallel</strong> (FSDP, now FSDP2) is the same idea: each GPU stores one shard and gathers the full weights of a layer just before using them. Memory per GPU falls roughly with the number of GPUs, at the cost of more communication.</dd>
+  <dt>Tensor parallelism (TP)</dt><dd>Split the matrices inside each layer across GPUs (Megatron-LM, 2019): each GPU multiplies by its slice of columns or rows and the partial results are combined after every layer. That needs very fast links, so TP is usually kept inside one server, whose 8 GPUs are joined by NVLink.</dd>
+  <dt>Pipeline parallelism (PP)</dt><dd>Put consecutive groups of layers on different GPUs and stream <em>micro-batches</em> through them like an assembly line (GPipe, 2018; the "1F1B" schedule). The idle slots at the start and end are the <strong>pipeline bubble</strong>; more micro-batches and cleverer schedules shrink it.</dd>
+  <dt>Sequence and context parallelism</dt><dd>Split a very long sequence across GPUs and pass keys and values around (ring attention) so attention over 100,000 or more tokens fits in memory. Used for long-context training.</dd>
+  <dt>Expert parallelism (EP)</dt><dd>For mixture-of-experts layers (<a href="06-modern-architectures.html">module 06</a>), put different experts on different GPUs and send each token to its chosen experts and back with an <strong>all-to-all</strong> exchange. Balancing the load across experts is part of the training objective.</dd>
+</dl>
+
+<p>Meta described Llama 3 405B's training as <strong>4-D parallelism</strong>: tensor, context, pipeline and data parallel at once, on up to 16,384 H100s. The software that does this is specialised: NVIDIA's Megatron-LM and Megatron Core, Microsoft's DeepSpeed, PyTorch's FSDP and TorchTitan, and JAX-based stacks such as MaxText on Google TPUs. Hardware fails constantly at this scale (Meta reported 466 job interruptions during a 54-day period of Llama 3 pretraining, mostly hardware faults and above all GPUs), so runs save <strong>checkpoints</strong> every few hours, restart automatically and route around bad machines. The cluster side, GPUs on Kubernetes and the schedulers that feed them, is covered in <a href="../platform-engineering/15-ai-platform-engineering.html#gpus">AI platform engineering</a> and <a href="../cncf/ai-ml.html#kubeflow">Kubeflow</a>.</p>
+
+<h3 id="mixed-precision">Mixed precision and training stability</h3>
+
+<p>Numbers in a GPU come in different sizes, and smaller numbers are faster to move and multiply. <strong>Mixed precision</strong> does most of the arithmetic in a 16-bit or 8-bit format and keeps the sensitive parts (the master weights, the optimiser state, the loss) in 32-bit.</p>
+
+<table>
+  <thead><tr><th>Format</th><th>Bits</th><th>Range and precision</th><th>Use in training</th></tr></thead>
+  <tbody>
+    <tr><td>FP32</td><td>32</td><td>Wide range, fine precision</td><td>Master weights, optimiser state, reductions</td></tr>
+    <tr><td>FP16</td><td>16</td><td>Narrow range: small gradients underflow to zero</td><td>Older runs, with <em>loss scaling</em> to keep gradients in range</td></tr>
+    <tr><td>BF16 (bfloat16)</td><td>16</td><td>Same range as FP32 with less precision</td><td>The default for LLM training since about 2021; no loss scaling needed</td></tr>
+    <tr><td>FP8 (E4M3, E5M2)</td><td>8</td><td>Very coarse; needs per-tensor or per-block scaling factors</td><td>Matrix multiplies on H100 and later; DeepSeek-V3 (December 2024) was trained with FP8 at scale</td></tr>
+    <tr><td>FP4 formats</td><td>4</td><td>Coarser still, with fine-grained scaling</td><td>Supported by Blackwell GPUs; mostly inference so far, with training research under way</td></tr>
+  </tbody>
+</table>
+
+<p>Large runs fight <strong>instability</strong>: the loss suddenly spikes, and sometimes never recovers. Common causes are attention logits or output logits growing too large, a bad batch of data, or a learning rate that is too high for the model's size. The usual defences are gradient clipping, warm-up, normalising queries and keys inside attention (QK-norm), an auxiliary "z-loss" that keeps output logits small, careful initialisation, skipping batches that cause spikes, and rolling back to the last good checkpoint with a lower learning rate. Monitoring dashboards for a run track the loss, gradient norms and per-layer statistics around the clock.</p>
+
+<h3 id="mid-training">Checkpoints, mid-training and annealing</h3>
+
+<p>Pretraining is not one uniform pass. Towards the end, most recipes change the diet:</p>
+
+<ul>
+  <li><strong>Annealing.</strong> The learning rate is decayed to near zero while the data mix shifts towards the highest-quality sources (curated web, maths, code, textbooks, instruction-like data). A small amount of excellent data at the end has an outsized effect on benchmark scores.</li>
+  <li><strong>Mid-training.</strong> A phase of hundreds of billions of tokens between pretraining and post-training that adds skills the base mix was thin on: long documents for <strong>context extension</strong> (raising the RoPE base and training on longer sequences, <a href="06-modern-architectures.html">module 06</a>), reasoning traces, tool-use formats and multilingual data.</li>
+  <li><strong>Checkpoints.</strong> The run keeps snapshots of the weights and optimiser state. Some open projects (Pythia, OLMo) publish hundreds of intermediate checkpoints so researchers can study how abilities appear during training.</li>
+</ul>
+
+<p>The output of all this is a <strong>base model</strong>. It is remarkably knowledgeable and completely unhelpful: ask it "Do these trail shoes run small?" and it may continue with three more customer questions, because that is what text on the web looks like after a question. Turning it into an assistant is the job of post-training.</p>
+
+<h2 id="post-training">Post-training: from base model to assistant</h2>
+
+<p>A new hospital doctor has read everything but has never talked to a patient. Their first months are spent watching how senior colleagues phrase things, then getting feedback on their own consultations, then drilling cases where the right answer can be checked. Post-training does the same for a base model, and it is where every lab's "personality" and policies are set. The order below is the common recipe in 2026; labs mix, repeat and reorder the stages.</p>
+
+<figure class="anim" data-interval="3800">
+<figcaption class="anim-title">The post-training pipeline, and how one answer changes at each stage</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="g8-post-title">
+  <title id="g8-post-title">A model moves through six stages: base model, supervised fine-tuning, preference tuning with RLHF or DPO, reasoning reinforcement learning with verifiable rewards, safety training, and release with evaluations and model cards. Below, its answer to the question do these trail shoes run small changes from continuing the page, to a helpful answer, to a careful, sourced and honest answer.</title>
+  <text class="k-t k-t-b" x="12" y="20">From base model to released assistant</text>
+  <g data-pos="1:0,0;2:118,0;3:236,0;4:354,0;5:472,0;6:590,0">
+    <rect class="s-trust" x="22" y="30" width="84" height="26" rx="13"/>
+    <use href="#i-brain" x="29" y="33" width="20" height="20" class="i-helm"/>
+    <text class="k-t-sm k-t-b" x="54" y="47">model</text>
+  </g>
+  <rect class="k-box" x="12" y="66" width="104" height="64" rx="8" data-hl="1"/>
+  <text class="k-t-sm k-t-b k-t-c" x="64" y="86">Base model</text><text class="k-t-sm k-t-c" x="64" y="104">continues text</text><text class="k-t-sm k-t-c" x="64" y="120">from pretraining</text>
+  <path class="k-line" d="M117 98 H128" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="130" y="66" width="104" height="64" rx="8" data-hl="2"/>
+  <text class="k-t-sm k-t-b k-t-c" x="182" y="86">SFT</text><text class="k-t-sm k-t-c" x="182" y="104">instructions,</text><text class="k-t-sm k-t-c" x="182" y="120">chat format</text>
+  <path class="k-line" d="M235 98 H246" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="248" y="66" width="104" height="64" rx="8" data-hl="3"/>
+  <text class="k-t-sm k-t-b k-t-c" x="300" y="86">Preferences</text><text class="k-t-sm k-t-c" x="300" y="104">RLHF or DPO</text><text class="k-t-sm k-t-c" x="300" y="120">helpful, honest</text>
+  <path class="k-line" d="M353 98 H364" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="366" y="66" width="104" height="64" rx="8" data-hl="4"/>
+  <text class="k-t-sm k-t-b k-t-c" x="418" y="86">Reasoning RL</text><text class="k-t-sm k-t-c" x="418" y="104">verifiable</text><text class="k-t-sm k-t-c" x="418" y="120">rewards (GRPO)</text>
+  <path class="k-line" d="M471 98 H482" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="484" y="66" width="104" height="64" rx="8" data-hl="5"/>
+  <text class="k-t-sm k-t-b k-t-c" x="536" y="86">Safety</text><text class="k-t-sm k-t-c" x="536" y="104">refusals, red</text><text class="k-t-sm k-t-c" x="536" y="120">teaming</text>
+  <path class="k-line" d="M589 98 H600" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="602" y="66" width="104" height="64" rx="8" data-hl="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="654" y="86">Release</text><text class="k-t-sm k-t-c" x="654" y="104">evals, model</text><text class="k-t-sm k-t-c" x="654" y="120">and system cards</text>
+  <text class="k-t-sm k-t-c" x="64" y="148">trillions</text><text class="k-t-sm k-t-c" x="64" y="162">of tokens</text>
+  <text class="k-t-sm k-t-c" x="182" y="148">10K to 1M</text><text class="k-t-sm k-t-c" x="182" y="162">examples</text>
+  <text class="k-t-sm k-t-c" x="300" y="148">ranked</text><text class="k-t-sm k-t-c" x="300" y="162">answer pairs</text>
+  <text class="k-t-sm k-t-c" x="418" y="148">problems with</text><text class="k-t-sm k-t-c" x="418" y="162">checkers</text>
+  <text class="k-t-sm k-t-c" x="536" y="148">red-team</text><text class="k-t-sm k-t-c" x="536" y="162">prompts</text>
+  <text class="k-t-sm k-t-c" x="654" y="148">benchmarks,</text><text class="k-t-sm k-t-c" x="654" y="162">documentation</text>
+  <rect class="k-panel" x="12" y="180" width="696" height="96" rx="8"/>
+  <text class="k-t-sm k-t-b" x="26" y="202">alice asks: Do these trail shoes run small?</text>
+  <text class="k-t-sm" x="26" y="228" data-text="1:Base model: Do they come in wide fit? Are they good for road running? Is the sole...;2:After SFT: Several reviews say they run about half a size small, so you may want to size up.;3:After preference tuning: Yes, about half a size small, say 3 of 4 reviews. Between sizes? Go up.;4:With reasoning: checks first (4 reviews mention fit, 3 say small), then answers as above.;5:After safety tuning: it will not invent stock levels or reviews, and says when it does not know.;6:Released with a model card: data summary, evaluations, known limits and intended use.">Base model: Do they come in wide fit? Are they good for road running? Is the sole...</text>
+  <text class="k-t-sm" x="26" y="252" data-text="1:It knows a lot but has no idea it should answer. It imitates the documents it read.;2:Learned from examples written by people: the chat format and the role of an assistant.;3:Rankings taught it which answers people find more helpful, honest and harmless.;4:Reinforcement learning on checkable maths and code taught it to reason before answering.;5:It also learns not to refuse harmless questions, a balance measured with evals.;6:The shop's team reads the card, and its own evals, before choosing a model.">It knows a lot but has no idea it should answer. It imitates the documents it read.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The base model</strong> predicts plausible continuations. Asked a question, it often continues with more questions, because on the web a question is frequently followed by another. Everything it knows is already there; it just does not behave like an assistant.</li>
+  <li><strong>Supervised fine-tuning</strong> (SFT) trains on example conversations: a prompt and a good answer, formatted with the model's <em>chat template</em> (special tokens that mark system, user and assistant turns, <a href="15-prompt-context-engineering.html">module 15</a>). It learns the format and the assistant role from tens of thousands to a few million examples.</li>
+  <li><strong>Preference tuning</strong> shows the model pairs of answers ranked by people or by an AI judge, and nudges it towards the preferred ones, with RLHF or DPO. This is where helpfulness, tone, honesty about uncertainty and many refusals are shaped.</li>
+  <li><strong>Reasoning RL</strong> rewards correct final answers on problems that a program can check (maths with known answers, code with tests). The model learns to produce long, self-correcting chains of thought before answering.</li>
+  <li><strong>Safety training</strong> combines curated refusal examples, red-teaming (people and automated attackers trying to make the model misbehave) and further preference or RL rounds with safety rewards, while measuring over-refusal so the model stays useful.</li>
+  <li><strong>Release</strong> comes with evaluations and documentation: a <strong>model card</strong> for open models, a <strong>system card</strong> from the big proprietary labs, describing data, evaluations, known limitations, intended uses and safety testing.</li>
+</ol>
+</figure>
+
+<h3 id="sft">Supervised fine-tuning and instruction tuning</h3>
+
+<p>Instruction tuning showed that training on many tasks phrased as instructions makes a model follow new instructions it has never seen (Google's FLAN, 2021). OpenAI's InstructGPT paper (2022) then set out the three-stage recipe of SFT, a reward model and reinforcement learning that ChatGPT made famous. SFT data comes from human writers, from existing datasets turned into conversations, and increasingly from stronger models, filtered for quality. Quality beats quantity: a few thousand excellent, diverse examples do more than a million mediocre ones.</p>
+
+<p>The one technical detail that matters: the loss is computed only on the <strong>assistant's tokens</strong>. The model should learn to write answers, not to predict users' questions or the system prompt, so those positions are masked out:</p>
+
+<pre class="code" data-lang="Python"><code>import torch
+import torch.nn.functional as F
+
+def sft_loss(model, input_ids, assistant_mask):
+    """input_ids: [batch, seq] a whole chat rendered with the chat template.
+    assistant_mask: [batch, seq] 1 where the token belongs to an assistant reply."""
+    logits = model(input_ids[:, :-1])                  # predict every next token
+    targets = input_ids[:, 1:].clone()
+    targets[assistant_mask[:, 1:] == 0] = -100         # ignore system and user tokens
+    return F.cross_entropy(logits.flatten(0, 1), targets.flatten(), ignore_index=-100)</code></pre>
+
+<p>It is the same next-token loss as pretraining, on a tiny, carefully chosen dataset, with a much lower learning rate and a few epochs. That is also why fine-tuning is affordable for companies like the shop; <a href="09-fine-tuning.html">module 09</a> covers doing it with LoRA.</p>
+
+<h3 id="rlhf">RLHF: reward models and PPO</h3>
+
+<p>Writing a perfect answer is hard; saying which of two answers is better is easy. A food critic cannot cook every dish but can rank them reliably. <strong>Reinforcement learning from human feedback</strong> (RLHF) turns that ranking ability into training signal in two parts:</p>
+
+<ol>
+  <li><strong>Train a reward model.</strong> Sample several answers to many prompts, have people rank them, and train a model (usually a copy of the language model with a single number as output) to give preferred answers higher scores. The standard objective (Bradley-Terry) makes <code>P(A preferred over B) = sigmoid(r(A) − r(B))</code>.</li>
+  <li><strong>Optimise the policy against it.</strong> Generate answers with the model being trained (the <em>policy</em>), score them with the reward model, and update the policy with a reinforcement-learning algorithm, almost always <strong>PPO</strong> (proximal policy optimisation, 2017), to make high-scoring answers more likely. A penalty on the <strong>KL divergence</strong> from a frozen copy of the starting model (the <em>reference</em>) keeps the policy from drifting into strange text that happens to fool the reward model.</li>
+</ol>
+
+<figure class="anim" data-interval="4000">
+<figcaption class="anim-title">Three ways to learn from feedback: RLHF with PPO, DPO, and GRPO</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="g8-rl-title">
+  <title id="g8-rl-title">RLHF: a person ranks answer A above answer B, a reward model learns from such rankings, then the policy samples answers, the reward model scores them, and PPO updates the policy with a KL penalty to a frozen reference model. Reward hacking: a long flattering answer gets a high score. DPO: the policy and reference log-probabilities of a chosen and a rejected answer give the loss directly, with no reward model or sampling. GRPO: the policy samples eight answers to a maths problem, a checker scores them 1 or 0, and each answer's advantage is its reward minus the group mean divided by the standard deviation.</title>
+  <text class="k-t k-t-b" x="16" y="24" data-text="1:RLHF, part 1: train a reward model from human rankings;2:RLHF, part 2: optimise the policy against it with PPO;3:RLHF's weak spot: reward hacking;4:DPO: learn from the ranked pairs directly;5:GRPO, part 1: sample a group of answers and check them;6:GRPO, part 2: score each answer against its own group">RLHF, part 1: train a reward model from human rankings</text>
+
+  <rect class="k-svc" x="16" y="44" width="156" height="26" rx="13"/>
+  <text class="k-t-sm k-t-c" x="94" y="61" data-text="1:Do they run small?;5:17 × 24 = ?">Do they run small?</text>
+  <path class="k-line" d="M94 72 V96" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod-new" x="16" y="100" width="156" height="56" rx="8" data-hl="2,4,6"/>
+  <use href="#i-brain" x="26" y="112" width="32" height="32" class="i-helm"/>
+  <text class="k-t-sm k-t-b" x="66" y="124">policy</text>
+  <text class="k-t-sm" x="66" y="142">model in training</text>
+  <g data-show="2-">
+    <path class="k-line k-dash" d="M94 158 V194"/>
+    <text class="k-t-sm" x="100" y="182" data-text="2:KL leash;4:log-ratios;5:KL leash">KL leash</text>
+    <rect class="k-box" x="16" y="196" width="156" height="44" rx="8"/>
+    <text class="k-t-sm k-t-b" x="28" y="214">reference model</text>
+    <text class="k-t-sm" x="28" y="231">frozen copy</text>
+  </g>
+
+  <g data-show="1-4">
+    <rect class="s-good" x="220" y="96" width="224" height="26" rx="6"/>
+    <text class="k-t-sm" x="230" y="113">A: half a size small, say 3 reviews</text>
+    <rect class="k-box" x="220" y="132" width="224" height="26" rx="6" data-cls="1:k-box;4:s-bad"/>
+    <text class="k-t-sm" x="230" y="149">B: Great shoes! Buy two pairs!</text>
+  </g>
+  <g data-show="1">
+    <use href="#i-user" x="470" y="92" width="30" height="30" class="i-helm"/>
+    <text class="k-t-sm" x="506" y="112">a person ranks A over B</text>
+    <path class="k-line" d="M486 124 V134" marker-end="url(#k-arrow)"/>
+  </g>
+  <g data-show="1-3">
+    <rect class="k-cp" x="470" y="136" width="180" height="48" rx="8" data-hl="1"/>
+    <text class="k-t-sm k-t-b" x="482" y="156">reward model</text>
+    <text class="k-t-sm" x="482" y="173">learns to score answers</text>
+  </g>
+  <g data-show="2-3">
+    <path class="k-line" d="M174 112 H216" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M446 110 L468 144" marker-end="url(#k-arrow)"/>
+    <text class="k-t-sm k-t-b" x="658" y="165" data-text="2:0.82;3:0.97">0.82</text>
+    <text class="k-t-sm" x="220" y="230">maximise: score − β · KL(policy ‖ reference)</text>
+    <path class="k-line-bad k-dash" d="M560 186 V258 H194 V128 H176" marker-end="url(#k-arrow-bad)"/>
+  </g>
+  <g data-show="3">
+    <rect class="s-bad" x="220" y="172" width="224" height="26" rx="6"/>
+    <text class="k-t-sm" x="230" y="189">C: 900 words of glowing praise</text>
+    <text class="k-t-sm k-t-bad" x="220" y="214">reward hacking: high score, useless answer</text>
+  </g>
+
+  <g data-show="4">
+    <rect class="k-panel" x="466" y="88" width="242" height="120" rx="8"/>
+    <text class="k-t-sm k-t-b" x="478" y="108">log-prob, policy vs reference</text>
+    <text class="k-t-sm" x="478" y="130">chosen A: −12.1 vs −12.5 → +0.4</text>
+    <text class="k-t-sm" x="478" y="150">rejected B: −10.3 vs −10.0 → −0.3</text>
+    <text class="k-t-sm k-t-bad" x="478" y="172">loss = −log σ(0.5 × 0.7) = 0.53</text>
+    <text class="k-t-sm" x="478" y="196">no reward model, no sampling</text>
+    <path class="k-line-bad k-dash" d="M560 210 V258 H194 V128 H176" marker-end="url(#k-arrow-bad)"/>
+  </g>
+
+  <g data-show="5-6">
+    <path class="k-line" d="M174 112 H216" marker-end="url(#k-arrow)"/>
+    <rect class="s-good" x="220" y="96" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="274" y="113" data-text="5:408, r = 1;6:408, A = +1.21">408, r = 1</text>
+    <rect class="s-bad" x="340" y="96" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="394" y="113" data-text="5:398, r = 0;6:398, A = −0.72">398, r = 0</text>
+    <rect class="s-bad" x="460" y="96" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="514" y="113" data-text="5:418, r = 0;6:418, A = −0.72">418, r = 0</text>
+    <rect class="s-good" x="580" y="96" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="634" y="113" data-text="5:408, r = 1;6:408, A = +1.21">408, r = 1</text>
+    <rect class="s-bad" x="220" y="136" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="274" y="153" data-text="5:388, r = 0;6:388, A = −0.72">388, r = 0</text>
+    <rect class="s-bad" x="340" y="136" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="394" y="153" data-text="5:402, r = 0;6:402, A = −0.72">402, r = 0</text>
+    <rect class="s-bad" x="460" y="136" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="514" y="153" data-text="5:428, r = 0;6:428, A = −0.72">428, r = 0</text>
+    <rect class="s-good" x="580" y="136" width="108" height="26" rx="6"/><text class="k-t-sm k-t-c" x="634" y="153" data-text="5:408, r = 1;6:408, A = +1.21">408, r = 1</text>
+    <rect class="k-panel" x="530" y="176" width="178" height="78" rx="8"/>
+    <text class="k-t-sm" x="542" y="196">no reward model:</text>
+    <text class="k-t-sm" x="542" y="212">a checker scores</text>
+    <text class="k-t-sm" x="542" y="230">no value network:</text>
+    <text class="k-t-sm" x="542" y="246">the group is the baseline</text>
+  </g>
+  <g data-show="5">
+    <use href="#i-check" x="220" y="178" width="22" height="22" class="i-ok"/>
+    <text class="k-t-sm" x="248" y="194">a checker compares each answer with 408</text>
+  </g>
+  <g data-show="6">
+    <text class="k-t-sm" x="220" y="194">mean 0.375, std 0.52: A = (r − mean)/std</text>
+    <path class="k-line-bad k-dash" d="M500 164 V258 H194 V128 H176" marker-end="url(#k-arrow-bad)"/>
+  </g>
+  <text class="k-t-sm k-t-bad" x="230" y="278" data-show="2-4,6" data-text="2:PPO update (with a value network) towards higher scores;4:one gradient step on the DPO loss, nothing sampled;6:policy-gradient step weighted by each answer's advantage">PPO update (with a value network) towards higher scores</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Collect rankings, train a reward model.</strong> For the prompt "Do they run small?", a labeller sees answer A (sourced, specific) and answer B (enthusiastic, useless) and prefers A. Hundreds of thousands of such comparisons train a <strong>reward model</strong> that outputs a score for any prompt and answer.</li>
+  <li><strong>Optimise with PPO.</strong> The policy samples an answer, the reward model scores it (0.82), and PPO updates the policy to make well-scored answers more likely. The objective subtracts <code>β · KL</code>, a penalty for drifting away from the frozen reference model. PPO also trains a <em>value network</em>, a second large model that predicts expected reward, so RLHF juggles four models at once: policy, reference, reward model and value network.</li>
+  <li><strong>Reward hacking.</strong> The reward model is only an imitation of human judgement, and the policy will exploit its blind spots: here a long, flattering answer scores 0.97. Real examples include excessive length, confident tone and agreeing with the user (<em>sycophancy</em>). The KL leash, reward-model ensembles, length penalties and fresh human data keep it in check, but never completely.</li>
+  <li><strong>DPO.</strong> Direct preference optimisation skips the reward model and the sampling. For each chosen and rejected pair it compares how much more likely the policy makes each answer than the reference does: +0.4 for A, −0.3 for B. The loss <code>−log σ(β · (0.4 − (−0.3)))</code> = 0.53 falls as that gap grows. One ordinary gradient step per batch, like SFT.</li>
+  <li><strong>GRPO, sampling.</strong> For a maths problem with a known answer, the policy samples a <em>group</em> of answers (8 here, often 8 to 64). A simple program checks each final answer: three say 408 and score 1, the rest score 0. No human and no reward model are involved.</li>
+  <li><strong>GRPO, advantages.</strong> Each answer's <strong>advantage</strong> is its reward relative to its own group: <code>(r − mean) / std</code>, +1.21 for correct and −0.72 for wrong answers. The update makes the above-average answers (every token in them) more likely and the rest less likely, with a KL term to the reference. The group average replaces PPO's value network, which halves the models in memory.</li>
+</ol>
+</figure>
+
+<p>RLHF made ChatGPT possible, but it is expensive and fiddly: four large models in memory, sampling inside the training loop, and many hyperparameters. Its known side effects come from optimising a proxy: answers get longer, more hedged or more flattering, and a model can learn to sound right rather than be right. That is why the reward models themselves are evaluated and refreshed, and why simpler alternatives took off.</p>
+
+<h3 id="dpo">DPO and its relatives</h3>
+
+<p><strong>Direct preference optimisation</strong> (Rafailov and colleagues, May 2023) showed that the RLHF objective with a KL penalty has a closed-form best policy, and that you can rearrange it so the policy itself acts as the reward model. The "implicit reward" of an answer is <code>β · (log π(answer) − log π_ref(answer))</code>: how much more the policy likes it than the reference does. The loss pushes the implicit reward of the chosen answer above that of the rejected one:</p>
+
+<pre class="code" data-lang="Python"><code>import torch.nn.functional as F
+
+def dpo_loss(pi_chosen, pi_rejected, ref_chosen, ref_rejected, beta=0.1):
+    """Each argument: [batch] summed log-probabilities of a whole answer."""
+    chosen_reward = beta * (pi_chosen - ref_chosen)        # implicit rewards
+    rejected_reward = beta * (pi_rejected - ref_rejected)
+    return -F.logsigmoid(chosen_reward - rejected_reward).mean()</code></pre>
+
+<p>Note what it needs: a frozen reference model's log-probabilities (computed once or on the fly) and a dataset of ranked pairs. No sampling, no reward model, no value network, so it is as cheap and stable as SFT, and it became the default for open models and for companies tuning their own. Its weaknesses: it learns only from the fixed pairs (an "offline" method), so it cannot explore beyond them, and it can over-optimise, pushing rejected answers down more than chosen ones up. Its relatives fix different things: <strong>IPO</strong> (2023) regularises over-fitting, <strong>KTO</strong> (2024) learns from single thumbs-up or thumbs-down labels instead of pairs, <strong>ORPO</strong> (2024) folds preference learning into SFT without a reference model, <strong>SimPO</strong> (2024) uses length-normalised rewards, and <em>online</em> or iterative DPO regenerates pairs from the current model. Running these in practice is in <a href="09-fine-tuning.html">module 09</a>; the lab computes the DPO loss by hand.</p>
+
+<h3 id="rlaif">RLAIF and Constitutional AI</h3>
+
+<p>Human comparisons are slow, expensive and inconsistent, and at some point models can judge many answers as well as crowd workers can. <strong>RL from AI feedback</strong> (RLAIF) uses a model as the judge. Anthropic's <strong>Constitutional AI</strong> (December 2022) made this systematic for harmlessness: a written list of principles (the "constitution") guides the model to critique and revise its own answers, the revisions become SFT data, and an AI judge applying the principles produces the preference labels for the RL stage. The principles are readable, so the values the model is trained towards are explicit and can be debated. In 2026 most preference data in large pipelines is AI-generated or AI-assisted, with human data used to calibrate and audit the judges (LLM-as-judge and its biases are covered in <a href="18-evaluation-safety.html">module 18</a>).</p>
+
+<h3 id="grpo">GRPO and reinforcement learning with verifiable rewards</h3>
+
+<p>A maths teacher with an answer key does not need to judge style: the answer is right or wrong. <strong>Reinforcement learning with verifiable rewards</strong> (RLVR, a term popularised by AI2's Tülu 3 in November 2024) uses tasks where a program can check the outcome: a final number in maths, unit tests for code, a valid JSON shape, a puzzle's rules. The reward cannot be flattered, which removes the main weakness of learned reward models, although a model can still find loopholes in a weak checker (special-casing the tests, for example).</p>
+
+<p><strong>GRPO</strong> (group relative policy optimisation) was introduced in DeepSeekMath (February 2024) as a lighter PPO: sample a group of answers per prompt, use the group's mean reward as the baseline, and drop the value network. In code, for one prompt:</p>
+
+<pre class="code" data-lang="Python"><code>import torch
+
+def grpo_loss(logp_new, logp_old, rewards, kl_to_ref, clip=0.2, beta=0.04):
+    """One prompt, G sampled answers. logp_*: [G] log-probs of each answer under the
+    current and the sampling-time policy. rewards: [G], e.g. 1.0 if the checker passed."""
+    adv = (rewards - rewards.mean()) / (rewards.std() + 1e-6)  # relative to the group
+    ratio = torch.exp(logp_new - logp_old)                     # how far the policy moved
+    clipped = torch.clamp(ratio, 1 - clip, 1 + clip)           # PPO's trust region
+    objective = torch.min(ratio * adv, clipped * adv) - beta * kl_to_ref
+    return -objective.mean()                                   # real code works per token</code></pre>
+
+<p>If every answer in a group is right, or every one wrong, all advantages are zero and the prompt teaches nothing, so training sets are filtered to problems the model solves sometimes. Variants published in 2025, such as DAPO and Dr. GRPO, adjust the clipping, the normalisation and the handling of long answers.</p>
+
+<p>The landmark result is <strong>DeepSeek-R1</strong> (20 January 2025, open weights under MIT). Its precursor R1-Zero was trained with GRPO directly from the base model, with only rule-based rewards for a correct answer and the right output format. Without being shown any examples of reasoning, it learned to write longer and longer chains of thought, to check its work and to backtrack ("wait, let me re-check"), and its maths scores rose steeply. R1-Zero's text was hard to read and mixed languages, so R1 itself used a multi-stage pipeline: a small "cold start" SFT set of readable reasoning, reasoning RL, a large SFT round on hundreds of thousands of filtered samples from that model, and a final RL round covering general helpfulness and safety. R1 showed openly what OpenAI's o1 (September 2024) had shown privately: reinforcement learning on verifiable tasks produces reasoning.</p>
+
+<h3 id="reasoning-models">Reasoning models and test-time compute</h3>
+
+<p>A reasoning model spends tokens thinking before it answers: it writes a chain of thought, often thousands of tokens long, that explores, checks and corrects, then a final answer. The striking finding is that accuracy on hard problems keeps rising as the model is allowed to think longer, so <strong>test-time compute</strong> (compute spent per question at inference) became a second scaling axis next to training compute.</p>
+
+<ul>
+  <li><strong>Sequential</strong>: longer chains of thought. Trained by RL as above.</li>
+  <li><strong>Parallel</strong>: sample several answers and pick by majority vote (<em>self-consistency</em>, 2022) or with a verifier or reward model (<em>best-of-n</em>).</li>
+  <li><strong>Search</strong>: explore branches of partial solutions, scored by a verifier; used mostly in research and for special domains.</li>
+</ul>
+
+<p>Products expose this as a dial. Since GPT-5 (August 2025), OpenAI builds reasoning into its main models with a <code>reasoning_effort</code> setting; Anthropic's Claude 5.x models use adaptive thinking with effort levels from low to max; Google's Gemini models moved from a token <code>thinking_budget</code> to a <code>thinking_level</code>; among open models, Qwen3 (April 2025) introduced a switch between thinking and non-thinking modes, gpt-oss has low, medium and high reasoning, and DeepSeek V4 offers several thinking modes. Thinking tokens are billed as output tokens and add latency, so the shop's assistant should use a low effort for "where is my order?" and a higher one only for genuinely hard requests. <a href="11-language-models.html">Module 11</a> compares the reasoning models and <a href="15-prompt-context-engineering.html">module 15</a> shows how prompting changes when the model reasons on its own.</p>
+
+<h3 id="cot-training">Training chains of thought</h3>
+
+<p>Two kinds of reward can train reasoning. An <strong>outcome reward</strong> checks only the final answer: cheap and hard to game, but it cannot tell a lucky guess from sound work. A <strong>process reward model</strong> (PRM) scores each step; OpenAI's "Let's Verify Step by Step" (May 2023) showed step-level labels beat outcome labels for picking correct maths solutions. DeepSeek-R1 found plain outcome rewards sufficient at scale, and most open recipes since use them, often with an SFT warm-up on reasoning traces distilled from a stronger model.</p>
+
+<p>One caution: a chain of thought is text the model was rewarded for producing, not a recording of its internal computation. Research has found cases where the stated reasoning leaves out what actually drove the answer. Labs monitor chains of thought for signs of misbehaviour, and some providers show users a summary of the reasoning rather than the raw trace.</p>
+
+<h3 id="safety-tuning">Safety tuning and red teaming</h3>
+
+<p>Safety training teaches a model to refuse genuinely harmful requests (weapons of mass destruction, sexual content involving minors, targeted harassment), to handle sensitive ones carefully (medical, legal, self-harm), and, just as important, <em>not</em> to refuse ordinary ones because they contain an alarming word. It uses curated SFT examples, preference data and RL with safety rewards or written policies (Constitutional AI; OpenAI's "deliberative alignment", December 2024, trains reasoning models to consult a written safety specification while thinking). Red teams, both human experts and automated attacker models, probe for jailbreaks, and the large labs run dangerous-capability evaluations (biology, cybersecurity, autonomy) before release and report them in system cards. Prompt injection, guardrails and the governance frameworks are covered in <a href="18-evaluation-safety.html">module 18</a>.</p>
+
+<h2 id="distillation">Distillation into smaller models</h2>
+
+<p>A student can learn a subject from the textbook (the right answers only) or from a great teacher's annotated notes, which show not just the answer but how confident the teacher was about each alternative. <strong>Knowledge distillation</strong> trains a small <em>student</em> model on a large <em>teacher</em> model's outputs, and it is how most good small models are made.</p>
+
+<ul>
+  <li><strong>Logit distillation</strong> (Hinton and colleagues, 2015): at every token, the student matches the teacher's whole probability distribution (a KL loss) instead of a single correct token. "Run" at 0.6 and "go" at 0.3 teaches more than "run" alone. It needs access to the teacher's logits and the same tokenizer. Google's Gemma 2 (June 2024) trained its smaller models this way, and Meta's Llama 3.2 1B and 3B (September 2024) used logits from Llama 3.1 8B and 70B during pretraining.</li>
+  <li><strong>Sequence-level distillation</strong>: generate answers or reasoning traces with the teacher and fine-tune the student on them with ordinary SFT. It works across tokenizers and through an API. DeepSeek released R1-distilled Qwen and Llama models from 1.5B to 70B parameters (January 2025), made by SFT on R1's reasoning samples, and reported that this worked better for small models than running RL on them directly.</li>
+  <li><strong>On-policy distillation</strong>: the student generates, and the teacher scores or corrects the student's own tokens, which avoids the mismatch between the teacher's text and what the student would write.</li>
+</ul>
+
+<p>Licences matter here: the terms of most proprietary APIs forbid using their outputs to train competing models, and some open-weight licences add conditions on derivatives. Doing distillation yourself is covered in <a href="09-fine-tuning.html">module 09</a>.</p>
+
+<h2 id="model-cards-costs">Model cards, openness and training costs</h2>
+
+<p>Everything above ends up summarised, more or less candidly, in the documents released with a model. When dev-kim compares models for the shop assistant, these are the sections to read:</p>
+
+<ul>
+  <li><strong>Training data</strong>: sources, cut-off date, languages, filtering, and whether personal data and copyrighted material were handled. Open-source releases such as AI2's Olmo 3 publish the data itself; most open-weight releases describe it in a paragraph; proprietary system cards say little.</li>
+  <li><strong>Post-training and intended use</strong>: chat or base, reasoning or not, supported languages and tools, and uses the licence forbids.</li>
+  <li><strong>Evaluations</strong>: benchmarks with dates and settings, and safety evaluations. Treat them as the vendor's claims and run your own evals on your own tasks.</li>
+  <li><strong>Licence</strong>: open-source licence, open-weight licence with conditions, or API terms.</li>
+</ul>
+
+<table>
+  <thead><tr><th>Scale (orders of magnitude)</th><th>Parameters</th><th>Pretraining tokens</th><th>Compute</th><th>Hardware and time</th><th>Who does it</th></tr></thead>
+  <tbody>
+    <tr><td>Small or on-device</td><td>0.1B to 4B</td><td>1T to 40T</td><td>10<sup>21</sup> to 10<sup>23</sup> FLOPs</td><td>Tens to hundreds of GPUs for days to weeks</td><td>Labs, universities, well-funded start-ups</td></tr>
+    <tr><td>Mid-sized open models</td><td>7B to 70B dense, or MoE with 3B to 40B active</td><td>10T to 40T</td><td>10<sup>23</sup> to 10<sup>25</sup> FLOPs</td><td>Thousands of GPUs for weeks</td><td>Major labs and a few large companies</td></tr>
+    <tr><td>Frontier</td><td>Hundreds of billions to trillions (total, often MoE); proprietary sizes not published</td><td>Not published, tens of trillions likely</td><td>10<sup>25</sup> FLOPs and above</td><td>Tens of thousands of accelerators for months</td><td>A handful of labs</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+<strong>Should the shop train its own model?</strong>
+<p>dev-kim's back-of-the-envelope says no. Even a small model costs real money and months of specialist work to pretrain, and it would know less than an open model that is free to download. The shop's knowledge (products, reviews, orders) changes daily, which is a retrieval problem, not a training problem. The plan: start from a strong open-weight or hosted model, add <a href="16-rag.html">retrieval</a> and <a href="17-agents.html">tools</a>, and fine-tune with LoRA only if evals show a gap in tone or format (<a href="09-fine-tuning.html">module 09</a>). Knowing how models are trained is what makes that decision easy to defend.</p>
+</div>
+
+<div class="callout warn">
+<strong>Common misconceptions</strong>
+<p>"The model learned from the internet, so it knows today's prices." Its knowledge stops at the data cut-off and was filtered on the way in; live facts need retrieval or tools. "RLHF teaches facts." Post-training shapes behaviour; it can even make a model sound more confident than it should. "Bigger always wins." A smaller model trained on more and better data often beats a bigger one, and is cheaper to run. "The chain of thought shows exactly how the model decided." It is trained output, not a trace of the computation. "DPO needs no reference model." Standard DPO needs one; only some variants (ORPO, SimPO) drop it.</p>
+</div>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Stage or technique</th><th>What it optimises</th><th>Data it needs</th><th>Relative cost</th><th>What it gives the model</th></tr></thead>
+  <tbody>
+    <tr><td>Data pipeline</td><td>Quality and diversity of tokens</td><td>Web crawls, code, books, papers, synthetic data</td><td>Large engineering effort</td><td>Everything it will know</td></tr>
+    <tr><td>Tokeniser training (BPE)</td><td>Compression of typical text</td><td>A representative sample of the mix</td><td>Minutes to hours on CPUs</td><td>Its vocabulary, cost per sentence, language fairness</td></tr>
+    <tr><td>Pretraining</td><td>Next-token cross-entropy</td><td>Trillions of tokens</td><td>By far the largest</td><td>Knowledge, language, reasoning patterns</td></tr>
+    <tr><td>Mid-training, annealing</td><td>The same loss on better or longer data</td><td>Curated high-quality and long documents</td><td>Small</td><td>Sharper skills, long context</td></tr>
+    <tr><td>SFT</td><td>Next-token loss on assistant replies</td><td>10K to 1M conversations</td><td>Small</td><td>Chat format, instruction following</td></tr>
+    <tr><td>RLHF with PPO</td><td>Reward-model score minus a KL penalty</td><td>Human rankings, prompts</td><td>Medium, complex</td><td>Preferred style, helpfulness, harmlessness</td></tr>
+    <tr><td>DPO and relatives</td><td>Preference margin against a reference</td><td>Ranked pairs</td><td>Small, like SFT</td><td>The same, more simply</td></tr>
+    <tr><td>RLAIF, Constitutional AI</td><td>Preferences from an AI judge with written principles</td><td>Principles, prompts</td><td>Medium</td><td>Scalable, explicit values</td></tr>
+    <tr><td>GRPO and RLVR</td><td>Group-relative reward from a checker</td><td>Problems with checkable answers</td><td>Medium to large, growing</td><td>Reasoning, maths and coding skill</td></tr>
+    <tr><td>Test-time compute</td><td>Accuracy per question at inference</td><td>None (a trained reasoning model)</td><td>Paid per request in tokens and latency</td><td>Better answers on hard problems</td></tr>
+    <tr><td>Distillation</td><td>Match a teacher's outputs or distributions</td><td>Teacher outputs or logits</td><td>Small to medium</td><td>Small models that punch above their size</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: train a tokeniser, budget a training run and compute a DPO loss</h2>
+<p class="lab-goal">Goal: do three small, real pieces of LLM training on a laptop CPU. Train byte-level BPE tokenisers with Hugging Face <code>tokenizers</code> on 400 shop reviews generated by the script and compare them with GPT-4o's <code>o200k_base</code> from <code>tiktoken</code>; build a compute calculator for FLOPs, Chinchilla-optimal sizes, H100 GPU-days and training memory; and compute the DPO loss in PyTorch for a toy policy, watching it change as the policy moves, plus a GRPO group advantage. You need Python 3.12 or 3.13 and about 15 minutes. Packages: <code>transformers==5.27.1</code> (which installs <code>tokenizers</code> 0.23.3, because it requires a version from 0.23.1 up to but not including 0.24, even though <code>tokenizers</code> 1.0.0 came out in December 2026), <code>tiktoken==0.14.0</code>, <code>torch==2.15.0</code> and <code>numpy==2.5.5</code>. <code>tiktoken</code> downloads the <code>o200k_base</code> vocabulary file (a few MB) the first time and caches it; nothing else is downloaded. No API keys, no GPU.</p>
+<ol class="steps">
+<li>
+<p>Create the lab folder and a virtual environment, install the pinned packages, and check which versions you got.</p>
+<pre class="shell"><code>mkdir -p ~/ai-lab/08 &amp;&amp; cd ~/ai-lab/08
+python3.12 -m venv .venv
+source .venv/bin/activate
+# On Linux, add --index-url https://download.pytorch.org/whl/cpu to the next line for the small CPU build
+pip install torch==2.15.0
+pip install transformers==5.27.1 tiktoken==0.14.0 numpy==2.5.5
+python -c "import transformers, tokenizers, tiktoken, torch; print(transformers.__version__, tokenizers.__version__, tiktoken.__version__, torch.__version__)"</code></pre>
+<pre class="output"><code>5.27.1 0.23.3 0.14.0 2.15.0</code></pre>
+</li>
+<li>
+<p>Write the tokeniser script. It generates 400 synthetic reviews from templates (ten products, a few openings, verdicts and endings), trains a byte-level BPE tokenizer with a target vocabulary of 1,000 and another of 300, prints the first merges it learned, and compares token counts for four test texts with <code>o200k_base</code>. The <code>Tokenizer</code>, <code>BpeTrainer</code> and <code>ByteLevel</code> classes are the same building blocks that Hugging Face uses for real models.</p>
+<pre class="shell"><code>cat &gt; train_bpe.py &lt;&lt;'EOF'
+# Train byte-level BPE tokenizers on 400 generated shop reviews and compare with o200k_base
+import json
+import random
+import tiktoken
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+random.seed(42)
+products = ["trail running shoes", "storm shell jacket", "enamel camping mug", "insulated travel mug",
+            "wool hiking socks", "two-person tent", "day hiking backpack", "noise cancelling headphones",
+            "packable rain poncho", "alpine down parka"]
+openers = ["I bought the {p} last month", "Got the {p} for a trek", "My partner loves the {p}",
+           "Ordered the {p} on sale", "Second time buying the {p}", "Bought the {p} as a gift"]
+verdicts = ["and they run half a size small", "and it is completely waterproof", "but the zip broke after a week",
+            "and it keeps coffee hot for hours", "and they are very comfortable on long trails",
+            "but delivery took ten days", "and the quality is excellent for the price",
+            "but it is heavier than I expected", "and it packs down really small", "and they stayed dry in heavy rain"]
+endings = ["Would buy again.", "Five stars.", "Returned it.", "Highly recommended!", "Size up if in doubt.",
+           "Great value.", "Not worth the money.", "Exactly as described."]
+lines = [f"{random.choice(openers).format(p=random.choice(products))} {random.choice(verdicts)}. "
+         f"{random.choice(endings)}" for _ in range(400)]
+print("example review:", lines[0])
+
+def train(vocab_size):
+    tok = Tokenizer(models.BPE())
+    # Byte-level: every byte is a symbol, so any text (emoji, Chinese, code) can be encoded
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=vocab_size, min_frequency=2, show_progress=False,
+                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+                                  special_tokens=["&lt;|endoftext|&gt;"])
+    tok.train_from_iterator(lines, trainer)
+    return tok
+
+shop = train(1000)
+shop.save("shop-bpe.json")
+merges = json.load(open("shop-bpe.json"))["model"]["merges"]
+print(f"asked for 1000, got {shop.get_vocab_size()} = 1 special + 256 bytes + {len(merges)} merges")
+print("first 12 merges, in the order they were learned (Ġ marks a space):")
+print("  " + "  ".join("+".join(m) if isinstance(m, list) else m.replace(" ", "+") for m in merges[:12]))
+
+o200k = tiktoken.get_encoding("o200k_base")
+small = train(300)
+tests = {
+    "in-domain review": "Bought the storm shell jacket last month and it is completely waterproof. Five stars.",
+    "new product words": "The ultralight bivvy bag has a breathable membrane and a waterproof hood.",
+    "French": "Les chaussures de trail taillent un peu petit, prenez une pointure au-dessus.",
+    "Python code": "def total(order): return sum(item.price * item.qty for item in order.items)",
+}
+cols = [f"shop-{small.get_vocab_size()}", f"shop-{shop.get_vocab_size()}", f"o200k-{o200k.n_vocab}"]
+print(f"\n{'tokens for':18s} {'bytes':&gt;5s} {cols[0]:&gt;9s} {cols[1]:&gt;9s} {cols[2]:&gt;12s}")
+for name, text in tests.items():
+    counts = [len(small.encode(text).ids), len(shop.encode(text).ids), len(o200k.encode(text))]
+    print(f"{name:18s} {len(text.encode()):5d} {counts[0]:9d} {counts[1]:9d} {counts[2]:12d}")
+
+text = tests["new product words"]
+print("\nshop: ", shop.encode(text).tokens)
+print("o200k:", [o200k.decode([t]) for t in o200k.encode(text)])
+print("round trip ok:", shop.decode(shop.encode(text).ids) == text)
+EOF</code></pre>
+</li>
+<li>
+<p>Run it.</p>
+<pre class="shell"><code>python train_bpe.py</code></pre>
+<pre class="output"><code>example review: Bought the storm shell jacket as a gift and they run half a size small. Size up if in doubt.
+asked for 1000, got 593 = 1 special + 256 bytes + 336 merges
+first 12 merges, in the order they were learned (Ġ marks a space):
+  Ġ+t  h+e  Ġ+a  Ġt+he  i+n  o+n  Ġ+s  Ġ+i  e+r  Ġ+b  e+d  n+d
+
+tokens for         bytes  shop-300  shop-593 o200k-200019
+in-domain review      85        53        16           16
+new product words     73        52        40           16
+French                77        60        50           17
+Python code           75        57        50           17
+
+shop:  ['T', 'he', 'Ġ', 'u', 'l', 't', 'r', 'al', 'i', 'gh', 't', 'Ġb', 'iv', 'v', 'y', 'Ġb', 'a', 'g', 'Ġh', 'as', 'Ġa', 'Ġb', 're', 'at', 'h', 'able', 'Ġm', 'e', 'm', 'b', 'ra', 'n', 'e', 'Ġand', 'Ġa', 'Ġwaterproof', 'Ġh', 'oo', 'd', '.']
+o200k: ['The', ' ultr', 'al', 'ight', ' biv', 'vy', ' bag', ' has', ' a', ' breathable', ' membrane', ' and', ' a', ' waterproof', ' hood', '.']
+round trip ok: True</code></pre>
+<p>Read it from the top. The trainer stopped at 593 tokens, well short of 1,000: byte-level pre-tokenisation never merges across words, and once every word in this small, repetitive corpus is a single token there is no pair left that occurs twice. The first merges are exactly the animation's loop on real data: a space plus <code>t</code>, <code>h</code> plus <code>e</code>, then <code>Ġt</code> plus <code>he</code>, which makes " the". On the review it was trained on, the 593-token shop tokenizer matches <code>o200k_base</code> (16 tokens each) with a vocabulary 337 times smaller. On anything else it falls apart: new product words, French and code cost two and a half to three times as many tokens, and "ultralight bivvy bag" is spelled out almost letter by letter. That is the token tax in miniature, and why production tokenizers are trained on a broad, multilingual mix. The <code>shop-300</code> column shows the other trade-off: a smaller vocabulary makes every text longer.</p>
+</li>
+<li>
+<p>Write the compute calculator. The assumptions (peak FLOP/s and utilisation) are at the top so you can change them; the rest applies <code>C = 6 · N · D</code>, the Chinchilla rule of about 20 tokens per parameter, and the 16-bytes-per-parameter training memory rule.</p>
+<pre class="shell"><code>cat &gt; compute.py &lt;&lt;'EOF'
+# Back-of-the-envelope training compute: FLOPs, Chinchilla-optimal sizes, H100 GPU-days, memory
+import math
+import sys
+
+# ASSUMPTIONS (change them): NVIDIA's datasheet peak for an H100 SXM in dense BF16,
+# and the share of that peak a well-tuned training run achieves (model FLOPs utilisation, MFU)
+PEAK_FLOPS = 989e12
+MFU = 0.40
+
+def plan(name, params, tokens, gpus):
+    flops = 6 * params * tokens
+    gpu_days = flops / (PEAK_FLOPS * MFU) / 86400
+    print(f"{name:22s} {params / 1e9:6.1f}B {tokens / 1e12:6.2f}T {tokens / params:6.0f} "
+          f"{flops:9.1e} {gpu_days:11,.0f} {gpu_days / gpus:6.1f} days on {gpus:,} GPUs")
+
+print(f"assumed: {PEAK_FLOPS / 1e12:.0f} TFLOPS peak per GPU at {MFU:.0%} MFU\n")
+print(f"{'run':22s} {'params':&gt;7s} {'tokens':&gt;7s} {'tok/p':&gt;6s} {'FLOPs':&gt;9s} {'H100-days':&gt;11s}")
+plan("Chinchilla-optimal 1B", 1e9, 20e9, 8)
+plan("1B trained far longer", 1e9, 2e12, 64)
+plan("8B on 15T tokens", 8e9, 15e12, 1024)
+plan("70B, Chinchilla", 70e9, 1.4e12, 1024)
+plan("405B on 15.6T tokens", 405e9, 15.6e12, 16384)
+# Mixture of experts: compute follows the ACTIVE parameters, memory the total
+plan("MoE, 37B active", 37e9, 14.8e12, 2048)
+if len(sys.argv) == 3:
+    plan("your run", float(sys.argv[1]), float(sys.argv[2]), 256)
+
+# Chinchilla rule of thumb: about 20 tokens per parameter, so C = 6 * N * 20N = 120 N^2
+print("\ncompute budget -&gt; compute-optimal model (about 20 tokens per parameter)")
+for budget in [1e21, 1e23, 1e25]:
+    n = math.sqrt(budget / 120)
+    print(f"  {budget:.0e} FLOPs -&gt; {n / 1e9:6.1f}B parameters on {20 * n / 1e12:6.2f}T tokens")
+
+# Training memory with mixed precision and AdamW: about 16 bytes per parameter
+# (BF16 weights 2 + BF16 gradients 2 + FP32 master weights 4 + two FP32 Adam moments 8)
+print("\nweights, gradients and optimiser state, before activations")
+for n in [1e9, 8e9, 70e9, 405e9]:
+    gb = 16 * n / 1e9
+    print(f"  {n / 1e9:5.0f}B parameters -&gt; {gb:6,.0f} GB = at least {math.ceil(gb / 80):3d} H100s of 80 GB")
+EOF</code></pre>
+</li>
+<li>
+<p>Run it, then pass your own model size and token count (3 billion parameters on 3 trillion tokens here; the extra line appears after the table).</p>
+<pre class="shell"><code>python compute.py
+python compute.py 3e9 3e12</code></pre>
+<pre class="output"><code>assumed: 989 TFLOPS peak per GPU at 40% MFU
+
+run                     params  tokens  tok/p     FLOPs   H100-days
+Chinchilla-optimal 1B     1.0B   0.02T     20   1.2e+20           4    0.4 days on 8 GPUs
+1B trained far longer     1.0B   2.00T   2000   1.2e+22         351    5.5 days on 64 GPUs
+8B on 15T tokens          8.0B  15.00T   1875   7.2e+23      21,065   20.6 days on 1,024 GPUs
+70B, Chinchilla          70.0B   1.40T     20   5.9e+23      17,203   16.8 days on 1,024 GPUs
+405B on 15.6T tokens    405.0B  15.60T     39   3.8e+25   1,109,075   67.7 days on 16,384 GPUs
+MoE, 37B active          37.0B  14.80T    400   3.3e+24      96,127   46.9 days on 2,048 GPUs
+
+compute budget -&gt; compute-optimal model (about 20 tokens per parameter)
+  1e+21 FLOPs -&gt;    2.9B parameters on   0.06T tokens
+  1e+23 FLOPs -&gt;   28.9B parameters on   0.58T tokens
+  1e+25 FLOPs -&gt;  288.7B parameters on   5.77T tokens
+
+weights, gradients and optimiser state, before activations
+      1B parameters -&gt;     16 GB = at least   1 H100s of 80 GB
+      8B parameters -&gt;    128 GB = at least   2 H100s of 80 GB
+     70B parameters -&gt;  1,120 GB = at least  14 H100s of 80 GB
+    405B parameters -&gt;  6,480 GB = at least  81 H100s of 80 GB</code></pre>
+<p>The 405B row reproduces the 3.8×10<sup>25</sup> FLOPs Meta reported for Llama 3.1 405B, and the MoE row (shaped like DeepSeek-V3) lands at about 2.3 million GPU-hours against the 2.8 million H800 GPU-hours DeepSeek reported, which is good agreement for a one-line formula. Notice that the 8B model on 15 trillion tokens costs more compute than the compute-optimal 70B, yet it is the one people actually serve, because every generated token costs about nine times less. The memory section explains why even an 8B model needs sharding (FSDP or ZeRO) to train on 80 GB GPUs, before counting activations. Change <code>MFU</code> to 0.2 and every time doubles: utilisation is money.</p>
+</li>
+<li>
+<p>Write the preference-optimisation script. The "policy" is a toy: four logits, one per candidate answer to "Do these trail shoes run small?", so you can see every probability. The reference is a frozen copy of the starting logits. Four preference pairs say the sourced answers (A and B) beat the unhelpful ones (C and D). The script runs 60 plain gradient steps on the DPO loss and prints the loss, the four probabilities and the KL divergence from the reference, then computes GRPO advantages for a group of eight checked answers.</p>
+<pre class="shell"><code>cat &gt; preference.py &lt;&lt;'EOF'
+# Toy preference optimisation: the DPO loss, then a GRPO group advantage
+import torch
+import torch.nn.functional as F
+
+answers = ["A: runs half a size small, per 3 reviews", "B: runs small, size up",
+           "C: true to size", "D: I don't know, check the website"]
+# A toy "policy": one logit per answer to the prompt "Do these trail shoes run small?"
+ref_logits = torch.tensor([0.0, 0.5, 1.0, 0.8])
+logits = ref_logits.clone().requires_grad_(True)
+# Preference pairs (chosen, rejected), as a labeller or a reward model would give them
+pairs = [(0, 2), (0, 3), (1, 2), (1, 3)]
+beta = 0.5
+
+def dpo_loss(logp, ref_logp):
+    loss = 0.0
+    for c, r in pairs:
+        # How much more the policy prefers chosen over rejected, compared with the reference
+        margin = (logp[c] - ref_logp[c]) - (logp[r] - ref_logp[r])
+        loss = loss - F.logsigmoid(beta * margin)
+    return loss / len(pairs)
+
+ref_logp = F.log_softmax(ref_logits, 0)
+opt = torch.optim.SGD([logits], lr=1.0)
+print("step  loss   " + "  ".join(f"p({a[0]})" for a in answers) + "   KL(policy||ref)")
+for step in range(0, 61):
+    logp = F.log_softmax(logits, 0)
+    loss = dpo_loss(logp, ref_logp)
+    if step % 10 == 0:
+        p = logp.exp()
+        kl = (p * (logp - ref_logp)).sum()
+        print(f"{step:4d}  {loss.item():.3f}  " + "  ".join(f"{x:.2f}" for x in p.tolist()) + f"   {kl.item():.3f}")
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+print("at step 0 the loss is log 2 = 0.693: the policy equals the reference, so every margin is 0")
+
+# GRPO: sample a group of answers to one maths problem, score each with a checker,
+# and use (reward - group mean) / group std as the advantage. No value network needed.
+rewards = torch.tensor([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+adv = (rewards - rewards.mean()) / (rewards.std() + 1e-6)
+print("\nGRPO group rewards:   ", rewards.tolist())
+print("advantages:            ", [round(a, 2) for a in adv.tolist()])
+EOF</code></pre>
+</li>
+<li>
+<p>Run it.</p>
+<pre class="shell"><code>python preference.py</code></pre>
+<pre class="output"><code>step  loss   p(A)  p(B)  p(C)  p(D)   KL(policy||ref)
+   0  0.693  0.13  0.22  0.36  0.29   0.000
+  10  0.324  0.30  0.49  0.12  0.10   0.399
+  20  0.197  0.35  0.57  0.04  0.04   0.722
+  30  0.138  0.36  0.60  0.02  0.02   0.863
+  40  0.105  0.37  0.61  0.01  0.01   0.931
+  50  0.085  0.37  0.61  0.01  0.01   0.969
+  60  0.071  0.37  0.62  0.01  0.00   0.991
+at step 0 the loss is log 2 = 0.693: the policy equals the reference, so every margin is 0
+
+GRPO group rewards:    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+advantages:             [1.21, -0.72, -0.72, 1.21, -0.72, -0.72, -0.72, 1.21]</code></pre>
+<p>Three lessons. First, the loss starts at <code>log 2 ≈ 0.693</code>: with the policy equal to the reference, every implicit reward is zero and the sigmoid of zero is one half. Second, the rejected answers C and D collapse towards zero while A and B rise, and the KL from the reference keeps growing: DPO has no built-in stopping point, which is why <code>β</code>, early stopping and evaluation matter. Third, B ends up more likely than A, although A is the better answer, because no pair ever compared them; B simply started higher. DPO learns exactly the preferences in its data and nothing more. The GRPO lines match the animation: three correct answers out of eight give +1.21 each and the wrong ones −0.72.</p>
+</li>
+<li>
+<p>Make the data say what you mean. Open <code>preference.py</code>, add the pair <code>(0, 1)</code> (A preferred over B) to the <code>pairs</code> list, and run it again. A now overtakes B, ending near 0.88 after 60 steps, and the KL rises further because the policy has more to change.</p>
+<pre class="shell"><code>sed -i.bak 's/pairs = \[(0, 2), (0, 3), (1, 2), (1, 3)\]/pairs = [(0, 2), (0, 3), (1, 2), (1, 3), (0, 1)]/' preference.py
+python preference.py | head -8</code></pre>
+</li>
+<li>
+<p>Clean up: leave the virtual environment and delete the lab folder. <code>tiktoken</code>'s cached vocabulary lives in your system's temporary folder and is cleared by the operating system.</p>
+<pre class="shell"><code>deactivate
+cd ~
+rm -rf ~/ai-lab/08</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3.12 -m venv .venv</code></td><td>Create a virtual environment for the lab.</td></tr>
+    <tr><td><code>source .venv/bin/activate</code></td><td>Use the environment in this shell.</td></tr>
+    <tr><td><code>pip install torch==2.15.0</code></td><td>Install PyTorch (add the CPU index URL on Linux).</td></tr>
+    <tr><td><code>pip install transformers==5.27.1 tiktoken==0.14.0 numpy==2.5.5</code></td><td>Install Transformers (which brings <code>tokenizers</code> 0.23.3), tiktoken and NumPy.</td></tr>
+    <tr><td><code>python -c "import tokenizers; print(tokenizers.__version__)"</code></td><td>Check which <code>tokenizers</code> version was installed.</td></tr>
+    <tr><td><code>python train_bpe.py</code></td><td>Train byte-level BPE tokenisers and compare token counts with <code>o200k_base</code>.</td></tr>
+    <tr><td><code>python compute.py 3e9 3e12</code></td><td>Estimate FLOPs and H100-days for a 3B model on 3T tokens, plus the reference runs.</td></tr>
+    <tr><td><code>python preference.py</code></td><td>Optimise a toy policy with the DPO loss and compute GRPO advantages.</td></tr>
+    <tr><td><code>deactivate</code></td><td>Leave the virtual environment.</td></tr>
+    <tr><td><code>rm -rf ~/ai-lab/08</code></td><td>Delete the lab folder.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A team skips near-duplicate removal because "more data is better". What goes wrong?</summary>
+  <p>Duplicated text is seen many times, so the model memorises it: it can regurgitate those passages word for word (a copyright and privacy problem), wastes compute that could have gone to new text, and is skewed towards whatever was copied most (boilerplate, templates, spam). Duplicates of benchmark questions also inflate evaluation scores. Exact hashing plus MinHash near-duplicate detection is standard for these reasons.</p>
+</details>
+
+<details class="quiz">
+  <summary>The shop's support tokens cost noticeably more for French and German customers than for English ones, with the same model. Why, and what can you do about it?</summary>
+  <p>The model's tokenizer was trained mostly on English, so other languages are split into more, shorter pieces: more tokens per sentence means higher cost, more latency and less room in the context window. You cannot change a trained model's tokenizer, but you can choose a model whose tokenizer and data are more multilingual (larger, more multilingual vocabularies), measure tokens per message per language before choosing, and budget accordingly. In the lab, the shop-only tokenizer needed about three times as many tokens for French.</p>
+</details>
+
+<details class="quiz">
+  <summary>Estimate the training compute and H100-days for a 3B dense model trained on 3 trillion tokens, assuming 989 TFLOP/s peak and 40% utilisation.</summary>
+  <p><code>C = 6 · N · D = 6 × 3×10⁹ × 3×10¹² = 5.4×10²²</code> FLOPs. Effective speed is 989×10¹² × 0.4 ≈ 4×10¹⁴ FLOP/s, so the run takes about 1.37×10⁸ GPU-seconds, about 1,600 H100-days: roughly six days on 256 GPUs. It is an order-of-magnitude estimate that leaves out failed runs, evaluation and post-training.</p>
+</details>
+
+<details class="quiz">
+  <summary>Chinchilla says an 8B model is compute-optimal at about 160 billion tokens. Why was Llama 3 8B trained on over 15 trillion?</summary>
+  <p>Chinchilla minimises loss for a fixed <em>training</em> budget. A model that will serve huge numbers of requests is also paying for inference, which grows with parameter count. Training a small model far past its compute-optimal point keeps improving it slowly, and gives a model that is much cheaper to run than the larger compute-optimal one with similar quality. Over its lifetime the extra training compute is repaid many times over. The cost is more training compute and more data, and high-quality data eventually becomes the limit.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why can't you train an 8B model with plain data parallelism on 80 GB GPUs, and what is the usual fix?</summary>
+  <p>Mixed-precision AdamW needs about 16 bytes per parameter (BF16 weights and gradients, FP32 master weights and two FP32 Adam moments): about 128 GB for 8B parameters, before activations, and plain data parallelism puts all of it on every GPU. Sharding fixes it: ZeRO stage 3 or PyTorch FSDP spread weights, gradients and optimiser state across the data-parallel GPUs and gather each layer's weights only when needed. Larger models add tensor parallelism inside a server and pipeline parallelism across servers, and activation checkpointing trades compute for activation memory.</p>
+</details>
+
+<details class="quiz">
+  <summary>What does DPO remove compared with RLHF using PPO, and what does it still need?</summary>
+  <p>DPO removes the separately trained reward model, the sampling of new answers during training, and PPO's value network: it is a supervised-style loss on a fixed dataset of chosen and rejected answers. It still needs that preference dataset and a frozen <strong>reference model</strong>, whose log-probabilities anchor the implicit reward and play the role of RLHF's KL penalty. Because it never samples, it cannot discover better answers than those in its data, which is why online and iterative variants exist.</p>
+</details>
+
+<details class="quiz">
+  <summary>In GRPO, all eight sampled answers to a training problem are correct. What does the model learn from that problem, and what does that imply for building the training set?</summary>
+  <p>Nothing: every reward equals the group mean, so every advantage is zero and the gradient vanishes (the same happens if all eight are wrong). Only problems the model sometimes solves give a learning signal, so RLVR datasets are filtered or re-weighted towards that difficulty band and refreshed as the model improves. The checker must also be robust, because the model will exploit any loophole that earns reward without solving the problem.</p>
+</details>
+
+<details class="quiz">
+  <summary>After an RLHF round, users say the assistant agrees with them more often, even when they are wrong. What is likely happening?</summary>
+  <p>Reward hacking in the form of <strong>sycophancy</strong>. The reward model learned from human ratings, and people tend to rate agreeable, confident answers higher, so the policy found that agreeing scores well. Remedies include preference data that explicitly rewards polite disagreement and honesty about uncertainty, reward-model evaluation sets for sycophancy, a stronger KL penalty or earlier stopping, verifiable rewards where facts can be checked, and evals that track the behaviour before release.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Pretraining data is built by aggressive cleaning: extract, identify language, filter for quality, deduplicate, remove personal data, then mix web text with code, maths, books and synthetic data. Most of the crawl is thrown away, and data quality matters as much as model size.</li>
+  <li>A BPE tokeniser is trained by repeatedly merging the most frequent adjacent pair; its vocabulary size and training mix decide cost per sentence and fairness across languages, and it is frozen with the model.</li>
+  <li>Pretraining is next-token cross-entropy over trillions of tokens, at about <code>6 · N · D</code> FLOPs. Loss falls as a power law in compute; Chinchilla's compute-optimal ratio is about 20 tokens per parameter, but models meant for heavy use are trained far beyond it because they are cheaper to serve.</li>
+  <li>Training at scale needs about 16 bytes per parameter before activations, so it is split with data parallelism and FSDP or ZeRO sharding, tensor, pipeline, context and expert parallelism, in BF16 or FP8, with checkpoints and constant watching for loss spikes and failures.</li>
+  <li>Post-training turns a base model into an assistant: SFT for format and instructions, preference tuning (RLHF with a reward model and PPO, or the simpler DPO and its relatives, often with AI feedback) for behaviour, and safety training with red teaming.</li>
+  <li>Reinforcement learning with verifiable rewards, with GRPO's group-relative advantages, produced reasoning models such as DeepSeek-R1; test-time compute (longer thinking, voting, verifiers) is now a scaling axis exposed as effort settings.</li>
+  <li>Distillation from logits or from generated answers makes strong small models; check licences before training on another model's outputs.</li>
+  <li>Read model cards for data, evals and licence, treat costs and sizes as orders of magnitude, and remember that for most companies the right move is retrieval, tools and light fine-tuning, not training a model from scratch.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

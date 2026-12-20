@@ -1,0 +1,1543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Event-driven, reactive and space-based architecture | Software Architecture | Field Guide</title>
+<meta name="description" content="Event-driven architecture explained for architects: events, commands and queries, broker and mediator topologies, the four meanings of event-driven, choreography and orchestration, CloudEvents and AsyncAPI, the Reactive Manifesto, the actor model with Erlang/OTP, Akka, Apache Pekko and Orleans, stream processing with Kafka Streams and Flink, and space-based architecture with tuple spaces and data grids, with a Python, Redis Streams and asyncio actor lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="architecture" data-module="event-driven-reactive">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">09</p>
+  <h1>Event-driven, reactive and space-based architecture</h1>
+  <p class="plate-lede">Design systems that react to facts instead of calling each other: choose between broker and mediator topologies, between choreography and orchestration, write events other teams can rely on, and know when actors, stream processors or an in-memory data grid are the right shape.</p>
+</header>
+
+<p class="lede">In <a href="08-service-architectures.html">SOA, microservices and serverless</a> you cut the shop into deployable services. This module is about how those services talk when nobody wants to wait for anybody: checkout announces "order ord_42 was placed" and inventory, payments, shipping and email each do their part in their own time. That one decision, to communicate through events, changes how the shop scales, how it fails, how teams add features and how hard it is to answer "what happened to my order?".</p>
+
+<p>This module owns the <em>architecture</em> of event-driven systems: the topologies, the styles, the trade-offs and the decisions. The messaging mechanics are taught in the System Design track and only summarised here: delivery guarantees, ordering, consumer groups and dead letter queues in <a href="../system-design/10-messaging-streaming.html">Queues, pub/sub and event streaming</a>, and sagas, the transactional outbox and idempotent consumers in <a href="../system-design/12-distributed-data-patterns.html">Data patterns for distributed systems</a>. The shop's history in this track (a 2015 monolith, a 2019 modular monolith, order events on Kafka from 2021, an event-driven checkout saga in 2023) is illustrative, and so are its dates and numbers.</p>
+
+<h2 id="kitchen-tickets">Kitchen tickets and the expediter</h2>
+
+<p>Walk into a busy restaurant kitchen. When a waiter enters table 7's order, a ticket prints at every station that needs it: the grill gets the steak, the fryer gets the chips, the bar gets the drinks. The waiter does not walk to each station and wait; the stations do not know the waiter exists. Each station sees "table 7 ordered" and gets on with its own job. Add a dessert station tomorrow and nobody else changes anything: it simply starts receiving tickets.</p>
+
+<p>Now walk into a fine-dining kitchen. There is an <strong>expediter</strong> at the pass who calls the order: "fire table 7 starters", waits until they are plated, checks them, then "fire table 7 mains". When the grill burns a steak, the expediter decides what happens: hold the other plates, refire the steak, tell the waiter. The stations still do the cooking, but one person owns the sequence and the exceptions.</p>
+
+<p>Those two kitchens are the two shapes of event-driven architecture. The ticket printer is the <strong>broker topology</strong>: events go out and whoever cares reacts. The expediter is the <strong>mediator topology</strong>: an orchestrator receives the event and directs the work. Most of this module is about when each one fits.</p>
+
+<h2 id="events-commands-queries">Events, commands and queries</h2>
+
+<p>Every message between services is one of three kinds. Getting the kind right is the first architectural decision, because it decides who depends on whom.</p>
+
+<table>
+  <thead><tr><th>Kind</th><th>Meaning</th><th>Shop example</th><th>Receivers</th><th>Who depends on whom</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Event</strong></td><td>A fact: something happened. Past tense, immutable, cannot be refused.</td><td><code>OrderPlaced</code>, <code>PaymentCaptured</code>, <code>OrderShipped</code></td><td>Zero, one or many; the sender does not know them</td><td>Consumers depend on the producer's event contract</td></tr>
+    <tr><td><strong>Command</strong></td><td>A request to do something. Imperative, may be rejected.</td><td><code>ReserveStock</code>, <code>CapturePayment</code>, <code>SendReceipt</code></td><td>Exactly one logical handler</td><td>The sender depends on the handler's API</td></tr>
+    <tr><td><strong>Query</strong></td><td>A question that changes nothing.</td><td><code>GET /orders/ord_42</code>, "how many mugs are in stock?"</td><td>One handler, which replies</td><td>The asker depends on the answerer being up now</td></tr>
+  </tbody>
+</table>
+
+<p>The System Design track compares events and commands as messages (<a href="../system-design/10-messaging-streaming.html#events-vs-commands">events versus commands</a>). The architectural point is about <strong>coupling</strong>. When checkout sends four commands, checkout knows about four services and must change whenever a fifth one needs to hear about orders. When checkout publishes one event, the dependency points the other way: the new loyalty-points service subscribes to <code>OrderPlaced</code> and checkout never changes. This is the simplest version of the whole idea:</p>
+
+<pre class="code" data-lang="Python"><code># Before: checkout calls every service that cares, in order, and waits for each.
+def place_order(order: Order) -&gt; None:
+    orders.save(order)
+    inventory.reserve(order.lines)          # if inventory is slow, checkout is slow
+    payments.capture(order.id, order.total) # if payments is down, checkout fails
+    shipping.book(order.id, order.address)
+    email.send_confirmation(order.customer)
+    # A new loyalty service means editing this function again.
+
+# After: checkout records the order and announces a fact. That is all it knows.
+def place_order(order: Order) -&gt; None:
+    orders.save(order)
+    bus.publish(OrderPlaced(order_id=order.id, customer=order.customer,
+                            lines=order.lines, total=order.total))
+    # inventory, payments, shipping, email and loyalty subscribe on their own.</code></pre>
+
+<p>The "after" version is not free. Checkout can no longer tell the customer "your card was declined" in the same HTTP response, because payment happens later; the user interface must show "order received" and update when the outcome arrives. And if <code>orders.save</code> commits but <code>bus.publish</code> fails, the event is lost: the fix is the <a href="../system-design/12-distributed-data-patterns.html#transactional-outbox">transactional outbox</a>. Keep both costs in mind through the rest of the module.</p>
+
+<h2 id="what-is-eda">What event-driven architecture is</h2>
+
+<p><strong>Event-driven architecture (EDA)</strong> is a style in which components communicate mainly by producing and consuming events, asynchronously, through an intermediary. It has three kinds of element:</p>
+
+<dl class="terms">
+  <dt>Event producers</dt><dd>Detect that something happened and publish it: checkout publishes <code>OrderPlaced</code>, the warehouse scanner publishes <code>ParcelScanned</code>.</dd>
+  <dt>Event channels</dt><dd>Carry events from producers to consumers: topics on a log such as Apache Kafka, exchanges and queues on a broker such as RabbitMQ, an event bus such as Amazon EventBridge. Channels decouple producers and consumers in <em>time</em> (the consumer can be down), in <em>space</em> (neither knows the other's address) and in <em>knowledge</em> (neither knows the other exists).</dd>
+  <dt>Event consumers (event processors)</dt><dd>Subscribe to the events they care about and react: update their own data, call an external system, or publish new events of their own.</dd>
+</dl>
+
+<p>Why architects reach for it:</p>
+
+<ul>
+  <li><strong>Extensibility.</strong> New behaviour is a new subscriber, not a change to the producer. This is the quality attribute EDA improves most.</li>
+  <li><strong>Responsiveness and absorption of load.</strong> The producer finishes as soon as the event is stored; a burst of 2 million shoppers in a flash sale becomes a queue that consumers drain at their own pace.</li>
+  <li><strong>Fault isolation.</strong> If email is down for an hour, orders still flow; email catches up from where it stopped.</li>
+  <li><strong>A record of what happened.</strong> When events are kept on a log, new services can replay history and analysts can see the business as a stream of facts.</li>
+</ul>
+
+<p>What it costs: eventual consistency everywhere, harder debugging (a request becomes a tree of asynchronous reactions, so you need correlation IDs and distributed tracing), duplicate and out-of-order delivery to design for, and contracts that are easy to break silently because the producer cannot see its consumers. The mechanics behind those costs, at-least-once delivery, per-key ordering and dead letter queues, are explained in <a href="../system-design/10-messaging-streaming.html#delivery-semantics">delivery semantics</a> and <a href="../system-design/10-messaging-streaming.html#retries-dlq">retries and DLQs</a>. The rule that follows from them is short: <strong>every consumer must be idempotent</strong>, because every event will one day arrive twice.</p>
+
+<h2 id="topologies">Broker and mediator topologies</h2>
+
+<p>Mark Richards, in <em>Software Architecture Patterns</em> (O'Reilly, 2015) and later in <em>Fundamentals of Software Architecture</em> (2020, with Neal Ford), names two topologies for event-driven systems. They differ in one thing: whether anything owns the end-to-end flow.</p>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">The same order, two topologies</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="m09-topo-title">
+  <title id="m09-topo-title">An OrderPlaced event handled first by a broker topology, where services react to each other's events, then by a mediator topology, where an order orchestrator sends commands in order and compensates when payment fails</title>
+  <text class="k-t k-t-b" x="20" y="22" data-text="1:Broker topology: nobody is in charge;5:Mediator topology: one orchestrator runs the flow">Broker topology: nobody is in charge</text>
+
+  <rect class="k-box" x="20" y="122" width="120" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="80" y="155">checkout</text>
+  <path class="k-line-helm k-flow" d="M140 150 H248" marker-end="url(#k-arrow-helm)"/>
+  <g data-show="1,5">
+    <rect class="k-pod-new" x="146" y="116" width="96" height="24" rx="12"/>
+    <text class="k-t-sm k-t-c" x="194" y="132">OrderPlaced</text>
+  </g>
+
+  <rect class="k-svc" x="250" y="110" width="160" height="80" rx="10" data-cls="1:k-svc;5:k-cp"/>
+  <text class="k-t k-t-b k-t-c" x="330" y="144" data-text="1:event broker;5:order orchestrator">event broker</text>
+  <text class="k-t-sm k-t-c" x="330" y="166" data-text="1:topics, no workflow;5:holds workflow state">topics, no workflow</text>
+
+  <path class="k-line k-dash" d="M410 150 L538 51" marker-end="url(#k-arrow)" data-cls="1:k-line k-dash;2:k-line-helm;3:k-line k-dash;6:k-line-helm"/>
+  <path class="k-line k-dash" d="M410 150 L538 117" marker-end="url(#k-arrow)" data-cls="1:k-line k-dash;2:k-line-helm;3:k-line-ok;4:k-line k-dash;6:k-line-helm;7:k-line-bad"/>
+  <path class="k-line k-dash" d="M410 150 L538 183" marker-end="url(#k-arrow)" data-cls="1:k-line k-dash;3:k-line-helm;4:k-line-ok;5:k-line k-dash;6:k-line-helm;7:k-line k-dash"/>
+  <path class="k-line k-dash" d="M410 150 L538 249" marker-end="url(#k-arrow)" data-cls="1:k-line k-dash;2:k-line-helm;3:k-line k-dash;4:k-line-helm;5:k-line k-dash;6:k-line-helm"/>
+
+  <rect class="k-box" x="540" y="24" width="160" height="54" rx="8" data-cls="1:k-box;2:k-pod;3:k-box;6:k-pod;7:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="46">inventory</text>
+  <text class="k-t-sm k-t-c" x="620" y="66" data-text="1:waiting;2:got OrderPlaced;3:done;5:waiting;6:1 ReserveStock;7:1 Reserve, 3 Release">waiting</text>
+
+  <rect class="k-box" x="540" y="90" width="160" height="54" rx="8" data-cls="1:k-box;2:k-pod;4:k-box;5:k-box;6:k-pod;7:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="112">payments</text>
+  <text class="k-t-sm k-t-c" x="620" y="132" data-text="1:waiting;2:got OrderPlaced;3:emits PaymentCaptured;4:done;5:waiting;6:2 CapturePayment;7:2 Capture: declined">waiting</text>
+
+  <rect class="k-box" x="540" y="156" width="160" height="54" rx="8" data-cls="1:k-box;3:k-pod;5:k-box;6:k-pod;7:k-ghost"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="178">shipping</text>
+  <text class="k-t-sm k-t-c" x="620" y="198" data-text="1:waiting;3:got PaymentCaptured;4:emits OrderShipped;5:waiting;6:3 BookShipment;7:not called">waiting</text>
+
+  <rect class="k-box" x="540" y="222" width="160" height="54" rx="8" data-cls="1:k-box;2:k-pod;3:k-box;4:k-pod;5:k-box;6:k-pod;7:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="244">email</text>
+  <text class="k-t-sm k-t-c" x="620" y="264" data-text="1:waiting;2:got OrderPlaced;3:done;4:got OrderShipped;5:waiting;6:4 SendEmail;7:4 payment-failed">waiting</text>
+
+  <text class="k-t-sm k-t-c" x="360" y="304" data-text="1:checkout publishes OrderPlaced and moves on;2:the broker hands a copy to every subscriber;3:payments emits PaymentCaptured, shipping reacts;4:shipping emits OrderShipped, email reacts again;5:checkout sends OrderPlaced to the orchestrator;6:the orchestrator sends four commands in order;7:payment declined: the orchestrator compensates">checkout publishes OrderPlaced and moves on</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Broker topology.</strong> Checkout publishes <code>OrderPlaced</code> to a topic on the broker and returns to the customer at once. It does not know who is listening.</li>
+  <li>The broker delivers a copy to every subscriber: inventory reserves stock, payments captures the money, email sends "we have your order". The three run in parallel.</li>
+  <li>Payments publishes a new event, <code>PaymentCaptured</code>. Shipping subscribes to that event, not to <code>OrderPlaced</code>, so it books a courier only after the money is in.</li>
+  <li>Shipping publishes <code>OrderShipped</code> and email reacts a second time. The workflow exists only as the sum of these subscriptions: to see it you have to read every consumer's code.</li>
+  <li><strong>Mediator topology.</strong> Checkout publishes the same initiating event, but one component consumes it: the order orchestrator (the mediator), which knows the steps.</li>
+  <li>The orchestrator sends commands one at a time and waits for each result: <code>ReserveStock</code>, <code>CapturePayment</code>, <code>BookShipment</code>, <code>SendEmail</code>. The services no longer listen to each other.</li>
+  <li>For <code>ord_43</code> the card is declined. The orchestrator decides what that means: it sends <code>ReleaseStock</code> (a compensating command), skips shipping and asks email for a "payment failed" message. Error handling lives in one place.</li>
+</ol>
+</figure>
+
+<h3 id="broker-topology">The broker topology</h3>
+
+<p>In the broker topology there is no central event mediator. Each event processor subscribes to the events it cares about, does its work, and usually publishes a new event saying what it did, which other processors may in turn pick up. The broker is a dumb pipe: it stores and delivers, it does not decide.</p>
+
+<p><strong>Example on the shop.</strong> The first lab step builds exactly this in-process: subscribers register for event types, and payments and shipping publish follow-up events. The core is a dictionary from event type to handlers:</p>
+
+<pre class="code" data-lang="Python"><code>class EventBus:
+    def __init__(self) -&gt; None:
+        self._subscribers: dict[str, list[Handler]] = defaultdict(list)
+
+    def subscribe(self, event_type: str, handler: Handler) -&gt; None:
+        self._subscribers[event_type].append(handler)
+
+    def publish(self, event: Event) -&gt; None:
+        for handler in self._subscribers[event.type]:
+            handler(event)          # a real broker stores the event and delivers later
+
+bus.subscribe("OrderPlaced", inventory.reserve)
+bus.subscribe("OrderPlaced", payments.capture)       # publishes PaymentCaptured
+bus.subscribe("PaymentCaptured", shipping.book)      # publishes OrderShipped
+bus.subscribe("OrderPlaced", email.confirm)
+bus.subscribe("OrderShipped", email.dispatch_note)</code></pre>
+
+<p>In production the same wiring is configuration on a broker: Kafka topics <code>shop.orders</code>, <code>shop.payments</code> and <code>shop.shipments</code> with one consumer group per service; RabbitMQ topic exchanges with a queue per service bound to routing keys such as <code>order.placed</code>; or Amazon EventBridge rules that match on the event's <code>detail-type</code> and send it to a target. Each consuming service sees only "an event arrived".</p>
+
+<h3 id="mediator-topology">The mediator topology</h3>
+
+<p>In the mediator topology an <strong>event mediator</strong> (an orchestrator) receives the initiating event, holds the state of each running workflow, and sends commands to processors over point-to-point channels. Processors do their step and report back; they do not publish events for each other.</p>
+
+<p><strong>Example on the shop.</strong> The orchestrator below is plain Python; the services expose commands and know nothing of each other. Run it and the declined card produces a compensation:</p>
+
+<pre class="code" data-lang="Python"><code>class OrderOrchestrator:
+    """Reacts to OrderPlaced and sends commands in order: the workflow lives here."""
+
+    def __init__(self, shop: Shop) -&gt; None:
+        self.shop = shop
+
+    def on_order_placed(self, order: dict) -&gt; str:
+        self.shop.reserve_stock(order)
+        try:
+            self.shop.capture_payment(order)
+        except PaymentDeclined:
+            self.shop.release_stock(order)                 # compensate
+            self.shop.send_email(order, "payment-failed")
+            return "CANCELLED"
+        self.shop.book_shipment(order)
+        self.shop.send_email(order, "order-confirmed")
+        return "CONFIRMED"</code></pre>
+
+<pre class="output"><code>ord_42 CONFIRMED
+ord_43 CANCELLED
+inventory: reserved 2 mug
+payments: captured 24.00
+shipping: booked acme-logistics for ord_42
+email: order-confirmed for ord_42
+inventory: reserved 1 mug
+inventory: released 1 mug
+email: payment-failed for ord_43
+stock: {'mug': 8}</code></pre>
+
+<p>A real orchestrator must survive restarts in the middle of a workflow, so its state is persisted after every step. That is why mediators are usually built on a workflow engine rather than by hand: AWS Step Functions (2016), Temporal (2019, grown out of Uber's Cadence), Camunda 8 with BPMN models, Azure Durable Functions, or, for simpler routing, an integration framework such as Apache Camel. Module <a href="10-integration-architecture.html">10</a> shows a workflow engine retrying a long-running order, and the System Design track compares the engines (<a href="../system-design/12-distributed-data-patterns.html#saga-engines">workflow engines</a>).</p>
+
+<h3 id="topology-tradeoffs">Choosing a topology</h3>
+
+<table>
+  <thead><tr><th>Quality attribute</th><th>Broker topology</th><th>Mediator topology</th></tr></thead>
+  <tbody>
+    <tr><td>Extensibility (add a consumer)</td><td>High: subscribe and go</td><td>Medium: change the workflow definition</td></tr>
+    <tr><td>Scalability and throughput</td><td>High: no central component</td><td>Medium: the mediator must scale too</td></tr>
+    <tr><td>Fault tolerance</td><td>High: no single coordinator to lose</td><td>Medium: the mediator is critical (run it redundantly)</td></tr>
+    <tr><td>Workflow control and visibility</td><td>Low: the flow is implicit</td><td>High: one place shows each order's state</td></tr>
+    <tr><td>Error handling and compensation</td><td>Low: every processor handles its own</td><td>High: the mediator decides</td></tr>
+    <tr><td>Coupling between services</td><td>Low (to events only)</td><td>Medium (the mediator knows every service)</td></tr>
+    <tr><td>Testability of the whole flow</td><td>Low: needs end-to-end tests</td><td>Medium: test the workflow with fake services</td></tr>
+  </tbody>
+</table>
+
+<p>Use the <strong>broker topology</strong> for fan-out of facts to independent reactions (confirmation email, analytics, search index updates, loyalty points), where no reaction depends on another and nobody needs to see the flow as a whole. Use the <strong>mediator topology</strong> when the steps have an order, when failure in one step must undo earlier steps, or when the business asks "where is order ord_42 right now?". Most real systems use both: the shop's checkout workflow is mediated, and the <code>OrderConfirmed</code> event it emits at the end is broadcast to anyone who wants it.</p>
+
+<div class="callout warn">
+  <strong>Common mistakes</strong>
+  <p>An "event" that is really a command (<code>SendWelcomeEmailRequested</code>) with exactly one consumer: use a command on a queue and say so. A broker topology for a flow with ordering and compensation, which produces "event pinball" where nobody can say why an order is stuck. A mediator that grows business rules for every domain until it becomes a god service: keep domain decisions in the services and only sequencing in the mediator.</p>
+</div>
+
+<h2 id="four-meanings">The four meanings of "event-driven"</h2>
+
+<p>When two architects say "event-driven" they often mean different things. Martin Fowler pointed this out in 2017 ("What do you mean by 'Event-Driven'?") and separated four patterns that people bundle under the name. They are independent decisions: you can use the first without the other three.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 380" role="img" aria-labelledby="m09-four-title m09-four-desc">
+  <title id="m09-four-title">The four meanings of event-driven</title>
+  <desc id="m09-four-desc">Four panels. Event notification: checkout sends a thin event, ord_42 placed, and shipping calls back for the details. Event-carried state transfer: the event carries the items and address, and shipping keeps a local copy. Event sourcing: the order is stored as a stream of events, placed, paid, shipped, and its state is derived by replaying them. CQRS: commands go to a write model, events update a separate read model, and queries read from it.</desc>
+  <rect class="k-panel" x="10" y="10" width="345" height="175" rx="10"/>
+  <text class="k-t k-t-b" x="25" y="34">1 Event notification</text>
+  <rect class="k-box" x="25" y="60" width="100" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="75" y="84">checkout</text>
+  <rect class="k-box" x="240" y="60" width="100" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="290" y="84">shipping</text>
+  <path class="k-line-helm" d="M125 80 H238" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod-new" x="134" y="68" width="96" height="24" rx="12"/>
+  <text class="k-t-sm k-t-c" x="182" y="84">ord_42 placed</text>
+  <path class="k-line k-dash" d="M290 100 V118 H75 V103" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="182" y="138">GET /orders/ord_42</text>
+  <text class="k-t-sm k-t-c" x="182" y="170">thin event: consumers call back for data</text>
+
+  <rect class="k-panel" x="365" y="10" width="345" height="175" rx="10"/>
+  <text class="k-t k-t-b" x="380" y="34">2 Event-carried state transfer</text>
+  <rect class="k-box" x="380" y="60" width="100" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="430" y="84">checkout</text>
+  <rect class="k-box" x="595" y="60" width="100" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="645" y="84">shipping</text>
+  <path class="k-line-helm" d="M480 80 H593" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod-new" x="486" y="68" width="102" height="24" rx="12"/>
+  <text class="k-t-sm k-t-c" x="537" y="84">order + address</text>
+  <path class="k-line" d="M645 100 V112"/>
+  <rect class="k-store" x="595" y="112" width="100" height="34" rx="6"/>
+  <text class="k-t-sm k-t-c" x="645" y="134">local copy</text>
+  <text class="k-t-sm k-t-c" x="485" y="134">no call back</text>
+  <text class="k-t-sm k-t-c" x="537" y="170">fat event: consumers keep their own copy</text>
+
+  <rect class="k-panel" x="10" y="195" width="345" height="175" rx="10"/>
+  <text class="k-t k-t-b" x="25" y="219">3 Event sourcing</text>
+  <text class="k-t-sm" x="25" y="244">stream for ord_42, oldest first</text>
+  <rect class="k-store" x="25" y="254" width="70" height="30" rx="5"/>
+  <text class="k-t-sm k-t-c" x="60" y="274">Placed</text>
+  <rect class="k-store" x="101" y="254" width="70" height="30" rx="5"/>
+  <text class="k-t-sm k-t-c" x="136" y="274">Paid</text>
+  <rect class="k-store" x="177" y="254" width="70" height="30" rx="5"/>
+  <text class="k-t-sm k-t-c" x="212" y="274">Shipped</text>
+  <path class="k-line-ok" d="M249 269 H266" marker-end="url(#k-arrow-ok)"/>
+  <rect class="k-pod" x="270" y="254" width="75" height="30" rx="5"/>
+  <text class="k-t-sm k-t-c" x="307" y="274">shipped</text>
+  <text class="k-t-sm k-t-c" x="182" y="312">append only: replay to rebuild state</text>
+  <text class="k-t-sm k-t-c" x="182" y="355">the log is the truth, state is derived</text>
+
+  <rect class="k-panel" x="365" y="195" width="345" height="175" rx="10"/>
+  <text class="k-t k-t-b" x="380" y="219">4 CQRS</text>
+  <rect class="k-cp" x="380" y="245" width="120" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="440" y="268">write model</text>
+  <rect class="k-store" x="575" y="245" width="120" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="635" y="268">read model</text>
+  <path class="k-line-helm" d="M500 263 H573" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="537" y="254">events</text>
+  <path class="k-line" d="M440 306 V283" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="440" y="320">PlaceOrder</text>
+  <path class="k-line" d="M635 306 V283" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="635" y="320">order history page</text>
+  <text class="k-t-sm k-t-c" x="537" y="355">separate models for writing and reading</text>
+</svg>
+<figcaption>Four patterns that all get called event-driven. The first two are about what an event carries; the last two are about how a service stores and serves its own data. Pick each one on its own merits.</figcaption>
+</figure>
+
+<h3 id="event-notification">Event notification</h3>
+
+<p>The producer sends a small event that says something changed, usually just an identifier: <code>{"type": "OrderPlaced", "order": "ord_42"}</code>. Consumers that need details call the producer's API. This gives the loosest coupling to the event shape and the smallest messages, but it brings back a runtime dependency (shipping cannot work while the orders API is down) and it can flood the producer with call-backs when many consumers react at once. It suits signals such as "cache for product p_1 is stale" or "a new report is ready".</p>
+
+<h3 id="event-carried-state">Event-carried state transfer</h3>
+
+<p>The event carries everything consumers need: the order lines, prices, the delivery address. Consumers keep their own copy of the data they care about, so shipping keeps a local table of delivery addresses fed by <code>CustomerAddressChanged</code> events and never calls the customers service on its hot path. Availability and latency improve, and the producer no longer feels its consumers' load; the price is larger events, data duplicated across services, and copies that are briefly out of date. For a log that new services will replay to build their state, prefer this kind of "fat" event.</p>
+
+<h3 id="event-sourcing-arch">Event sourcing</h3>
+
+<p>Instead of storing the current state of an order and overwriting it, the service stores the sequence of events that happened to it and derives the state by replaying them. The current state is a fold over the history:</p>
+
+<pre class="code" data-lang="Python"><code>@dataclass(frozen=True)
+class OrderState:
+    status: str = "new"
+    lines: tuple = ()
+    paid: bool = False
+
+
+def apply(state: OrderState, event: dict) -&gt; OrderState:
+    """Pure function: old state + one event -&gt; new state. No I/O, no clock."""
+    match event["type"]:
+        case "OrderPlaced":
+            return replace(state, status="placed", lines=tuple(event["lines"]))
+        case "PaymentCaptured":
+            return replace(state, status="paid", paid=True)
+        case "OrderShipped":
+            return replace(state, status="shipped")
+    return state                      # unknown event types are ignored, not fatal
+
+
+history = [                           # the stream for ord_42, oldest first
+    {"type": "OrderPlaced", "lines": ["mug x2"]},
+    {"type": "PaymentCaptured", "amount": "24.00"},
+    {"type": "OrderShipped", "carrier": "acme-logistics"},
+]
+print(reduce(apply, history, OrderState()))
+print(reduce(apply, history[:2], OrderState()))   # the state as it was yesterday</code></pre>
+
+<pre class="output"><code>OrderState(status='shipped', lines=('mug x2',), paid=True)
+OrderState(status='paid', lines=('mug x2',), paid=True)</code></pre>
+
+<p>You gain a complete audit trail, the ability to answer "what did this order look like yesterday?", and the freedom to build new views by replaying history. You pay with schema evolution of events you can never delete, snapshots once streams grow long, and a model most developers find unfamiliar. Note that event sourcing is a decision <em>inside</em> one service: it does not require publishing those internal events to anyone. The mechanics (stores, snapshots, projections) are in <a href="../system-design/12-distributed-data-patterns.html#event-sourcing">event sourcing</a>; when it is the right data architecture is a question for <a href="13-data-architecture.html">Data architecture</a>.</p>
+
+<h3 id="cqrs-arch">Command query responsibility segregation</h3>
+
+<p><strong>CQRS</strong> (command query responsibility segregation, named by Greg Young around 2010 after Bertrand Meyer's command-query separation) uses different models for writing and for reading. Commands such as <code>PlaceOrder</code> go to a write model that enforces the rules; events then update one or more read models shaped for particular screens, such as the "my orders" page, which reads a denormalised table with one row per order and the latest status already worked out. It pairs naturally with event sourcing, but either works without the other. Use it where reads and writes have very different shapes or loads; elsewhere it doubles the code for no gain. See <a href="../system-design/12-distributed-data-patterns.html#cqrs">CQRS</a> for the mechanics.</p>
+
+<div class="callout tip">
+  <strong>Say which one you mean</strong>
+  <p>In a design review, replace "we will make it event-driven" with the specific choice: "orders publishes fat <code>OrderPlaced</code> events (event-carried state transfer); orders itself stays a normal CRUD service; the order history page is a CQRS read model". Each half of that sentence has different costs.</p>
+</div>
+
+<h2 id="choreography-orchestration">Choreography and orchestration</h2>
+
+<p>The topologies above have a twin pair of words that you will hear in every design meeting about workflows that span services. In <strong>choreography</strong>, each service knows which events to react to and which to emit, like dancers who each know their own steps; the overall dance is emergent. In <strong>orchestration</strong>, one component, the conductor, tells each service what to do and when. The shop's checkout in 2023 became a <em>saga</em>: a sequence of local transactions, each with a compensating action, that together place an order without a distributed transaction. The saga can be choreographed or orchestrated; the mechanics of sagas, including isolation problems and pivot transactions, are in <a href="../system-design/12-distributed-data-patterns.html#sagas">sagas</a>.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A failing payment, choreographed and orchestrated</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="m09-choreo-title">
+  <title id="m09-choreo-title">The same checkout saga with a declined payment, shown as choreography on the left, where services react to events on a bus, and as orchestration on the right, where an order orchestrator sends commands and records the state</title>
+  <text class="k-t k-t-b" x="20" y="24">Choreography</text>
+  <text class="k-t k-t-b" x="380" y="24">Orchestration</text>
+  <path class="k-line k-dash" d="M360 40 V300"/>
+
+  <path class="k-line" d="M95 100 V134"/>
+  <path class="k-line" d="M265 100 V134"/>
+  <path class="k-line" d="M95 206 V172"/>
+  <path class="k-line" d="M265 206 V172" data-show="5"/>
+  <rect class="k-pod" x="20" y="44" width="150" height="56" rx="8" data-cls="1:k-pod;2:k-box;4:k-pod-bad;5:k-box"/>
+  <text class="k-t k-t-b k-t-c" x="95" y="66">checkout</text>
+  <text class="k-t-sm k-t-c" x="95" y="86" data-text="1:emits OrderPlaced;2:waiting;4:hears PaymentFailed;5:unchanged">emits OrderPlaced</text>
+  <rect class="k-box" x="190" y="44" width="150" height="56" rx="8" data-cls="1:k-box;2:k-pod;3:k-box;4:k-pod-new;5:k-box"/>
+  <text class="k-t k-t-b k-t-c" x="265" y="66">inventory</text>
+  <text class="k-t-sm k-t-c" x="265" y="86" data-text="1:hears OrderPlaced;2:emits StockReserved;3:waiting;4:releases stock;5:unchanged">hears OrderPlaced</text>
+  <rect class="k-svc" x="20" y="136" width="320" height="34" rx="8"/>
+  <text class="k-t-sm k-t-mono k-t-c" x="180" y="158" data-text="1:bus: OrderPlaced;2:bus: StockReserved;3:bus: PaymentFailed;4:bus: PaymentFailed, 2 listeners;5:bus: + FraudCleared">bus: OrderPlaced</text>
+  <rect class="k-box" x="20" y="206" width="150" height="56" rx="8" data-cls="1:k-box;2:k-pod;3:k-pod-bad;4:k-box;5:k-pod-new"/>
+  <text class="k-t k-t-b k-t-c" x="95" y="228">payments</text>
+  <text class="k-t-sm k-t-c" x="95" y="248" data-text="1:waiting;2:hears StockReserved;3:emits PaymentFailed;4:done;5:waits FraudCleared">waiting</text>
+  <g data-show="5">
+    <rect class="k-pod-new" x="190" y="206" width="150" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="265" y="228">fraud check</text>
+    <text class="k-t-sm k-t-c" x="265" y="248">emits FraudCleared</text>
+  </g>
+  <text class="k-t-sm k-t-c" x="180" y="292" data-text="1:the flow is spread over the services;3:each service decides its own reaction;4:undo logic lives in two places;5:a new step changes payments too">the flow is spread over the services</text>
+
+  <path class="k-line" d="M490 136 L455 102" data-cls="1:k-line;2:k-line-helm;3:k-line;4:k-line-helm;5:k-line"/>
+  <path class="k-line" d="M590 136 L625 102" data-cls="1:k-line;3:k-line-bad;4:k-line"/>
+  <path class="k-line-helm" d="M490 192 L455 228" data-cls="1:k-line-helm;2:k-line;4:k-line-helm;5:k-line"/>
+  <path class="k-line-helm" d="M590 192 L625 228" data-show="5"/>
+  <rect class="k-box" x="380" y="44" width="150" height="56" rx="8" data-cls="1:k-box;2:k-pod;3:k-box;4:k-pod-new;5:k-box"/>
+  <text class="k-t k-t-b k-t-c" x="455" y="66">inventory</text>
+  <text class="k-t-sm k-t-c" x="455" y="86" data-text="1:waiting;2:ReserveStock: ok;3:waiting;4:ReleaseStock: ok;5:unchanged">waiting</text>
+  <rect class="k-box" x="550" y="44" width="150" height="56" rx="8" data-cls="1:k-box;3:k-pod-bad;4:k-box"/>
+  <text class="k-t k-t-b k-t-c" x="625" y="66">payments</text>
+  <text class="k-t-sm k-t-c" x="625" y="86" data-text="1:waiting;3:CapturePayment: no;4:done;5:unchanged">waiting</text>
+  <rect class="k-cp" x="440" y="136" width="200" height="56" rx="8" data-hl="4-5"/>
+  <text class="k-t k-t-b k-t-c" x="540" y="158">order orchestrator</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="540" y="178" data-text="1:state: STARTED;2:state: STOCK_RESERVED;3:state: PAYMENT_FAILED;4:state: CANCELLED;5:+ step: CheckFraud">state: STARTED</text>
+  <rect class="k-pod" x="380" y="230" width="150" height="56" rx="8" data-cls="1:k-pod;2:k-box;4:k-pod-new;5:k-box"/>
+  <text class="k-t k-t-b k-t-c" x="455" y="252">checkout</text>
+  <text class="k-t-sm k-t-c" x="455" y="272" data-text="1:starts the saga;2:waiting;4:told: cancelled;5:unchanged">starts the saga</text>
+  <g data-show="5">
+    <rect class="k-pod-new" x="550" y="230" width="150" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="625" y="252">fraud check</text>
+    <text class="k-t-sm k-t-c" x="625" y="272">new: CheckFraud</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Both start the same way: alice places <code>ord_43</code>. On the left, checkout emits <code>OrderPlaced</code> on the bus and inventory hears it. On the right, checkout asks the order orchestrator to start a saga.</li>
+  <li>Stock is reserved. Left: inventory emits <code>StockReserved</code>, which payments is listening for. Right: inventory replies to the <code>ReserveStock</code> command and the orchestrator records <code>STOCK_RESERVED</code>.</li>
+  <li>The card is declined. Left: payments emits <code>PaymentFailed</code>. Right: payments answers the <code>CapturePayment</code> command with a refusal and the orchestrator records <code>PAYMENT_FAILED</code>.</li>
+  <li>Compensation. Left: two services must each know to react to <code>PaymentFailed</code>, inventory by releasing stock and checkout by cancelling the order, so the undo logic is spread out. Right: the orchestrator sends <code>ReleaseStock</code>, marks the saga <code>CANCELLED</code> and tells checkout. One place to read, test and monitor.</li>
+  <li>The business adds a fraud check before payment. Left: a new service emits <code>FraudCleared</code>, and payments must change to wait for it, so the change touches two teams. Right: the orchestrator's workflow gains a <code>CheckFraud</code> step and no existing service changes.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Question</th><th>Choreography</th><th>Orchestration</th></tr></thead>
+  <tbody>
+    <tr><td>Where is the workflow?</td><td>Implicit, spread across subscribers</td><td>Explicit, in one definition you can read</td></tr>
+    <tr><td>Coupling</td><td>Services couple to event contracts</td><td>The orchestrator couples to every participant's commands</td></tr>
+    <tr><td>Single point of failure</td><td>None beyond the broker</td><td>The orchestrator (run it on a durable engine)</td></tr>
+    <tr><td>Compensation</td><td>Each service reacts to failure events</td><td>The orchestrator runs undo steps in order</td></tr>
+    <tr><td>"Where is ord_43 now?"</td><td>Reconstruct from logs and traces</td><td>Ask the orchestrator</td></tr>
+    <tr><td>Best for</td><td>Short flows, two or three steps, independent reactions, crossing team or company boundaries</td><td>Long flows, strict order, timeouts, human steps, many failure paths</td></tr>
+  </tbody>
+</table>
+
+<p>Real systems: Netflix built and open-sourced the Conductor orchestration engine in 2016 to replace complex peer-to-peer choreography in its content pipelines; Uber built Cadence for the same reason, and its authors founded Temporal in 2019. The common hybrid is to <strong>orchestrate inside a bounded context and choreograph between contexts</strong>: the checkout team runs an orchestrated saga, and the rest of the company hears only <code>OrderConfirmed</code> or <code>OrderCancelled</code>. Bounded contexts are explained in <a href="12-domain-driven-design.html">Domain-driven design</a>.</p>
+
+<h2 id="event-contracts">Events as contracts: schemas, CloudEvents and AsyncAPI</h2>
+
+<p>In an event-driven system the event is the API. Other teams build on its name, its fields and their meaning, and unlike an HTTP API the producer cannot see who depends on it. Treat events with the care you give public APIs: a schema, a version, an owner, documentation, and a compatibility rule.</p>
+
+<h3 id="envelope">One envelope for every event</h3>
+
+<p><strong>CloudEvents</strong> is a CNCF specification (version 1.0 in 2019; the project graduated in January 2024) that standardises the envelope around an event and leaves the payload to you. Four attributes are required: <code>specversion</code>, <code>id</code> (unique per source, so consumers can deduplicate), <code>source</code> and <code>type</code>; <code>subject</code>, <code>time</code>, <code>datacontenttype</code> and <code>dataschema</code> are optional, and extensions such as the distributed-tracing <code>traceparent</code> can be added. The shop's <code>OrderPlaced</code> in structured mode, envelope and data together in one JSON document:</p>
+
+<pre class="code" data-lang="JSON"><code>{
+  "specversion": "1.0",
+  "id": "evt_0001",
+  "source": "https://api.shop.example/v1/checkout",
+  "type": "example.shop.order.placed",
+  "subject": "ord_42",
+  "time": "2026-12-15T09:30:00Z",
+  "datacontenttype": "application/json",
+  "dataschema": "https://schemas.shop.example/orders/order-placed/1.json",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "data": {
+    "orderId": "ord_42",
+    "customer": "alice",
+    "lines": [{ "sku": "mug", "qty": 2, "unitPrice": "12.00" }],
+    "total": "24.00",
+    "currency": "EUR"
+  }
+}</code></pre>
+
+<p>On Kafka the shop uses binary mode instead: the attributes travel as record headers named <code>ce_id</code>, <code>ce_type</code>, <code>ce_source</code> and <code>ce_specversion</code>, the payload is just the <code>data</code> object, and the record key is <code>ord_42</code> so that all events for one order land in the same partition and stay in order. The APIs track shows both modes over HTTP (<a href="../apis/02-api-styles.html#cloudevents">CloudEvents</a>).</p>
+
+<h3 id="asyncapi">Describing event APIs with AsyncAPI 3.0</h3>
+
+<p><strong>AsyncAPI</strong> is to event-driven APIs what OpenAPI is to HTTP APIs: a YAML or JSON document that describes servers, channels, messages and the operations one application performs. Version 3.0 (December 2023) separates channels from operations, so the same channel can appear in the producer's document with <code>action: send</code> and in each consumer's document with <code>action: receive</code>. The checkout service's contract:</p>
+
+<pre class="yaml" data-file="checkout-asyncapi.yaml"><code>asyncapi: 3.0.0
+info:
+  title: Checkout events
+  version: 1.2.0
+  description: Facts the checkout service publishes about orders.
+servers:
+  production:
+    host: kafka.shop.example:9092
+    protocol: kafka
+channels:
+  orders:
+    address: shop.orders
+    messages:
+      orderPlaced:
+        $ref: '#/components/messages/OrderPlaced'
+operations:
+  publishOrderPlaced:
+    action: send
+    channel:
+      $ref: '#/channels/orders'
+    messages:
+      - $ref: '#/channels/orders/messages/orderPlaced'
+components:
+  messages:
+    OrderPlaced:
+      name: OrderPlaced
+      title: An order was placed
+      contentType: application/json
+      headers:
+        type: object
+        required: [ce_id, ce_type, ce_source, ce_specversion]
+        properties:
+          ce_type:
+            type: string
+            const: example.shop.order.placed
+      payload:
+        $ref: '#/components/schemas/OrderPlacedData'
+  schemas:
+    OrderPlacedData:
+      type: object
+      required: [orderId, customer, lines, total, currency]
+      properties:
+        orderId: { type: string, examples: [ord_42] }
+        customer: { type: string, examples: [alice] }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [sku, qty]
+            properties:
+              sku: { type: string }
+              qty: { type: integer, minimum: 1 }
+        total: { type: string, pattern: '^[0-9]+\.[0-9]{2}$' }
+        currency: { type: string, examples: [EUR] }</code></pre>
+
+<p>From a document like this, tools generate documentation, code and test stubs (<a href="../apis/02-api-styles.html#asyncapi">AsyncAPI in the APIs track</a>). Around it, architects add three things:</p>
+
+<ul>
+  <li><strong>A schema registry</strong> (Confluent Schema Registry, Apicurio Registry, AWS Glue Schema Registry, the EventBridge schema registry) that stores every version and rejects a producer's new schema if it breaks the agreed compatibility mode. Backward-compatible changes, such as adding an optional field, are the default; anything else is a new event type. The rules are in <a href="../system-design/10-messaging-streaming.html#schemas">schemas and evolution</a>.</li>
+  <li><strong>An event catalogue</strong> that lists every event, its owner, its schema and its consumers (EventCatalog is an open-source option), so a team can find out who will break before it changes anything.</li>
+  <li><strong>Ownership</strong>: one team owns each event type, and only that team publishes it. A topic that three services write to is a shared database in disguise.</li>
+</ul>
+
+<h2 id="event-infrastructure">The event infrastructure</h2>
+
+<p>The architectural style does not depend on a product, but the product shapes what is cheap. Two models dominate. A <strong>message broker</strong> routes each message to queues and deletes it once a consumer acknowledges it; a <strong>log</strong> appends events to partitions and keeps them for a retention period, and each consumer tracks its own position, so many consumers, including new ones, can read the same history. How each works inside is in <a href="../system-design/10-messaging-streaming.html#kafka">Kafka</a> and <a href="../system-design/10-messaging-streaming.html#rabbitmq">RabbitMQ</a>.</p>
+
+<table>
+  <thead><tr><th>System</th><th>Model</th><th>What it makes easy</th></tr></thead>
+  <tbody>
+    <tr><td>Apache Kafka (LinkedIn, open-sourced 2011; 4.0 in March 2025 runs only in KRaft mode, without ZooKeeper)</td><td>Partitioned, replicated log</td><td>Replay, many independent consumer groups, very high throughput, event-carried state and stream processing</td></tr>
+    <tr><td>RabbitMQ (2007; 4.0 in 2024 replaced classic mirrored queues with quorum queues)</td><td>Broker: exchanges route to queues (AMQP 0-9-1), plus streams</td><td>Flexible routing by key or header, per-message acknowledgement, work queues, request-reply</td></tr>
+    <tr><td>Amazon EventBridge (2019)</td><td>Serverless event bus with rules</td><td>Content-based routing to AWS targets, SaaS event sources, schema registry, archive and replay</td></tr>
+    <tr><td>Azure Event Grid, Service Bus and Event Hubs; Google Cloud Pub/Sub and Eventarc</td><td>Managed buses, brokers and streams</td><td>The same shapes as managed services (<a href="../cloud/services.html#integration">compared in the Cloud track</a>)</td></tr>
+    <tr><td>Apache Pulsar, NATS JetStream, Redis Streams (Redis 5.0, 2018)</td><td>Logs with consumer groups</td><td>Multi-tenancy and tiered storage (Pulsar), lightweight edge messaging (NATS), a small stream next to a cache (Redis); the lab uses Redis Streams</td></tr>
+  </tbody>
+</table>
+
+<h2 id="reactive">Reactive systems</h2>
+
+<p>Think of a good restaurant on a Saturday night. It answers the phone promptly even when it cannot seat you ("forty minutes, shall I book you?"). Extra cooks come in when it is busy and go home when it is quiet. When the fryer breaks, the kitchen keeps sending out everything that does not need the fryer. And the staff coordinate through tickets on a rail, not by shouting across the room. Those four behaviours are the four traits of a reactive system.</p>
+
+<h3 id="reactive-manifesto">The Reactive Manifesto</h3>
+
+<p>The <strong>Reactive Manifesto</strong>, written by Jonas Bonér, Dave Farley, Roland Kuhn and Martin Thompson (first published in 2013, version 2.0 in September 2014), describes the properties a system needs to stay usable under load and failure. It is short, and it deliberately describes properties, not technologies.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="m09-reactive-title m09-reactive-desc">
+  <title id="m09-reactive-title">The four traits of a reactive system</title>
+  <desc id="m09-reactive-desc">Message driven sits at the bottom and supports elastic on the left and resilient on the right, which together support responsive at the top. Each trait has a shop example: fast pages at peak, more consumers during a sale, carts keep working while payments is down, order events on a log.</desc>
+  <path class="k-line-helm" d="M280 220 L232 172" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M440 220 L488 172" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M360 220 V74" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-ok" d="M200 120 L298 74" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line-ok" d="M520 120 L422 74" marker-end="url(#k-arrow-ok)"/>
+  <path class="k-line k-dash" d="M242 145 H478"/>
+  <rect class="k-pod" x="260" y="20" width="200" height="52" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="42">Responsive</text>
+  <text class="k-t-sm k-t-c" x="360" y="61">answers in time, every time</text>
+  <rect class="k-pod-new" x="40" y="120" width="200" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="140" y="141">Elastic</text>
+  <text class="k-t-sm k-t-c" x="140" y="160">scales with the load</text>
+  <rect class="k-pod-new" x="480" y="120" width="200" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="580" y="141">Resilient</text>
+  <text class="k-t-sm k-t-c" x="580" y="160">stays responsive in failure</text>
+  <rect class="k-svc" x="260" y="222" width="200" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="243">Message driven</text>
+  <text class="k-t-sm k-t-c" x="360" y="262">asynchronous messages</text>
+  <text class="k-t-sm k-t-b" x="40" y="44">the value</text>
+  <text class="k-t-sm k-t-b" x="40" y="246">the means</text>
+  <text class="k-t-sm" x="476" y="50">shop: fast pages even at peak</text>
+  <text class="k-t-sm k-t-c" x="140" y="196">shop: more consumers in a sale</text>
+  <text class="k-t-sm k-t-c" x="590" y="196">shop: carts work, payments down</text>
+  <text class="k-t-sm" x="476" y="250">shop: OrderPlaced on a log</text>
+</svg>
+<figcaption>Message-driven communication is the means; elasticity and resilience are the form; responsiveness is the value users feel. The dashed line says that elasticity and resilience reinforce each other: a system that can add capacity can also replace failed capacity.</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>Responsive</dt><dd>The system answers within a consistent, bounded time, including when the answer is "not now". Responsiveness is what users experience; the other three traits exist to protect it.</dd>
+  <dt>Resilient</dt><dd>It stays responsive when parts fail, through replication, containment, isolation and delegation: failures are kept inside a component and handled by another one (a supervisor), not passed to the caller. The patterns are in <a href="../system-design/13-resilience-patterns.html">Resilience and fault tolerance</a>.</dd>
+  <dt>Elastic</dt><dd>It stays responsive as load changes, by adding and removing resources, which requires no central bottleneck and no contended shared state.</dd>
+  <dt>Message driven</dt><dd>Components interact through asynchronous messages, which gives loose coupling, isolation and location transparency, and makes <strong>back-pressure</strong> possible: a consumer can signal that it is full instead of being flooded.</dd>
+</dl>
+
+<h3 id="reactive-programming">Reactive systems and reactive programming</h3>
+
+<p>Do not confuse a <em>reactive system</em> (an architecture with the four traits) with <em>reactive programming</em> (a coding style built on asynchronous streams of values). The second is one way to build the first. The <strong>Reactive Streams</strong> specification (1.0 in 2015) standardised asynchronous stream processing with non-blocking back-pressure on the Java virtual machine: a subscriber requests <em>n</em> items and the publisher may send no more than that. Java 9 (2017) adopted the same interfaces as <code>java.util.concurrent.Flow</code>, and they are implemented by RxJava, Project Reactor (the engine of Spring WebFlux) and Akka Streams and Pekko Streams.</p>
+
+<p>Back-pressure is the idea that matters most for architects, and it needs no library: a <em>bounded</em> buffer between a fast producer and a slow consumer. In Python a bounded <code>asyncio.Queue</code> makes the producer wait when the consumer falls behind, instead of letting memory grow until the process dies:</p>
+
+<pre class="code" data-lang="Python"><code>async def producer(q: asyncio.Queue) -&gt; None:
+    for n in range(1, 7):
+        await q.put(f"OrderPlaced ord_{40 + n}")   # waits here while the queue is full
+        print(f"produced ord_{40 + n} (queue size {q.qsize()})")
+
+
+async def consumer(q: asyncio.Queue) -&gt; None:
+    while True:
+        event = await q.get()
+        await asyncio.sleep(0.1)                     # a slow downstream call
+        print(f"   consumed {event.split()[1]}")
+        q.task_done()
+
+
+async def main() -&gt; None:
+    q: asyncio.Queue = asyncio.Queue(maxsize=2)      # bounded: the back-pressure
+    worker = asyncio.create_task(consumer(q))
+    await producer(q)
+    await q.join()
+    worker.cancel()</code></pre>
+
+<pre class="output"><code>produced ord_41 (queue size 1)
+produced ord_42 (queue size 2)
+produced ord_43 (queue size 2)
+   consumed ord_41
+produced ord_44 (queue size 2)
+   consumed ord_42
+produced ord_45 (queue size 2)
+   consumed ord_43
+produced ord_46 (queue size 2)
+   consumed ord_44
+   consumed ord_45
+   consumed ord_46</code></pre>
+
+<p>Between services the same idea appears as consumer lag on a log (the log is the buffer and consumers pull at their own pace), as prefetch limits on a broker, and as HTTP 429 or 503 responses with <code>Retry-After</code> at the edge. See <a href="../system-design/10-messaging-streaming.html#back-pressure">back-pressure</a> and <a href="../system-design/13-resilience-patterns.html#load-shedding">load shedding</a>.</p>
+
+<div class="callout">
+  <strong>Reactive programming is not required</strong>
+  <p>Teams adopted reactive frameworks mainly to serve many concurrent requests without one thread each. Java 21 (2023) made virtual threads standard, and Python, C#, JavaScript and Kotlin have <code>async</code>/<code>await</code>, so plain sequential-looking code now scales well too. Choose reactive streams when you genuinely process streams with back-pressure, not as the default way to write a web handler. The reactive <em>system</em> traits stay valuable whichever style you use.</p>
+</div>
+
+<h2 id="actor-model">The actor model</h2>
+
+<p>Picture an office where everyone has an in-tray and a private notebook. Nobody may read or write anyone else's notebook. To get something done you write a memo and drop it in a colleague's in-tray; they deal with their memos strictly one at a time, update their own notebook, and may send memos of their own or hire an assistant. If someone collapses, their manager does not panic: a temp sits down, reads the copy of the notebook kept in the filing cabinet and carries on with the next memo.</p>
+
+<h3 id="actor-how">What an actor is</h3>
+
+<p>The <strong>actor model</strong> (Carl Hewitt, Peter Bishop and Richard Steiger, 1973) is a model of concurrent computation in which the <strong>actor</strong> is the only unit. An actor has an address, a <strong>mailbox</strong> and private state. When it processes a message it can do three things: send messages to actors whose addresses it knows, create new actors, and decide how it will handle the next message (change its state). Because an actor handles one message at a time and nobody else can touch its state, there are no locks and no data races inside an actor; concurrency comes from having very many actors. Addresses are location-transparent, so the actor at the other end may live in the same process or on another machine.</p>
+
+<p>Erlang added the idea that made actors famous for reliability: <strong>supervision</strong>. Actors are arranged in supervision trees; when one fails, it does not try to defend itself with layers of error handling, it crashes, and its supervisor restarts it in a known good state ("let it crash", Joe Armstrong's phrase). Persistent actors rebuild their state after a restart by replaying a journal of the events they accepted, which is event sourcing at the scale of one entity.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A cart actor working through its mailbox</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="m09-actor-title">
+  <title id="m09-actor-title">Senders drop messages into a cart actor's mailbox; the actor processes them one at a time, replies to a GetLines request, crashes on a poison message and is restarted by its supervisor, which replays the journal</title>
+  <use href="#i-team" x="48" y="96" width="44" height="44" class="i-helm"/>
+  <text class="k-t-sm k-t-b k-t-c" x="70" y="160">senders</text>
+  <text class="k-t-sm k-t-c" x="70" y="178">tell(): no waiting</text>
+  <path class="k-line" d="M120 128 H158" marker-end="url(#k-arrow)"/>
+
+  <text class="k-t-sm k-t-b k-t-c" x="230" y="42">mailbox (FIFO)</text>
+  <rect class="k-node" x="160" y="50" width="140" height="204" rx="8"/>
+  <g data-show="-1">
+    <rect class="k-pod-new" x="170" y="214" width="120" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c" x="230" y="234">AddItem mug</text>
+  </g>
+  <g data-show="-2" data-pos="1:0,0;2:0,38">
+    <rect class="k-pod-new" x="170" y="176" width="120" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c" x="230" y="196">AddItem towel 2</text>
+  </g>
+  <g data-show="-3" data-pos="1:0,0;2:0,38;3:0,76">
+    <rect class="k-pod-new" x="170" y="138" width="120" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c" x="230" y="158">GetLines (ask)</text>
+  </g>
+  <g data-show="-4" data-pos="1:0,0;2:0,38;3:0,76;4:0,114">
+    <rect class="k-pod-new" x="170" y="100" width="120" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c" x="230" y="120">AddItem towel -5</text>
+  </g>
+  <g data-show="-6" data-pos="1:0,0;2:0,38;3:0,76;4:0,114;5:0,152">
+    <rect class="k-pod-new" x="170" y="62" width="120" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c" x="230" y="82">AddItem mug</text>
+  </g>
+  <path class="k-line-helm" d="M300 229 L368 196" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-cp" x="380" y="14" width="170" height="50" rx="8" data-hl="5-6"/>
+  <text class="k-t k-t-b k-t-c" x="465" y="34">supervisor</text>
+  <text class="k-t-sm k-t-c" x="465" y="54" data-text="1:watching the actor;5:sees the crash;6:restarts, replays">watching the actor</text>
+  <path class="k-line k-dash" d="M465 64 V108" data-cls="1:k-line k-dash;5:k-line-bad;6:k-line-ok"/>
+
+  <rect class="k-pod" x="370" y="110" width="190" height="110" rx="12" data-cls="1:k-pod;5:k-pod-bad;6:k-pod-new;7:k-pod" data-hl="2-4,7"/>
+  <text class="k-t k-t-b k-t-c" x="465" y="134">cart actor: alice</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="465" y="166" data-text="1:state: empty;2:state: mug 1;3:state: mug 1, towel 2;5:state: lost;6:state: mug 1, towel 2;7:state: mug 2, towel 2">state: empty</text>
+  <text class="k-t-sm k-t-c" x="465" y="194" data-text="1:now: idle;2:now: AddItem mug;3:now: AddItem towel 2;4:now: GetLines;5:now: AddItem towel -5;6:now: replaying journal;7:now: AddItem mug">now: idle</text>
+  <path class="k-line" d="M465 220 V232"/>
+  <rect class="k-store" x="370" y="234" width="190" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="465" y="257" data-text="1:journal: empty;2:journal: 1 add;3:journal: 2 adds;7:journal: 3 adds">journal: empty</text>
+
+  <path class="k-line-ok" d="M560 150 H588" marker-end="url(#k-arrow-ok)" data-show="4"/>
+  <rect class="k-box" x="590" y="120" width="120" height="56" rx="8" data-cls="1:k-box;4:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="650" y="142">asker</text>
+  <text class="k-t-sm k-t-c" x="650" y="162" data-text="1:no reply yet;4:mug 1, towel 2;5:got its reply">no reply yet</text>
+</svg>
+<ol class="anim-steps">
+  <li>Five messages arrive for alice's cart from different tasks. Senders <em>tell</em>: they drop the message in the mailbox and carry on without waiting. The mailbox keeps them in arrival order.</li>
+  <li>The actor takes the first message, <code>AddItem mug</code>, and updates its private state. It records the accepted change in its journal. Nobody else can see or touch the state, so no lock is needed.</li>
+  <li>Next, <code>AddItem towel 2</code>. Even if a thousand senders are active at once, the cart changes one message at a time, so no update is ever lost.</li>
+  <li><code>GetLines</code> is an <em>ask</em>: the message carries a reply address (a future). The actor replies with a copy of its state, never a reference to it.</li>
+  <li>A poison message, <code>AddItem towel -5</code>, makes the actor throw. It does not try to patch itself up: it crashes, and its in-memory state is gone. The supervisor is notified.</li>
+  <li>The supervisor restarts the actor, which rebuilds its state by replaying its journal. The rest of the mailbox is untouched.</li>
+  <li>Processing continues with the next message. Callers saw one failed message, not a broken cart, and no other customer's cart was affected.</li>
+</ol>
+</figure>
+
+<h3 id="actor-example">Example: the shop's cart as an actor</h3>
+
+<p>The lab builds this actor with <code>asyncio</code>: the mailbox is an <code>asyncio.Queue</code>, <code>tell</code> puts a message on it, <code>ask</code> sends a message carrying a future and awaits it, and a supervisor task restarts the loop after a crash. The heart of it:</p>
+
+<pre class="code" data-lang="Python"><code>class CartActor:
+    def __init__(self, customer: str) -&gt; None:
+        self.customer = customer
+        self.mailbox: asyncio.Queue = asyncio.Queue()
+        self.journal: list[AddItem] = []      # events this actor has accepted
+        self.lines: dict[str, int] = {}       # private state: only run() touches it
+
+    def tell(self, msg) -&gt; None:
+        self.mailbox.put_nowait(msg)
+
+    async def ask(self, make_msg):
+        reply = asyncio.get_running_loop().create_future()
+        self.tell(make_msg(reply))
+        return await reply
+
+    async def run(self) -&gt; None:
+        while True:
+            msg = await self.mailbox.get()       # one message at a time
+            match msg:
+                case AddItem(sku, qty):
+                    if qty &lt;= 0:
+                        raise ValueError(f"bad quantity {qty} for {sku}")
+                    self.lines[sku] = self.lines.get(sku, 0) + qty
+                    self.journal.append(msg)
+                case GetLines(reply):
+                    reply.set_result(dict(self.lines))   # a copy, never the dict itself</code></pre>
+
+<p>In Erlang, where actors are lightweight processes, the same cart is a <code>gen_server</code> from OTP (the Open Telecom Platform library). Note that there is no error handling for a bad quantity: no clause matches, the process crashes, and its supervisor restarts it.</p>
+
+<pre class="code" data-lang="Erlang"><code>-module(cart).
+-behaviour(gen_server).
+-export([start_link/1, add/3, lines/1]).
+-export([init/1, handle_call/3, handle_cast/2]).
+
+start_link(Customer) -&gt;
+    gen_server:start_link(?MODULE, Customer, []).
+
+%% tell: asynchronous, the caller does not wait
+add(Cart, Sku, Qty) -&gt;
+    gen_server:cast(Cart, {add, Sku, Qty}).
+
+%% ask: a synchronous call that waits for the reply
+lines(Cart) -&gt;
+    gen_server:call(Cart, lines).
+
+init(_Customer) -&gt;
+    {ok, #{}}.
+
+%% No clause matches a quantity of zero or less, so the process crashes
+%% and its supervisor restarts it: "let it crash".
+handle_cast({add, Sku, Qty}, Lines) when Qty &gt; 0 -&gt;
+    {noreply, maps:update_with(Sku, fun(N) -&gt; N + Qty end, Qty, Lines)}.
+
+handle_call(lines, _From, Lines) -&gt;
+    {reply, Lines, Lines}.</code></pre>
+
+<p>Microsoft Orleans calls its actors <strong>grains</strong> and makes them <em>virtual</em>: a grain always exists logically, the runtime activates it on some server on first use and deactivates it when idle, and callers address it by key without knowing where it runs. The shop's cart in C#:</p>
+
+<pre class="code" data-lang="C#"><code>public interface ICartGrain : IGrainWithStringKey
+{
+    Task AddItem(string sku, int qty);
+    Task&lt;IReadOnlyDictionary&lt;string, int&gt;&gt; GetLines();
+}
+
+public sealed class CartGrain : Grain, ICartGrain
+{
+    private readonly Dictionary&lt;string, int&gt; _lines = new();
+
+    // Orleans runs one call at a time per grain activation, so no locks are needed.
+    public Task AddItem(string sku, int qty)
+    {
+        _lines[sku] = _lines.GetValueOrDefault(sku) + qty;
+        return Task.CompletedTask;
+    }
+
+    public Task&lt;IReadOnlyDictionary&lt;string, int&gt;&gt; GetLines() =&gt;
+        Task.FromResult&lt;IReadOnlyDictionary&lt;string, int&gt;&gt;(new Dictionary&lt;string, int&gt;(_lines));
+}
+
+// Caller: the grain for "alice" is activated on first use, on whichever silo the runtime picks.
+var cart = grainFactory.GetGrain&lt;ICartGrain&gt;("alice");
+await cart.AddItem("mug", 2);</code></pre>
+
+<h3 id="actor-systems">Real systems built on actors</h3>
+
+<ul>
+  <li><strong>Erlang/OTP at Ericsson.</strong> Erlang was created at Ericsson's computer science laboratory from 1986 for telephone switches that must never stop, and open-sourced in 1998; OTP supplies the supervisors, generic servers and hot code upgrades. Ericsson's AXD301 ATM switch (1998) is the classic example.</li>
+  <li><strong>WhatsApp</strong> built its chat servers on Erlang/OTP running on FreeBSD; in 2012 its engineers reported more than two million concurrent connections on a single server, each connection handled by lightweight Erlang processes.</li>
+  <li><strong>Elixir</strong> (José Valim, 2012) runs on the same BEAM virtual machine; Discord's engineering blog described scaling its Elixir chat backend in 2017.</li>
+  <li><strong>Akka</strong> (Jonas Bonér, 2009) brought actors, supervision, clustering, sharding and persistence to the JVM in Scala and Java. In <strong>September 2022</strong> Lightbend moved Akka from the Apache 2.0 licence to the Business Source License 1.1 (from Akka 2.7), under which production use needs a commercial licence and each release converts to Apache 2.0 after three years.</li>
+  <li><strong>Apache Pekko</strong> is the community fork of Akka 2.6, the last Apache-licensed version; it entered the Apache Incubator in 2022, shipped 1.0 in 2023 and became an Apache top-level project in March 2024. Apache Flink moved its internal messaging from Akka to Pekko.</li>
+  <li><strong>Microsoft Orleans</strong> came out of Microsoft Research (the virtual actor paper, 2014), ran the cloud services of the Halo games and was open-sourced in 2015; it is part of .NET's open-source ecosystem today.</li>
+  <li>Others: Dapr's virtual actors (for any language over HTTP or gRPC), Ray actors in Python for distributed AI workloads, and Proto.Actor for Go and .NET.</li>
+</ul>
+
+<h3 id="actor-tradeoffs">When to use actors, and the trade-offs</h3>
+
+<p>Use actors when a system has many independent, long-lived, stateful things that receive concurrent messages: shopping carts and sessions, chat rooms and presence, game matches, IoT devices, trading accounts, rate limiters per customer. Avoid them for plain request-response CRUD, for work that needs transactions across many entities at once, and for analytics, where a database or a stream processor fits better.</p>
+
+<table>
+  <thead><tr><th>Quality attribute</th><th>Rating</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Concurrency safety</td><td>High</td><td>One message at a time per actor; no shared mutable state</td></tr>
+    <tr><td>Scalability</td><td>High</td><td>Millions of small actors spread across a cluster; sharding by entity key</td></tr>
+    <tr><td>Fault tolerance</td><td>High</td><td>Supervision contains failures to one actor</td></tr>
+    <tr><td>Latency for hot entities</td><td>High (good)</td><td>State lives in memory next to the logic that changes it</td></tr>
+    <tr><td>Simplicity and debuggability</td><td>Low</td><td>Asynchronous message flows are hard to trace; new mental model</td></tr>
+    <tr><td>Cross-entity consistency</td><td>Low</td><td>No transactions across actors; you coordinate with messages and sagas</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <strong>Common mistakes</strong>
+  <p>Blocking inside an actor (a slow database call stalls its whole mailbox; make the call asynchronous and send yourself the result as a message). Chains of <em>ask</em> calls between actors that recreate synchronous request-response with extra steps, and deadlock when two actors ask each other. Unbounded mailboxes, which hide overload until memory runs out. Actors so fine-grained that the messaging costs more than the work. And assuming messages are delivered exactly once: between machines, actor messaging is at-most-once unless you add acknowledgements and deduplication.</p>
+</div>
+
+<h2 id="stream-processing">Stream processing architecture</h2>
+
+<p>Counting suitcases at the end of the day tells you how many travelled; a scanner on the conveyor tells you, while it matters, that a bag is heading for the wrong plane. Batch processing answers questions about data at rest; <strong>stream processing</strong> runs continuous queries over events as they arrive and emits results while they are still useful.</p>
+
+<p>Architecturally, a stream processor is a consumer that keeps <em>state</em> (counts, joins, windows) and publishes new events or updates tables. Because it reads from and writes to a log, it composes: one processor's output stream is another's input. The building blocks, windows, event time and watermarks, and exactly-once state, are taught in <a href="../system-design/10-messaging-streaming.html#stream-processing">stream processing</a> and <a href="../system-design/10-messaging-streaming.html#windows">windows</a>; whether a whole data platform should be stream-first (the Kappa architecture) is a question for <a href="13-data-architecture.html">Data architecture</a>.</p>
+
+<p><strong>Example on the shop.</strong> Two continuous jobs read <code>shop.order-lines</code>: a "trending now" job that counts units per product in five-minute windows for the home page, and a fraud job that flags a card used for more than five orders in ten minutes and publishes <code>FraudSuspected</code>, which the checkout orchestrator listens to. The trending job in Flink SQL:</p>
+
+<pre class="code" data-lang="SQL"><code>CREATE TABLE order_lines (
+  order_id   STRING,
+  sku        STRING,
+  qty        INT,
+  placed_at  TIMESTAMP(3),
+  WATERMARK FOR placed_at AS placed_at - INTERVAL '10' SECOND
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'shop.order-lines',
+  'properties.bootstrap.servers' = 'kafka.shop.example:9092',
+  'format' = 'json',
+  'scan.startup.mode' = 'latest-offset'
+);
+
+-- Units per product in tumbling five-minute windows, by event time.
+SELECT window_start, sku, SUM(qty) AS units
+FROM TABLE(TUMBLE(TABLE order_lines, DESCRIPTOR(placed_at), INTERVAL '5' MINUTES))
+GROUP BY window_start, window_end, sku;</code></pre>
+
+<p>The same count with the Kafka Streams library, which runs inside an ordinary Java service instead of on a separate cluster:</p>
+
+<pre class="code" data-lang="Java"><code>StreamsBuilder builder = new StreamsBuilder();
+builder.stream("shop.order-lines", Consumed.with(Serdes.String(), Serdes.String()))
+       .groupBy((orderId, sku) -&gt; sku, Grouped.with(Serdes.String(), Serdes.String()))
+       .windowedBy(TimeWindows.ofSizeWithNoGrace(Duration.ofMinutes(5)))
+       .count()
+       .toStream((window, count) -&gt; window.key())
+       .to("shop.trending", Produced.with(Serdes.String(), Serdes.Long()));</code></pre>
+
+<p>Real systems: Kafka Streams shipped with Kafka 0.10 in 2016 and is a library, so it scales by running more instances of your service; Apache Flink grew out of the Stratosphere research project at TU Berlin, is a cluster runtime with checkpointed state, and reached 2.0 in March 2025; Alibaba contributed its Flink fork, Blink, back to the project in 2019. Others are Spark Structured Streaming, Apache Beam on Google Cloud Dataflow, ksqlDB, and streaming databases such as RisingWave and Materialize. Use stream processing when the value of an answer decays in minutes (fraud, stock alerts, personalisation, monitoring); use batch when tomorrow is soon enough, because batch is simpler to run and to correct.</p>
+
+<div class="callout warn">
+  <strong>Common mistakes</strong>
+  <p>Windowing by processing time when the business means event time, so late mobile events land in the wrong window. State that grows forever because joins and windows have no expiry. Using a stream processor as the system of record. And building a streaming pipeline for a report someone reads once a week.</p>
+</div>
+
+<h2 id="space-based">Space-based architecture</h2>
+
+<p>When a famous band's tickets go on sale, a stadium box office with one ledger and one queue would collapse. Imagine instead dozens of pop-up booths, each with its own copy of the seating chart on a whiteboard, phoning each other whenever a seat sells so every whiteboard stays current, while a clerk in the back copies the day's sales into the official ledger at leisure. Customers never wait for the ledger. That is space-based architecture.</p>
+
+<h3 id="space-based-what">What it is and where the name comes from</h3>
+
+<p><strong>Space-based architecture</strong> removes the database from the request path to get near-unlimited, elastic scalability for spiky loads. The name comes from <strong>tuple spaces</strong>: David Gelernter's Linda coordination language (1985) let processes communicate by writing tuples into a shared associative memory (<code>out</code>), reading them (<code>rd</code>) and taking them (<code>in</code>), without knowing about each other. Sun's JavaSpaces (1998, part of Jini) brought the idea to Java, and GigaSpaces built a commercial platform on it. Mark Richards described the modern style, built on in-memory data grids, in 2015. Its parts:</p>
+
+<dl class="terms">
+  <dt>Processing unit</dt><dd>A deployable that contains the application logic <em>and</em> an in-memory copy of the data it needs. Many identical units run at once.</dd>
+  <dt>Virtualised middleware</dt><dd>The <strong>messaging grid</strong> routes each request to a unit; the <strong>data grid</strong> replicates changes between units' in-memory data; the <strong>processing grid</strong> coordinates a request that needs several kinds of unit; the <strong>deployment manager</strong> starts and stops units as load changes.</dd>
+  <dt>Data pumps, writers and readers</dt><dd>Changes flow asynchronously through a data pump (usually a queue) to a data writer that updates the database. A data reader loads data from the database into the grid at start-up or after a failure. The database is the system of record, but nothing waits for it.</dd>
+</dl>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 345" role="img" aria-labelledby="m09-space-title m09-space-desc">
+  <title id="m09-space-title">Space-based architecture: processing units, the data grid and the data pump</title>
+  <desc id="m09-space-desc">Shoppers reach a messaging grid that routes each request to one of three processing units. Each unit holds app logic and in-memory data. A data grid replicates changes between the units. Below it, a data pump carries changes asynchronously to a data writer and on to the database, and a data reader loads the grid from the database at start-up.</desc>
+  <use href="#i-team" x="20" y="30" width="44" height="44" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="42" y="90">shoppers</text>
+  <path class="k-line" d="M66 52 H88" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="90" y="30" width="610" height="44" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="395" y="57">messaging grid: routes each request to a processing unit</text>
+  <path class="k-line" d="M175 74 V98" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M400 74 V98" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M625 74 V98" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-node" x="100" y="100" width="150" height="128" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="175" y="120">processing unit 1</text>
+  <rect class="k-pod" x="115" y="130" width="120" height="30" rx="5"/>
+  <text class="k-t-sm k-t-c" x="175" y="150">app logic</text>
+  <rect class="k-store" x="115" y="172" width="120" height="36" rx="5"/>
+  <text class="k-t-sm k-t-c" x="175" y="194">in-memory data</text>
+
+  <rect class="k-node" x="325" y="100" width="150" height="128" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="400" y="120">processing unit 2</text>
+  <rect class="k-pod" x="340" y="130" width="120" height="30" rx="5"/>
+  <text class="k-t-sm k-t-c" x="400" y="150">app logic</text>
+  <rect class="k-store" x="340" y="172" width="120" height="36" rx="5"/>
+  <text class="k-t-sm k-t-c" x="400" y="194">in-memory data</text>
+
+  <rect class="k-node" x="550" y="100" width="150" height="128" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="625" y="120">processing unit 3</text>
+  <rect class="k-pod" x="565" y="130" width="120" height="30" rx="5"/>
+  <text class="k-t-sm k-t-c" x="625" y="150">app logic</text>
+  <rect class="k-store" x="565" y="172" width="120" height="36" rx="5"/>
+  <text class="k-t-sm k-t-c" x="625" y="194">in-memory data</text>
+
+  <path class="k-line-helm" d="M175 228 V244"/>
+  <path class="k-line-helm" d="M400 228 V244"/>
+  <path class="k-line-helm" d="M625 228 V244"/>
+  <rect class="k-cp" x="90" y="244" width="610" height="34" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="395" y="266">data grid: replicates every change between units</text>
+
+  <path class="k-line" d="M170 278 V292" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="90" y="294" width="160" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="170" y="317">data pump (async)</text>
+  <path class="k-line" d="M250 312 H288" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="290" y="294" width="120" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="350" y="317">data writer</text>
+  <path class="k-line" d="M410 312 H448" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="450" y="294" width="110" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="505" y="317">database</text>
+  <path class="k-line" d="M560 312 H598" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="600" y="294" width="100" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="650" y="317">data reader</text>
+  <path class="k-line" d="M650 294 V280" marker-end="url(#k-arrow)"/>
+</svg>
+<figcaption>Every request is served from memory inside a processing unit. The data grid keeps units in step, and the database is updated asynchronously behind the grid, so database speed no longer limits how many requests the system can take. The deployment manager (not drawn) adds units as load rises.</figcaption>
+</figure>
+
+<h3 id="space-based-example">Example: the shop's flash sale</h3>
+
+<p>The System Design track's flash sale has 10,000 units of one product and 2 million shoppers in the first minute. With a normal design every "buy" hits the inventory database row for that product. With a space-based design, stock lives in the grid and the database receives a trickle of writes later. One decision matters above all: a <em>replicated</em> grid (every unit holds a full copy and changes are copied to the others) can let two units sell the last item before replication arrives. Richards calls these <em>data collisions</em>. A <em>partitioned</em> grid gives each key one owner, and the messaging grid sends all requests for that key to the owner, which updates it atomically. The sketch below shows both:</p>
+
+<pre class="code" data-lang="Python"><code>class ProcessingUnit:
+    def __init__(self, name: str, stock: dict) -&gt; None:
+        self.name = name
+        self.stock = dict(stock)          # in-memory copy: no database on the hot path
+        self.peers: list["ProcessingUnit"] = []
+        self.data_pump: deque = deque()   # changes waiting to be written to the database
+
+    def reserve(self, sku: str, customer: str) -&gt; bool:
+        if self.stock[sku] &lt;= 0:
+            print(f"{self.name}: sold out for {customer}")
+            return False
+        self.stock[sku] -= 1
+        self.data_pump.append(("reserved", sku, customer))
+        print(f"{self.name}: sold 1 {sku} to {customer}, {self.stock[sku]} left here")
+        return True
+
+    def replicate(self) -&gt; None:
+        """The data grid copies this unit's changes to its peers, a little later."""
+        for _, sku, _ in self.data_pump:
+            for peer in self.peers:
+                peer.stock[sku] -= 1</code></pre>
+
+<pre class="output"><code>replicated grid, any unit may sell:
+unit-a: sold 1 flash-mug to alice, 0 left here
+unit-b: sold 1 flash-mug to bob, 0 left here
+after replication: {'flash-mug': -1} {'flash-mug': -1} &lt;- oversold
+partitioned grid, one owner per key:
+unit-a: sold 1 flash-mug to alice, 0 left here
+unit-a: sold out for bob
+pending writes for the data writer: [('reserved', 'flash-mug', 'alice')]</code></pre>
+
+<p>Real data grids do the partitioned version for you. In Hazelcast, an entry processor runs on the member that owns the key, so the check and the decrement are one atomic step:</p>
+
+<pre class="code" data-lang="Java"><code>HazelcastInstance hz = Hazelcast.newHazelcastInstance();
+IMap&lt;String, Integer&gt; stock = hz.getMap("stock");
+stock.putIfAbsent("flash-mug", 10_000);
+
+// Runs on the member that owns the key: no other request sees a half-done update.
+Boolean reserved = stock.executeOnKey("flash-mug", entry -&gt; {
+    int left = entry.getValue();
+    if (left &lt;= 0) {
+        return false;
+    }
+    entry.setValue(left - 1);
+    return true;
+});</code></pre>
+
+<p>Real systems: in-memory data grids include Hazelcast (first released in 2008), Apache Ignite (open-sourced by GridGain and an Apache top-level project since 2015), GigaSpaces, Oracle Coherence and Infinispan. Space-based designs appear where load is extreme and spiky and the hot data set is small: concert and sports ticket on-sales, online auctions and betting, flash sales, trading platforms and airline seat inventory.</p>
+
+<h3 id="space-based-tradeoffs">When to use it, and the trade-offs</h3>
+
+<table>
+  <thead><tr><th>Quality attribute</th><th>Rating</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Elasticity and scalability</td><td>High</td><td>Add processing units; no database bottleneck on the request path</td></tr>
+    <tr><td>Performance</td><td>High</td><td>Reads and writes hit memory</td></tr>
+    <tr><td>Data durability and consistency</td><td>Low</td><td>The database lags the grid; a crash before the pump drains can lose writes unless the pump is durable; replicated grids can collide</td></tr>
+    <tr><td>Simplicity and testability</td><td>Low</td><td>Hard to reproduce peak load and collisions in tests</td></tr>
+    <tr><td>Cost</td><td>Low (expensive)</td><td>Lots of memory and a grid product to run</td></tr>
+  </tbody>
+</table>
+
+<p>Do not use it for large data sets that do not fit in memory, for systems that need strong consistency across many records, or for ordinary loads that a cache in front of a well-indexed database already handles (<a href="../system-design/06-caching.html">Caching</a>). The most common mistake is to adopt the style for a traffic peak a waiting room and a queue would have absorbed more cheaply (<a href="../system-design/17-capstone-flash-sale.html#waiting-room">the flash sale's waiting room</a>).</p>
+
+<h2 id="choosing">Choosing among the event-driven styles</h2>
+
+<p>These styles answer different questions, and a real system mixes them. A rough guide for the shop:</p>
+
+<table>
+  <thead><tr><th>If the problem is</th><th>Reach for</th><th>In the shop</th></tr></thead>
+  <tbody>
+    <tr><td>Many independent reactions to one fact</td><td>Broker topology, fat events</td><td><code>OrderConfirmed</code> to email, analytics, loyalty, search</td></tr>
+    <tr><td>An ordered business process with failure handling</td><td>Mediator topology on a workflow engine</td><td>The checkout saga</td></tr>
+    <tr><td>Auditable history and "as of" queries</td><td>Event sourcing inside one service</td><td>Payments ledger</td></tr>
+    <tr><td>Reads and writes with very different shapes</td><td>CQRS read models</td><td>"My orders" page, seller dashboards</td></tr>
+    <tr><td>Many concurrent, stateful entities</td><td>Actors (or virtual actors)</td><td>Carts, live chat with support</td></tr>
+    <tr><td>Answers that lose value within minutes</td><td>Stream processing</td><td>Fraud signals, "trending now"</td></tr>
+    <tr><td>Extreme, spiky load on a small, hot data set</td><td>Space-based architecture</td><td>A ticketed launch or flash sale, if a waiting room is not enough</td></tr>
+  </tbody>
+</table>
+
+<p>And the honest counter-advice: if one team owns the whole flow, the steps must happen together, and the user waits for the result anyway, a plain function call inside a <a href="04-monoliths-layers-tiers.html">modular monolith</a> is simpler, faster and easier to debug than any of these. Events earn their keep at boundaries between teams and when time decoupling is genuinely useful.</p>
+
+<h2 id="going-deeper">Going deeper</h2>
+
+<h3 id="effectively-once">Exactly-once is a property of the whole system</h3>
+
+<p>No broker can guarantee that a side effect outside it, an email or a card charge, happens exactly once, because a consumer can crash after acting and before acknowledging. Kafka's transactions give exactly-once processing <em>within</em> Kafka (read, process and write back to topics atomically; see <a href="../system-design/10-messaging-streaming.html#kafka-exactly-once">exactly-once in Kafka</a>), but beyond the log the design rule is "at-least-once delivery plus idempotent consumers equals effectively-once". Architects decide where the deduplication lives (a processed-events table in the consumer's database, written in the same transaction as the effect) and which operations are naturally idempotent (set status to shipped) versus not (add one loyalty point). The techniques are in <a href="../system-design/12-distributed-data-patterns.html#idempotent-consumers">idempotent consumers</a>.</p>
+
+<h3 id="events-forever">Events are forever, including personal data</h3>
+
+<p>Once an event sits on a log that people replay, or in an event store, you cannot quietly change its shape. Teams use three tools: additive, backward-compatible changes only; new event types (<code>OrderPlacedV2</code> or a new <code>dataschema</code>) when the meaning changes; and <em>upcasters</em> that transform old events to the current shape as they are read. Personal data adds a legal twist: an immutable log and the right to erasure under the GDPR pull in opposite directions. The common answers are to keep personal data out of events (send a customer ID, not a name and address, where you can), to keep it in a separate store referenced from the event, or crypto-shredding: encrypt each customer's personal fields with a per-customer key and delete the key on request.</p>
+
+<h3 id="ordering-partitions">Ordering, keys and hot partitions</h3>
+
+<p>Logs order events only within a partition, so the partition key is an architectural decision: keying by order ID keeps an order's events in sequence, but keying by product ID during a flash sale sends every event for the hot product to one partition and one consumer. Ask for each event type what must be ordered relative to what, and choose the narrowest key that guarantees it. Consumers should also tolerate gaps and reordering across keys, for example by carrying a version number on each entity and ignoring stale updates.</p>
+
+<h3 id="durable-execution">Durable execution: orchestration, actors and workflows converge</h3>
+
+<p>Recent platforms blur the lines in this module. Temporal and Restate let you write an orchestrator as ordinary code whose every step is journalled, so it survives crashes like a persistent actor. Orleans and Dapr offer virtual actors with timers and reminders, which are small workflows. Cloudflare's Durable Objects (2020) give each key a single-threaded object with storage at the edge, which is an actor in all but name. The architectural questions stay the same: where does the state of a long-running process live, who owns it, and what happens when the machine running it disappears?</p>
+
+<h3 id="eda-debates">What experienced architects argue about</h3>
+
+<ul>
+  <li><strong>Events or APIs first?</strong> Some teams publish every state change as an event and let consumers build what they need (Ben Stopford's <em>Designing Event-Driven Systems</em>, 2018, argues for the log as the shared source of truth); others keep events coarse and publish only business facts other teams have asked for. Over-publishing turns internal data models into public contracts.</li>
+  <li><strong>Is choreography scalable organisationally?</strong> Choreography removes the central coordinator but can leave nobody owning the end-to-end outcome. Many teams now require an owner and a dashboard for every cross-service business process, whichever style implements it.</li>
+  <li><strong>Consistency the business already accepts.</strong> Gregor Hohpe's 2004 essay "Starbucks Does Not Use Two-Phase Commit" observes that a coffee shop takes your order and your money, makes drinks asynchronously and deals with the occasional mistake by remaking or refunding: the business process is already eventually consistent. Look for the real-world compensation before inventing a technical one.</li>
+  <li><strong>Testing.</strong> Contract tests for events (Pact's message pacts, schema-compatibility checks in the build) catch most breakages earlier and more cheaply than end-to-end environments.</li>
+  <li><strong>Observability.</strong> Put a correlation ID and a W3C <code>traceparent</code> on every event, and have consumers start spans linked to the producer's, so a trace shows the whole asynchronous tree (<a href="../system-design/14-observability-operations.html#trace-context">trace context</a>).</li>
+</ul>
+
+<p>Integration across many applications, the event mesh and enterprise integration patterns continue in <a href="10-integration-architecture.html">Integration architecture</a>; the cloud services that implement these styles are in <a href="11-cloud-native-architecture.html">Cloud-native architecture</a>.</p>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Style or pattern</th><th>What it is</th><th>Use it when</th><th>Main risk</th></tr></thead>
+  <tbody>
+    <tr><td>Broker topology</td><td>Processors react to events and emit new ones; no coordinator</td><td>Independent reactions, extensibility matters most</td><td>Invisible workflows and scattered error handling</td></tr>
+    <tr><td>Mediator topology</td><td>An orchestrator receives the event and sends commands in order</td><td>Ordered steps, compensation, "where is my order?"</td><td>A central component that grows into a god service</td></tr>
+    <tr><td>Event notification</td><td>Thin events with IDs; consumers call back</td><td>Signals, small payloads, data that changes often</td><td>Runtime coupling and call-back storms</td></tr>
+    <tr><td>Event-carried state transfer</td><td>Fat events; consumers keep copies</td><td>Autonomy and availability of consumers</td><td>Duplicated, briefly stale data</td></tr>
+    <tr><td>Event sourcing</td><td>Store events, derive state</td><td>Audit, history, temporal queries</td><td>Schema evolution of immutable events</td></tr>
+    <tr><td>CQRS</td><td>Separate write and read models</td><td>Very different read and write shapes or loads</td><td>Double the models, eventual consistency in the UI</td></tr>
+    <tr><td>Reactive system</td><td>Responsive, resilient, elastic, message driven</td><td>Systems that must stay usable under load and failure</td><td>Adopting reactive frameworks without the system traits</td></tr>
+    <tr><td>Actor model</td><td>Isolated stateful actors, mailboxes, supervision</td><td>Many concurrent stateful entities</td><td>Blocking calls, ask chains, unbounded mailboxes</td></tr>
+    <tr><td>Stream processing</td><td>Continuous stateful queries over event streams</td><td>Answers that decay within minutes</td><td>Event-time mistakes and unbounded state</td></tr>
+    <tr><td>Space-based</td><td>Processing units with in-memory data grids; async database writes</td><td>Extreme, spiky load on a small hot data set</td><td>Data collisions, durability lag, cost</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: an event bus, Redis Streams consumer groups and an actor</h2>
+<p class="lab-goal">Goal: build an in-process event bus and see why delivery order matters, then use Redis Streams in a container to watch consumer groups share and replay events, then build a cart as an <code>asyncio</code> actor that never loses an update and survives a poison message. You need Python 3.11 or later and Docker. About 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create the lab folder.</p>
+<pre class="shell"><code>mkdir -p ~/arch-labs/09 &amp;&amp; cd ~/arch-labs/09</code></pre>
+</li>
+<li>
+<p>Write the event bus. Checkout publishes <code>OrderPlaced</code>; inventory, payments and email subscribe to it; payments publishes <code>PaymentCaptured</code>, which shipping handles, and shipping publishes <code>OrderShipped</code>, which email handles. A failing subscriber is recorded as a dead letter instead of stopping the others. The bus runs in one of two modes: <em>synchronous</em> (deliver immediately, nested inside the publisher) or <em>queued</em> (append to a queue and deliver in order, like a broker).</p>
+<pre class="shell"><code>cat &gt; eventbus.py &lt;&lt;'EOF'
+"""An in-process event bus: OrderPlaced fans out to four subscribers."""
+from __future__ import annotations
+
+import itertools
+import sys
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from typing import Callable
+
+_ids = itertools.count(1)
+
+
+@dataclass(frozen=True)
+class Event:
+    type: str
+    data: dict
+    id: str = field(default_factory=lambda: f"evt_{next(_ids):04d}")
+
+
+Handler = Callable[[Event], None]
+
+
+class EventBus:
+    def __init__(self, queued: bool) -&gt; None:
+        self.queued = queued
+        self._subscribers: dict[str, list[tuple[str, Handler]]] = defaultdict(list)
+        self._pending: deque[Event] = deque()
+        self._draining = False
+        self.dead_letters: list[tuple[str, str, str]] = []
+
+    def subscribe(self, event_type: str, name: str, handler: Handler) -&gt; None:
+        self._subscribers[event_type].append((name, handler))
+
+    def publish(self, event: Event) -&gt; None:
+        if not self.queued:
+            self._deliver(event)
+            return
+        # Queued mode: append, and let the outermost publish drain in FIFO order.
+        self._pending.append(event)
+        if self._draining:
+            return
+        self._draining = True
+        while self._pending:
+            self._deliver(self._pending.popleft())
+        self._draining = False
+
+    def _deliver(self, event: Event) -&gt; None:
+        print(f"{event.id} {event.type} {event.data}")
+        for name, handler in self._subscribers[event.type]:
+            try:
+                handler(event)
+            except Exception as exc:
+                # One failing subscriber must not stop the others.
+                self.dead_letters.append((name, event.id, str(exc)))
+                print(f"   {name:&lt;9} FAILED: {exc}")
+
+
+bus = EventBus(queued=len(sys.argv) &gt; 1 and sys.argv[1] == "queued")
+stock = {"mug": 10, "towel": 3}
+emails = {"alice": "alice@example.com"}
+
+
+def inventory(e: Event) -&gt; None:
+    for sku, qty in e.data["lines"].items():
+        stock[sku] -= qty
+    print(f"   inventory reserved {e.data['lines']}, stock now {stock}")
+
+
+def payments(e: Event) -&gt; None:
+    print(f"   payments  captured {e.data['total']} for {e.data['order']}")
+    bus.publish(Event("PaymentCaptured", {"order": e.data["order"], "customer": e.data["customer"]}))
+
+
+def shipping(e: Event) -&gt; None:
+    print(f"   shipping  booked acme-logistics for {e.data['order']}")
+    bus.publish(Event("OrderShipped", {"order": e.data["order"], "customer": e.data["customer"]}))
+
+
+def email(e: Event) -&gt; None:
+    address = emails.get(e.data["customer"])
+    if address is None:
+        raise LookupError(f"no email address for {e.data['customer']}")
+    print(f"   email     sent {e.type} to {address}")
+
+
+bus.subscribe("OrderPlaced", "inventory", inventory)
+bus.subscribe("OrderPlaced", "payments", payments)
+bus.subscribe("OrderPlaced", "email", email)
+bus.subscribe("PaymentCaptured", "shipping", shipping)
+bus.subscribe("OrderShipped", "email", email)
+
+print("mode:", "queued" if bus.queued else "synchronous")
+# Checkout only announces that an order was placed. It never calls the others.
+bus.publish(Event("OrderPlaced", {"order": "ord_42", "customer": "alice",
+                                  "lines": {"mug": 2}, "total": "24.00"}))
+bus.publish(Event("OrderPlaced", {"order": "ord_43", "customer": "bob",
+                                  "lines": {"towel": 1}, "total": "6.50"}))
+print("dead letters:", bus.dead_letters)
+EOF</code></pre>
+</li>
+<li>
+<p>Run it in synchronous mode and read the order of the lines for <code>ord_42</code> carefully.</p>
+<pre class="shell"><code>python3 eventbus.py</code></pre>
+<pre class="output"><code>mode: synchronous
+evt_0001 OrderPlaced {'order': 'ord_42', 'customer': 'alice', 'lines': {'mug': 2}, 'total': '24.00'}
+   inventory reserved {'mug': 2}, stock now {'mug': 8, 'towel': 3}
+   payments  captured 24.00 for ord_42
+evt_0002 PaymentCaptured {'order': 'ord_42', 'customer': 'alice'}
+   shipping  booked acme-logistics for ord_42
+evt_0003 OrderShipped {'order': 'ord_42', 'customer': 'alice'}
+   email     sent OrderShipped to alice@example.com
+   email     sent OrderPlaced to alice@example.com
+evt_0004 OrderPlaced {'order': 'ord_43', 'customer': 'bob', 'lines': {'towel': 1}, 'total': '6.50'}
+   inventory reserved {'towel': 1}, stock now {'mug': 8, 'towel': 2}
+   payments  captured 6.50 for ord_43
+evt_0005 PaymentCaptured {'order': 'ord_43', 'customer': 'bob'}
+   shipping  booked acme-logistics for ord_43
+evt_0006 OrderShipped {'order': 'ord_43', 'customer': 'bob'}
+   email     FAILED: no email address for bob
+   email     FAILED: no email address for bob
+dead letters: [('email', 'evt_0006', 'no email address for bob'), ('email', 'evt_0004', 'no email address for bob')]</code></pre>
+<p>Alice received "your order has shipped" <em>before</em> "we have your order". Synchronous dispatch is depth-first: payments' handler published <code>PaymentCaptured</code> and the whole chain ran inside it, before email ever saw <code>OrderPlaced</code>. Bob's failure did not stop inventory, payments or shipping: that is the isolation subscribers give you.</p>
+</li>
+<li>
+<p>Run it again in queued mode, where each published event waits its turn as on a broker.</p>
+<pre class="shell"><code>python3 eventbus.py queued</code></pre>
+<pre class="output"><code>mode: queued
+evt_0001 OrderPlaced {'order': 'ord_42', 'customer': 'alice', 'lines': {'mug': 2}, 'total': '24.00'}
+   inventory reserved {'mug': 2}, stock now {'mug': 8, 'towel': 3}
+   payments  captured 24.00 for ord_42
+   email     sent OrderPlaced to alice@example.com
+evt_0002 PaymentCaptured {'order': 'ord_42', 'customer': 'alice'}
+   shipping  booked acme-logistics for ord_42
+evt_0003 OrderShipped {'order': 'ord_42', 'customer': 'alice'}
+   email     sent OrderShipped to alice@example.com
+evt_0004 OrderPlaced {'order': 'ord_43', 'customer': 'bob', 'lines': {'towel': 1}, 'total': '6.50'}
+   inventory reserved {'towel': 1}, stock now {'mug': 8, 'towel': 2}
+   payments  captured 6.50 for ord_43
+   email     FAILED: no email address for bob
+evt_0005 PaymentCaptured {'order': 'ord_43', 'customer': 'bob'}
+   shipping  booked acme-logistics for ord_43
+evt_0006 OrderShipped {'order': 'ord_43', 'customer': 'bob'}
+   email     FAILED: no email address for bob
+dead letters: [('email', 'evt_0004', 'no email address for bob'), ('email', 'evt_0006', 'no email address for bob')]</code></pre>
+<p>Now the emails arrive in a sensible order. On a real broker the order across different subscribers is still not guaranteed, which is why a consumer that cares (email) should check the order's state or version rather than trust arrival order.</p>
+</li>
+<li>
+<p>Start Redis 7.4 and check it answers. Every Redis command in this lab runs through <code>docker exec ... redis-cli</code>, so you need no Redis client on your laptop.</p>
+<pre class="shell"><code>docker run -d --name arch09-redis -p 6379:6379 redis:7.4
+docker exec arch09-redis redis-cli PING</code></pre>
+<pre class="output"><code>PONG</code></pre>
+</li>
+<li>
+<p>Create the inventory service's consumer group on a new stream (<code>MKSTREAM</code>), starting at <code>$</code>, which means "only events added from now on". Then publish three <code>OrderPlaced</code> events with <code>XADD</code>; <code>*</code> asks Redis to generate each entry's ID, which is the time in milliseconds plus a sequence number. The shell keeps the IDs in variables for later.</p>
+<pre class="shell"><code>docker exec arch09-redis redis-cli XGROUP CREATE shop.orders inventory '$' MKSTREAM
+ID1=$(docker exec arch09-redis redis-cli XADD shop.orders '*' type OrderPlaced order ord_42)
+ID2=$(docker exec arch09-redis redis-cli XADD shop.orders '*' type OrderPlaced order ord_43)
+ID3=$(docker exec arch09-redis redis-cli XADD shop.orders '*' type OrderPlaced order ord_44)
+echo "$ID1 $ID2 $ID3"</code></pre>
+<pre class="output"><code>OK
+1797501234567-0 1797501234890-0 1797501235012-0</code></pre>
+<p>Your IDs will be different timestamps. Because the output of <code>docker exec</code> without a terminal is not a TTY, <code>redis-cli</code> prints raw replies, one value per line, without the <code>(integer)</code> and numbered-list decorations of its interactive mode.</p>
+</li>
+<li>
+<p>Run two instances of inventory in the same group. <code>XREADGROUP</code> with the special ID <code>&gt;</code> means "give me entries never delivered to anyone in this group". The first instance asks for two, the second gets what is left: competing consumers share the work.</p>
+<pre class="shell"><code>docker exec arch09-redis redis-cli XREADGROUP GROUP inventory inv-1 COUNT 2 STREAMS shop.orders '&gt;'
+docker exec arch09-redis redis-cli XREADGROUP GROUP inventory inv-2 COUNT 2 STREAMS shop.orders '&gt;'</code></pre>
+<pre class="output"><code>shop.orders
+1797501234567-0
+type
+OrderPlaced
+order
+ord_42
+1797501234890-0
+type
+OrderPlaced
+order
+ord_43
+shop.orders
+1797501235012-0
+type
+OrderPlaced
+order
+ord_44</code></pre>
+</li>
+<li>
+<p>Instance <code>inv-1</code> finishes its work and acknowledges both entries with <code>XACK</code>. Pretend <code>inv-2</code> crashed before acknowledging. <code>XPENDING</code> shows the summary for the group: one entry delivered but not acknowledged, held by <code>inv-2</code>.</p>
+<pre class="shell"><code>docker exec arch09-redis redis-cli XACK shop.orders inventory "$ID1" "$ID2"
+docker exec arch09-redis redis-cli XPENDING shop.orders inventory</code></pre>
+<pre class="output"><code>2
+1
+1797501235012-0
+1797501235012-0
+inv-2
+1</code></pre>
+</li>
+<li>
+<p>Recover the stuck event. <code>XAUTOCLAIM</code> transfers pending entries that have been idle for at least the given time (here 0 milliseconds, so immediately) to another consumer, which then processes and acknowledges it. In production you would use an idle time longer than your slowest normal processing, and a delivery counter to send repeat failures to a dead letter stream.</p>
+<pre class="shell"><code>docker exec arch09-redis redis-cli XAUTOCLAIM shop.orders inventory inv-1 0 0-0
+docker exec arch09-redis redis-cli XACK shop.orders inventory "$ID3"</code></pre>
+<pre class="output"><code>0-0
+1797501235012-0
+type
+OrderPlaced
+order
+ord_44
+
+1</code></pre>
+</li>
+<li>
+<p>A new service joins later: email. Its group starts at ID <code>0</code>, the beginning of the stream, so it receives the whole history even though inventory has acknowledged everything. Each group has its own position: this is what a log gives you that a classic queue does not.</p>
+<pre class="shell"><code>docker exec arch09-redis redis-cli XGROUP CREATE shop.orders email 0
+docker exec arch09-redis redis-cli XREADGROUP GROUP email mailer-1 COUNT 10 STREAMS shop.orders '&gt;'
+docker exec arch09-redis redis-cli XLEN shop.orders</code></pre>
+<pre class="output"><code>OK
+shop.orders
+1797501234567-0
+type
+OrderPlaced
+order
+ord_42
+1797501234890-0
+type
+OrderPlaced
+order
+ord_43
+1797501235012-0
+type
+OrderPlaced
+order
+ord_44
+3</code></pre>
+</li>
+<li>
+<p>Write the cart actor. It first shows what goes wrong without one: 1,000 concurrent tasks read a shared dictionary, yield (as if looking up a price), then write back. Then the same 1,000 adds go through an actor's mailbox. Finally a poison message crashes the actor, and a supervisor restarts it and replays its journal.</p>
+<pre class="shell"><code>cat &gt; cart_actor.py &lt;&lt;'EOF'
+"""A shopping cart as an actor: private state, one mailbox, one message at a time."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+
+@dataclass
+class AddItem:
+    sku: str
+    qty: int = 1
+
+
+@dataclass
+class GetLines:
+    reply: asyncio.Future
+
+
+@dataclass
+class Checkout:
+    reply: asyncio.Future
+
+
+class CartActor:
+    def __init__(self, customer: str) -&gt; None:
+        self.customer = customer
+        self.mailbox: asyncio.Queue = asyncio.Queue()
+        self.journal: list[AddItem] = []      # events this actor has accepted
+        self.lines: dict[str, int] = {}       # private state: only run() touches it
+        self.checked_out = False
+
+    def tell(self, msg) -&gt; None:
+        """Fire and forget: drop a message in the mailbox and carry on."""
+        self.mailbox.put_nowait(msg)
+
+    async def ask(self, make_msg):
+        """Request and reply: send a message that carries a future, await the answer."""
+        reply = asyncio.get_running_loop().create_future()
+        self.tell(make_msg(reply))
+        return await reply
+
+    def recover(self) -&gt; None:
+        """Rebuild state by replaying the journal, as a persistent actor does after a restart."""
+        self.lines = {}
+        for e in self.journal:
+            self.lines[e.sku] = self.lines.get(e.sku, 0) + e.qty
+
+    async def run(self) -&gt; None:
+        while True:
+            msg = await self.mailbox.get()
+            match msg:
+                case AddItem(sku, qty):
+                    if qty &lt;= 0:
+                        raise ValueError(f"bad quantity {qty} for {sku}")
+                    if not self.checked_out:
+                        await asyncio.sleep(0)        # e.g. look up a price: other tasks run now
+                        self.lines[sku] = self.lines.get(sku, 0) + qty
+                        self.journal.append(msg)
+                case GetLines(reply):
+                    reply.set_result(dict(self.lines))
+                case Checkout(reply):
+                    self.checked_out = True
+                    reply.set_result(f"ord_42 for {self.customer}: {self.lines}")
+
+
+async def supervise(actor: CartActor) -&gt; None:
+    """Let it crash: when the actor fails, log it, recover its state and restart it."""
+    while True:
+        try:
+            await actor.run()
+        except Exception as exc:
+            actor.recover()
+            print(f"supervisor: {actor.customer}'s cart crashed ({exc}), restarted with {actor.lines}")
+
+
+async def unsafe_counter() -&gt; int:
+    """For comparison: 1,000 tasks update one shared dict without an actor."""
+    lines: dict[str, int] = {}
+
+    async def add(sku: str) -&gt; None:
+        current = lines.get(sku, 0)
+        await asyncio.sleep(0)                        # the same price lookup
+        lines[sku] = current + 1
+
+    await asyncio.gather(*(add("mug") for _ in range(1000)))
+    return lines["mug"]
+
+
+async def main() -&gt; None:
+    print("shared dict, 1000 concurrent adds -&gt; mug =", await unsafe_counter())
+
+    carts: dict[str, CartActor] = {}
+
+    def cart_for(customer: str) -&gt; CartActor:
+        # One actor per cart, created on first use (Orleans calls these virtual actors).
+        if customer not in carts:
+            carts[customer] = CartActor(customer)
+            asyncio.get_running_loop().create_task(supervise(carts[customer]))
+        return carts[customer]
+
+    alice = cart_for("alice")
+
+    async def shopper() -&gt; None:
+        await asyncio.sleep(0)
+        alice.tell(AddItem("mug"))
+
+    await asyncio.gather(*(shopper() for _ in range(1000)))
+    print("actor, 1000 concurrent adds       -&gt; mug =", (await alice.ask(GetLines))["mug"])
+
+    alice.tell(AddItem("towel", 2))
+    alice.tell(AddItem("towel", -5))                   # a poison message
+    alice.tell(AddItem("towel", 1))
+    print("after the poison message:", await alice.ask(GetLines))
+    print("checkout:", await alice.ask(Checkout))
+    alice.tell(AddItem("mug"))                         # ignored: the cart is closed
+    print("after checkout:", await alice.ask(GetLines))
+    print("bob's cart is a separate actor:", await cart_for("bob").ask(GetLines))
+
+
+asyncio.run(main())
+EOF</code></pre>
+</li>
+<li>
+<p>Run the actor.</p>
+<pre class="shell"><code>python3 cart_actor.py</code></pre>
+<pre class="output"><code>shared dict, 1000 concurrent adds -&gt; mug = 1
+actor, 1000 concurrent adds       -&gt; mug = 1000
+supervisor: alice's cart crashed (bad quantity -5 for towel), restarted with {'mug': 1000, 'towel': 2}
+after the poison message: {'mug': 1000, 'towel': 3}
+checkout: ord_42 for alice: {'mug': 1000, 'towel': 3}
+after checkout: {'mug': 1000, 'towel': 3}
+bob's cart is a separate actor: {}</code></pre>
+<p>The shared dictionary lost 999 updates: every task read 0 before any of them wrote. The actor lost none, because only its own loop touches its state and it handles one message at a time. The poison message cost one message, not the cart: the supervisor rebuilt the state from the journal and the next message was handled normally. Try changing <code>supervise</code> so it does not call <code>recover()</code> and see what the customer would lose.</p>
+</li>
+<li>
+<p>Clean up: remove the Redis container and the lab folder.</p>
+<pre class="shell"><code>docker rm -f arch09-redis
+cd ~ &amp;&amp; rm -rf ~/arch-labs/09</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 eventbus.py</code></td><td>Runs the in-process event bus with synchronous, depth-first delivery</td></tr>
+    <tr><td><code>python3 eventbus.py queued</code></td><td>Runs the same bus with queued, in-order delivery like a broker</td></tr>
+    <tr><td><code>docker run -d --name arch09-redis -p 6379:6379 redis:7.4</code></td><td>Starts Redis 7.4 in the background on port 6379</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XGROUP CREATE shop.orders inventory '$' MKSTREAM</code></td><td>Creates a consumer group that starts at new entries, creating the stream if needed</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XADD shop.orders '*' type OrderPlaced order ord_42</code></td><td>Appends an event to the stream with a generated ID</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XREADGROUP GROUP inventory inv-1 COUNT 2 STREAMS shop.orders '&gt;'</code></td><td>Reads up to two never-delivered entries as consumer inv-1 of the group</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XACK shop.orders inventory "$ID1" "$ID2"</code></td><td>Acknowledges processed entries so they leave the pending list</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XPENDING shop.orders inventory</code></td><td>Summarises delivered but unacknowledged entries per consumer</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XAUTOCLAIM shop.orders inventory inv-1 0 0-0</code></td><td>Moves idle pending entries to another consumer (recovery after a crash)</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XGROUP CREATE shop.orders email 0</code></td><td>Creates a group that replays the stream from the beginning</td></tr>
+    <tr><td><code>docker exec arch09-redis redis-cli XLEN shop.orders</code></td><td>Counts the entries in the stream</td></tr>
+    <tr><td><code>python3 cart_actor.py</code></td><td>Runs the asyncio cart actor with a supervisor and a journal</td></tr>
+    <tr><td><code>docker rm -f arch09-redis</code></td><td>Stops and removes the Redis container</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Checkout wants exactly one service to send alice a receipt and must know whether it was sent. Event or command, and why?</summary>
+  <p>A command (<code>SendReceipt</code>) on a point-to-point queue to the email service. There is exactly one intended handler, the request can fail or be rejected, and the sender cares about the outcome. Dressing it up as an event hides that dependency. The fact that the order was placed can still be published as an event for anyone else who cares.</p>
+</details>
+
+<details class="quiz">
+  <summary>Refunds involve five steps: approve, reverse the payment, restock, notify the carrier, email the customer, and a failure at step 3 must undo step 2. Which topology fits, and why?</summary>
+  <p>The mediator topology (orchestration), ideally on a durable workflow engine. The steps have an order, a failure must trigger compensation of earlier steps, and support staff will ask where a refund is stuck. A broker topology would scatter that sequencing and undo logic across five services.</p>
+</details>
+
+<details class="quiz">
+  <summary>Shipping calls the customers API for every <code>OrderPlaced</code> to get the address, and during a sale the customers service falls over. Which of Fowler's four meanings is in use, and what would you change?</summary>
+  <p>Event notification: a thin event plus call-backs, which keeps a runtime dependency and multiplies load on the producer. Switch to event-carried state transfer: include the delivery address in <code>OrderPlaced</code>, or have shipping keep a local copy fed by <code>CustomerAddressChanged</code> events, so shipping no longer needs the customers service to be up.</p>
+</details>
+
+<details class="quiz">
+  <summary>Does an event-sourced payments service have to publish its internal events to other teams?</summary>
+  <p>No. Event sourcing is how one service stores its own state. Its internal events can change shape as the model evolves; publishing them would freeze them as a public contract. Publish a smaller set of deliberate integration events (<code>PaymentCaptured</code>, <code>PaymentRefunded</code>) instead.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why does the cart actor need no lock, and what happens if its handler makes a slow, blocking database call?</summary>
+  <p>Only the actor's own loop touches its state, and it handles one message at a time, so no two updates can interleave. A blocking call stalls the whole mailbox: every message for that cart waits, and in a runtime with few threads it can stall other actors too. Make the call asynchronous and send the result back to the actor as a message.</p>
+</details>
+
+<details class="quiz">
+  <summary>In a space-based flash sale, two processing units each sold the last unit. What went wrong, and what are two fixes?</summary>
+  <p>A replicated data grid: both units read their local copy before the other's change was replicated, a data collision. Fix it by partitioning the key so one owner updates it atomically (an entry processor on the owning member, with the messaging grid routing by key), or by keeping hot, contended items out of replicated caches and reserving through a single atomic counter.</p>
+</details>
+
+<details class="quiz">
+  <summary>A team says "we are reactive because we use Spring WebFlux". What is missing from that claim?</summary>
+  <p>WebFlux is reactive <em>programming</em>, a way to write non-blocking code. A reactive <em>system</em> is defined by its properties: responsive, resilient, elastic and message driven. A WebFlux service that shares one database with no isolation, cannot scale out and fails when a dependency fails is not a reactive system.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Events are facts, commands are requests, queries are questions; publishing events reverses the dependency, so new consumers need no change to the producer.</li>
+  <li>The broker topology maximises extensibility and throughput but hides the workflow; the mediator topology makes the workflow, its state and its compensation explicit. Most systems use both.</li>
+  <li>"Event-driven" means four separate things: event notification, event-carried state transfer, event sourcing and CQRS. Name the one you mean.</li>
+  <li>Choreograph between bounded contexts and short flows; orchestrate long, ordered flows with compensation, on a durable workflow engine.</li>
+  <li>Events are contracts: use a CloudEvents envelope, describe channels with AsyncAPI 3.0, check compatibility in a schema registry, and give every event type one owner.</li>
+  <li>Assume at-least-once delivery: idempotent consumers, a correlation ID and trace context on every event.</li>
+  <li>Reactive systems are responsive, resilient, elastic and message driven; back-pressure (a bounded buffer) is the idea to keep even without a reactive framework.</li>
+  <li>Actors (Erlang/OTP, Akka and Apache Pekko, Orleans) give lock-free state per entity and supervision; avoid blocking inside them and ask chains between them.</li>
+  <li>Stream processors (Kafka Streams, Flink) answer questions while they still matter; space-based architecture (tuple spaces, data grids) takes the database off the hot path for extreme spikes, at a cost in consistency and money.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

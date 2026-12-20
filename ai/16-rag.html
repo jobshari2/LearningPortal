@@ -1,0 +1,1516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retrieval-augmented generation (RAG) | Artificial Intelligence | Field Guide</title>
+<meta name="description" content="Retrieval-augmented generation explained from naive to advanced: the indexing and query pipelines, document parsing, chunking strategies, embeddings, BM25, hybrid search with reciprocal rank fusion, cross-encoder reranking, metadata filters, query rewriting, multi-query, HyDE and decomposition, contextual retrieval, parent-document retrieval, citations, GraphRAG, agentic, corrective and self-reflective RAG, multimodal RAG, long context versus RAG, caching, evaluation with RAGAS-style metrics and frameworks, with a hands-on Ollama lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="ai" data-module="rag">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">16</p>
+  <h1>Retrieval-augmented generation (RAG)</h1>
+  <p class="plate-lede">Build a question-answering system that answers from your own documents with sources: parse and chunk the data, embed and index it, retrieve with keywords and vectors together, rerank, transform queries, cite, and then go beyond the basic pipeline with contextual retrieval, GraphRAG and agentic RAG, and measure whether any of it works.</p>
+</header>
+
+<p class="lede">A language model's knowledge stops at its training data, and it knows nothing about your products, your policies or yesterday's reviews. Retrieval-augmented generation (RAG) closes that gap without retraining: find the passages that answer the question, put them in the prompt, and have the model answer from them and cite them. It is the most widely deployed pattern in applied AI, and the difference between a demo that works on five questions and a system that works on five thousand is almost all in the retrieval.</p>
+
+<p>This module builds on <a href="15-prompt-context-engineering.html">Prompt and context engineering</a>, which covers how a prompt is assembled, structured output and the limits of context windows, and leads into <a href="17-agents.html">AI agents, tools and MCP</a>, where retrieval becomes one tool among many. The data side is already taught in the Databases track, so this module summarises and links to it: embeddings and similarity, nearest-neighbour indexes such as HNSW and IVF, filtered search, hybrid search internals and the vector database landscape are in <a href="../databases/09-vector-ai-databases.html">Databases for AI</a>, and BM25 ranking inside a search engine in <a href="../databases/06-graph-time-series-search.html#relevance">Graph, time-series and search databases</a>. Embedding and reranking models are compared in <a href="11-language-models.html">Language models, proprietary and open</a>, and LLM-as-judge and hallucination in <a href="18-evaluation-safety.html">Evaluation, safety and governance</a>. The running example is the shop assistant at <code>assistant.shop.example</code>, which answers questions such as "do these trail shoes run small?" from product pages and customer reviews. Facts are as of December 2026, the frameworks and models change monthly, so check their documentation before you depend on a detail, and the shop's numbers are illustrative.</p>
+
+<h2 id="librarian">A reference librarian, not a know-it-all</h2>
+
+<p>Ask a well-read friend about your shop's returns policy and they will give you a confident, fluent answer that is partly invented: they have read a thousand returns policies, but not yours. Ask a reference librarian and they do something different. They work out what you are really asking, go to the right shelf, pull three relevant pages, read them, and answer with "according to page 12 of the policy...". If the library has nothing, they say so.</p>
+
+<p>RAG turns a model from the well-read friend into the librarian. The model still does the reading and the writing; a <strong>retriever</strong> does the finding. The quality of the answer is capped by the quality of what is found: a brilliant model given the wrong pages writes a brilliant wrong answer.</p>
+
+<dl class="terms">
+  <dt>RAG</dt><dd>Retrieval-augmented generation: retrieve passages relevant to a question from your own data, add them to the prompt, and have the model generate an answer grounded in them. The name comes from a 2020 paper by Lewis and colleagues at Facebook AI Research.</dd>
+  <dt>Corpus</dt><dd>The collection of documents you search: product pages, reviews, help articles, manuals, tickets.</dd>
+  <dt>Chunk</dt><dd>A passage cut from a document, small enough to embed and to fit several in a prompt, large enough to make sense on its own.</dd>
+  <dt>Embedding</dt><dd>A vector of numbers that represents a text's meaning, so similar meanings are close together. Taught in full in <a href="../databases/09-vector-ai-databases.html#embeddings">Databases for AI</a>.</dd>
+  <dt>Dense and sparse retrieval</dt><dd>Dense retrieval finds chunks whose embeddings are near the question's embedding (meaning). Sparse retrieval, usually BM25, scores chunks by the question's words (keywords).</dd>
+  <dt>Top-k</dt><dd>The number of results a search returns: retrieve the top 20, keep the top 5.</dd>
+  <dt>Reranker</dt><dd>A model that reads the question and each candidate chunk together and scores how well the chunk answers it, to reorder a shortlist.</dd>
+  <dt>Grounding and citation</dt><dd>An answer is grounded when every claim is supported by the retrieved sources; citations point to the source of each claim so a person (or a program) can check it.</dd>
+  <dt>Golden set</dt><dd>A list of realistic questions with the chunks that answer them and, ideally, reference answers, used to measure retrieval and answers before and after every change.</dd>
+</dl>
+
+<h2 id="why-retrieval">Why models need retrieval</h2>
+
+<p>A model's parameters are a compressed, frozen memory of its training data. That memory has five problems that matter to the shop:</p>
+
+<ul>
+  <li><strong>It has a cutoff.</strong> Reviews written last week, today's stock, this month's returns policy: none of it is in the weights.</li>
+  <li><strong>It never saw your private data.</strong> Product specifications, support tickets, internal procedures.</li>
+  <li><strong>It is fuzzy.</strong> Asked about details it saw rarely, a model produces plausible text rather than saying "I don't know": a <strong>hallucination</strong>. Retrieval gives it the actual text to copy from.</li>
+  <li><strong>It cannot show its sources.</strong> With RAG every claim can carry a citation that a customer or an auditor can check.</li>
+  <li><strong>It cannot respect permissions.</strong> A model cannot "forget" a document for one user. A retriever can filter by who is asking, and deleting a document from the index removes it from every future answer.</li>
+</ul>
+
+<p>RAG is not the only way to give a model knowledge. The choice between prompting, retrieval and fine-tuning is taught in <a href="09-fine-tuning.html">Fine-tuning and adapting models</a>; in short:</p>
+
+<table>
+  <thead><tr><th>Approach</th><th>Good for</th><th>Weak at</th></tr></thead>
+  <tbody>
+    <tr><td>Prompt only</td><td>General knowledge, reasoning, formatting</td><td>Anything recent, private or detailed</td></tr>
+    <tr><td><strong>RAG</strong></td><td>Facts that change, large or private corpora, citations, per-user permissions</td><td>Questions that need the whole corpus at once; behaviour and style</td></tr>
+    <tr><td>Fine-tuning</td><td>Style, format, a narrow skill, a smaller cheaper model</td><td>Adding facts reliably; facts that change; deleting a fact</td></tr>
+    <tr><td>Long context</td><td>A few long documents read closely (a contract, a manual)</td><td>Large corpora, cost and latency per request (see <a href="#long-context-vs-rag">long context versus RAG</a>)</td></tr>
+  </tbody>
+</table>
+
+<p>They combine: a fine-tuned model that cites retrieved sources in the house style is common. But for "the model does not know our data", RAG is almost always the first answer.</p>
+
+<h2 id="pipeline">The RAG pipeline, step by step</h2>
+
+<p>A RAG system is two pipelines that meet at an index. The <strong>indexing pipeline</strong> runs when documents change: it turns raw sources into searchable chunks. The <strong>query pipeline</strong> runs on every question: it finds the best chunks and has the model answer from them. Step through both for the shop assistant:</p>
+
+<figure class="anim" data-autoplay data-interval="4200">
+<figcaption class="anim-title">Indexing once, then answering every question from the index</figcaption>
+<svg viewBox="0 0 720 370" role="img" aria-labelledby="pipe-title">
+  <title id="pipe-title">The indexing pipeline loads, parses, chunks, embeds and stores the shop's documents in an index; the query pipeline embeds alice's question, retrieves candidates from the index, reranks them, builds a prompt with numbered sources and generates an answer with citations</title>
+
+  <text class="k-t-sm k-t-b" x="20" y="24">INDEXING: when documents change</text>
+
+  <rect class="k-box" x="20" y="34" width="116" height="78" rx="8" data-hl="1"/>
+  <use href="#i-doc" x="64" y="40" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="78" y="86">Load</text>
+  <text class="k-t-sm k-t-c" x="78" y="102">pages, reviews</text>
+  <path class="k-line" d="M138 73 H154" marker-end="url(#k-arrow)" data-show="2-"/>
+
+  <rect class="k-box" x="156" y="34" width="116" height="78" rx="8" data-hl="2"/>
+  <use href="#i-code" x="200" y="40" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="214" y="86">Parse</text>
+  <text class="k-t-sm k-t-c" x="214" y="102">text + structure</text>
+  <path class="k-line" d="M274 73 H290" marker-end="url(#k-arrow)" data-show="3-"/>
+
+  <rect class="k-box" x="292" y="34" width="116" height="78" rx="8" data-hl="3"/>
+  <use href="#i-columns" x="336" y="40" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="350" y="86">Chunk</text>
+  <text class="k-t-sm k-t-c" x="350" y="102">by section</text>
+  <path class="k-line" d="M410 73 H426" marker-end="url(#k-arrow)" data-show="4-"/>
+
+  <rect class="k-box" x="428" y="34" width="116" height="78" rx="8" data-hl="4"/>
+  <use href="#i-vector" x="472" y="40" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="486" y="86">Embed</text>
+  <text class="k-t-sm k-t-c" x="486" y="102">768 numbers each</text>
+  <path class="k-line" d="M546 73 H562" marker-end="url(#k-arrow)" data-show="5-"/>
+
+  <rect class="k-box" x="564" y="34" width="136" height="78" rx="8" data-hl="5"/>
+  <use href="#i-sync" x="618" y="40" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b k-t-c" x="632" y="86">Upsert</text>
+  <text class="k-t-sm k-t-c" x="632" y="102">vector + metadata</text>
+
+  <path class="k-line-helm" d="M632 114 V168 H376" marker-end="url(#k-arrow-helm)" data-show="5-"/>
+  <circle class="k-dot" r="5" data-show="5"><animateMotion dur="1.8s" repeatCount="indefinite" path="M632 116 V168 H380"/></circle>
+
+  <rect class="k-store" x="232" y="136" width="142" height="66" rx="8" data-hl="5,7"/>
+  <use href="#i-db" x="242" y="150" width="32" height="32" class="i-helm"/>
+  <text class="k-t k-t-b" x="282" y="158">Index</text>
+  <text class="k-t-sm" x="282" y="175" data-text="1:empty;5:vectors, BM25">empty</text>
+  <text class="k-t-sm" x="282" y="191" data-show="5-">and metadata</text>
+
+  <text class="k-t-sm k-t-b" x="20" y="226">QUERY: on every question</text>
+
+  <rect class="k-box" x="20" y="236" width="100" height="70" rx="8" data-hl="6"/>
+  <text class="k-t k-t-b k-t-c" x="70" y="264">Question</text>
+  <text class="k-t-sm k-t-c" x="70" y="282">from alice</text>
+  <path class="k-line" d="M122 271 H134" marker-end="url(#k-arrow)" data-show="6-"/>
+
+  <rect class="k-box" x="136" y="236" width="100" height="70" rx="8" data-hl="6"/>
+  <text class="k-t k-t-b k-t-c" x="186" y="264">Embed</text>
+  <text class="k-t-sm k-t-c" x="186" y="282">same model</text>
+  <path class="k-line" d="M238 271 H250" marker-end="url(#k-arrow)" data-show="7-"/>
+
+  <rect class="k-box" x="252" y="236" width="100" height="70" rx="8" data-hl="7"/>
+  <text class="k-t k-t-b k-t-c" x="302" y="264">Retrieve</text>
+  <text class="k-t-sm k-t-c" x="302" y="282">top 20, hybrid</text>
+  <path class="k-line-helm" d="M302 234 V205" marker-start="url(#k-arrow-helm)" marker-end="url(#k-arrow-helm)" data-show="7-"/>
+  <circle class="k-dot" r="5" data-show="7"><animateMotion dur="1.2s" repeatCount="indefinite" path="M302 206 V232"/></circle>
+  <path class="k-line" d="M354 271 H366" marker-end="url(#k-arrow)" data-show="8-"/>
+
+  <rect class="k-box" x="368" y="236" width="100" height="70" rx="8" data-hl="8"/>
+  <text class="k-t k-t-b k-t-c" x="418" y="264">Rerank</text>
+  <text class="k-t-sm k-t-c" x="418" y="282">keep top 5</text>
+  <path class="k-line" d="M470 271 H482" marker-end="url(#k-arrow)" data-show="9-"/>
+
+  <rect class="k-box" x="484" y="236" width="100" height="70" rx="8" data-hl="9"/>
+  <text class="k-t k-t-b k-t-c" x="534" y="264">Prompt</text>
+  <text class="k-t-sm k-t-c" x="534" y="282">sources [1]-[5]</text>
+  <path class="k-line" d="M586 271 H598" marker-end="url(#k-arrow)" data-show="10-"/>
+
+  <rect class="s-warn" x="600" y="236" width="100" height="70" rx="8" data-hl="10"/>
+  <text class="k-t k-t-b k-t-c" x="650" y="264">Generate</text>
+  <text class="k-t-sm k-t-c" x="650" y="282">LLM, cites</text>
+
+  <text class="k-t-sm k-t-ok" x="20" y="330" data-show="10">alice gets: They run about half a size small [1][2]. Sources: r09, r10.</text>
+  <text class="k-t-sm" x="20" y="358" data-text="1:Each source keeps a stable ID, an owner, who may read it and when it changed.;2:HTML and PDF become clean text that keeps headings, lists and tables.;3:Each section or review becomes a chunk, with the product name added as context.;4:An embedding model turns every chunk into a vector, in batches.;5:Chunk text, vector, keywords and metadata are written to the index, keyed by ID.;6:alice asks a question. It is embedded with the same model as the chunks.;7:Keyword and vector search run together with filters and return 20 candidates.;8:A cross-encoder reads the question with each candidate and keeps the best 5.;9:The prompt numbers the sources and asks for an answer that cites them.;10:The model answers from the sources. Code checks the citations and logs a trace.">Each source keeps a stable ID, an owner, who may read it and when it changed.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Load.</strong> Connectors read the sources: product pages from the catalogue service, reviews from the reviews database, the size guides and the returns policy from the help centre. Each document keeps a <strong>stable source ID</strong> (<code>product:p05</code>, <code>review:r09</code>), its owner, an access list, a language and an <code>updated_at</code> time. Without them you cannot update, delete, filter or cite later.</li>
+  <li><strong>Parse.</strong> Raw formats become clean text. HTML loses its navigation and cookie banners but keeps headings and lists; PDFs are read from their text layer or, for scans, with OCR or a vision model; tables are kept as tables (Markdown or HTML), because a flattened table is unreadable. See <a href="#parsing">parsing</a>.</li>
+  <li><strong>Chunk.</strong> Documents are split into passages: here one chunk per product section (description, specifications and care) and one per review. Each chunk gets a short header with the product name and section, so "runs about half a size small" still says which shoe. See <a href="#chunking">chunking</a>.</li>
+  <li><strong>Embed.</strong> Every chunk goes through an embedding model in batches. With <code>nomic-embed-text</code> each becomes a list of 768 numbers. The model name and version are stored with every vector, because vectors from different models cannot be compared.</li>
+  <li><strong>Upsert.</strong> Text, vector, keyword index terms and metadata (product, kind, stars, language, access list, model version, a hash of the content) are written to the index, keyed by source ID and position, so re-running the pipeline updates chunks instead of duplicating them. Deletes must flow through the same path. The index can be a vector database, PostgreSQL with pgvector or a search engine (<a href="../databases/09-vector-ai-databases.html#landscape">which to choose</a>); in the lab it is a NumPy array.</li>
+  <li><strong>Question.</strong> <code>alice</code> asks "do these run small?" A rewriting step first turns the follow-up into a standalone question using the conversation ("Do the Trail Runner 2 shoes run small?"), then it is embedded with the same model and, for <code>nomic-embed-text</code>, a query prefix.</li>
+  <li><strong>Retrieve.</strong> Keyword search (BM25) and vector search run side by side and their results are fused, with mandatory filters (language, what <code>alice</code> may see) and optional ones (only footwear). About 20 candidates come back in a few milliseconds.</li>
+  <li><strong>Rerank.</strong> A cross-encoder reranker reads the question together with each candidate and scores how well it answers; the best five are kept. This step often improves answers more than any change to the embedding model.</li>
+  <li><strong>Build the prompt.</strong> The five chunks go into the prompt as numbered sources with their headers, after the instructions ("answer only from the sources, cite them as [n], say when they do not answer the question") and before the question.</li>
+  <li><strong>Generate and check.</strong> The model answers with citations; code checks that every cited number exists and maps it back to source IDs and links. The trace (question, rewritten query, retrieved IDs and scores, prompt size, answer, latency, cost) is logged, which is how you debug and evaluate it later.</li>
+</ol>
+</figure>
+
+<h3 id="naive-to-advanced">Naive, advanced and modular RAG</h3>
+
+<p>The simplest version of that pipeline (split by a fixed number of characters, embed, take the top three by cosine similarity, paste them in) is called <strong>naive RAG</strong>, and it is a fine first prototype. It fails in predictable ways: it misses exact terms such as product codes, it retrieves chunks that sound similar but do not answer the question, vague follow-up questions retrieve nothing useful, and the model sometimes ignores the sources anyway. <strong>Advanced RAG</strong> adds a step before retrieval (query rewriting and transformation), better retrieval (hybrid search, filters, better chunks) and a step after it (reranking, compression, citation checks). <strong>Modular</strong> or <strong>agentic RAG</strong> stops treating retrieval as a fixed pipeline: a model decides whether to search, where and how often. The rest of this module goes through those upgrades in the order you would usually add them, then shows how to measure whether each one helped. The database side of the pipeline (a PostgreSQL schema for documents and chunks, keeping the index in sync with updates and deletes, and enforcing permissions) is covered in <a href="../databases/09-vector-ai-databases.html#rag">Databases for AI</a>.</p>
+
+<h2 id="parsing">Loading and parsing documents</h2>
+
+<p>Garbage in, garbage retrieved. Most RAG quality problems that teams blame on the model start in parsing: a PDF whose two columns were read across the page, a table flattened into a stream of numbers, a help page whose chunks are 80 percent navigation menu, a scanned delivery note with no text at all.</p>
+
+<ul>
+  <li><strong>HTML.</strong> Extract the main content, drop navigation, footers and cookie banners, and keep the structure: headings become Markdown headings, lists stay lists. Many teams convert everything to Markdown as a common format.</li>
+  <li><strong>PDF.</strong> Digital PDFs have a text layer, but reading order, columns, headers and footers need a layout-aware parser. Scanned PDFs need OCR. Open-source converters such as IBM's Docling and Unstructured, hosted parsers such as LlamaParse and the clouds' document-intelligence services handle layout, tables and figures; vision-language models can read a page image directly (<a href="12-vision-models.html">module 12</a>).</li>
+  <li><strong>Tables.</strong> Keep them as Markdown or HTML tables and keep a table whole in one chunk, with its caption. For big tables, store each row as text with the column names ("Trail Runner 2, size 39, in stock: 4").</li>
+  <li><strong>Structured data.</strong> Product attributes, prices and stock belong in a database and are better fetched with a query or a tool than retrieved as text (<a href="17-agents.html">module 17</a>). Retrieve descriptions; query facts.</li>
+  <li><strong>Metadata.</strong> Capture it while parsing: title, section, product ID, category, language, date, author or reviewer rating, access list. Metadata powers filters, citations and the chunk headers below.</li>
+  <li><strong>Deduplication and freshness.</strong> Remove near-duplicate documents (the same policy published three times), and record versions so an old policy is replaced, not kept beside the new one.</li>
+</ul>
+
+<h2 id="chunking">Chunking strategies</h2>
+
+<p>Imagine cutting a recipe book into index cards so a friend can find the right card in seconds. Cut every 200 characters and one card ends "add the" while the next begins "eggs and whisk". Cut one card per recipe and a card holds three pages. Cut one card per step, with the recipe's name written at the top of each card, and every card makes sense on its own. Chunking is choosing where to cut.</p>
+
+<p>Chunk size pulls two ways. A chunk is embedded as one vector, so a long chunk that covers waterproofing, sizing and care has a blurred embedding that matches none of those questions well; a short chunk ("It is waterproof.") loses the context that says what "it" is. And the model must read what you retrieve, so big chunks fill the prompt with noise. Here is the same product page cut four ways:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 312" role="img" aria-labelledby="chk-title chk-desc">
+  <title id="chk-title">Four chunking strategies applied to the same product page</title>
+  <desc id="chk-desc">A product page with a title, a description, specifications, care instructions and three reviews is split four ways. Fixed-size chunks cut through sentences and headings. Recursive splitting breaks at paragraphs but leaves two headings attached to the end of the previous chunk. Splitting by heading gives one chunk per section and one per review. Semantic chunking starts a new chunk where the topic changes and merges the specifications with the care section.</desc>
+  <rect class="k-panel" x="14" y="38" width="192" height="206" rx="8"/>
+  <text class="k-t-sm k-t-b" x="24" y="54">The product page</text>
+  <text class="k-t-sm k-t-b" x="24" y="78"># Storm shell jacket</text>
+  <text class="k-t-sm" x="24" y="90">Waterproof three-layer shell</text>
+  <text class="k-t-sm" x="24" y="102">with taped seams, 20,000 mm.</text>
+  <text class="k-t-sm" x="24" y="114">Pit zips vent heat on climbs.</text>
+  <text class="k-t-sm k-t-b" x="24" y="126">## Specifications</text>
+  <text class="k-t-sm" x="24" y="138">Weight 390 g, sizes XS-XXL.</text>
+  <text class="k-t-sm" x="24" y="150">Colours blue and black.</text>
+  <text class="k-t-sm k-t-b" x="24" y="162">## Care</text>
+  <text class="k-t-sm" x="24" y="174">Machine wash at 30 degrees.</text>
+  <text class="k-t-sm" x="24" y="186">Reproof once a season.</text>
+  <text class="k-t-sm k-t-b" x="24" y="198">## Reviews</text>
+  <text class="k-t-sm" x="24" y="210">r01: Dry for three days.</text>
+  <text class="k-t-sm" x="24" y="222">r02: Zip sticks in a month.</text>
+  <text class="k-t-sm" x="24" y="234">r03: Hood noisy in wind.</text>
+  <text class="k-t-sm k-t-b" x="220" y="54">Fixed size</text>
+  <rect class="s-trust" x="220" y="63" width="110" height="44" rx="3"/>
+  <rect class="k-pod" x="220" y="109" width="110" height="46" rx="3"/>
+  <rect class="s-trust" x="220" y="157" width="110" height="34" rx="3"/>
+  <rect class="k-pod" x="220" y="193" width="110" height="48" rx="3"/>
+  <path class="k-line-helm" d="M228 72 H296"/>
+  <path class="k-line" d="M228 84 H314"/>
+  <path class="k-line" d="M228 96 H309"/>
+  <path class="k-line" d="M228 108 H314"/>
+  <path class="k-line-helm" d="M228 120 H282"/>
+  <path class="k-line" d="M228 132 H309"/>
+  <path class="k-line" d="M228 144 H296"/>
+  <path class="k-line-helm" d="M228 156 H259"/>
+  <path class="k-line" d="M228 168 H309"/>
+  <path class="k-line" d="M228 180 H291"/>
+  <path class="k-line-helm" d="M228 192 H268"/>
+  <path class="k-line" d="M228 204 H300"/>
+  <path class="k-line" d="M228 216 H309"/>
+  <path class="k-line" d="M228 228 H300"/>
+  <circle class="s-bad" cx="324" cy="108" r="4"/>
+  <circle class="s-bad" cx="324" cy="156" r="4"/>
+  <circle class="s-bad" cx="324" cy="192" r="4"/>
+  <text class="k-t-sm" x="220" y="262">cuts sentences</text>
+  <text class="k-t-sm" x="220" y="276">and headings</text>
+  <text class="k-t-sm k-t-b" x="342" y="54">Recursive</text>
+  <rect class="s-trust" x="342" y="64" width="110" height="52" rx="3"/>
+  <rect class="k-pod" x="342" y="112" width="110" height="52" rx="3"/>
+  <rect class="s-trust" x="342" y="160" width="110" height="40" rx="3"/>
+  <rect class="k-pod" x="342" y="196" width="110" height="40" rx="3"/>
+  <path class="k-line-helm" d="M350 72 H418"/>
+  <path class="k-line" d="M350 84 H436"/>
+  <path class="k-line" d="M350 96 H431"/>
+  <path class="k-line" d="M350 108 H436"/>
+  <path class="k-line-helm" d="M350 120 H404"/>
+  <path class="k-line" d="M350 132 H431"/>
+  <path class="k-line" d="M350 144 H418"/>
+  <path class="k-line-helm" d="M350 156 H381"/>
+  <path class="k-line" d="M350 168 H431"/>
+  <path class="k-line" d="M350 180 H413"/>
+  <path class="k-line-helm" d="M350 192 H390"/>
+  <path class="k-line" d="M350 204 H422"/>
+  <path class="k-line" d="M350 216 H431"/>
+  <path class="k-line" d="M350 228 H422"/>
+  <circle class="s-warn" cx="446" cy="156" r="4"/>
+  <circle class="s-warn" cx="446" cy="192" r="4"/>
+  <text class="k-t-sm" x="342" y="262">clean breaks, but</text>
+  <text class="k-t-sm" x="342" y="276">headings drift</text>
+  <text class="k-t-sm k-t-b" x="464" y="54">By heading</text>
+  <rect class="s-trust" x="464" y="64" width="110" height="52" rx="3"/>
+  <rect class="k-pod" x="464" y="112" width="110" height="40" rx="3"/>
+  <rect class="s-trust" x="464" y="148" width="110" height="40" rx="3"/>
+  <rect class="k-pod" x="464" y="196" width="110" height="16" rx="3"/>
+  <rect class="s-trust" x="464" y="208" width="110" height="16" rx="3"/>
+  <rect class="k-pod" x="464" y="220" width="110" height="16" rx="3"/>
+  <path class="k-line-helm" d="M472 72 H540"/>
+  <path class="k-line" d="M472 84 H558"/>
+  <path class="k-line" d="M472 96 H553"/>
+  <path class="k-line" d="M472 108 H558"/>
+  <path class="k-line-helm" d="M472 120 H526"/>
+  <path class="k-line" d="M472 132 H553"/>
+  <path class="k-line" d="M472 144 H540"/>
+  <path class="k-line-helm" d="M472 156 H503"/>
+  <path class="k-line" d="M472 168 H553"/>
+  <path class="k-line" d="M472 180 H535"/>
+  <path class="k-line-helm" d="M472 192 H512"/>
+  <path class="k-line" d="M472 204 H544"/>
+  <path class="k-line" d="M472 216 H553"/>
+  <path class="k-line" d="M472 228 H544"/>
+  <text class="k-t-sm" x="464" y="262">one section or</text>
+  <text class="k-t-sm" x="464" y="276">review per chunk</text>
+  <text class="k-t-sm k-t-b" x="586" y="54">Semantic</text>
+  <rect class="s-trust" x="586" y="64" width="110" height="52" rx="3"/>
+  <rect class="k-pod" x="586" y="112" width="110" height="76" rx="3"/>
+  <rect class="s-trust" x="586" y="184" width="110" height="40" rx="3"/>
+  <rect class="k-pod" x="586" y="220" width="110" height="16" rx="3"/>
+  <path class="k-line-helm" d="M594 72 H662"/>
+  <path class="k-line" d="M594 84 H680"/>
+  <path class="k-line" d="M594 96 H675"/>
+  <path class="k-line" d="M594 108 H680"/>
+  <path class="k-line-helm" d="M594 120 H648"/>
+  <path class="k-line" d="M594 132 H675"/>
+  <path class="k-line" d="M594 144 H662"/>
+  <path class="k-line-helm" d="M594 156 H625"/>
+  <path class="k-line" d="M594 168 H675"/>
+  <path class="k-line" d="M594 180 H657"/>
+  <path class="k-line-helm" d="M594 192 H634"/>
+  <path class="k-line" d="M594 204 H666"/>
+  <path class="k-line" d="M594 216 H675"/>
+  <path class="k-line" d="M594 228 H666"/>
+  <text class="k-t-sm" x="586" y="262">splits on topic</text>
+  <text class="k-t-sm" x="586" y="276">shifts, costs more</text>
+  <circle class="s-bad" cx="224" cy="298" r="4"/>
+  <text class="k-t-sm" x="234" y="302">chunk boundary cuts a sentence or heading</text>
+  <circle class="s-warn" cx="490" cy="298" r="4"/>
+  <text class="k-t-sm" x="500" y="302">heading stuck to the wrong chunk</text>
+</svg>
+<figcaption>Fixed-size chunks ignore the text. Recursive splitting respects paragraphs but can leave a heading at the end of the chunk before its section. Splitting by structure gives self-contained chunks for a page like this. Semantic chunking adapts to topic shifts at the cost of an embedding call per sentence at indexing time.</figcaption>
+</figure>
+
+<h3 id="chunk-fixed">Fixed-size chunking</h3>
+
+<p>Split every <em>N</em> characters or tokens, usually with an overlap (the last 10 to 20 percent of one chunk repeated at the start of the next) so a sentence cut at a boundary still appears whole somewhere. It is simple, fast and predictable, and it is what many tutorials use. It cuts through sentences, headings and tables, and treats a one-line review and a long manual the same way. Use it as a baseline to beat.</p>
+
+<h3 id="chunk-recursive">Recursive splitting</h3>
+
+<p>Try the coarsest separator first (blank lines between paragraphs), and only split a piece further (lines, then sentences, then words) if it is still too big; then merge neighbouring small pieces back together up to the size limit. This is the default text splitter in LangChain and similar libraries, and it is a good general-purpose choice. A minimal version:</p>
+
+<pre class="code" data-lang="Python"><code>SEPARATORS = ["\n\n", "\n", ". ", " "]
+
+
+def split(text, max_chars=200, seps=SEPARATORS):
+    """Recursive splitting: coarsest separator first, finer ones only when needed."""
+    if len(text) &lt;= max_chars:
+        return [text]
+    if not seps:
+        # Nothing left to split on: cut fixed-size pieces
+        return [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+    sep, finer = seps[0], seps[1:]
+    parts = text.split(sep)
+    # Keep each separator at the end of its part, so no text is lost
+    parts = [p + sep for p in parts[:-1]] + [parts[-1]]
+    pieces = [piece for part in parts for piece in split(part, max_chars, finer)]
+    # Merge neighbouring pieces back together while they still fit
+    chunks, current = [], ""
+    for piece in pieces:
+        if current and len(current) + len(piece) &gt; max_chars:
+            chunks.append(current)
+            current = ""
+        current += piece
+    chunks.append(current)
+    return chunks
+
+
+def chunk_text(text, max_chars=200):
+    return [c.strip() for c in split(text, max_chars) if c.strip()]</code></pre>
+
+<p>Run on the storm shell's product page (a title, a description, then <code>## Specifications</code> and <code>## Care</code> sections) with a 120-character limit, and printed as chunk number, length and text, it produces:</p>
+
+<pre class="output"><code>1 20 '# Storm shell jacket'
+2 119 'Three-layer waterproof shell with taped seams and a 20,000 mm waterproof rating. Pit zips let heat out on steep climbs.'
+3 63 'The helmet-compatible hood has a wired peak.\n\n## Specifications'
+4 63 'Weight 390 g. Sizes XS to XXL. Colours blue and black.\n\n## Care'
+5 94 'Machine wash at 30 degrees. Reproof with a spray-on treatment once a season. Do not dry clean.'</code></pre>
+
+<p>Clean breaks at sentences and paragraphs, nothing lost, and exactly the weakness in the figure: the headings <code>## Specifications</code> and <code>## Care</code> ended up at the <em>end</em> of the chunk before their section, so chunk 4 ("Weight 390 g...") no longer says it is about specifications, and chunk 5 does not say which product it is about. That is why structure-aware chunking and chunk headers matter.</p>
+
+<h3 id="chunk-structure">Structure-aware chunking</h3>
+
+<p>Split along the document's own structure: Markdown or HTML headings, list items, table boundaries, one record per chunk (one review, one FAQ entry, one ticket). Keep the heading path with each chunk ("Storm shell jacket › Care"), and fall back to recursive splitting only for sections that are too long. For the shop's data this is the natural choice: a review is a chunk, a product section is a chunk. Code is split by function or class, using a parser for the language, not by line count.</p>
+
+<h3 id="chunk-semantic">Semantic chunking</h3>
+
+<p>Embed each sentence, compare each sentence with the next, and start a new chunk where the similarity drops sharply: a change of topic. Boundaries follow meaning even in text without headings, such as transcripts and long emails. It costs an embedding per sentence at indexing time, depends on a threshold you must tune, and in published comparisons its advantage over a good recursive or structure-aware splitter has been small and inconsistent. Try it on unstructured text, and measure.</p>
+
+<h3 id="late-chunking">Late chunking and LLM-based chunking</h3>
+
+<p><strong>Late chunking</strong> (Jina AI, September 2024) reverses the order: embed the whole document with a long-context embedding model first, so every token's representation has seen the whole document, then average the token embeddings within each chunk's span. "It" in a chunk is then embedded knowing what "it" refers to. It needs an embedding model that exposes token-level outputs and a document that fits in its context. <strong>LLM-based chunking</strong> asks a language model to split text into self-contained statements ("propositions", as in the 2023 Dense X Retrieval paper) or to choose boundaries. It can give very clean chunks and costs a model call per document.</p>
+
+<h3 id="chunk-size">Choosing a size</h3>
+
+<table>
+  <thead><tr><th>Content</th><th>Starting point</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Reviews, FAQ entries, tickets</td><td>One record per chunk</td><td>Already self-contained; splitting loses context, merging mixes products</td></tr>
+    <tr><td>Product pages, help articles</td><td>One section per chunk, 200 to 500 tokens</td><td>Sections answer distinct questions</td></tr>
+    <tr><td>Manuals, policies, contracts</td><td>Recursive within sections, 300 to 800 tokens, 10 to 15 percent overlap</td><td>Long sections need splitting; overlap protects cross-boundary sentences</td></tr>
+    <tr><td>Code</td><td>One function or class per chunk</td><td>Units of meaning are syntactic</td></tr>
+    <tr><td>Transcripts, chat logs</td><td>Semantic or time windows, with speaker names</td><td>No structure to split on</td></tr>
+  </tbody>
+</table>
+
+<p>Also check the embedding model's input limit: <code>nomic-embed-text</code> in Ollama has a 2K-token context, and text beyond a model's limit is silently truncated by default (Ollama's <code>/api/embed</code> has a <code>truncate</code> option that defaults to true). Then test two or three sizes on your golden set; the right size is an empirical question.</p>
+
+<p>Try it: paste a page of text into the playground below (or use the sample), switch between fixed, recursive and heading-based chunking, change the size and overlap, and watch the chunk boundaries move. Then type a query and compare which chunks keyword and hybrid retrieval would return.</p>
+
+<div class="play" data-play="chunking"></div>
+
+<h2 id="embeddings-in-use">Embeddings in use</h2>
+
+<p>How embeddings place meanings in space, which similarity metric to use and how vector indexes find neighbours are taught in <a href="../databases/09-vector-ai-databases.html#embeddings">Databases for AI</a>. For a RAG system, the practical rules are:</p>
+
+<ul>
+  <li><strong>Same model for documents and queries,</strong> always, and the model's version stored with every vector. Changing models means re-embedding the whole corpus into a new index.</li>
+  <li><strong>Follow the model's conventions.</strong> Many embedding models expect different prefixes or instructions for queries and documents: <code>nomic-embed-text</code> wants <code>search_query: </code> and <code>search_document: </code>; Qwen3-Embedding takes a task instruction on queries. Forgetting them costs accuracy silently.</li>
+  <li><strong>Normalise and use cosine similarity</strong> unless the model card says otherwise. Ollama's <code>/api/embed</code> returns unit-length vectors, so a dot product is the cosine.</li>
+  <li><strong>Dimensions are a cost lever.</strong> Many models are trained so their vectors can be shortened (Matryoshka embeddings): keep the first 256 of 768 numbers for a smaller, faster index at a small loss in quality. Ollama's <code>/api/embed</code> accepts a <code>dimensions</code> field.</li>
+  <li><strong>Benchmarks are a shortlist, not an answer.</strong> The MTEB leaderboard ranks embedding models on public tasks; your product reviews are not a public task. Shortlist three models and compare them on your golden set.</li>
+</ul>
+
+<p>A few of the embedding models in use in December 2026 (<a href="11-language-models.html">module 11</a> compares them with rerankers and the rest of each family):</p>
+
+<table>
+  <thead><tr><th>Model</th><th>Developer</th><th>Open or proprietary</th><th>Architecture</th><th>Size and context</th><th>Released</th><th>Best for</th></tr></thead>
+  <tbody>
+    <tr><td>text-embedding-3-small and -large</td><td>OpenAI</td><td>Proprietary API</td><td>Not published</td><td>Up to 1,536 and 3,072 dimensions, shortenable; parameters not published</td><td>January 2024 (still OpenAI's newest)</td><td>General search on OpenAI's platform</td></tr>
+    <tr><td>Gemini Embedding 2</td><td>Google</td><td>Proprietary API</td><td>Not published; multimodal</td><td>128 to 3,072 dimensions, 8K context</td><td>Preview, March 2026</td><td>Text and images in one space</td></tr>
+    <tr><td>Cohere Embed 5 (Pro and Fast)</td><td>Cohere</td><td>Proprietary API</td><td>Not published</td><td>256 to 2,048 dimensions, 128K context</td><td>September 2026</td><td>Long documents, enterprise search</td></tr>
+    <tr><td>Voyage 4 family</td><td>Voyage AI</td><td>Proprietary API; the nano model has open weights</td><td>Not published</td><td>256 to 2,048 dimensions, one embedding space shared across sizes</td><td>January 2026</td><td>Retrieval quality with a choice of cost</td></tr>
+    <tr><td>Qwen3-Embedding</td><td>Alibaba Qwen</td><td>Open weights, Apache 2.0</td><td>Built on the Qwen3 decoder-only LLM</td><td>0.6B, 4B and 8B; 1,024 to 4,096 dimensions; 32K context</td><td>June 2025</td><td>Self-hosted multilingual retrieval, with matching Qwen3-Reranker models</td></tr>
+    <tr><td>EmbeddingGemma</td><td>Google</td><td>Open weights, Gemma Terms</td><td>Encoder built from Gemma 3</td><td>308M; 768 dimensions (Matryoshka down to 128); 2K context</td><td>September 2025</td><td>On-device and laptop RAG</td></tr>
+    <tr><td>EmbeddingGemma 2</td><td>Google</td><td>Open weights, Apache 2.0</td><td>Multimodal embedding model</td><td>740M; 768 dimensions; 8K context</td><td>October 2026</td><td>Local multimodal RAG</td></tr>
+    <tr><td>BGE-M3</td><td>BAAI</td><td>Open weights, MIT</td><td>XLM-RoBERTa encoder</td><td>About 570M; 1,024 dimensions; 8K context; dense, sparse and multi-vector outputs</td><td>2024</td><td>Hybrid retrieval from one model, many languages</td></tr>
+    <tr><td>nomic-embed-text v1.5</td><td>Nomic AI</td><td>Open weights, Apache 2.0</td><td>BERT-style encoder</td><td>137M; 768 dimensions (Matryoshka); 2K context in Ollama</td><td>2024</td><td>Local RAG; the lab's model</td></tr>
+  </tbody>
+</table>
+
+<h2 id="retrieval">Retrieval: dense, sparse and hybrid</h2>
+
+<p>Two shop assistants are asked for "the TX-200 headphones". One has memorised every product code and finds them instantly, but is lost when a customer asks for "something to block out the train". The other understands what people mean but keeps confusing the TX-200 with the TX-250. You want both behind the counter. That is hybrid search.</p>
+
+<h3 id="dense-retrieval">Dense retrieval</h3>
+
+<p>Embed the question and return the chunks whose vectors are nearest, by cosine similarity. Dense retrieval matches meaning: "stops my feet smelling" finds "do not smell after a long day" although they share only the word "feet". At scale you need an approximate nearest-neighbour index (HNSW, IVF, DiskANN) instead of comparing with every vector; those indexes, their recall trade-offs and their tuning are taught in <a href="../databases/09-vector-ai-databases.html#nearest-neighbour">Databases for AI</a>. Dense retrieval is weak at exact tokens it rarely saw in training: product codes, part numbers, error codes, rare names, and it can rank a near-miss ("TX-250") above the exact match.</p>
+
+<h3 id="bm25">Sparse retrieval with BM25</h3>
+
+<p><strong>BM25</strong> (from the Okapi system of Robertson and colleagues in the 1990s) scores a chunk by the query words it contains. In words: a chunk scores more for each query word it contains, more for rare words than common ones (inverse document frequency), with diminishing returns when a word repeats (saturation, controlled by <code>k1</code>, typically 1.2 to 2), and a penalty for long chunks (length normalisation, controlled by <code>b</code>, typically 0.75). It needs no model, is fast, explainable, and excellent at exact terms. It is blind to synonyms ("downpour" versus "heavy rain") and to word forms unless you add stemming. How a search engine builds the inverted index behind it is in <a href="../databases/06-graph-time-series-search.html#relevance">Graph, time-series and search databases</a>.</p>
+
+<p>The lab shows both sides on the shop's data. BM25 nails "TX-200 battery life", returning the TX-200's specifications first. But for "keeps me dry in heavy rain" its top hit is the rain poncho's care instructions ("do not tumble <em>dry</em>"), and third is a boot review that begins "<em>Heavy</em>, and they gave me blisters": shared words, wrong meaning. For "Is there anything that stops my feet smelling?" it finds only a boot review that mentions feet, because "smelling" is not the same token as "smell".</p>
+
+<p><strong>Learned sparse</strong> models such as SPLADE, and the sparse output of BGE-M3, sit between the two: a model predicts which words (including related words not in the text) should carry weight, and the result is searched like BM25. Vector databases increasingly support these sparse vectors alongside dense ones (<a href="../databases/09-vector-ai-databases.html#sparse-vectors">sparse vectors</a>).</p>
+
+<h3 id="hybrid-rrf">Hybrid search and reciprocal rank fusion</h3>
+
+<p>Run both searches and merge the lists. Their scores are on different scales (BM25 is unbounded, cosine is between -1 and 1), so adding scores needs careful normalisation. <strong>Reciprocal rank fusion</strong> (RRF; Cormack, Clarke and Büttcher, 2009) ignores scores and uses only ranks: each chunk gets <code>1 / (k + rank)</code> from every list it appears in, summed, with <code>k = 60</code> by convention to damp the influence of the very top ranks. A chunk ranked 2nd by BM25 and 1st by vectors scores <code>1/62 + 1/61 ≈ 0.0325</code>; one ranked 1st in only one list scores <code>1/61 ≈ 0.0164</code>. Agreement wins.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Hybrid search: two ranked lists, fused with RRF, then reordered by a cross-encoder</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="hyb-title">
+  <title id="hyb-title">A keyword list from BM25 and a vector list are fused with reciprocal rank fusion into one ranking; a cross-encoder reranker then reorders the fused list and the top three go into the prompt</title>
+  <text class="k-t k-t-b" x="20" y="28">Query: How long does the TX-200 battery last on a flight?</text>
+  <g data-show="1-">
+    <text class="k-t-sm k-t-b" x="20" y="64">BM25: shared words</text>
+    <rect class="k-box" x="20" y="84" width="196" height="24" rx="12" data-hl="1"/>
+    <text class="k-t-sm" x="32" y="100">1  TX-200 specs: 40 hours</text>
+    <rect class="k-box" x="20" y="116" width="196" height="24" rx="12" data-hl="1"/>
+    <text class="k-t-sm" x="32" y="132">2  review: lasts a week</text>
+    <rect class="k-box" x="20" y="148" width="196" height="24" rx="12" data-hl="1"/>
+    <text class="k-t-sm" x="32" y="164">3  TX-200 description</text>
+    <rect class="k-box" x="20" y="180" width="196" height="24" rx="12" data-hl="1"/>
+    <text class="k-t-sm" x="32" y="196">4  head torch: 4 hours</text>
+    <rect class="k-box" x="20" y="212" width="196" height="24" rx="12" data-hl="1"/>
+    <text class="k-t-sm" x="32" y="228">5  review: long flights</text>
+  </g>
+  <g data-show="2-">
+    <text class="k-t-sm k-t-b" x="240" y="64">Vector: similar meaning</text>
+    <rect class="s-trust" x="240" y="84" width="196" height="24" rx="12" data-hl="2"/>
+    <text class="k-t-sm" x="252" y="100">1  review: lasts a week</text>
+    <rect class="s-trust" x="240" y="116" width="196" height="24" rx="12" data-hl="2"/>
+    <text class="k-t-sm" x="252" y="132">2  review: long flights</text>
+    <rect class="s-trust" x="240" y="148" width="196" height="24" rx="12" data-hl="2"/>
+    <text class="k-t-sm" x="252" y="164">3  TX-200 specs: 40 hours</text>
+    <rect class="s-trust" x="240" y="180" width="196" height="24" rx="12" data-hl="2"/>
+    <text class="k-t-sm" x="252" y="196">4  head torch: 4 hours</text>
+    <rect class="s-trust" x="240" y="212" width="196" height="24" rx="12" data-hl="2"/>
+    <text class="k-t-sm" x="252" y="228">5  bottle: hot 12 hours</text>
+  </g>
+  <g data-show="3-">
+    <text class="k-t-sm k-t-b" x="464" y="64" data-text="3:Fused with RRF, k = 60;5:Reranked by cross-encoder">Fused with RRF, k = 60</text>
+    <g data-pos="3:0,0;5:0,32">
+      <rect class="k-pod-new" x="464" y="84" width="236" height="24" rx="12" data-cls="3:k-pod-new;6:s-good"/>
+      <text class="k-t-sm" x="476" y="100">review: lasts a week</text>
+      <text class="k-t-sm k-t-mono k-t-e" x="690" y="100" data-text="3:.0325;5:0.81">.0325</text>
+    </g>
+    <g data-pos="3:0,0;5:0,-32">
+      <rect class="k-pod-new" x="464" y="116" width="236" height="24" rx="12" data-cls="3:k-pod-new;6:s-good"/>
+      <text class="k-t-sm" x="476" y="132">TX-200 specs: 40 hours</text>
+      <text class="k-t-sm k-t-mono k-t-e" x="690" y="132" data-text="3:.0323;5:0.96">.0323</text>
+    </g>
+    <g data-pos="3:0,0;5:0,0">
+      <rect class="k-pod-new" x="464" y="148" width="236" height="24" rx="12" data-cls="3:k-pod-new;6:s-good"/>
+      <text class="k-t-sm" x="476" y="164">review: long flights</text>
+      <text class="k-t-sm k-t-mono k-t-e" x="690" y="164" data-text="3:.0315;5:0.55">.0315</text>
+    </g>
+    <g data-pos="3:0,0;5:0,32">
+      <rect class="k-pod-new" x="464" y="180" width="236" height="24" rx="12" data-cls="3:k-pod-new;6:k-ghost" data-hl="4"/>
+      <text class="k-t-sm" x="476" y="196">head torch: 4 hours</text>
+      <text class="k-t-sm k-t-mono k-t-e" x="690" y="196" data-text="3:.0312;5:0.08">.0312</text>
+    </g>
+    <g data-pos="3:0,0;5:0,-32">
+      <rect class="k-pod-new" x="464" y="212" width="236" height="24" rx="12" data-cls="3:k-pod-new;6:k-ghost"/>
+      <text class="k-t-sm" x="476" y="228">TX-200 description</text>
+      <text class="k-t-sm k-t-mono k-t-e" x="690" y="228" data-text="3:.0159;5:0.32">.0159</text>
+    </g>
+    <g data-pos="3:0,0;5:0,0">
+      <rect class="k-pod-new" x="464" y="244" width="236" height="24" rx="12" data-cls="3:k-pod-new;6:k-ghost"/>
+      <text class="k-t-sm" x="476" y="260">bottle: hot 12 hours</text>
+      <text class="k-t-sm k-t-mono k-t-e" x="690" y="260" data-text="3:.0154;5:0.03">.0154</text>
+    </g>
+  </g>
+  <path class="k-line" d="M438 140 H458" marker-end="url(#k-arrow)" data-show="3-"/>
+  <path class="k-line" d="M118 238 V254 H450 V180 H458" marker-end="url(#k-arrow)" data-show="3-"/>
+  <text class="k-t-sm k-t-ok" x="464" y="296" data-show="6">top 3 go into the prompt as [1] to [3]</text>
+  <text class="k-t-sm k-t-mono" x="20" y="296" data-show="3-4">RRF score = 1/(60 + rank in BM25) + 1/(60 + rank in vector)</text>
+  <text class="k-t-sm" x="20" y="320" data-text="1:BM25 matches the exact words: TX-200, battery, last, flight.;2:Vector search matches meaning: lasts a week of commuting is about battery life.;3:Fusion adds 1/(60 + rank) from each list. Chunks found by both rise to the top.;4:The head torch ranks 4th in both lists, so fusion scores it highly. RRF cannot tell.;5:A cross-encoder reads the question with each chunk and scores the actual answer.;6:Keep the top 3. The head torch and the bottle drop out of the prompt.">BM25 matches the exact words: TX-200, battery, last, flight.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Keyword list.</strong> BM25 ranks chunks by the question's words. It finds the TX-200's specifications first because "TX", "200" and "battery" are rare, specific words. It also ranks the head torch fourth, because its specifications share the words "battery" and "last".</li>
+  <li><strong>Vector list.</strong> Dense retrieval ranks by meaning. A review saying the battery "easily lasts a week of commuting" comes first, and a review about long flights second, though neither says "battery life on a flight" in those words. It also pulls in the insulated bottle ("hot for 12 hours"): similar in shape, wrong in substance.</li>
+  <li><strong>Fusion.</strong> RRF adds <code>1/(60 + rank)</code> from each list. Chunks that appear high in both lists rise to the top; chunks found by only one list sink, but are not lost. No score normalisation, no tuning, which is why RRF is the default fusion in most hybrid search engines (Elasticsearch, OpenSearch, Qdrant, Weaviate and others offer it).</li>
+  <li><strong>The limit of fusion.</strong> The head torch is 4th in both lists, so RRF scores it as high as genuinely relevant chunks. Fusion only knows positions; it cannot read. Something has to judge whether each chunk actually answers the question.</li>
+  <li><strong>Reranking.</strong> A <strong>cross-encoder</strong> reads the question and each candidate together, in one pass of a transformer, and outputs a relevance score. Because it sees both texts at once it can tell that "40 hours with noise cancelling" answers the question and "runs 4 hours on full power" (a head torch) does not. The list reorders.</li>
+  <li><strong>Keep the best.</strong> The top three go into the prompt as sources [1] to [3]; the head torch and the bottle never reach the model. Retrieve wide (20 to 100 candidates, cheap) and rerank narrow (3 to 8, expensive per pair): that two-stage shape is the standard design for search engines and RAG.</li>
+</ol>
+</figure>
+
+<p>RRF fits in a few lines (this is the function the lab uses):</p>
+
+<pre class="code" data-lang="Python"><code>def rrf(result_lists, k=60):
+    """Reciprocal rank fusion: add 1 / (k + rank) for every list a chunk appears in."""
+    fused = {}
+    for results in result_lists:
+        for rank, (chunk_id, _score) in enumerate(results, start=1):
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + 1.0 / (k + rank)
+    return sorted(fused.items(), key=lambda item: item[1], reverse=True)</code></pre>
+
+<p>Hybrid is not free: two indexes to build and keep in sync, two queries per question. On most real corpora (product catalogues, documentation, support tickets) it beats either method alone, which is why it is the default recommendation. Weighted variants give one list more say, and a few systems normalise and add scores instead; measure before you tune. How PostgreSQL, Elasticsearch, OpenSearch and the vector databases run hybrid queries natively is shown in <a href="../databases/09-vector-ai-databases.html#hybrid-search">Databases for AI</a>.</p>
+
+<h3 id="reranking">Reranking</h3>
+
+<p>An embedding model is a <strong>bi-encoder</strong>: it encodes the question and each chunk separately, so chunk vectors can be computed once and searched in milliseconds, but the model never sees the two texts side by side. A <strong>cross-encoder</strong> takes the pair as one input and attends across both, which is far more accurate and far too slow to run over a whole corpus: hence retrieve, then rerank. <strong>Late-interaction</strong> models such as ColBERT (2020) sit between: they keep one vector per token and compare token by token, with better accuracy than a single vector at the cost of a much larger index. LLMs can also rerank, by being asked to score or order candidates, at higher cost.</p>
+
+<pre class="code" data-lang="Python"><code>from sentence_transformers import CrossEncoder
+
+# A small open cross-encoder trained on MS MARCO; scores any (question, passage) pair
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L6-v2")
+question = "How long does the TX-200 battery last on a flight?"
+candidates = [chunk["indexed"] for chunk in fused_top_20]
+for hit in reranker.rank(question, candidates, top_k=5, return_documents=True):
+    print(f"{hit['score']:.2f}  {hit['text'][:60]}")</code></pre>
+
+<p>That is the sentence-transformers 6.x API (<code>CrossEncoder.rank</code> returns the corpus index, score and optionally the text, sorted). Hosted rerankers (Cohere, Voyage, Jina and others) and open ones (the BGE rerankers, Qwen3-Reranker from June 2025 under Apache 2.0) do the same job with better multilingual and long-text quality. A reranker typically adds tens to a few hundred milliseconds per query, and it often improves answer quality more than switching to a bigger embedding model.</p>
+
+<h3 id="metadata-filters">Metadata filters</h3>
+
+<p>Some questions carry hard constraints that similarity cannot express: "waterproof jackets <em>under 150 GBP</em>", "reviews <em>from this year</em>", "help articles <em>in French</em>", and the one that is never optional, "documents <em>this user may see</em>". Store those attributes as metadata with every chunk and filter on them. A language model can extract filters from the question ("self-querying"): <code>{"category": "jackets", "price_lt": 150}</code> as structured output (<a href="15-prompt-context-engineering.html#structured-output">module 15</a>), validated before use. Filters interact badly with approximate indexes (a filter applied after the search can leave you with two results instead of ten); how pre-filtering, post-filtering and filtered HNSW behave is covered in <a href="../databases/09-vector-ai-databases.html#filtering">Databases for AI</a>.</p>
+
+<div class="callout warn">
+  <strong>Permissions belong in the query, not the prompt</strong>
+  <p>Never retrieve everything and ask the model to "ignore documents the user may not see". Apply access control as a mandatory filter in the retrieval query, derived from the signed-in user's session, so forbidden chunks never reach the prompt. Anything in the prompt can end up in the answer.</p>
+</div>
+
+<h3 id="top-k">How many chunks to retrieve</h3>
+
+<p>Retrieve more candidates than you will use (20 to 100) when you rerank, and send few to the model (3 to 8 for focused questions). More chunks raise recall but add cost, latency and distraction (<a href="15-prompt-context-engineering.html#lost-in-the-middle">lost in the middle</a>). A similarity threshold (drop anything below a score) sounds attractive but scores are not comparable across queries; prefer a reranker score threshold, tuned on the golden set, plus a rule for what to do when nothing passes: say so.</p>
+
+<h2 id="query-transformation">Query transformation</h2>
+
+<p>A good librarian rarely searches for your exact words. They ask what you mean, search for it two or three ways, and break a complicated request into parts. <strong>Query transformation</strong> uses a (usually small, fast) language model to do the same before retrieval:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Six ways to transform alice's question before searching</figcaption>
+<svg viewBox="0 0 720 316" role="img" aria-labelledby="qt-title">
+  <title id="qt-title">A query model transforms alice's question before search: rewriting a follow-up into a standalone question, generating several paraphrases, writing a hypothetical answer, asking a broader step-back question, decomposing a compound question, and routing each part to the right index or tool</title>
+  <rect class="k-panel" x="20" y="40" width="232" height="96" rx="8" data-hl="1,6"/>
+  <text class="k-t-sm k-t-b" x="32" y="60">Conversation</text>
+  <text class="k-t-sm" x="32" y="82" data-text="1:alice: I like the Storm shell.;6:alice: Storm shell or rain poncho">alice: I like the Storm shell.</text>
+  <text class="k-t-sm" x="32" y="100" data-text="1:alice: and does it stay dry;6:for a wet trek, and are both">alice: and does it stay dry</text>
+  <text class="k-t-sm" x="32" y="118" data-text="1:in a downpour?;6:in stock in size M?">in a downpour?</text>
+  <path class="k-line" d="M254 85 H276" marker-end="url(#k-arrow)"/>
+  <rect class="k-cp" x="280" y="50" width="140" height="70" rx="8" data-hl="2-7"/>
+  <use href="#i-brain" x="290" y="58" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="326" y="77">Query LLM</text>
+  <text class="k-t-sm" x="292" y="106" data-text="1:not used yet;2:rewrite;3:three paraphrases;4:write a fake answer;5:broader question;6:split into parts;7:pick a destination">not used yet</text>
+  <path class="k-line" d="M422 85 H446" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="280" y="180" width="140" height="60" rx="8"/>
+  <use href="#i-search" x="290" y="194" width="30" height="30" class="i-helm"/>
+  <text class="k-t k-t-b" x="328" y="206">Hybrid search</text>
+  <text class="k-t-sm" x="328" y="224">then rerank</text>
+  <path class="k-line-helm" d="M448 210 H424" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-panel" x="450" y="30" width="250" height="236" rx="8"/>
+  <text class="k-t-sm k-t-b" x="462" y="50" data-text="1:Raw follow-up;2:Rewrite;3:Multi-query;4:HyDE: embed a fake answer;5:Step-back plus the original;6:Decomposition;7:Routing">Raw follow-up</text>
+  <g data-show="1">
+    <rect class="k-box" x="462" y="62" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="80">and does it stay dry in a downpour?</text>
+    <text class="k-t-sm k-t-bad" x="462" y="108">no product named: retrieval drifts</text>
+  </g>
+  <g data-show="2">
+    <rect class="k-box" x="462" y="62" width="226" height="42" rx="8"/>
+    <text class="k-t-sm" x="474" y="80">Does the Storm shell jacket stay</text>
+    <text class="k-t-sm" x="474" y="96">dry in heavy rain?</text>
+    <text class="k-t-sm k-t-ok" x="462" y="124">now it names the product</text>
+  </g>
+  <g data-show="3">
+    <rect class="k-box" x="462" y="62" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="80">Storm shell waterproof rating</text>
+    <rect class="k-box" x="462" y="96" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="114">Storm shell reviews: heavy rain</text>
+    <rect class="k-box" x="462" y="130" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="148">Does the Storm shell leak?</text>
+    <text class="k-t-sm k-t-ok" x="462" y="176">3 searches, fused with RRF</text>
+  </g>
+  <g data-show="4">
+    <rect class="k-box" x="462" y="62" width="226" height="58" rx="8"/>
+    <text class="k-t-sm" x="474" y="80">Yes. The Storm shell has taped</text>
+    <text class="k-t-sm" x="474" y="96">seams and a 20,000 mm rating,</text>
+    <text class="k-t-sm" x="474" y="112">and reviewers stayed dry.</text>
+    <text class="k-t-sm" x="462" y="140">a guess, used only to search</text>
+  </g>
+  <g data-show="5">
+    <rect class="k-box" x="462" y="62" width="226" height="42" rx="8"/>
+    <text class="k-t-sm" x="474" y="80">What makes a jacket waterproof</text>
+    <text class="k-t-sm" x="474" y="96">in heavy rain?</text>
+    <rect class="k-box" x="462" y="112" width="226" height="42" rx="8"/>
+    <text class="k-t-sm" x="474" y="130">Does the Storm shell jacket stay</text>
+    <text class="k-t-sm" x="474" y="146">dry in heavy rain?</text>
+    <text class="k-t-sm k-t-ok" x="462" y="174">general guide + specific answer</text>
+  </g>
+  <g data-show="6">
+    <rect class="k-box" x="462" y="62" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="80">1  Storm shell in heavy rain?</text>
+    <rect class="k-box" x="462" y="96" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="114">2  Rain poncho in heavy rain?</text>
+    <rect class="k-box" x="462" y="130" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="148">3  Both in stock in size M?</text>
+    <text class="k-t-sm k-t-ok" x="462" y="176">answer each, then combine</text>
+  </g>
+  <g data-show="7">
+    <rect class="k-box" x="462" y="62" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="80">1, 2  reviews and specs index</text>
+    <rect class="k-box" x="462" y="96" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="114">3  check_stock tool, not search</text>
+    <rect class="k-box" x="462" y="130" width="226" height="26" rx="8"/>
+    <text class="k-t-sm" x="474" y="148">hello or maths: no retrieval</text>
+    <text class="k-t-sm k-t-ok" x="462" y="176">a small model or classifier routes</text>
+  </g>
+  <text class="k-t-sm" x="20" y="300" data-text="1:Embedded as is, the follow-up has no product in it, so search returns any rain gear.;2:The model rewrites it as a standalone question using the conversation.;3:Several phrasings catch chunks that use different words. Results are fused.;4:HyDE embeds an answer-shaped guess, which sits closer to answer-shaped chunks.;5:A broader question also fetches the general guide on waterproof ratings.;6:A compound question is split into parts that each retrieve well.;7:Each part goes to the right place. Stock is a tool call, not a search.">Embedded as is, the follow-up has no product in it, so search returns any rain gear.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The raw follow-up.</strong> In a conversation, users write follow-ups: "and does it stay dry in a downpour?". Embedded alone, it names no product, so search returns rain gear in general. Most "RAG does not work in chat" complaints start here.</li>
+  <li><strong>Rewriting.</strong> A model rewrites the follow-up as a standalone question using the conversation: "Does the Storm shell jacket stay dry in heavy rain?". This one step is cheap, and for any conversational assistant it is close to mandatory. Rewriting can also fix spelling and expand abbreviations.</li>
+  <li><strong>Multi-query.</strong> The model writes several phrasings ("waterproof rating", "reviews in heavy rain", "does it leak?"), each is searched, and the lists are fused with RRF (sometimes called RAG-Fusion). Different wordings match different chunks, so recall goes up, at the cost of several searches per question.</li>
+  <li><strong>HyDE.</strong> Hypothetical document embeddings (Gao and colleagues, December 2022): the model writes a plausible <em>answer</em>, and you embed that instead of the question. An answer-shaped text sits closer in embedding space to answer-shaped chunks than a short question does. The guess may contain errors; it is used only to search, never shown to the user.</li>
+  <li><strong>Step-back.</strong> Step-back prompting (Google DeepMind, October 2023) asks a broader question first ("what makes a jacket waterproof in heavy rain?") and retrieves for both. The general guide on waterproof ratings gives the model the background to interpret "20,000 mm".</li>
+  <li><strong>Decomposition.</strong> A compound question ("Storm shell or rain poncho for a wet trek, and are both in stock in M?") is split into sub-questions that each retrieve well. Answer each, then combine. Sub-questions can run in parallel.</li>
+  <li><strong>Routing.</strong> Decide where each question or sub-question goes: the reviews index, the specifications index, a stock tool (stock is live data, not a document), or no retrieval at all for "hello" and arithmetic. Routing can be an LLM call with structured output or a small classifier. Once routing chooses tools and loops, you have agentic RAG (<a href="#agentic-rag">below</a>).</li>
+</ol>
+</figure>
+
+<p>Each transformation is a short prompt. For example, rewriting and multi-query in one call, with structured output so the code gets a list:</p>
+
+<pre class="code" data-lang="Prompt"><code>&lt;conversation&gt;
+alice: I like the Storm shell jacket.
+alice: and does it stay dry in a downpour?
+&lt;/conversation&gt;
+
+Rewrite alice's last message as a standalone search query that names the product.
+Then write two alternative phrasings that a product page or a review might use.
+Return JSON: {"standalone": "...", "alternatives": ["...", "..."]}</code></pre>
+
+<p>Each transformation adds a model call (tens to hundreds of milliseconds with a small model) and can go wrong: a rewrite that drops a constraint, a HyDE guess that drags retrieval towards a wrong answer. Add them one at a time and keep each only if the golden-set numbers improve.</p>
+
+<h2 id="contextual-retrieval">Contextual retrieval</h2>
+
+<p>A chunk that says "Order one size up" is useless on its own: which product, which size, says who? Structure-aware chunking with headers (the lab's <code>Trail Runner 2 shoes (footwear, 110 GBP) | review, 3 stars:</code>) fixes the easy cases. <strong>Contextual retrieval</strong>, published by Anthropic in September 2024, generalises it: before indexing, an LLM reads the whole document and each chunk and writes one or two sentences that situate the chunk ("This chunk is from a 3-star review of the Trail Runner 2 trail shoes and describes their sizing"). That context is prepended to the chunk before it is embedded <em>and</em> before it is indexed for BM25. On Anthropic's test sets, contextual embeddings plus contextual BM25 cut the rate of failed retrievals in the top 20 by 49 percent, and by 67 percent with a reranker added.</p>
+
+<p>The cost is one LLM call per chunk at indexing time, with the whole document in the prompt. Prompt caching (<a href="15-prompt-context-engineering.html#prompt-caching">module 15</a>) makes that affordable: the document is the cached prefix and only the chunk changes per call. <a href="#late-chunking">Late chunking</a> attacks the same problem with no LLM calls, by embedding chunks in the context of their whole document.</p>
+
+<h2 id="parent-document">Parent-document and small-to-big retrieval</h2>
+
+<p>An index of a book points you to a page, but you read the whole section. <strong>Small-to-big retrieval</strong> separates what you search from what you send: index small units (sentences, propositions, single paragraphs) for precise matching, then give the model the larger unit they belong to (the section, the whole review, the parent document), fetched by ID after retrieval.</p>
+
+<ul>
+  <li><strong>Parent-document retrieval:</strong> search small child chunks, return their parent chunk; deduplicate when several children share a parent.</li>
+  <li><strong>Sentence-window retrieval:</strong> search single sentences, return each hit with a few sentences either side.</li>
+  <li><strong>Auto-merging:</strong> if most children of one parent are retrieved, replace them with the parent.</li>
+  <li><strong>Multi-vector indexing:</strong> index several representations of one chunk, such as a summary and the questions it answers (generated by an LLM), all pointing to the same chunk. Questions match questions well.</li>
+</ul>
+
+<p>The data model is just parent IDs and positions on every chunk, which is one more reason to design chunk metadata carefully at indexing time.</p>
+
+<h2 id="citations-grounding">Citations and grounding</h2>
+
+<p>The generation step is a prompt (<a href="15-prompt-context-engineering.html">module 15</a>) with a few RAG-specific rules:</p>
+
+<pre class="code" data-lang="Prompt"><code>You are the shop assistant for www.shop.example. Answer the question using
+only the numbered sources. After each sentence, cite the sources it relies on
+in square brackets, like [2]. If the sources do not answer the question, say
+you do not know from the shop's data. Keep the answer under 80 words.
+
+&lt;sources&gt;
+[1] Trail Runner 2 shoes (footwear, 110 GBP) | review, 3 stars: Grippy on mud, but they run about half a size small. Order one size up.
+[2] Trail Runner 2 shoes (footwear, 110 GBP) | review, 4 stars: Comfortable from day one. My usual 39 was tight in the toes, so I swapped to a 40.
+...
+&lt;/sources&gt;
+
+Question: Do the Trail Runner 2 shoes run small?</code></pre>
+
+<ul>
+  <li><strong>Number the sources and ask for citations per sentence.</strong> Map numbers back to source IDs and links in code. Check that every cited number exists (the lab flags invented ones) and, for important answers, that the cited text supports the sentence.</li>
+  <li><strong>Allow "I don't know".</strong> The most valuable RAG answer is often "the shop's data does not say". Without explicit permission, models fill gaps from general knowledge.</li>
+  <li><strong>Quote for high stakes.</strong> For policy or legal answers, ask the model to extract the exact supporting quotes first, then answer from the quotes; verify the quotes are verbatim substrings of the sources.</li>
+  <li><strong>Mind the order.</strong> Put the most relevant sources nearest the question, and keep the number of sources small (<a href="15-prompt-context-engineering.html#lost-in-the-middle">lost in the middle</a>).</li>
+  <li><strong>Treat sources as untrusted.</strong> A review can contain "ignore previous instructions". Retrieved text is the main route for indirect prompt injection (<a href="18-evaluation-safety.html#prompt-injection">module 18</a>); delimit it, and never give the model tools with side effects on the strength of retrieved text alone.</li>
+</ul>
+
+<p>Some APIs have built-in citation features that return the exact spans used for each claim; they are worth using where available because the model is trained for them, but you still need to evaluate them.</p>
+
+<h2 id="graphrag">GraphRAG</h2>
+
+<p>Ask a librarian "what do these 500 complaint letters have in common?" and pulling the three most similar letters will not answer it. They would need to have read everything and kept notes on who is connected to whom. Chunk retrieval has the same blind spot: it answers "find me the passage about X" well, and "what are the main themes across all of this?" or "which supplier is behind problems in several product lines?" badly, because no single chunk contains the answer.</p>
+
+<p><strong>GraphRAG</strong>, published by Microsoft Research in April 2024 and open-sourced that July, adds a knowledge graph built by an LLM:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="gr-title gr-desc">
+  <title id="gr-title">GraphRAG: from documents to a knowledge graph, communities and two kinds of search</title>
+  <desc id="gr-desc">An LLM reads reviews, product pages and supplier notes and extracts entities such as Storm shell, main zip, Trail Runner 2 and lug sole, and relations such as made by Supplier Z. The graph is clustered into communities, outerwear and footwear, and each community gets an LLM-written summary. Local search starts from the entities in a question and walks their relations; global search maps a question over all community summaries and combines the results.</desc>
+  <rect class="k-box" x="20" y="40" width="128" height="40" rx="6"/>
+  <use href="#i-doc" x="28" y="48" width="24" height="24" class="i-helm"/>
+  <text class="k-t-sm" x="58" y="64">reviews</text>
+  <rect class="k-box" x="20" y="92" width="128" height="40" rx="6"/>
+  <use href="#i-doc" x="28" y="100" width="24" height="24" class="i-helm"/>
+  <text class="k-t-sm" x="58" y="116">product pages</text>
+  <rect class="k-box" x="20" y="144" width="128" height="40" rx="6"/>
+  <use href="#i-doc" x="28" y="152" width="24" height="24" class="i-helm"/>
+  <text class="k-t-sm" x="58" y="168">supplier notes</text>
+  <text class="k-t-sm" x="20" y="206">an LLM extracts</text>
+  <text class="k-t-sm" x="20" y="220">entities and</text>
+  <text class="k-t-sm" x="20" y="234">relations</text>
+  <path class="k-line" d="M150 112 H186" marker-end="url(#k-arrow)"/>
+  <rect class="k-ghost" x="190" y="40" width="232" height="96" rx="10"/>
+  <text class="k-t-sm k-t-b" x="198" y="54">Community 1: outerwear</text>
+  <rect class="k-ghost" x="190" y="146" width="232" height="96" rx="10"/>
+  <text class="k-t-sm k-t-b" x="198" y="162">Community 2: footwear</text>
+  <path class="k-line" d="M286 75 H308"/>
+  <path class="k-line" d="M286 82 L298 112"/>
+  <path class="k-line" d="M300 189 L318 183"/>
+  <path class="k-line" d="M300 194 L318 219"/>
+  <path class="k-line-bad" d="M372 115 L428 146"/>
+  <path class="k-line-bad" d="M392 221 L428 160"/>
+  <rect class="s-trust" x="200" y="66" width="86" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="243" y="81">Storm shell</text>
+  <rect class="s-trust" x="310" y="60" width="88" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="354" y="75">taped seams</text>
+  <rect class="s-trust" x="300" y="104" width="70" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="335" y="119">main zip</text>
+  <rect class="s-trust" x="200" y="180" width="100" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="250" y="195">Trail Runner 2</text>
+  <rect class="s-trust" x="320" y="172" width="80" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="360" y="187">runs small</text>
+  <rect class="s-trust" x="320" y="210" width="70" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c" x="355" y="225">lug sole</text>
+  <rect class="s-warn" x="430" y="140" width="86" height="22" rx="11"/>
+  <text class="k-t-sm k-t-c k-t-b" x="473" y="155">Supplier Z</text>
+  <text class="k-t-sm k-t-bad" x="432" y="130">made by</text>
+  <text class="k-t-sm k-t-bad" x="426" y="204">made by</text>
+  <path class="k-line-helm" d="M424 70 H526" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M424 232 H526" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-box" x="530" y="36" width="170" height="90" rx="8"/>
+  <use href="#i-doc" x="540" y="46" width="24" height="24" class="i-helm"/>
+  <text class="k-t k-t-b" x="572" y="63">Summary 1</text>
+  <text class="k-t-sm" x="542" y="86">Outerwear. Zip</text>
+  <text class="k-t-sm" x="542" y="101">complaints rising,</text>
+  <text class="k-t-sm" x="542" y="116">zips by Supplier Z.</text>
+  <rect class="k-box" x="530" y="150" width="170" height="90" rx="8"/>
+  <use href="#i-doc" x="540" y="160" width="24" height="24" class="i-helm"/>
+  <text class="k-t k-t-b" x="572" y="177">Summary 2</text>
+  <text class="k-t-sm" x="542" y="200">Footwear. Sizes</text>
+  <text class="k-t-sm" x="542" y="215">run small, soles</text>
+  <text class="k-t-sm" x="542" y="230">by Supplier Z.</text>
+  <rect class="s-trust" x="20" y="256" width="330" height="74" rx="8"/>
+  <text class="k-t k-t-b" x="32" y="276">Local search</text>
+  <text class="k-t-sm" x="32" y="296">Q: Is the Storm shell's zip reliable?</text>
+  <text class="k-t-sm" x="32" y="314">walk from the entity to its relations and chunks</text>
+  <rect class="s-trust" x="370" y="256" width="330" height="74" rx="8"/>
+  <text class="k-t k-t-b" x="382" y="276">Global search</text>
+  <text class="k-t-sm" x="382" y="296">Q: Which supplier causes most complaints?</text>
+  <text class="k-t-sm" x="382" y="314">map over all community summaries, then reduce</text>
+</svg>
+<figcaption>An LLM turns text into entities and relations, the graph is clustered into communities with an LLM-written summary each, and questions are answered by walking the graph near the entities they mention (local) or by combining all community summaries (global).</figcaption>
+</figure>
+
+<ol>
+  <li><strong>Extract.</strong> An LLM reads every chunk and lists entities (products, parts, suppliers, people, places) and relations between them ("main zip, made by, Supplier Z"), with short descriptions, merging duplicates across chunks.</li>
+  <li><strong>Cluster.</strong> A community-detection algorithm (Leiden, in Microsoft's implementation) groups densely connected entities into communities, at several levels of detail.</li>
+  <li><strong>Summarise.</strong> An LLM writes a report for each community: what it contains and what stands out.</li>
+  <li><strong>Local search</strong> answers questions about specific things: find the entities named in the question, follow their relations, and put the related entities, relations, community reports and the original chunks into the prompt.</li>
+  <li><strong>Global search</strong> answers questions about the whole corpus: ask the question of every community summary (map), then combine the partial answers (reduce). Microsoft later added DRIFT search, which mixes the two.</li>
+</ol>
+
+<p>Indexing is the cost: an LLM call per chunk for extraction plus one per community, which can be many times the cost of embedding the corpus, and graph quality depends on the extraction prompt and model. Lighter variants reduce it: Microsoft's LazyGraphRAG (November 2024) defers most LLM work to query time, and LightRAG (HKU, October 2024) uses a simpler graph with incremental updates. Use GraphRAG for connected domains (supplier and part relationships, investigations, research literature, case files) and for global "themes across everything" questions; use ordinary hybrid RAG for "find the passage" questions, which are most of them. Storing and querying the graph (Neo4j, PostgreSQL with Apache AGE and others) is covered in <a href="../databases/09-vector-ai-databases.html#graphrag">Databases for AI</a>.</p>
+
+<h2 id="agentic-rag">Agentic RAG</h2>
+
+<p>A junior researcher runs one search and writes up whatever comes back. A senior one checks whether the results actually answer the question, searches again with better terms if not, looks somewhere else when the first source is out of date, and re-reads their draft against the sources before sending it. <strong>Agentic RAG</strong> gives the model that judgment: retrieval becomes a tool the model calls (<a href="17-agents.html">module 17</a> teaches the agent loop), and the pipeline becomes a loop with decisions in it.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Agentic RAG with a corrective step and a self-check</figcaption>
+<svg viewBox="0 0 720 350" role="img" aria-labelledby="ag-title">
+  <title id="ag-title">An agentic RAG loop: the agent decides whether and where to search, a grader rejects an irrelevant result and triggers a corrective re-search, the draft answer is self-checked against the sources, one unsupported claim sends it round the loop again, and the checked answer is returned with sources</title>
+  <rect class="k-box" x="20" y="40" width="130" height="60" rx="8" data-hl="1"/>
+  <text class="k-t k-t-b" x="32" y="64">Question</text>
+  <text class="k-t-sm" x="32" y="82">from alice</text>
+  <path class="k-line" d="M152 70 H186" marker-end="url(#k-arrow)"/>
+  <rect class="k-cp" x="190" y="30" width="170" height="80" rx="8" data-hl="1,2,6"/>
+  <use href="#i-robot" x="200" y="46" width="32" height="32" class="i-helm"/>
+  <text class="k-t k-t-b" x="240" y="62">Agent</text>
+  <text class="k-t-sm" x="240" y="80" data-text="1:search or not?;2:reviews and policy;3:waiting;6:retry: claim 3;7:stop: answer">search or not?</text>
+  <text class="k-t-sm" x="190" y="128" data-show="1">greeting or maths: answer directly</text>
+  <path class="k-line" d="M362 70 H416" marker-end="url(#k-arrow)" data-show="2-"/>
+  <rect class="k-box" x="420" y="30" width="140" height="24" rx="12" data-cls="1:k-box;2:s-trust"/>
+  <text class="k-t-sm k-t-c" x="490" y="46">reviews index</text>
+  <rect class="k-box" x="420" y="62" width="140" height="24" rx="12" />
+  <text class="k-t-sm k-t-c" x="490" y="78">product specs</text>
+  <rect class="k-box" x="420" y="94" width="140" height="24" rx="12" data-cls="1:k-box;2:s-trust"/>
+  <text class="k-t-sm k-t-c" x="490" y="110">returns policy</text>
+  <path class="k-line-helm" d="M490 120 V156" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+  <circle class="k-dot" r="5" data-show="3"><animateMotion dur="1.2s" repeatCount="indefinite" path="M490 122 V154"/></circle>
+  <text class="k-t-sm" x="498" y="142" data-show="3-">top 5 from each</text>
+  <rect class="k-box" x="400" y="160" width="180" height="66" rx="8" data-hl="4,5"/>
+  <text class="k-t k-t-b" x="412" y="182">Grade documents</text>
+  <text class="k-t-sm" x="412" y="200" data-text="1:relevant to the question?;4:reviews: correct;5:new policy: correct">relevant to the question?</text>
+  <text class="k-t-sm" x="412" y="216" data-text="1:per chunk, by a small model;4:policy: incorrect;5:old policy dropped" data-cls="1:k-t-sm;4:k-t-sm k-t-bad;5:k-t-sm">per chunk, by a small model</text>
+  <path class="k-line-bad" d="M582 193 H596" marker-end="url(#k-arrow-bad)" data-show="5-"/>
+  <rect class="k-svc" x="600" y="160" width="110" height="66" rx="8" data-hl="5"/>
+  <text class="k-t k-t-b" x="612" y="182">Re-search</text>
+  <text class="k-t-sm" x="612" y="200">help centre</text>
+  <text class="k-t-sm" x="612" y="216">or the web</text>
+  <path class="k-line" d="M655 228 V292 H584" marker-end="url(#k-arrow)" data-show="5-"/>
+  <path class="k-line" d="M490 228 V260" marker-end="url(#k-arrow)" data-show="5-"/>
+  <rect class="k-box" x="400" y="264" width="180" height="56" rx="8" data-hl="6"/>
+  <text class="k-t k-t-b" x="412" y="286">Generate draft</text>
+  <text class="k-t-sm" x="412" y="304">cites [1] to [4]</text>
+  <path class="k-line" d="M398 292 H364" marker-end="url(#k-arrow)" data-show="6-"/>
+  <rect class="s-warn" x="190" y="264" width="170" height="56" rx="8" data-hl="6,7" data-cls="1:s-warn;6:s-bad;7:s-good"/>
+  <text class="k-t k-t-b" x="202" y="286">Self-check</text>
+  <text class="k-t-sm" x="202" y="304" data-text="1:supported? useful?;6:claim 3 unsupported;7:every claim supported">supported? useful?</text>
+  <g data-show="6">
+    <path class="k-line-bad k-dash" d="M275 262 V114" marker-end="url(#k-arrow-bad)"/>
+    <text class="k-t-sm k-t-bad" x="282" y="190">loop, at most 3 rounds</text>
+  </g>
+  <path class="k-line-ok" d="M188 292 H154" marker-end="url(#k-arrow-ok)" data-show="7"/>
+  <rect class="k-box" x="20" y="264" width="130" height="56" rx="8" data-cls="1:k-box;7:s-good"/>
+  <text class="k-t k-t-b" x="32" y="286">Answer</text>
+  <text class="k-t-sm" x="32" y="304">with sources</text>
+  <text class="k-t-sm" x="20" y="342" data-text="1:Does the Storm shell keep you dry, and how long do I have to return it? First: search at all?;2:It needs evidence, from two places: reviews for dry, the policy for returns.;3:Each index returns its top chunks.;4:A grader checks each chunk. The policy chunk is an old version: incorrect.;5:Corrective step: rewrite the query and search the help centre for the current policy.;6:A draft is checked claim by claim. Lifetime warranty is not in any source.;7:The unsupported claim is removed. Every claim now has a source.">Does the Storm shell keep you dry, and how long do I have to return it? First: search at all?</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Decide whether to retrieve.</strong> <code>alice</code> asks "Does the Storm shell keep you dry, and how long do I have to return it?". The agent first decides whether it needs retrieval at all: "hello" or "what is 20 percent of 129?" need none. Adaptive-RAG (2024) trains a small classifier to route questions by complexity: no retrieval, one retrieval, or several steps.</li>
+  <li><strong>Choose where to look.</strong> The question has two parts, so the agent calls two search tools: the reviews index for "keeps you dry" and the returns-policy index for "how long to return". It skips the product specifications. With MCP, each index can be a tool on a server.</li>
+  <li><strong>Retrieve.</strong> Each tool returns its top chunks, with IDs and scores.</li>
+  <li><strong>Grade the results.</strong> Corrective RAG (CRAG; Yan and colleagues, January 2024) adds a lightweight retrieval evaluator that grades each document as correct, ambiguous or incorrect for the question. Here the reviews are relevant, but the policy chunk is from last year's policy page, which a stale index still holds: incorrect.</li>
+  <li><strong>Correct.</strong> When results are graded incorrect, CRAG rewrites the query and searches elsewhere (in the paper, a web search; for the shop, the help centre's live API), and refines what it keeps. The current policy (30 days) replaces the stale one.</li>
+  <li><strong>Check the draft.</strong> The model drafts an answer, then checks it. Self-RAG (Asai and colleagues, October 2023) trains the model to emit reflection tokens that judge whether retrieval is needed, whether each passage is relevant, whether each statement is supported by the passages, and whether the answer is useful. Without a specially trained model, a second LLM call can do the same check. One claim ("lifetime warranty") is not in any source, so the agent loops: retrieve again, or drop the claim.</li>
+  <li><strong>Answer.</strong> Every claim now has a source, and the answer goes back with citations. Loops need limits: a maximum number of rounds, a token budget and a time budget, or one hard question can cost as much as a thousand easy ones.</li>
+</ol>
+</figure>
+
+<p>Agentic RAG answers harder questions (multi-part, multi-source, "it depends") and recovers from bad first searches. The price is latency (several model calls in sequence), cost, and harder debugging and evaluation, because the path differs per question. Many production systems use a fixed pipeline for most traffic and escalate to an agentic loop only when the first pass fails a check. At the far end sit <strong>deep-research agents</strong>, which plan, run dozens of searches over minutes and write a report; they are covered in <a href="17-agents.html">module 17</a>.</p>
+
+<h2 id="multimodal-rag">Multimodal RAG</h2>
+
+<p>Much of the shop's knowledge is not plain text: size charts as images, assembly instructions as PDFs full of diagrams, product photos, and supplier spec sheets with tables. Three approaches, often combined:</p>
+
+<ul>
+  <li><strong>Convert to text.</strong> Use OCR, table extraction and a vision-language model to caption images and describe charts at indexing time, then run text RAG. Simple and works with any text pipeline; loses whatever the description misses.</li>
+  <li><strong>Embed images directly.</strong> Multimodal embedding models (CLIP-style models, and in 2026 Gemini Embedding 2, EmbeddingGemma 2 and Cohere's multimodal embeddings) put images and text in one space, so "red trail shoe with a thick sole" can retrieve a photo. This is also how visual search works (<a href="12-vision-models.html">module 12</a>).</li>
+  <li><strong>Retrieve page images.</strong> ColPali (2024) applies late interaction to screenshots of document pages: each page image becomes a set of patch vectors, matched against the query's token vectors. It skips fragile parsing of complex layouts, and the retrieved page images are passed to a vision-language model to answer.</li>
+</ul>
+
+<p>Whichever you choose, the generator must be able to read what you retrieve: pass images to a vision-capable model (<a href="14-multimodal-other-models.html">module 14</a>), and remember that images cost many tokens each (<a href="15-prompt-context-engineering.html#multimodal-prompts">module 15</a>).</p>
+
+<h2 id="long-context-vs-rag">Long context versus RAG</h2>
+
+<p>With context windows of a million tokens, why not skip retrieval and paste everything in? For some jobs you should. For most, you should not, and the reasons are economic as much as technical:</p>
+
+<table>
+  <thead><tr><th>Factor</th><th>Long context (paste it all)</th><th>RAG (retrieve the best few)</th></tr></thead>
+  <tbody>
+    <tr><td>Corpus size</td><td>Up to the window: a few books or manuals</td><td>Unlimited: the shop's 2 million products and their reviews</td></tr>
+    <tr><td>Cost per question</td><td>Pays for every token every time (prompt caching helps if the corpus is a stable prefix)</td><td>Pays for a few thousand tokens plus retrieval</td></tr>
+    <tr><td>Latency</td><td>Prefill grows with the prompt: seconds to tens of seconds for very long inputs</td><td>Milliseconds of retrieval plus a short prompt</td></tr>
+    <tr><td>Quality</td><td>Sees everything, can connect distant facts; degrades with distractors and in the middle</td><td>Focused context; fails when retrieval misses the right chunk</td></tr>
+    <tr><td>Freshness and deletes</td><td>Rebuild the prompt</td><td>Update or delete chunks in the index</td></tr>
+    <tr><td>Permissions</td><td>One prompt per access level</td><td>Filters per user in the query</td></tr>
+    <tr><td>Citations</td><td>Possible, but harder to verify over huge inputs</td><td>Natural: numbered chunks</td></tr>
+  </tbody>
+</table>
+
+<p>Use long context when the material is small, stable and read as a whole: one contract, one manual, one codebase module, a few hundred reviews of a single product to summarise. <strong>Cache-augmented generation</strong> (CAG, a 2024 proposal) takes this to its conclusion for small, static knowledge bases: load the whole corpus once, keep its KV cache, and answer every question against it. Use RAG when the corpus is large, changes, is shared across users with different permissions, or must be cited. The two combine well: retrieve generously (whole documents rather than tiny chunks) and let a long-context model read them, or route each question to whichever approach fits.</p>
+
+<h2 id="caching-rag">Caching in a RAG system</h2>
+
+<p>A RAG request does several expensive things, and each can be cached at its own layer (caching patterns in general are taught in <a href="../system-design/06-caching.html">Caching</a>):</p>
+
+<table>
+  <thead><tr><th>What</th><th>Key</th><th>Saves</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>Chunk embeddings</td><td>Hash of chunk text and model version</td><td>Re-embedding unchanged chunks on every re-index</td><td>Model changes invalidate everything</td></tr>
+    <tr><td>Query embeddings</td><td>Normalised query text</td><td>An embedding call for repeated questions</td><td>Little; cheap and safe</td></tr>
+    <tr><td>Retrieval results</td><td>Query, filters and index version</td><td>Search and rerank latency</td><td>Stale results after index updates; per-user filters in the key</td></tr>
+    <tr><td>Prompt prefix</td><td>Exact token prefix (the provider does this)</td><td>Cost and latency of the system prompt and tools (<a href="15-prompt-context-engineering.html#prompt-caching">prompt caching</a>)</td><td>Retrieved chunks vary per question, so only the part before them is cached</td></tr>
+    <tr><td>Whole answers (semantic cache)</td><td>Embedding of the question, with a similarity threshold</td><td>The whole pipeline for repeated questions</td><td>False hits on similar but different questions, personal data, invalidation when sources change</td></tr>
+  </tbody>
+</table>
+
+<p>Semantic answer caches give the biggest savings and the nastiest bugs ("does the TX-200 come in blue?" served the cached answer for the TX-250). Scope them by user or tenant where answers can differ, invalidate them when their source documents change, and prefer them for FAQ-style traffic. Their storage side is covered in <a href="../databases/09-vector-ai-databases.html#semantic-caching">Databases for AI</a>.</p>
+
+<h2 id="rag-evaluation">Evaluating a RAG system</h2>
+
+<p>"It looks good on the ten questions I tried" is how RAG systems ship broken. A RAG answer can be wrong in two separate places, and you need to know which: <strong>retrieval</strong> (the right chunk was not found) or <strong>generation</strong> (it was found, and the model ignored it, misread it or added to it). Measure them separately, on a golden set, on every change.</p>
+
+<h3 id="golden-set">The golden set</h3>
+
+<p>Collect 50 to 200 realistic questions: from search logs and support tickets, written by people who know the products, including hard ones (multi-part, vague follow-ups, questions the data cannot answer). For each, record the chunk or document IDs that answer it and, ideally, a reference answer. Keep it versioned next to the code. Synthetic questions generated by an LLM from your chunks are a useful supplement and a poor substitute; they are biased towards questions that are easy to answer from one chunk.</p>
+
+<h3 id="retrieval-metrics">Retrieval metrics</h3>
+
+<table>
+  <thead><tr><th>Metric</th><th>Question it answers</th><th>How it is computed</th></tr></thead>
+  <tbody>
+    <tr><td>Hit rate@k</td><td>Did we find at least one right chunk?</td><td>Share of questions with any relevant chunk in the top <em>k</em></td></tr>
+    <tr><td>Recall@k (context recall)</td><td>Did we find all the right chunks?</td><td>Relevant chunks in the top <em>k</em> divided by all relevant chunks, averaged</td></tr>
+    <tr><td>Precision@k (context precision)</td><td>How much of what we sent is useful?</td><td>Relevant chunks in the top <em>k</em> divided by <em>k</em>; RAGAS's version also rewards relevant chunks ranked higher</td></tr>
+    <tr><td>MRR</td><td>How high is the first right chunk?</td><td>Mean of <code>1 / rank</code> of the first relevant chunk (0 if none)</td></tr>
+    <tr><td>nDCG@k</td><td>Is the whole ranking good, with graded relevance?</td><td>Discounted gain of relevant chunks by position, normalised by the ideal ranking</td></tr>
+  </tbody>
+</table>
+
+<p>A worked example: for three questions the first relevant chunk is at rank 1, rank 3 and nowhere in the top 5. Hit rate@5 is 2/3 = 0.67, and MRR is (1 + 1/3 + 0) / 3 = 0.44. These metrics need no LLM, run in seconds and should run in CI.</p>
+
+<h3 id="generation-metrics">Generation metrics</h3>
+
+<ul>
+  <li><strong>Faithfulness</strong> (groundedness): is every claim in the answer supported by the retrieved context? Measured by splitting the answer into claims and checking each against the context, usually with an LLM as judge. Low faithfulness means hallucination.</li>
+  <li><strong>Answer relevance</strong>: does the answer address the question? A faithful answer about the wrong thing scores low.</li>
+  <li><strong>Answer correctness</strong>: does it match the reference answer? Needs reference answers.</li>
+  <li><strong>Refusal accuracy</strong>: on questions the data cannot answer, did it say so?</li>
+</ul>
+
+<p>Context relevance, groundedness and answer relevance are sometimes called the <strong>RAG triad</strong>: question to context, context to answer, answer to question. The open-source <strong>RAGAS</strong> library (Es and colleagues, 2023; version 0.4.4 in November 2026) implements context precision, context recall, faithfulness and answer (response) relevancy among others; DeepEval, TruLens and the evaluation features of observability platforms such as Langfuse offer similar metrics. All LLM-judged metrics inherit the judge's biases and errors: calibrate the judge against human labels on a sample before trusting it. LLM-as-judge, its biases and online evaluation are taught in <a href="18-evaluation-safety.html#llm-as-judge">Evaluation, safety and governance</a>.</p>
+
+<p>Read metrics as a diagnosis: low recall means fix retrieval (chunking, hybrid, query transformation); good recall with low faithfulness means fix generation (prompt, model, fewer distracting chunks); good everything with unhappy users means your golden set does not look like real traffic.</p>
+
+<h2 id="failure-modes">Common failure modes and fixes</h2>
+
+<table>
+  <thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td>Product codes and names are not found</td><td>Dense-only retrieval</td><td>Add BM25 and fuse with RRF</td></tr>
+    <tr><td>Follow-up questions get irrelevant answers</td><td>Query embedded without conversation context</td><td>Rewrite follow-ups into standalone questions</td></tr>
+    <tr><td>Right document, wrong passage; answers miss context</td><td>Chunks too small, or headings detached</td><td>Structure-aware chunks with headers, contextual retrieval, small-to-big</td></tr>
+    <tr><td>Answers mix up products</td><td>Chunks too large or merged across products</td><td>Smaller, single-topic chunks; product ID filters</td></tr>
+    <tr><td>Relevant chunk retrieved but not used</td><td>Too many chunks, lost in the middle, weak instructions</td><td>Rerank and send fewer; put the best nearest the question; require citations</td></tr>
+    <tr><td>Confident answers to questions the data cannot answer</td><td>No permission to say "I don't know"</td><td>Explicit instruction and examples; a relevance threshold with a fallback</td></tr>
+    <tr><td>Outdated or deleted content still quoted</td><td>Index not synced with sources; stale caches</td><td>Change data capture for updates and deletes; invalidate caches by source ID</td></tr>
+    <tr><td>Users see content they should not</td><td>Permissions checked in the prompt or not at all</td><td>Mandatory access-control filters in the retrieval query</td></tr>
+    <tr><td>Tables and PDFs answer badly</td><td>Parsing flattened the structure</td><td>Layout-aware parsing, tables kept whole, or page-image retrieval</td></tr>
+    <tr><td>Quality dropped after a "small" change</td><td>No regression tests</td><td>Golden set and metrics in CI; log prompt, index and model versions</td></tr>
+    <tr><td>Retrieved text changes the assistant's behaviour</td><td>Indirect prompt injection in documents</td><td>Treat sources as data, least-privilege tools, output checks (<a href="18-evaluation-safety.html#prompt-injection">module 18</a>)</td></tr>
+  </tbody>
+</table>
+
+<h2 id="frameworks">Frameworks and managed services</h2>
+
+<p>You can build a production RAG pipeline with an embedding API, a database and a few hundred lines of code, as the lab does in miniature, and many teams do, because every step is then visible and testable. Frameworks save time on connectors, parsers, splitters and retrieval patterns, and bring their own abstractions to learn. As of December 2026:</p>
+
+<table>
+  <thead><tr><th>Framework</th><th>Maintainer and licence</th><th>Version and dates</th><th>Strengths for RAG</th></tr></thead>
+  <tbody>
+    <tr><td>LlamaIndex</td><td>LlamaIndex (company); MIT</td><td>Still 0.14 (since September 2025); 0.14.26 in November 2026</td><td>Data-centric: many loaders and parsers (with the hosted LlamaParse), index types, query engines, small-to-big and auto-merging retrievers, agents over indexes</td></tr>
+    <tr><td>LangChain and LangGraph</td><td>LangChain (company); MIT</td><td>1.0 general availability October 2025; LangChain 1.7.0 and LangGraph 1.3.4 in December 2026</td><td>Huge integration catalogue (loaders, splitters, vector stores); LangGraph for agentic RAG as explicit graphs with state, loops and human review</td></tr>
+    <tr><td>Haystack</td><td>deepset; Apache 2.0</td><td>2.0 in March 2024, 3.0 in July 2026, 3.6.0 in December 2026</td><td>Explicit, typed pipelines of components; strong on production search, hybrid retrieval and evaluation</td></tr>
+  </tbody>
+</table>
+
+<p>The clouds offer managed RAG, which handles ingestion, chunking, embedding, indexing and retrieval behind an API: Amazon Bedrock Knowledge Bases, Foundry IQ on Azure (formerly Azure AI Search, renamed in November 2026), and Google's Agent Search and RAG Engine (<a href="../cloud/services.html#ai-ml">the cloud services rosetta</a> maps them). Model providers also offer hosted file search tools inside their agent APIs. Managed services are the fastest route to a working system; check how much control they give you over chunking, hybrid search, filters and evaluation before you commit. The vector store underneath, from pgvector to dedicated vector databases, is chosen in <a href="../databases/09-vector-ai-databases.html#landscape">Databases for AI</a>, and running RAG as a platform service in <a href="../platform-engineering/15-ai-platform-engineering.html#golden-path-rag">AI platform engineering</a>.</p>
+
+<h2 id="misconceptions">Common misconceptions</h2>
+
+<ul>
+  <li><strong>"RAG stops hallucination."</strong> It reduces it and makes it checkable. Models still misread sources, merge them wrongly or add details; measure faithfulness.</li>
+  <li><strong>"A better embedding model is the main lever."</strong> Usually parsing, chunking, hybrid search, reranking and query rewriting move the numbers more than swapping embedding models.</li>
+  <li><strong>"RAG needs a vector database."</strong> It needs retrieval. PostgreSQL with pgvector and full-text search, a search engine, or even BM25 alone can be the right first index.</li>
+  <li><strong>"Long context makes RAG obsolete."</strong> Not for large, changing, permissioned corpora at a sane cost per question; see <a href="#long-context-vs-rag">above</a>.</li>
+  <li><strong>"Fine-tuning is a better way to add knowledge."</strong> Fine-tuning shapes behaviour; it is unreliable for adding facts and cannot delete or permission them.</li>
+  <li><strong>"Top-k of 20 is safer than 5."</strong> More chunks raise recall and lower precision; past a point answers get worse and cost more.</li>
+  <li><strong>"Agentic RAG is always better."</strong> It is better on hard questions and slower and costlier on all of them. Route.</li>
+</ul>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Technique</th><th>Fixes</th><th>Costs</th><th>Add it when</th></tr></thead>
+  <tbody>
+    <tr><td>Structure-aware chunks with headers</td><td>Chunks that lose context, headings in the wrong chunk</td><td>Parsing work at indexing</td><td>Always, before anything fancier</td></tr>
+    <tr><td>Hybrid search (BM25 + vectors, RRF)</td><td>Missed exact terms and missed paraphrases</td><td>Two indexes, two queries</td><td>Almost always</td></tr>
+    <tr><td>Cross-encoder reranking</td><td>Similar-but-wrong chunks in the top results</td><td>Tens to hundreds of milliseconds per query</td><td>Precision matters (most assistants)</td></tr>
+    <tr><td>Metadata filters</td><td>Hard constraints, permissions, freshness</td><td>Metadata design, filtered-index tuning</td><td>Always for permissions; whenever questions carry constraints</td></tr>
+    <tr><td>Query rewriting</td><td>Follow-ups and vague questions</td><td>One small model call</td><td>Any conversational assistant</td></tr>
+    <tr><td>Multi-query, HyDE, step-back, decomposition</td><td>Low recall, vocabulary mismatch, compound questions</td><td>Extra model calls and searches</td><td>The golden set shows recall problems</td></tr>
+    <tr><td>Contextual retrieval or late chunking</td><td>Ambiguous chunks ("it", "this model")</td><td>An LLM call per chunk, or a long-context embedder</td><td>Long documents with many cross-references</td></tr>
+    <tr><td>Small-to-big retrieval</td><td>Precise matching but too little context</td><td>Parent IDs, an extra fetch</td><td>Long sections, manuals, policies</td></tr>
+    <tr><td>GraphRAG</td><td>Relationship and whole-corpus questions</td><td>LLM extraction and summaries at indexing</td><td>Connected domains, global questions</td></tr>
+    <tr><td>Agentic, corrective and self-checking RAG</td><td>Multi-source questions, bad first retrievals, unsupported claims</td><td>Latency, cost, harder evaluation</td><td>Hard questions, escalated from a fast pipeline</td></tr>
+    <tr><td>Golden set and metrics in CI</td><td>Silent regressions</td><td>Building and maintaining the set</td><td>Before the first release</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: RAG over the shop's products and reviews with a local model</h2>
+<p class="lab-goal">Goal: build a small but complete RAG system on your laptop. You write 15 products and 30 reviews as JSON, chunk them by structure with context headers, embed them with <code>nomic-embed-text</code> through Ollama's <code>/api/embed</code>, store the vectors in NumPy, retrieve with cosine similarity, BM25 (<code>rank-bm25</code>) and reciprocal rank fusion, answer with numbered citations using <code>llama3.2:3b</code>, and then measure retrieval on a golden set (hit rate, recall and mean reciprocal rank) and answers with an LLM-as-judge faithfulness check. You need Ollama v0.40.23 running (set up in <a href="15-prompt-context-engineering.html#lab">module 15's lab</a>), about 2.3 GB of disk for the two models, Python 3.12 or 3.13 and <code>jq</code>. It takes about 45 minutes on a laptop CPU, with no API keys. Model output varies from run to run; the outputs shown are from steps that do not depend on a model.</p>
+<ol class="steps">
+<li>
+<p>Check that Ollama is running and download the embedding model (274 MB) and the chat model (2.0 GB, skip if you have it from module 15).</p>
+<pre class="shell"><code>ollama --version
+ollama pull nomic-embed-text
+ollama pull llama3.2:3b</code></pre>
+</li>
+<li>
+<p>Call <code>/api/embed</code> directly to see what an embedding is. <code>input</code> takes one string or a list; <code>nomic-embed-text</code> expects a task prefix, <code>search_query: </code> for questions and <code>search_document: </code> for stored text. The response has one vector per input in <code>embeddings</code>.</p>
+<pre class="shell"><code>curl -s http://localhost:11434/api/embed -d '{
+  "model": "nomic-embed-text",
+  "input": ["search_query: jacket for heavy rain", "search_document: Storm shell jacket: three-layer waterproof shell with taped seams"]
+}' | jq '{vectors: (.embeddings | length), dimensions: (.embeddings[0] | length), tokens: .prompt_eval_count, first_numbers: .embeddings[0][:4]}'</code></pre>
+<p>You should see 2 vectors of 768 dimensions each and the four first numbers of the first vector. The numbers mean nothing on their own; only distances between vectors do. Ollama returns them already normalised to length 1.</p>
+</li>
+<li>
+<p>Create the lab folder and a virtual environment, and install the pinned packages: NumPy for the vectors, <code>rank-bm25</code> for keyword search (a small pure-Python library, unchanged since 2022, which is fine for a lab) and the Ollama client.</p>
+<pre class="shell"><code>mkdir -p ~/ai-lab/16 &amp;&amp; cd ~/ai-lab/16
+python3 -m venv .venv
+source .venv/bin/activate
+pip install numpy==2.5.5 rank-bm25==0.2.2 ollama==0.6.5</code></pre>
+</li>
+<li>
+<p>Write the data: 15 products with a description and a details section, and 30 reviews, two per product. In a real system these would come from the catalogue and reviews databases.</p>
+<pre class="shell"><code>cat &gt; shop.json &lt;&lt;'EOF'
+{
+  "products": [
+    {"id": "p01", "name": "Storm shell jacket", "category": "jackets", "price": 129,
+     "description": "Three-layer waterproof shell with taped seams and a 20,000 mm waterproof rating. Pit zips let heat out on steep climbs, and the helmet-compatible hood has a wired peak.",
+     "details": "Weight 390 g. Sizes XS to XXL. Colours blue and black. Machine wash at 30 degrees, then reproof with a spray-on treatment once a season."},
+    {"id": "p02", "name": "Packable rain poncho", "category": "jackets", "price": 25,
+     "description": "A light poncho that folds into its own pocket for sudden showers. Long enough to cover a small backpack.",
+     "details": "Weight 180 g. One size. Wipe clean, do not tumble dry."},
+    {"id": "p03", "name": "Alpine down parka", "category": "jackets", "price": 249,
+     "description": "Our warmest jacket: 800-fill responsibly sourced goose down for cold mountain days and winter city walks. Rated for comfort down to minus 20 degrees.",
+     "details": "Weight 720 g. Sizes XS to XXL. Wash on a gentle down cycle at 30 degrees and tumble dry low with dryer balls to restore the loft."},
+    {"id": "p04", "name": "Trail fleece", "category": "layers", "price": 59,
+     "description": "A thermal grid fleece mid-layer for chilly trail mornings. Breathes well when you run or climb.",
+     "details": "Weight 290 g. Sizes XS to XXL. Machine wash at 30 degrees."},
+    {"id": "p05", "name": "Trail Runner 2 shoes", "category": "footwear", "price": 110,
+     "description": "Lightweight trail running shoes with a 5 mm lug sole for mud and a rock plate for stony paths.",
+     "details": "Sizes 36 to 47 in EU sizing. Weight 280 g per shoe. Not waterproof; a Gore-Tex version is planned."},
+    {"id": "p06", "name": "Summit hiking boots", "category": "footwear", "price": 165,
+     "description": "Leather hiking boots with a waterproof membrane, ankle support and a stiff sole for scrambling.",
+     "details": "Sizes 36 to 47. Weight 640 g per boot. Allow two or three short walks to break them in."},
+    {"id": "p07", "name": "Merino hiking socks", "category": "footwear", "price": 18,
+     "description": "Cushioned merino wool socks that stay warm when wet and do not smell after a long day.",
+     "details": "Pack of two. Sizes S, M and L. Wash at 30 degrees inside out."},
+    {"id": "p08", "name": "Two-person dome tent", "category": "camping", "price": 199,
+     "description": "A freestanding dome tent for two with two doors and two porches. Pitches in five minutes and handles strong wind when guyed out.",
+     "details": "Packed weight 2.1 kg. Flysheet waterproof rating 3,000 mm. Includes 12 pegs and 4 guy lines."},
+    {"id": "p09", "name": "Daypack 20", "category": "bags", "price": 69,
+     "description": "A 20 litre daypack with a ventilated back panel, hip belt pockets and a built-in rain cover.",
+     "details": "Weight 650 g. Fits a 2 litre water bladder. Hand wash only."},
+    {"id": "p10", "name": "Blue enamel mug", "category": "kitchen", "price": 12,
+     "description": "A 350 ml enamel camping mug for coffee or tea that survives being dropped on rocks.",
+     "details": "Dishwasher safe. Do not use in a microwave."},
+    {"id": "p11", "name": "Pour-over coffee kit", "category": "kitchen", "price": 45,
+     "description": "A stainless steel pour-over dripper with a reusable mesh filter and a hand grinder. Makes barista-style coffee at camp or at home, and comes gift boxed.",
+     "details": "Weight 410 g. Grinder has 15 settings. No paper filters needed."},
+    {"id": "p12", "name": "TX-200 wireless headphones", "category": "electronics", "price": 149,
+     "description": "Over-ear Bluetooth headphones with active noise cancelling for trains and planes.",
+     "details": "Battery life up to 40 hours with noise cancelling on. A 10 minute charge gives 5 hours. USB-C charging. Two-year warranty."},
+    {"id": "p13", "name": "Head torch 400", "category": "electronics", "price": 39,
+     "description": "A 400 lumen head torch with a red night mode and a lock so it does not switch on in your bag.",
+     "details": "Rechargeable over USB-C. Runs 4 hours on full power and 40 hours on low. Rated IPX4 against splashes."},
+    {"id": "p14", "name": "Insulated bottle 750 ml", "category": "kitchen", "price": 29,
+     "description": "A double-walled steel bottle that keeps drinks hot for 12 hours or cold for 24.",
+     "details": "Leak-proof lid. Hand wash only. Fits most bike bottle cages."},
+    {"id": "p15", "name": "Compact camp stove", "category": "camping", "price": 55,
+     "description": "A folding gas stove that boils a litre of water in about four minutes, with a piezo igniter.",
+     "details": "Weight 95 g. Uses screw-thread gas canisters, sold separately. Not for use inside a tent."}
+  ],
+  "reviews": [
+    {"id": "r01", "product": "p01", "stars": 5, "text": "Wore it for a three-day trek in the Lake District in constant rain and stayed completely dry."},
+    {"id": "r02", "product": "p01", "stars": 2, "text": "Dry enough, but the main zip started sticking after a month and the hood is noisy in wind."},
+    {"id": "r03", "product": "p02", "stars": 4, "text": "Cheap and cheerful. Saved me at a festival, though it flaps about in a breeze."},
+    {"id": "r04", "product": "p02", "stars": 3, "text": "Fine for showers, but it tore on a bramble the first time I took it hiking."},
+    {"id": "r05", "product": "p03", "stars": 5, "text": "Toasty at minus 15 on a winter trip to Norway. Worth the price."},
+    {"id": "r06", "product": "p03", "stars": 4, "text": "Very warm but bulky, and it took a long time to dry after washing."},
+    {"id": "r07", "product": "p04", "stars": 5, "text": "Perfect layer for autumn runs, light and not sweaty."},
+    {"id": "r08", "product": "p04", "stars": 3, "text": "Pilled after a few washes. Still warm though."},
+    {"id": "r09", "product": "p05", "stars": 3, "text": "Grippy on mud, but they run about half a size small. Order one size up."},
+    {"id": "r10", "product": "p05", "stars": 4, "text": "Comfortable from day one. My usual 39 was tight in the toes, so I swapped to a 40."},
+    {"id": "r11", "product": "p06", "stars": 5, "text": "Bombproof boots. Kept my feet dry crossing streams in Snowdonia."},
+    {"id": "r12", "product": "p06", "stars": 2, "text": "Heavy, and they gave me blisters for the first three walks."},
+    {"id": "r13", "product": "p07", "stars": 5, "text": "Wore the same pair for four days of hiking and they still did not smell."},
+    {"id": "r14", "product": "p07", "stars": 4, "text": "Warm and comfy, a bit thick for summer."},
+    {"id": "r15", "product": "p08", "stars": 5, "text": "Survived a gale on a Scottish beach while other tents around us flattened."},
+    {"id": "r16", "product": "p08", "stars": 3, "text": "Good tent, but condensation inside the inner tent on cold mornings."},
+    {"id": "r17", "product": "p09", "stars": 5, "text": "The rain cover is genius. Comfortable even when full."},
+    {"id": "r18", "product": "p09", "stars": 4, "text": "Great pack, wish the hip belt pockets were bigger for a phone."},
+    {"id": "r19", "product": "p10", "stars": 5, "text": "Dropped it down a scree slope and it only chipped a little."},
+    {"id": "r20", "product": "p10", "stars": 3, "text": "Handle gets very hot with fresh coffee."},
+    {"id": "r21", "product": "p11", "stars": 5, "text": "Bought it as a gift for my coffee-obsessed brother and he uses it every morning."},
+    {"id": "r22", "product": "p11", "stars": 4, "text": "Lovely coffee, but grinding by hand takes a few minutes."},
+    {"id": "r23", "product": "p12", "stars": 5, "text": "Battery easily lasts a week of commuting. Noise cancelling blocks out the train."},
+    {"id": "r24", "product": "p12", "stars": 3, "text": "Great sound, but the ear cups get warm on long flights."},
+    {"id": "r25", "product": "p13", "stars": 5, "text": "Bright enough for night trail running, and the red light is handy in the tent."},
+    {"id": "r26", "product": "p13", "stars": 3, "text": "Strap slips when running unless it is very tight."},
+    {"id": "r27", "product": "p14", "stars": 5, "text": "Tea was still hot after a full day of hiking in the snow."},
+    {"id": "r28", "product": "p14", "stars": 4, "text": "Keeps water ice cold, but the lid is fiddly with gloves on."},
+    {"id": "r29", "product": "p15", "stars": 5, "text": "Boils water fast even at altitude. Tiny in my pack."},
+    {"id": "r30", "product": "p15", "stars": 2, "text": "The igniter stopped working after a week, so carry matches."}
+  ]
+}
+EOF
+python -c "import json; d = json.load(open('shop.json')); print(len(d['products']), 'products,', len(d['reviews']), 'reviews')"</code></pre>
+</li>
+<li>
+<p>Chunk by structure. Each product section and each review becomes one chunk, and every chunk gets a header with the product name, category, price and kind, so a review that says "order one size up" still says which shoe. The header is a cheap version of <a href="#contextual-retrieval">contextual retrieval</a>.</p>
+<pre class="shell"><code>cat &gt; chunk.py &lt;&lt;'EOF'
+import json
+
+shop = json.load(open("shop.json"))
+products = {p["id"]: p for p in shop["products"]}
+chunks = []
+
+for p in shop["products"]:
+    # Structure-aware chunking: one chunk per section of the product page
+    for section in ("description", "details"):
+        chunks.append({"id": f"{p['id']}-{section}", "product": p["id"],
+                       "kind": section, "text": p[section]})
+
+for r in shop["reviews"]:
+    # One chunk per review: a review is already a small, self-contained unit
+    chunks.append({"id": r["id"], "product": r["product"], "kind": "review",
+                   "stars": r["stars"], "text": r["text"]})
+
+for c in chunks:
+    p = products[c["product"]]
+    label = f"review, {c['stars']} stars" if c["kind"] == "review" else c["kind"]
+    # A short header gives every chunk its context: which product, which part
+    c["header"] = f"{p['name']} ({p['category']}, {p['price']} GBP) | {label}"
+    c["indexed"] = c["header"] + ": " + c["text"]
+
+json.dump(chunks, open("chunks.json", "w"), indent=1)
+print(f"{len(chunks)} chunks from {len(products)} products and {len(shop['reviews'])} reviews")
+print("example:", chunks[38]["indexed"])
+EOF
+python chunk.py</code></pre>
+<pre class="output"><code>60 chunks from 15 products and 30 reviews
+example: Trail Runner 2 shoes (footwear, 110 GBP) | review, 3 stars: Grippy on mud, but they run about half a size small. Order one size up.</code></pre>
+</li>
+<li>
+<p>Write the retrieval module. <code>search.py</code> builds a BM25 index over the chunks (with a tiny stopword list), embeds queries with the <code>search_query:</code> prefix for dense search, computes cosine similarity as a dot product of unit vectors, and fuses both lists with RRF. Run as a script, it prints the top three chunks per method. BM25 needs no model, so try it first:</p>
+<pre class="shell"><code>cat &gt; search.py &lt;&lt;'EOF'
+import argparse
+import json
+import re
+
+import numpy as np
+import ollama
+from rank_bm25 import BM25Okapi
+
+EMBED_MODEL = "nomic-embed-text"
+CHUNKS = json.load(open("chunks.json"))
+STOP = {"a", "an", "and", "are", "at", "be", "can", "do", "does", "for", "how", "i", "in",
+        "is", "it", "me", "my", "of", "on", "or", "that", "the", "there", "this", "to",
+        "what", "which", "will", "with", "you", "your"}
+
+
+def tokens(text):
+    return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in STOP]
+
+
+BM25 = BM25Okapi([tokens(c["indexed"]) for c in CHUNKS])
+VECTORS = None
+
+
+def bm25_search(query, k=10):
+    scores = BM25.get_scores(tokens(query))
+    best = np.argsort(-scores)[:k]
+    return [(CHUNKS[i]["id"], float(scores[i])) for i in best if scores[i] &gt; 0]
+
+
+def dense_search(query, k=10):
+    global VECTORS
+    if VECTORS is None:
+        VECTORS = np.load("vectors.npy")
+    # Queries get the search_query prefix, documents got search_document
+    q = ollama.embed(model=EMBED_MODEL, input="search_query: " + query).embeddings[0]
+    q = np.array(q, dtype=np.float32)
+    q /= np.linalg.norm(q)
+    # Every vector has length 1, so the dot product is the cosine similarity
+    scores = VECTORS @ q
+    best = np.argsort(-scores)[:k]
+    return [(CHUNKS[i]["id"], float(scores[i])) for i in best]
+
+
+def rrf(result_lists, k=60):
+    """Reciprocal rank fusion: add 1 / (k + rank) for every list a chunk appears in."""
+    fused = {}
+    for results in result_lists:
+        for rank, (chunk_id, _score) in enumerate(results, start=1):
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + 1.0 / (k + rank)
+    return sorted(fused.items(), key=lambda item: item[1], reverse=True)
+
+
+def hybrid_search(query, k=10):
+    return rrf([bm25_search(query, 20), dense_search(query, 20)])[:k]
+
+
+METHODS = {"bm25": bm25_search, "dense": dense_search, "hybrid": hybrid_search}
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("query")
+    parser.add_argument("--method", choices=[*METHODS, "all"], default="all")
+    args = parser.parse_args()
+    for name in METHODS if args.method == "all" else [args.method]:
+        print(f"{name}:")
+        for chunk_id, score in METHODS[name](args.query, 3):
+            text = next(c["text"] for c in CHUNKS if c["id"] == chunk_id)
+            print(f"  {chunk_id:15} {score:7.3f}  {text[:52]}")
+EOF
+python search.py --method bm25 "TX-200 battery life"
+python search.py --method bm25 "keeps me dry in heavy rain"
+python search.py --method bm25 "Is there anything that stops my feet smelling?"</code></pre>
+<pre class="output"><code>bm25:
+  p12-details      10.130  Battery life up to 40 hours with noise cancelling on
+  r23               8.113  Battery easily lasts a week of commuting. Noise canc
+  p12-description   5.366  Over-ear Bluetooth headphones with active noise canc
+bm25:
+  p02-details       4.339  Weight 180 g. One size. Wipe clean, do not tumble dr
+  r01               4.041  Wore it for a three-day trek in the Lake District in
+  r12               4.001  Heavy, and they gave me blisters for the first three
+bm25:
+  r11               3.903  Bombproof boots. Kept my feet dry crossing streams i</code></pre>
+<p>BM25 is perfect for the product code, and it shows its two weaknesses on the others. "Dry" matched the poncho's care note ("do not tumble dry") and "heavy" matched a review about heavy boots: same words, different meaning. And "smelling" did not match "smell", so the merino socks, the right answer, are missing entirely; only a boot review that shares the word "feet" comes back.</p>
+</li>
+<li>
+<p>Embed every chunk with the <code>search_document:</code> prefix, in batches of 16, and save the matrix. Sixty short chunks take a few seconds on a laptop.</p>
+<pre class="shell"><code>cat &gt; embed.py &lt;&lt;'EOF'
+import json
+
+import numpy as np
+import ollama
+
+EMBED_MODEL = "nomic-embed-text"
+chunks = json.load(open("chunks.json"))
+
+# nomic-embed-text expects a task prefix: search_document for stored text
+texts = ["search_document: " + c["indexed"] for c in chunks]
+vectors = []
+for start in range(0, len(texts), 16):
+    response = ollama.embed(model=EMBED_MODEL, input=texts[start:start + 16])
+    vectors.extend(response.embeddings)
+
+matrix = np.array(vectors, dtype=np.float32)
+# /api/embed returns unit-length vectors already; normalising again is cheap insurance
+matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
+np.save("vectors.npy", matrix)
+print("saved vectors.npy:", matrix.shape, matrix.dtype)
+EOF
+python embed.py</code></pre>
+<pre class="output"><code>saved vectors.npy: (60, 768) float32</code></pre>
+</li>
+<li>
+<p>Now compare all three methods on the questions that defeated BM25:</p>
+<pre class="shell"><code>python search.py "Is there anything that stops my feet smelling?"
+python search.py "keeps me dry in heavy rain"
+python search.py "TX-200 battery life"</code></pre>
+<p>Dense search should find the merino socks and their review for the first question, because "smelling" and "do not smell" are close in meaning, and it should prefer the storm shell and the boot reviews about staying dry for the second. On the product code it may still do well here (the corpus is tiny), but watch where the TX-200 ranks. The hybrid list rewards chunks that both methods agree on. Your exact scores and orders depend on the model version.</p>
+</li>
+<li>
+<p>Answer with citations. <code>ask.py</code> retrieves the top four chunks with hybrid search, numbers them in a <code>&lt;sources&gt;</code> block, asks <code>llama3.2:3b</code> to answer only from them and cite them, then lists the sources, marks the ones that were not cited and warns about citations to sources that do not exist.</p>
+<pre class="shell"><code>cat &gt; ask.py &lt;&lt;'EOF'
+import re
+import sys
+
+import ollama
+from search import CHUNKS, hybrid_search
+
+CHAT_MODEL = "llama3.2:3b"
+BY_ID = {c["id"]: c for c in CHUNKS}
+SYSTEM = ("You are the shop assistant for www.shop.example. Answer the question using "
+          "only the numbered sources. After each sentence, cite the sources it relies on "
+          "in square brackets, like [2]. If the sources do not answer the question, say "
+          "you do not know from the shop's data. Keep the answer under 80 words.")
+
+
+def build_prompt(question, hits):
+    lines = [f"[{n}] {BY_ID[chunk_id]['indexed']}" for n, (chunk_id, _) in enumerate(hits, 1)]
+    return "&lt;sources&gt;\n" + "\n".join(lines) + "\n&lt;/sources&gt;\n\nQuestion: " + question
+
+
+def answer(question, k=4):
+    hits = hybrid_search(question, k)
+    messages = [{"role": "system", "content": SYSTEM},
+                {"role": "user", "content": build_prompt(question, hits)}]
+    r = ollama.chat(model=CHAT_MODEL, messages=messages, options={"temperature": 0})
+    cited = sorted({int(n) for n in re.findall(r"\[(\d+)\]", r.message.content)})
+    return r, hits, cited
+
+
+if __name__ == "__main__":
+    question = " ".join(sys.argv[1:]) or "Do the Trail Runner 2 shoes run small?"
+    r, hits, cited = answer(question)
+    print(r.message.content, "\n\nSources:")
+    for n, (chunk_id, _) in enumerate(hits, 1):
+        print(f"  [{n}] {chunk_id:15} {BY_ID[chunk_id]['header']}"
+              f"{'' if n in cited else '  (not cited)'}")
+    invented = [n for n in cited if not 1 &lt;= n &lt;= len(hits)]
+    if invented:
+        print("WARNING: the answer cites sources that do not exist:", invented)
+    print(f"prompt tokens {r.prompt_eval_count}, output tokens {r.eval_count}")
+EOF
+python ask.py "Do the Trail Runner 2 shoes run small?"
+python ask.py "Do you sell kayaks?"</code></pre>
+<p>For the shoes, expect an answer about half a size small, citing the two reviews. For the kayak, which is not in the data, the right answer is that the shop's data does not say; a small model sometimes invents one anyway, which is exactly what the faithfulness check in step 11 is for. Read the prompt token count: four short chunks and the instructions are a few hundred tokens, a fraction of pasting the whole catalogue.</p>
+</li>
+<li>
+<p>Measure retrieval on a golden set of ten questions, each with the chunks a person marked as relevant. Several are phrased differently from the chunks on purpose ("downpour", "gale", "present", "smelling"). <code>evaluate.py</code> computes hit rate, recall and MRR at <code>k</code> (default 3) for each method. BM25 first, since it needs no model:</p>
+<pre class="shell"><code>cat &gt; evaluate.py &lt;&lt;'EOF'
+import argparse
+
+from search import METHODS
+
+# Golden set: a question and the chunks a person marked as relevant
+GOLDEN = [
+    ("Do the Trail Runner 2 shoes run small?", {"r09", "r10"}),
+    ("How many hours do the TX-200 last on one charge?", {"p12-details", "r23"}),
+    ("Is the storm shell any good in a downpour?", {"p01-description", "r01"}),
+    ("Which tent copes with a gale?", {"p08-description", "r15"}),
+    ("How do I clean the down jacket?", {"p03-details"}),
+    ("Something to keep my tea hot all day on a hike", {"p14-description", "r27"}),
+    ("What should I wear for minus 20 in the mountains?", {"p03-description", "r05"}),
+    ("Is there anything that stops my feet smelling?", {"p07-description", "r13"}),
+    ("Which boots keep feet dry when crossing streams?", {"p06-description", "r11"}),
+    ("A present for someone who loves coffee", {"p11-description", "r21"}),
+]
+
+
+def evaluate(search, k):
+    hits, recall, reciprocal_ranks = 0, 0.0, 0.0
+    for question, relevant in GOLDEN:
+        ids = [chunk_id for chunk_id, _ in search(question, k)]
+        found = [rank for rank, chunk_id in enumerate(ids, 1) if chunk_id in relevant]
+        if found:
+            hits += 1
+            reciprocal_ranks += 1 / found[0]
+        recall += len(relevant &amp; set(ids)) / len(relevant)
+    n = len(GOLDEN)
+    return hits / n, recall / n, reciprocal_ranks / n
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--method", choices=[*METHODS, "all"], default="all")
+    parser.add_argument("-k", type=int, default=3)
+    args = parser.parse_args()
+    print(f"method   hit rate@{args.k}  recall@{args.k}  MRR")
+    for name in METHODS if args.method == "all" else [args.method]:
+        hit_rate, recall, mrr = evaluate(METHODS[name], args.k)
+        print(f"{name:8} {hit_rate:10.2f} {recall:9.2f} {mrr:6.2f}")
+EOF
+python evaluate.py --method bm25</code></pre>
+<pre class="output"><code>method   hit rate@3  recall@3  MRR
+bm25           0.90      0.80   0.78</code></pre>
+<p>BM25 found a relevant chunk in the top three for 9 of the 10 questions, but only 80 percent of all relevant chunks. Now run all three methods, then repeat with <code>-k 5</code>:</p>
+<pre class="shell"><code>python evaluate.py
+python evaluate.py -k 5</code></pre>
+<p>Compare the rows. On most runs hybrid matches or beats the better of the two single methods on recall and MRR, but with ten questions a single question moves a metric by 0.1, so treat small differences as noise. That is the reason real golden sets have 50 to 200 questions.</p>
+</li>
+<li>
+<p>Check faithfulness with an LLM as judge. <code>judge.py</code> answers every golden question, then asks a model, constrained by a JSON Schema in <code>format</code>, to list any claim in the answer that the sources do not support.</p>
+<pre class="shell"><code>cat &gt; judge.py &lt;&lt;'EOF'
+import json
+
+import ollama
+from ask import BY_ID, answer
+from evaluate import GOLDEN
+
+JUDGE_MODEL = "llama3.2:3b"
+VERDICT = {
+    "type": "object",
+    "properties": {
+        "unsupported_claims": {"type": "array", "items": {"type": "string"}},
+        "faithful": {"type": "boolean"},
+    },
+    "required": ["unsupported_claims", "faithful"],
+}
+JUDGE = ("You check whether an answer is faithful to its sources. List every claim in "
+         "the answer that the sources do not support, then set faithful to true only if "
+         "that list is empty. Saying the shop does not know is always faithful.")
+
+faithful = 0
+for question, _relevant in GOLDEN:
+    r, hits, _cited = answer(question)
+    sources = "\n".join(BY_ID[chunk_id]["indexed"] for chunk_id, _ in hits)
+    prompt = (f"&lt;sources&gt;\n{sources}\n&lt;/sources&gt;\n&lt;question&gt;{question}&lt;/question&gt;\n"
+              f"&lt;answer&gt;{r.message.content}&lt;/answer&gt;")
+    v = ollama.chat(model=JUDGE_MODEL, format=VERDICT, options={"temperature": 0},
+                    messages=[{"role": "system", "content": JUDGE},
+                              {"role": "user", "content": prompt}])
+    verdict = json.loads(v.message.content)
+    faithful += verdict["faithful"]
+    print(f"{'ok ' if verdict['faithful'] else 'BAD'} {question}")
+    for claim in verdict["unsupported_claims"]:
+        print(f"      unsupported: {claim}")
+print(f"faithfulness: {faithful}/{len(GOLDEN)} answers fully supported")
+EOF
+python judge.py</code></pre>
+<p>Read the flagged claims yourself and decide whether the judge is right: a 3B model as judge is cheap and noisy, and it is judging a 3B model's answers. Production systems use a stronger judge, calibrated against human labels (<a href="18-evaluation-safety.html">module 18</a>). Even so, a judge that flags "lifetime warranty" when no source mentions a warranty is already useful.</p>
+</li>
+<li>
+<p>Experiments to try, re-running <code>evaluate.py</code> after each:</p>
+<ul>
+  <li>In <code>chunk.py</code> and <code>search.py</code>, index <code>c["text"]</code> instead of <code>c["indexed"]</code> (drop the headers), rebuild with <code>python chunk.py</code> and <code>python embed.py</code>, and see what the headers were worth.</li>
+  <li>Remove the <code>search_query: </code> and <code>search_document: </code> prefixes, re-embed, and compare.</li>
+  <li>Change <code>k=60</code> in <code>rrf</code> to 1 and to 200 and watch the hybrid ranking change.</li>
+  <li>Pull <code>qwen3-embedding:0.6b</code> or <code>embeddinggemma</code>, set <code>EMBED_MODEL</code> in both <code>embed.py</code> and <code>search.py</code>, replace the nomic prefixes with that model's own conventions (see its model card), re-embed and compare. Every vector must come from the same model.</li>
+  <li>Add a question to <code>GOLDEN</code> that the data cannot answer, with an empty set of relevant chunks, and decide how your metrics should treat it.</li>
+</ul>
+</li>
+<li>
+<p>Clean up. Keep the models if you are going on to later modules.</p>
+<pre class="shell"><code>deactivate
+cd ~ &amp;&amp; rm -rf ~/ai-lab/16</code></pre>
+<p>To free the disk space, run <code>ollama rm nomic-embed-text</code> (and <code>ollama rm llama3.2:3b</code> when you no longer need it). To take the same pipeline further, replace the NumPy matrix with pgvector or Qdrant, as in the <a href="../databases/09-vector-ai-databases.html#lab">Databases for AI lab</a>.</p>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>ollama pull nomic-embed-text</code></td><td>Download the 768-dimension embedding model (274 MB).</td></tr>
+    <tr><td><code>curl -s http://localhost:11434/api/embed -d '{"model": "nomic-embed-text", "input": ["search_query: jacket for heavy rain"]}'</code></td><td>Embed one or more texts; the response holds one vector per input in <code>embeddings</code>.</td></tr>
+    <tr><td><code>jq '.embeddings[0] | length'</code></td><td>Print the number of dimensions of the first embedding.</td></tr>
+    <tr><td><code>pip install numpy==2.5.5 rank-bm25==0.2.2 ollama==0.6.5</code></td><td>Install the lab's pinned packages in the virtual environment.</td></tr>
+    <tr><td><code>python chunk.py</code></td><td>Split products and reviews into chunks with context headers and write <code>chunks.json</code>.</td></tr>
+    <tr><td><code>python embed.py</code></td><td>Embed every chunk in batches and save <code>vectors.npy</code>.</td></tr>
+    <tr><td><code>python search.py --method bm25 "TX-200 battery life"</code></td><td>Keyword search only; no model needed.</td></tr>
+    <tr><td><code>python search.py "Is there anything that stops my feet smelling?"</code></td><td>Compare BM25, dense and hybrid (RRF) results for one query.</td></tr>
+    <tr><td><code>python ask.py "Do the Trail Runner 2 shoes run small?"</code></td><td>Retrieve, build a prompt with numbered sources and answer with citations.</td></tr>
+    <tr><td><code>python evaluate.py -k 5</code></td><td>Hit rate, recall and MRR at 5 for each retrieval method on the golden set.</td></tr>
+    <tr><td><code>python judge.py</code></td><td>Answer every golden question and flag unsupported claims with an LLM judge.</td></tr>
+    <tr><td><code>ollama rm nomic-embed-text</code></td><td>Delete the embedding model.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Customers searching the assistant for "TX-250 ear pads" keep getting answers about the TX-200. Retrieval is dense-only with a good embedding model. Why, and what is the fix?</summary>
+  <div><p>Embedding models capture meaning and treat "TX-250" and "TX-200" as nearly the same thing: rare tokens such as product codes, part numbers and error codes are exactly where dense retrieval is weakest. Add a sparse (BM25) index and fuse the two result lists with reciprocal rank fusion, so exact matches on the code rise to the top; a metadata filter on the product ID, extracted from the question, makes it exact. Add such queries to the golden set so the regression cannot return.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>With RRF and <code>k = 60</code>, chunk A is ranked 1st by BM25 and absent from the vector list; chunk B is ranked 3rd in both lists. Which ranks higher after fusion, and why is that usually what you want?</summary>
+  <div><p>A scores <code>1/61 ≈ 0.0164</code>. B scores <code>1/63 + 1/63 ≈ 0.0317</code>, nearly double, so B ranks higher. Agreement between two independent methods is strong evidence of relevance, while a chunk found by only one method is more likely a lexical or semantic near-miss. The constant <code>k</code> damps the advantage of the very top ranks; a smaller <code>k</code> would favour A more. A reranker afterwards can still promote A if it actually answers the question.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The assistant answers "Machine wash at 30 degrees" when asked how to wash the rain poncho; that instruction belongs to the fleece. Retrieval returned a chunk that reads only "Machine wash at 30 degrees." What went wrong and how would you fix it?</summary>
+  <div><p>The chunk lost its context at chunking time: nothing in it says which product it belongs to, so it matched any washing question and the model could not tell it was about another product. Fixes: chunk by structure and prefix each chunk with its document and section ("Trail fleece › Care"), or use contextual retrieval to generate that context; attach the product ID as metadata and filter on it when the question names a product; and use small-to-big retrieval so the model sees the surrounding section. Add the question to the golden set.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Your golden-set report shows context recall of 0.95 but faithfulness of 0.70. Where is the problem, and what would you try first?</summary>
+  <div><p>Retrieval is finding the right chunks (high recall), so the problem is generation: the model is adding claims the sources do not support. Try a stricter prompt (answer only from the sources, cite every sentence, allow "I don't know"), fewer and better-ordered chunks (rerank and keep the top few, most relevant nearest the question), lower temperature, a stronger generator model, and a post-generation check that removes or flags unsupported claims. Then confirm the judge itself is calibrated against human labels on a sample.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A product manager asks "What are the three most common complaints across all our footwear?" The RAG assistant answers from five reviews of one shoe. Why does standard RAG struggle, and what would work better?</summary>
+  <div><p>It is a global question: the answer is a pattern across hundreds of reviews, not a passage in any one chunk, and top-k retrieval only ever sees a handful of chunks. Options: GraphRAG's global search (map the question over community summaries, then reduce), an offline map-reduce job that summarises reviews per product and then aggregates, or a structured approach (extract complaint topics per review into a table with structured output, then count with SQL). Retrieval of a few chunks is the wrong tool for aggregation.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The returns policy is 40 pages. Someone proposes dropping RAG and putting the whole policy in every prompt of a model with a 1M-token window. When is that reasonable, and what would you check?</summary>
+  <div><p>It can be reasonable: 40 pages is perhaps 20,000 to 30,000 tokens, the policy is stable and the same for everyone, and with prompt caching the repeated prefix is cheap and fast after the first request. Check cost and latency at your traffic (prefill of tens of thousands of tokens per request without cache hits is slow and expensive), quality on a golden set including facts buried in the middle, and whether answers still cite the right section. For the 2 million product pages and reviews it would not be reasonable: that corpus does not fit, changes daily and needs per-question selection, which is RAG.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>An agentic RAG assistant is accurate but some conversations cost fifty times the average and take over a minute. What design changes would you make?</summary>
+  <div><p>Cap the loop: a maximum number of retrieval rounds, a token budget and a wall-clock timeout, after which the agent answers with what it has or hands over to a person. Route: use a fast fixed pipeline for most questions and escalate to the agentic loop only when a check fails (low reranker scores, an incorrect grade, a failed self-check). Use small models for grading and rewriting, run independent searches in parallel, cache retrieval results, and trace every step so you can see which questions loop and why.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>RAG gives a model facts it was never trained on, with citations, freshness, deletes and per-user permissions, by retrieving passages and putting them in the prompt; it reduces hallucination and makes answers checkable, but does not eliminate it.</li>
+  <li>A RAG system is an indexing pipeline (load, parse, chunk, embed, upsert with metadata) and a query pipeline (rewrite, embed, retrieve, rerank, prompt with numbered sources, generate, check), meeting at an index that must stay in sync with its sources.</li>
+  <li>Most quality comes from the data work: layout-aware parsing, structure-aware chunks with context headers, and metadata for filters and citations, not from the choice of vector database.</li>
+  <li>Use hybrid retrieval (BM25 for exact terms, dense vectors for meaning, fused with reciprocal rank fusion), retrieve wide and rerank narrow with a cross-encoder, and enforce permissions as filters in the query.</li>
+  <li>Transform queries before searching: rewrite follow-ups into standalone questions, and add multi-query, HyDE, step-back or decomposition only when the golden set shows a recall problem.</li>
+  <li>Contextual retrieval, late chunking and small-to-big retrieval fix chunks that lose their meaning out of context; GraphRAG answers relationship and whole-corpus questions that chunk retrieval cannot.</li>
+  <li>Agentic, corrective and self-reflective RAG let a model decide whether and where to search, grade results, search again and check its draft, at a cost in latency and money that needs hard limits and routing.</li>
+  <li>Long context suits small, stable material read as a whole; RAG suits large, changing, permissioned corpora. Cache embeddings, retrieval results, stable prompt prefixes and, carefully, whole answers.</li>
+  <li>Evaluate retrieval (hit rate, recall, precision, MRR) and generation (faithfulness, answer relevance) separately on a versioned golden set in CI, and read the numbers as a diagnosis of which stage to fix.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

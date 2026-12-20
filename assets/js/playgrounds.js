@@ -1876,6 +1876,2532 @@
     run();
   };
 
+  /* maturity: platform engineering self-assessment (CNCF model or Microsoft capability model) */
+  var MAT = {
+    cncf: {
+      title: 'Platform maturity self-assessment (CNCF model)',
+      source: 'CNCF Platform Engineering Maturity Model',
+      lvls: ['Provisional', 'Operational', 'Scalable', 'Optimizing'],
+      aspects: [
+        { k: 'inv', n: 'Investment', q: 'How are staff and funds allocated to platform capabilities?',
+          l: [['Voluntary or temporary', 'People build shared tools on the side, out of necessity. Nobody is funded to keep them going.'],
+              ['Dedicated team', 'A central team is funded to provide common capabilities, usually as a cost centre driven by requests.'],
+              ['As product', 'The platform is funded like a product: a product manager, user research and a roadmap tied to value.'],
+              ['Enabled ecosystem', 'Core maintainers fund and enable specialists and product teams to add capabilities through the platform.']],
+          mv: ['Fund a small dedicated team (even two or three people) for the most painful shared capability, with a one-page charter.',
+               'Add a platform product manager, user research and a roadmap; fund the platform by the value it delivers, not tickets closed.',
+               'Give security, data and SRE specialists a funded way to ship their capabilities through the platform.'] },
+        { k: 'adop', n: 'Adoption', q: 'Why and how do users discover and use the platform and its capabilities?',
+          l: [['Erratic', 'Some teams find shared tools by word of mouth. Use is sporadic and inconsistent.'],
+              ['Extrinsic push', 'Use is driven by mandates, incentives or governance rather than by the platform being better.'],
+              ['Intrinsic pull', 'Teams choose the platform because it is clearly easier and better than doing it themselves.'],
+              ['Participatory', 'Users contribute fixes and new capabilities back. The platform is co-owned.']],
+          mv: ['Choose the default way for one common journey (such as a new HTTP service), document it and announce it.',
+               'Replace mandates with a better experience: measure friction, fix the top three pains, add onboarding and champions.',
+               'Publish an InnerSource contribution guide with CODEOWNERS and trusted committers so teams can add golden paths.'] },
+        { k: 'intf', n: 'Interfaces', q: 'How do users interact with and consume platform capabilities?',
+          l: [['Custom processes', 'Every capability is requested a different way: tickets, emails or asking the right person.'],
+              ['Standard tooling', 'Consistent tools, documented templates and golden paths exist, but still need expertise and support.'],
+              ['Self-service solutions', 'Users serve themselves through a portal, CLI or API with little help from the platform team.'],
+              ['Integrated services', 'Capabilities live in the tools teams already use; many are provisioned automatically and compose.']],
+          mv: ['Write down the standard way to fulfil the three most common requests and turn each into a template.',
+               'Put those templates behind one self-service interface (portal, CLI or API) that needs no ticket for the common case.',
+               'Bring capabilities into Git, the IDE and chat, and provision observability and identity automatically.'] },
+        { k: 'ops', n: 'Operations', q: 'How are platforms and their capabilities planned, developed and maintained?',
+          l: [['By request', 'Work happens when someone asks. Tools are built for one team and rarely maintained.'],
+              ['Centrally tracked', 'Shared capabilities are inventoried with owners and versions, but rollouts and upgrades are manual.'],
+              ['Centrally enabled', 'The platform team upgrades and patches capabilities centrally, so improvements reach every team.'],
+              ['Managed services', 'Capabilities run as managed services with SLOs, support and a lifecycle. Users do not operate them.']],
+          mv: ['Inventory every shared capability with an owner, a version and an upgrade plan.',
+               'Manage platform configuration through GitOps so upgrades and fixes reach every team without them doing work.',
+               'Run each capability as a service with SLOs, on-call, support tiers and a published deprecation policy.'] },
+        { k: 'meas', n: 'Measurement', q: 'How is feedback gathered and used to improve the platform?',
+          l: [['Ad hoc', 'Feedback is anecdotal and decisions follow whoever shouts loudest.'],
+              ['Consistent collection', 'Surveys, usage data and delivery metrics are collected regularly and on purpose.'],
+              ['Insights', 'Data is analysed into insights that steer the roadmap, using frameworks such as DORA and SPACE.'],
+              ['Quantitative and qualitative', 'System data and user research are combined continuously and tied to business outcomes.']],
+          mv: ['Run a short developer survey each quarter and start recording deployments to compute DORA\'s delivery metrics.',
+               'Review metrics and feedback every month and let them change the roadmap; publish what changed.',
+               'Pair system metrics with interviews and friction logs, and link platform metrics to business outcomes.'] }
+      ],
+      presets: {
+        startup: ['Start-up', [1, 1, 1, 1, 1], 'A 40-person start-up on one cloud: two engineers keep shared CI and Terraform alive between product work.'],
+        scaleup: ['Scale-up', [2, 2, 1, 2, 1], 'A scale-up of about 160 engineers, like the shop in 2024: a new platform team, tools pushed by mandate, every request a ticket, no metrics yet.'],
+        enterprise: ['Enterprise', [3, 2, 3, 3, 2], 'A large enterprise with a funded platform product and self-service for common paths, where adoption still depends on mandates.']
+      }
+    },
+    microsoft: {
+      title: 'Platform capability self-assessment (Microsoft model)',
+      source: 'Microsoft Platform Engineering Capability Model',
+      lvls: ['Initial', 'Repeatable', 'Defined', 'Managed', 'Optimized'],
+      aspects: [
+        { k: 'inv', n: 'Investment', q: 'How are staff and funds allocated to platform capabilities?',
+          l: [['Voluntary', 'Shared capabilities are built out of necessity by people on top of their day job.'],
+              ['Ad hoc contributions', 'Teams form reactively to tackle specific cross-cutting problems.'],
+              ['Dedicated team', 'A centrally funded team provides common capabilities, treated as a cost centre.'],
+              ['Scalable as a product', 'Staffed and funded like a product team, with product management, design and a roadmap.'],
+              ['Enabled ecosystem', 'Teams across the organisation have funding to contribute to the platform.']],
+          mv: ['Form a small team for the most painful recurring cross-cutting problem.',
+               'Make it a dedicated, centrally funded team with persistent staff.',
+               'Run the platform like a product: product manager, design, research and a funded roadmap.',
+               'Fund contributions from across the organisation and let specialists build on platform frameworks.'] },
+        { k: 'adop', n: 'Adoption', q: 'Why and how do users discover and use the platform and its capabilities?',
+          l: [['Informal', 'Tools are found by word of mouth and every team picks its own.'],
+              ['Mandated', 'Directives require shared services for common cases, which do not fit unusual ones.'],
+              ['Advertised', 'The platform team promotes its value with scorecards, champions and communities of practice.'],
+              ['Value-driven', 'Teams choose the platform because it reduces their cognitive load.'],
+              ['Participatory', 'Teams contribute fixes and features through pull requests and reviews.']],
+          mv: ['Document the recommended shared services for the most common cases.',
+               'Advertise the value: scorecards, champions and a community of practice.',
+               'Make the platform the obvious choice with templates, documentation and support.',
+               'Open the platform to contributions with developer advocates and a review process.'] },
+        { k: 'gov', n: 'Governance', q: 'How do users get access to what they need while cost, data and IP stay managed?',
+          l: [['Independent', 'Manual gatekeeping per project; problems are handled after they happen.'],
+              ['Documented', 'Policies are written down and shared, reviewed through tickets and applied unevenly.'],
+              ['Standardized', 'Policies and role-based access are managed centrally and audited regularly.'],
+              ['Integrated', 'Policy as code is built into templates and pipelines ("start right", "stay right").'],
+              ['Predictive', 'Analytics anticipate risks; "get right" campaigns update existing apps; access adapts to context.']],
+          mv: ['Write down security and compliance policies and a set of standard roles.',
+               'Standardise policies centrally with role-based access and regular audits.',
+               'Move policies into code inside templates and CI/CD, with least privilege and real-time monitoring.',
+               'Use analytics to spot risks early and run campaigns that bring older apps up to standard.'] },
+        { k: 'prov', n: 'Provisioning and management', q: 'How do users create, deploy and manage resources?',
+          l: [['Manual', 'Developers set up infrastructure by hand, each team differently, gated by manual reviews.'],
+              ['Coordinated', 'Requests go through a central ticketing system and a team provisions by hand.'],
+              ['Paved', 'Infrastructure as code templates and golden paths are standard across teams.'],
+              ['Automated', 'Self-service provisioning with governance checks built into the pipelines.'],
+              ['Adaptive', 'The platform predicts demand and provisions or releases resources by itself.']],
+          mv: ['Route requests through one system and share the scripts teams already use.',
+               'Adopt infrastructure as code templates and golden paths across all teams.',
+               'Automate provisioning behind self-service with compliance checks in the workflow.',
+               'Predict demand from usage and scale resources automatically.'] },
+        { k: 'intf', n: 'Interfaces', q: 'How do users interact with and consume platform capabilities?',
+          l: [['Custom processes', 'Knowledge of how to request things passes from person to person.'],
+              ['Local standards', 'Each team defines its own standards and tools.'],
+              ['Standard tooling', 'Organisation-wide templates and golden paths exist but still need expert help.'],
+              ['Self-service solutions', 'Consistent, discoverable self-service that needs little support.'],
+              ['Integrated services', 'Capabilities live in the CLI, IDE and existing tools; observability is set up automatically.']],
+          mv: ['Agree team standards for development environments and diagnostics.',
+               'Publish organisation-wide golden paths as documentation and templates.',
+               'Turn them into consistent, discoverable self-service.',
+               'Integrate capabilities into existing tools and provision observability automatically.'] },
+        { k: 'meas', n: 'Measurement and feedback', q: 'How is feedback gathered and success measured?',
+          l: [['Ad hoc', 'Metrics are inconsistent and feedback is anecdotal.'],
+              ['Structured processes', 'Periodic surveys and forums exist; metrics focus on activity.'],
+              ['Consistent', 'Standard feedback collection and frameworks such as DORA or SPACE.'],
+              ['Insights', 'Feedback is correlated with performance and business outcomes.'],
+              ['Proactive', 'Data is democratised and leading indicators guide what to build next.']],
+          mv: ['Set up a regular survey or forum and track basic delivery metrics.',
+               'Standardise feedback collection and adopt DORA or SPACE; instrument usage.',
+               'Correlate feedback with performance and business outcomes; involve leaders and users.',
+               'Test hypotheses before and after delivery and track leading indicators.'] }
+      ],
+      presets: {
+        startup: ['Start-up', [1, 1, 1, 1, 2, 1], 'A 40-person start-up on one cloud: shared tools exist because someone needed them.'],
+        scaleup: ['Scale-up', [3, 2, 2, 2, 2, 2], 'A scale-up of about 160 engineers, like the shop in 2024: a dedicated team, mandated tools and ticket-driven provisioning.'],
+        enterprise: ['Enterprise', [4, 3, 3, 4, 4, 3], 'A large enterprise with a platform product, automated self-service and policy as code, where adoption is still advertised rather than pulled.']
+      }
+    }
+  };
+
+  PLAY.maturity = function (box) {
+    var model = MAT[opt(box, 'model', 'cncf')] ? opt(box, 'model', 'cncf') : 'cncf';
+    var nm = id('mat'), root = dbRoot(), M, levels = [];
+    function build() {
+      M = MAT[model];
+      frame(box, M.title, '' +
+        '<p class="play-label">Model</p>' +
+        '<div class="db-presets" data-o="models">' +
+          '<button type="button" class="play-btn ghost sm" data-m="cncf" aria-pressed="' + (model === 'cncf') + '">CNCF: 5 aspects, 4 levels</button>' +
+          '<button type="button" class="play-btn ghost sm" data-m="microsoft" aria-pressed="' + (model === 'microsoft') + '">Microsoft: 6 capabilities, 5 levels</button>' +
+        '</div>' +
+        '<p class="play-label">Start from an example organisation</p>' +
+        '<div class="db-presets">' + Object.keys(M.presets).map(function (k) {
+          return '<button type="button" class="play-btn ghost sm" data-p="' + k + '" aria-pressed="false">' + esc(M.presets[k][0]) + '</button>';
+        }).join('') + '</div>' +
+        '<p class="play-hint" data-o="note"></p>' +
+        '<p class="play-label">Or pick the statement closest to your organisation today</p>' +
+        '<div class="mat-grid">' + M.aspects.map(function (a, i) {
+          return '<fieldset class="mat-row"><legend class="visually-hidden">' + esc(a.n) + '</legend><h5>' + esc(a.n) + '</h5><p class="mat-q">' + esc(a.q) + '</p><div class="mat-opts' + (a.l.length === 5 ? ' five' : '') + '">' +
+            a.l.map(function (lv, j) {
+              return '<label><input type="radio" name="' + nm + '-' + a.k + '" value="' + (j + 1) + '" data-a="' + i + '"><span><strong>' + (j + 1) + '. ' + esc(M.lvls[j]) + ': ' + esc(lv[0]) + '</strong>' + esc(lv[1]) + '</span></label>';
+            }).join('') + '</div></fieldset>';
+        }).join('') + '</div>' +
+        '<div class="mat-result" data-o="res"></div>' +
+        '<p class="play-msg">Based on the ' + esc(M.source) + ', paraphrased. A maturity model is a map, not a race: aspects move at different speeds, and the right target for each one depends on your size and goals. <a href="' + root + '/platform-engineering/13-maturity-models.html">Module 13</a> explains both models and how to run an assessment with your teams.</p>');
+      $all('[data-m]', box).forEach(function (b) {
+        b.addEventListener('click', function () {
+          if (b.getAttribute('data-m') === model) return;
+          model = b.getAttribute('data-m'); build(); preset(opt(box, 'preset', 'scaleup'));
+        });
+      });
+      $all('[data-p]', box).forEach(function (b) { b.addEventListener('click', function () { preset(b.getAttribute('data-p')); }); });
+      $all('input[type=radio]', box).forEach(function (r) {
+        r.addEventListener('change', function () {
+          levels[+r.getAttribute('data-a')] = +r.value;
+          $('[data-o=note]', box).textContent = '';
+          $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+          run();
+        });
+      });
+    }
+    function set(vals) {
+      levels = vals.slice();
+      M.aspects.forEach(function (a, i) {
+        var r = $('input[name="' + nm + '-' + a.k + '"][value="' + levels[i] + '"]', box);
+        if (r) r.checked = true;
+      });
+    }
+    function preset(k) {
+      var p = M.presets[k] || M.presets.scaleup;
+      set(p[1]);
+      $('[data-o=note]', box).textContent = p[2];
+      $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-p') === k ? 'true' : 'false'); });
+      run();
+    }
+    function run() {
+      var max = M.lvls.length, n = M.aspects.length;
+      var lo = Math.min.apply(null, levels), hi = Math.max.apply(null, levels);
+      var sorted = levels.slice().sort(function (a, b) { return a - b; });
+      var median = n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+      var bars = M.aspects.map(function (a, i) {
+        var lv = levels[i];
+        return '<div class="mat-bar' + (lv === lo && hi > lo ? ' is-low' : '') + '"><span>' + esc(a.n) + '</span>' +
+          '<span class="mb-track" role="img" aria-label="' + esc(a.n) + ': level ' + lv + ' of ' + max + '"><span class="mb-fill" style="width:' + Math.round(lv / max * 100) + '%"></span></span>' +
+          '<span class="mb-lvl">' + lv + '. ' + esc(M.lvls[lv - 1]) + '</span></div>';
+      }).join('');
+      var weak = M.aspects.map(function (a, i) { return { a: a, lv: levels[i] }; })
+        .filter(function (x) { return x.lv < max; })
+        .sort(function (x, y) { return x.lv - y.lv; }).slice(0, 3);
+      var shape;
+      if (hi - lo >= 2) shape = 'Your platform is uneven: the strongest aspect is ' + (hi - lo) + ' levels ahead of the weakest. That gap usually hurts more than a low average, because a self-service interface nobody measures, or a product nobody funds, stalls. Close the gap before pushing the leaders further.';
+      else if (lo === max) shape = 'Every aspect is at the top level. Few organisations need that everywhere; check that each one still earns its cost.';
+      else if (median <= 1.5) shape = 'This is an early platform. That is fine: the thinnest viable platform (a team, a documented golden path and a survey) beats a big programme. Aim one level up in the two weakest aspects, not the top level everywhere.';
+      else shape = 'A fairly balanced platform ' + (median % 1 ? 'between level ' + Math.floor(median) + ' (' + esc(M.lvls[Math.floor(median) - 1]) + ') and level ' + Math.ceil(median) + ' (' + esc(M.lvls[Math.ceil(median) - 1]) + ')' : 'around level ' + median + ' (' + esc(M.lvls[median - 1]) + ')') +
+        '. Pick the one or two aspects that block your goals and move them one level in the next six to twelve months.';
+      $('[data-o=res]', box).innerHTML = '<p class="play-label">Your platform\'s shape</p><div class="mat-bars">' + bars + '</div>' +
+        '<p class="play-result ' + (hi - lo >= 2 ? 'bad' : 'ok') + '">' + shape + '</p>' +
+        (weak.length ? '<p class="play-label">Next moves for the weakest aspects</p><ol class="mat-next">' + weak.map(function (x) {
+          return '<li><strong>' + esc(x.a.n) + ', level ' + x.lv + ' to ' + (x.lv + 1) + ' (' + esc(M.lvls[x.lv]) + '):</strong> ' + esc(x.a.mv[x.lv - 1]) + '</li>';
+        }).join('') + '</ol>' : '');
+    }
+    build();
+    preset(opt(box, 'preset', 'scaleup'));
+  };
+
+  /* ======================================================================
+     Software Architecture playground: archpick (architecture style chooser)
+     ====================================================================== */
+  PLAY.archpick = function (box) {
+    var Q = {
+      team: ['Engineering size', 2, [
+        ['solo', 'One team (under 10 people)'], ['few', 'A few teams (10 to 50)'],
+        ['many', 'Many teams (50 to 300)'], ['huge', 'Hundreds of engineers']]],
+      domain: ['Business rules', 1.5, [
+        ['simple', 'Simple: forms and CRUD'], ['moderate', 'Moderate business rules'],
+        ['complex', 'Complex and changing often']]],
+      scale: ['Load', 2, [
+        ['low', 'Modest and predictable'], ['spiky', 'Spiky or seasonal (sales)'],
+        ['high', 'Very high and growing'], ['extreme', 'Extreme bursts, low latency']]],
+      change: ['Pace of change', 1.5, [
+        ['slow', 'A release a month is fine'], ['weekly', 'Weekly releases'],
+        ['daily', 'Many teams deploying daily, independently']]],
+      flow: ['Shape of the work', 2.5, [
+        ['request', 'Requests and responses (web, APIs)'], ['events', 'Reacting to events, integrations'],
+        ['data', 'Data pipelines and transformations'], ['ai', 'AI features (assistant, retrieval, agents)'],
+        ['extensible', 'A product others extend with plug-ins']]],
+      ops: ['Operations maturity', 1.5, [
+        ['basic', 'Basic: manual deploys, little monitoring'], ['solid', 'Solid CI/CD and monitoring'],
+        ['platform', 'A platform team, containers, tracing']]],
+      budget: ['Budget and time', 1.5, [
+        ['tight', 'Tight: ship fast and cheap'], ['normal', 'Normal'], ['invest', 'Can invest for the long term']]]
+    };
+    var KEYS = ['team', 'domain', 'scale', 'change', 'flow', 'ops', 'budget'];
+    var PRESETS = {
+      startup: ['New product', 'solo simple low weekly request basic tight', 'One team must ship a new product this quarter and learn what customers want.'],
+      scaleup: ['The shop in 2019', 'few complex spiky daily request solid normal', 'About 80 engineers, flash sales, and teams colliding in one codebase and one deploy queue.'],
+      enterprise: ['Large enterprise', 'huge complex high daily events platform invest', 'Hundreds of engineers in many domains, a platform team, and systems that must react to each other.'],
+      realtime: ['Ticketing on-sale', 'many moderate extreme daily request platform invest', 'Two million fans try to buy 50,000 seats in the first minute; latency and fairness matter more than cost.'],
+      data: ['Data processing', 'few moderate high weekly data solid normal', 'Order, click and warehouse events are cleaned, joined and turned into reports and features every few minutes.'],
+      ai: ['AI assistant', 'few moderate spiky weekly ai solid normal', 'A shopping assistant answers questions from product data and reviews and checks order status with tools.']
+    };
+    /* Scores 0 to 10 per answer. qa: trade-off profile (1 low, 2 medium, 3 high). */
+    var S = [
+      { id: 'layered', name: 'Layered monolith', fam: 'One deployable, three tiers', m: '04-monoliths-layers-tiers',
+        team: { solo: 10, few: 6, many: 2, huge: 1 }, domain: { simple: 10, moderate: 7, complex: 4 }, scale: { low: 10, spiky: 5, high: 3, extreme: 1 },
+        change: { slow: 10, weekly: 7, daily: 2 }, flow: { request: 9, events: 4, data: 3, ai: 5, extensible: 3 }, ops: { basic: 10, solid: 8, platform: 5 }, budget: { tight: 10, normal: 7, invest: 4 },
+        qa: { Simplicity: 3, Cost: 3, Scalability: 1, Deployability: 1, 'Fault tolerance': 1, Evolvability: 1 },
+        why: 'Presentation, business and data layers in one deployable with one database: the fastest way to start, easy to test, debug and run.',
+        watch: 'Without enforced boundaries it drifts into a big ball of mud; every change ships everything.' },
+      { id: 'modular', name: 'Modular monolith', fam: 'One deployable, enforced modules', m: '04-monoliths-layers-tiers',
+        team: { solo: 8, few: 10, many: 7, huge: 4 }, domain: { simple: 6, moderate: 9, complex: 9 }, scale: { low: 9, spiky: 6, high: 5, extreme: 2 },
+        change: { slow: 9, weekly: 9, daily: 6 }, flow: { request: 9, events: 6, data: 4, ai: 6, extensible: 5 }, ops: { basic: 8, solid: 10, platform: 7 }, budget: { tight: 8, normal: 10, invest: 8 },
+        qa: { Simplicity: 3, Cost: 3, Scalability: 2, Deployability: 2, 'Fault tolerance': 1, Evolvability: 3 },
+        why: 'One deployable split into domain modules with public APIs and checked boundaries, so teams own modules and any module can be extracted later.',
+        watch: 'Boundaries only hold if a tool enforces them in CI; one database still needs schema ownership per module.' },
+      { id: 'hexagonal', name: 'Hexagonal or clean core', fam: 'Structure inside each deployable', m: '05-hexagonal-clean-onion',
+        team: { solo: 7, few: 9, many: 7, huge: 6 }, domain: { simple: 3, moderate: 8, complex: 10 }, scale: { low: 6, spiky: 6, high: 6, extreme: 5 },
+        change: { slow: 6, weekly: 8, daily: 7 }, flow: { request: 8, events: 7, data: 4, ai: 7, extensible: 6 }, ops: { basic: 6, solid: 8, platform: 8 }, budget: { tight: 4, normal: 8, invest: 10 },
+        qa: { Simplicity: 2, Cost: 2, Scalability: 2, Deployability: 2, 'Fault tolerance': 2, Evolvability: 3 },
+        why: 'Business rules in a core that depends on nothing, with ports and adapters for the web, databases and providers: tests run fast and technology can be swapped.',
+        watch: 'Extra interfaces and mapping are pure overhead for simple CRUD screens.' },
+      { id: 'service', name: 'Service-based architecture', fam: 'A handful of coarse services', m: '08-service-architectures',
+        team: { solo: 3, few: 9, many: 8, huge: 5 }, domain: { simple: 5, moderate: 8, complex: 8 }, scale: { low: 6, spiky: 7, high: 7, extreme: 4 },
+        change: { slow: 6, weekly: 9, daily: 7 }, flow: { request: 8, events: 6, data: 5, ai: 6, extensible: 4 }, ops: { basic: 4, solid: 9, platform: 8 }, budget: { tight: 5, normal: 9, invest: 8 },
+        qa: { Simplicity: 2, Cost: 2, Scalability: 2, Deployability: 2, 'Fault tolerance': 2, Evolvability: 2 },
+        why: 'Four to a dozen domain services, often sharing a database, deployed separately: much of the benefit of services at a fraction of the operational cost.',
+        watch: 'A shared database couples services through the schema; plan which service owns which tables.' },
+      { id: 'micro', name: 'Microservices', fam: 'Many small, independently deployed services', m: '08-service-architectures',
+        team: { solo: 1, few: 4, many: 9, huge: 10 }, domain: { simple: 2, moderate: 6, complex: 9 }, scale: { low: 2, spiky: 8, high: 10, extreme: 7 },
+        change: { slow: 2, weekly: 6, daily: 10 }, flow: { request: 7, events: 8, data: 5, ai: 7, extensible: 4 }, ops: { basic: 0, solid: 5, platform: 10 }, budget: { tight: 1, normal: 5, invest: 10 },
+        qa: { Simplicity: 1, Cost: 1, Scalability: 3, Deployability: 3, 'Fault tolerance': 3, Evolvability: 3 },
+        why: 'Each bounded context is a service with its own data, owned by one team and deployed on its own, so many teams can move independently and scale parts separately.',
+        watch: 'Network calls, distributed data and observability cost real money and skill; wrong boundaries give you a distributed monolith.' },
+      { id: 'serverless', name: 'Serverless and functions', fam: 'Managed, event-triggered functions', m: '08-service-architectures',
+        team: { solo: 9, few: 8, many: 6, huge: 5 }, domain: { simple: 9, moderate: 6, complex: 3 }, scale: { low: 8, spiky: 10, high: 7, extreme: 4 },
+        change: { slow: 6, weekly: 8, daily: 8 }, flow: { request: 7, events: 10, data: 7, ai: 7, extensible: 3 }, ops: { basic: 8, solid: 8, platform: 6 }, budget: { tight: 9, normal: 8, invest: 6 },
+        qa: { Simplicity: 2, Cost: 3, Scalability: 3, Deployability: 3, 'Fault tolerance': 2, Evolvability: 2 },
+        why: 'Functions and managed services that scale to zero and to sudden peaks, billed per use, with almost no servers to run.',
+        watch: 'Cold starts, execution limits, vendor lock-in, and costs that can overtake containers at steady high load.' },
+      { id: 'eda', name: 'Event-driven architecture', fam: 'Producers and consumers through a broker', m: '09-event-driven-reactive',
+        team: { solo: 3, few: 6, many: 8, huge: 9 }, domain: { simple: 3, moderate: 7, complex: 8 }, scale: { low: 3, spiky: 9, high: 9, extreme: 8 },
+        change: { slow: 4, weekly: 7, daily: 9 }, flow: { request: 3, events: 10, data: 8, ai: 6, extensible: 6 }, ops: { basic: 1, solid: 6, platform: 10 }, budget: { tight: 3, normal: 6, invest: 9 },
+        qa: { Simplicity: 1, Cost: 2, Scalability: 3, Deployability: 3, 'Fault tolerance': 3, Evolvability: 3 },
+        why: 'Components publish facts (OrderPlaced) and others react, so new consumers plug in without changing producers and peaks are absorbed by the broker.',
+        watch: 'Eventual consistency, harder debugging and error handling; you need idempotent consumers, tracing and schema governance.' },
+      { id: 'space', name: 'Space-based architecture', fam: 'Processing units on an in-memory data grid', m: '09-event-driven-reactive',
+        team: { solo: 1, few: 3, many: 6, huge: 7 }, domain: { simple: 4, moderate: 6, complex: 5 }, scale: { low: 1, spiky: 8, high: 8, extreme: 10 },
+        change: { slow: 4, weekly: 5, daily: 6 }, flow: { request: 7, events: 7, data: 3, ai: 2, extensible: 2 }, ops: { basic: 0, solid: 4, platform: 9 }, budget: { tight: 0, normal: 4, invest: 9 },
+        qa: { Simplicity: 1, Cost: 1, Scalability: 3, Deployability: 2, 'Fault tolerance': 3, Evolvability: 2 },
+        why: 'Replicated in-memory data in every processing unit removes the database from the hot path, so extreme bursts are served at memory speed.',
+        watch: 'Complex and expensive; data written back asynchronously can be lost or conflict, and testing at real scale is hard.' },
+      { id: 'pipeline', name: 'Pipeline (pipes and filters)', fam: 'Stages that transform a stream', m: '07-classic-styles',
+        team: { solo: 9, few: 8, many: 6, huge: 6 }, domain: { simple: 8, moderate: 7, complex: 4 }, scale: { low: 8, spiky: 6, high: 7, extreme: 3 },
+        change: { slow: 8, weekly: 8, daily: 6 }, flow: { request: 2, events: 6, data: 10, ai: 6, extensible: 4 }, ops: { basic: 8, solid: 9, platform: 8 }, budget: { tight: 9, normal: 8, invest: 6 },
+        qa: { Simplicity: 3, Cost: 3, Scalability: 2, Deployability: 2, 'Fault tolerance': 2, Evolvability: 2 },
+        why: 'Independent filters connected by pipes, each doing one transformation: easy to reason about, test, reorder and scale stage by stage.',
+        watch: 'Poor fit for interactive request and response; shared error handling and back-pressure need design.' },
+      { id: 'microkernel', name: 'Microkernel (plug-ins)', fam: 'A small core extended by plug-ins', m: '07-classic-styles',
+        team: { solo: 7, few: 8, many: 6, huge: 5 }, domain: { simple: 6, moderate: 8, complex: 7 }, scale: { low: 8, spiky: 5, high: 4, extreme: 2 },
+        change: { slow: 8, weekly: 8, daily: 5 }, flow: { request: 4, events: 4, data: 4, ai: 4, extensible: 10 }, ops: { basic: 7, solid: 8, platform: 6 }, budget: { tight: 6, normal: 8, invest: 8 },
+        qa: { Simplicity: 2, Cost: 3, Scalability: 1, Deployability: 2, 'Fault tolerance': 2, Evolvability: 3 },
+        why: 'A stable core with a plug-in contract, so features, customer variations and third-party extensions are added without touching the core.',
+        watch: 'The plug-in contract becomes a public API you must version; a bad plug-in can still take the core down.' },
+      { id: 'ai', name: 'AI application architecture', fam: 'Gateway, retrieval, tools and guardrails', m: '14-ai-system-architecture',
+        team: { solo: 7, few: 8, many: 7, huge: 6 }, domain: { simple: 6, moderate: 7, complex: 7 }, scale: { low: 7, spiky: 7, high: 6, extreme: 3 },
+        change: { slow: 5, weekly: 8, daily: 7 }, flow: { request: 2, events: 2, data: 3, ai: 10, extensible: 2 }, ops: { basic: 4, solid: 8, platform: 9 }, budget: { tight: 5, normal: 8, invest: 8 },
+        qa: { Simplicity: 2, Cost: 1, Scalability: 2, Deployability: 2, 'Fault tolerance': 2, Evolvability: 3 },
+        why: 'An LLM gateway, retrieval-augmented generation over your own data, tools exposed through MCP, and guardrails and evaluations around the model, added to whichever style the rest of the system uses.',
+        watch: 'Non-deterministic outputs, token cost and latency, prompt injection through retrieved content; build the evaluation set before the feature.' },
+      { id: 'cells', name: 'Cloud-native cells and regions', fam: 'Isolated copies of the stack', m: '11-cloud-native-architecture',
+        team: { solo: 1, few: 3, many: 7, huge: 10 }, domain: { simple: 5, moderate: 5, complex: 5 }, scale: { low: 1, spiky: 6, high: 9, extreme: 8 },
+        change: { slow: 4, weekly: 6, daily: 8 }, flow: { request: 8, events: 7, data: 5, ai: 6, extensible: 4 }, ops: { basic: 0, solid: 3, platform: 10 }, budget: { tight: 0, normal: 3, invest: 10 },
+        qa: { Simplicity: 1, Cost: 1, Scalability: 3, Deployability: 3, 'Fault tolerance': 3, Evolvability: 2 },
+        why: 'The whole stack is copied into cells (and regions), each serving a slice of customers, so a bad deploy or failure hits only one cell.',
+        watch: 'Routing, data placement and running many copies are costly; only worth it at large scale or strict availability targets.' }
+    ];
+    var LVL = ['', 'low', 'medium', 'high'];
+    function sel(k) {
+      return '<label class="play-mini">' + esc(Q[k][0]) + ' <select class="play-select" data-f="' + k + '">' +
+        Q[k][2].map(function (o) { return '<option value="' + o[0] + '">' + esc(o[1]) + '</option>'; }).join('') + '</select></label>';
+    }
+    function answerText(k, v) { var o = Q[k][2].filter(function (x) { return x[0] === v; })[0]; return o ? o[1] : v; }
+    frame(box, 'Architecture style chooser', '' +
+      '<p class="play-label">Start from a scenario</p>' +
+      '<div class="db-presets">' + Object.keys(PRESETS).map(function (k) { return '<button type="button" class="play-btn ghost sm" data-p="' + k + '" aria-pressed="false">' + esc(PRESETS[k][0]) + '</button>'; }).join('') + '</div>' +
+      '<p class="play-hint" data-o="note"></p>' +
+      '<p class="play-label">Or describe your situation</p>' +
+      '<div class="db-pick-grid">' + KEYS.map(sel).join('') + '</div>' +
+      '<ol class="db-results" data-o="list"></ol>' +
+      '<p class="play-result" data-o="combo"></p>' +
+      '<p class="play-msg">The score weighs the shape of the work most, then team size and load, then business rules, pace of change, operations maturity and budget. Styles combine: most real systems are a modular monolith or a few services, with event-driven parts and a clean core where the rules are hard. Treat the result as a shortlist to argue about, then record the decision in an <a data-o="adr" href="#">architecture decision record</a>.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); };
+    var root = dbRoot();
+    $('[data-o=adr]', box).setAttribute('href', root + '/architecture/16-decisions-evaluation.html');
+    function run() {
+      var v = {};
+      KEYS.forEach(function (k) { v[k] = f(k).value; });
+      var max = KEYS.reduce(function (a, k) { return a + Q[k][1] * 10; }, 0);
+      var ranked = S.map(function (s) {
+        var parts = KEYS.map(function (k) { return { k: k, score: s[k][v[k]] != null ? s[k][v[k]] : 5 }; });
+        var raw = parts.reduce(function (a, p) { return a + Q[p.k][1] * p.score; }, 0);
+        return { s: s, parts: parts, fit: Math.max(0, Math.min(99, Math.round(raw / max * 100))) };
+      }).sort(function (a, b) { return b.fit - a.fit; });
+      var top = ranked.slice(0, 4);
+      $('[data-o=list]', box).innerHTML = top.map(function (r, i) {
+        var s = r.s, sorted = r.parts.slice().sort(function (a, b) { return b.score - a.score; });
+        var best = sorted.slice(0, 2).map(function (p) { return Q[p.k][0].toLowerCase(); }).join(' and ');
+        var worst = sorted[sorted.length - 1];
+        var weak = worst.score <= 4 ? ' Weakest fit: ' + Q[worst.k][0].toLowerCase() + ' (' + answerText(worst.k, v[worst.k]).toLowerCase() + ').' : '';
+        var chips = Object.keys(s.qa).map(function (q) {
+          var l = s.qa[q]; return '<li class="' + (l === 3 ? 'hi' : l === 1 ? 'lo' : '') + '">' + esc(q) + ': ' + LVL[l] + '</li>';
+        }).join('');
+        return '<li class="db-result arch-result' + (i === 0 ? ' is-top' : '') + '"><span class="db-rank">' + (i + 1) + '</span>' +
+          '<p class="db-name">' + esc(s.name) + '<small>' + esc(s.fam) + '</small><span class="db-fit">' + r.fit + '% fit</span></p>' +
+          '<p class="db-why">' + esc(s.why) + ' Fits best on ' + esc(best) + '.' + esc(weak) + '</p>' +
+          '<ul class="arch-qa" aria-label="Trade-off profile">' + chips + '</ul>' +
+          '<p class="db-also"><strong>Watch out:</strong> ' + esc(s.watch) + ' <a href="' + root + '/architecture/' + s.m + '.html">Read module ' + s.m.slice(0, 2) + '</a></p></li>';
+      }).join('');
+      var ids = top.map(function (r) { return r.s.id; }), tips = [];
+      if (v.domain === 'complex' && ids.indexOf('hexagonal') !== 0) tips.push('the rules are complex, so give each deployable a hexagonal or clean core and find the boundaries with domain-driven design (modules 05 and 12)');
+      if ((v.team === 'solo' || v.ops === 'basic') && ids.indexOf('micro') === -1) tips.push('microservices rank low here: with ' + (v.team === 'solo' ? 'one team' : 'basic operations') + ' the network, data and monitoring costs outweigh independent deploys, so start with a modular monolith you can split later');
+      if (v.flow === 'events' || v.flow === 'data') tips.push('use a broker or a log for the parts that react to events, and keep request and response paths simple (modules 09 and 10)');
+      if (v.flow === 'ai') tips.push('the AI parts sit on top of the main style: put the model behind a gateway, ground it in your data with retrieval, and expose actions as narrow tools');
+      if (v.scale === 'extreme') tips.push('for extreme bursts, take the database off the hot path (in-memory grids, queues, pre-allocation) and test at real load');
+      var combo = $('[data-o=combo]', box);
+      combo.className = 'play-result ok';
+      combo.innerHTML = '<strong>Start with ' + esc(top[0].s.name.toLowerCase()) + '.</strong> ' +
+        (tips.length ? 'Also: ' + esc(tips.join('; ')) + '.' : 'Revisit the choice when team size, load or the pace of change moves a step, and keep boundaries clean so the next step is cheap.');
+    }
+    function preset(k) {
+      var p = PRESETS[k]; if (!p) return;
+      var vals = p[1].split(' ');
+      KEYS.forEach(function (n, i) { f(n).value = vals[i]; });
+      $('[data-o=note]', box).textContent = p[2];
+      $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-p') === k ? 'true' : 'false'); });
+      run();
+    }
+    $all('[data-f]', box).forEach(function (el) {
+      el.addEventListener('change', function () {
+        $('[data-o=note]', box).textContent = '';
+        $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+        run();
+      });
+    });
+    $all('[data-p]', box).forEach(function (b) { b.addEventListener('click', function () { preset(b.getAttribute('data-p')); }); });
+    if (PRESETS[opt(box, 'preset', 'startup')]) preset(opt(box, 'preset', 'startup')); else run();
+  };
+
+  /* ======================================================================
+     Engineering Leadership playgrounds: forecast, teamcap, roi, wsjf
+     ====================================================================== */
+  function ldRng(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function ldPct(sorted, p) {
+    if (!sorted.length) return NaN;
+    var i = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p / 100 * sorted.length) - 1));
+    return sorted[i];
+  }
+  function ldMoney(n) {
+    var s = Math.round(Math.abs(n)).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (n < 0 ? '-' : '') + s;
+  }
+  function ldDate(d) {
+    var M = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return d.getDate() + ' ' + M[d.getMonth()] + ' ' + d.getFullYear();
+  }
+  function ldIso(d) { return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
+  function ldParseDate(s) { var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '').trim()); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; }
+  function ldAddDays(d, n) { var x = new Date(d.getTime()); x.setDate(x.getDate() + n); return x; }
+  function ldNextMonday() { var d = new Date(); d.setHours(0, 0, 0, 0); var k = (8 - d.getDay()) % 7 || 7; return ldAddDays(d, k); }
+
+  /* forecast: Monte Carlo "when will it be done?" and "how many by a date?" */
+  PLAY.forecast = function (box) {
+    var start = ldNextMonday(), target = ldAddDays(start, 7 * 13);
+    frame(box, 'Monte Carlo delivery forecast', '' +
+      '<div class="db-presets" data-o="modes">' +
+        '<button type="button" class="play-btn ghost sm" data-m="when" aria-pressed="true">When will these items be done?</button>' +
+        '<button type="button" class="play-btn ghost sm" data-m="howmany" aria-pressed="false">How many items by a date?</button>' +
+      '</div>' +
+      '<div class="sd-grid">' +
+        '<label class="play-mini grow">Items finished per week, recent weeks <input class="play-input" data-f="tp" value="' + esc(opt(box, 'throughput', '4,6,3,5,7,2,5,4,6,5,3,6')) + '"></label>' +
+        '<label class="play-mini" data-w="when">Items left <input class="play-input num" data-f="items" inputmode="decimal" value="' + esc(opt(box, 'items', '45')) + '"></label>' +
+        '<label class="play-mini">Start date <input class="play-input num" type="date" data-f="start" value="' + ldIso(start) + '"></label>' +
+        '<label class="play-mini" data-w="howmany" hidden>Target date <input class="play-input num" type="date" data-f="target" value="' + ldIso(target) + '"></label>' +
+      '</div>' +
+      '<table class="play-table sd-calc"><thead><tr><th>Confidence</th><th>Forecast</th><th>Meaning</th></tr></thead><tbody data-o="rows"></tbody></table>' +
+      '<svg class="ld-chart" viewBox="0 0 560 215" role="img" aria-label="Histogram of simulated outcomes" data-o="chart"></svg>' +
+      '<p class="play-result" data-o="res"></p>' +
+      '<p class="play-msg">Each of the 10,000 runs replays the future by picking one of your past weeks at random for every week ahead, until the items are done (or until the target date). The spread of the runs is the forecast. It assumes the future looks like the sampled past: same team, same kind of work, same way of splitting it. Use 10 or more recent weeks, re-run it every week, and quote the 85% line for commitments, never the 50% line.</p>');
+    var mode = 'when';
+    function f(n) { return $('[data-f=' + n + ']', box); }
+    function tp() { return String(f('tp').value).split(/[\s,;]+/).map(function (x) { return parseFloat(x); }).filter(function (x) { return isFinite(x) && x >= 0; }); }
+    function bars(values, unit, lines, xfmt) {
+      var min = values[0], max = values[values.length - 1], counts = {}, k;
+      var span = max - min, bin = span > 60 ? Math.ceil(span / 60) : 1;
+      values.forEach(function (v) { k = Math.floor((v - min) / bin); counts[k] = (counts[k] || 0) + 1; });
+      var nb = Math.floor(span / bin) + 1, top = 0;
+      for (k = 0; k < nb; k++) top = Math.max(top, counts[k] || 0);
+      var x0 = 40, x1 = 545, y0 = 170, h = 104, w = (x1 - x0) / nb, out = '';
+      out += '<path class="k-line" d="M' + x0 + ' ' + y0 + 'H' + x1 + '"/>';
+      for (k = 0; k < nb; k++) {
+        var c = counts[k] || 0, bh = top ? c / top * h : 0;
+        out += '<rect class="k-pod-new" x="' + (x0 + k * w + 0.5).toFixed(1) + '" y="' + (y0 - bh).toFixed(1) + '" width="' + Math.max(1, w - 1).toFixed(1) + '" height="' + bh.toFixed(1) + '"/>';
+      }
+      var labelEvery = Math.max(1, Math.ceil(nb / 8));
+      for (k = 0; k < nb; k += labelEvery) {
+        out += '<text class="k-t-sm k-t-c" x="' + (x0 + k * w + w / 2).toFixed(1) + '" y="' + (y0 + 16) + '">' + esc(xfmt(min + k * bin)) + '</text>';
+      }
+      out += '<text class="k-t-sm" x="' + x0 + '" y="208">' + esc(unit) + '</text>';
+      lines.forEach(function (ln, i) {
+        var x = x0 + ((ln.v - min) / bin + 0.5) * w;
+        out += '<path class="' + ln.cls + ' k-dash" d="M' + x.toFixed(1) + ' 58V' + y0 + '"/>';
+        out += '<text class="k-t-sm k-t-b ' + ln.tcls + '" x="' + (x + (ln.right ? -4 : 4)).toFixed(1) + '" y="' + (16 + i * 14) + '"' + (ln.right ? ' text-anchor="end"' : '') + '>' + esc(ln.label) + '</text>';
+      });
+      return out;
+    }
+    function run() {
+      var hist = tp(), res = $('[data-o=res]', box), rows = $('[data-o=rows]', box), chart = $('[data-o=chart]', box);
+      var st = ldParseDate(f('start').value) || start;
+      if (hist.length < 3 || !hist.some(function (x) { return x > 0; })) {
+        rows.innerHTML = ''; chart.innerHTML = '';
+        res.className = 'play-result bad';
+        res.textContent = 'Enter at least three weeks of throughput, with at least one week above zero.';
+        return;
+      }
+      var rnd = ldRng(20270104), N = 10000, i, out = [];
+      var mean = hist.reduce(function (a, b) { return a + b; }, 0) / hist.length;
+      if (mode === 'when') {
+        var items = Math.max(1, Math.round(sdN(f('items').value, 1)));
+        for (i = 0; i < N; i++) {
+          var done = 0, wk = 0;
+          while (done < items && wk < 520) { done += hist[Math.floor(rnd() * hist.length)]; wk++; }
+          out.push(wk);
+        }
+        out.sort(function (a, b) { return a - b; });
+        var p50 = ldPct(out, 50), p85 = ldPct(out, 85), p95 = ldPct(out, 95);
+        function at(w) { return ldDate(ldAddDays(st, 7 * w - 3)); }
+        rows.innerHTML = [[50, p50, 'a coin toss: half the runs finished later'], [85, p85, 'the usual answer for a commitment'], [95, p95, 'for a date that must not move']].map(function (r) {
+          return '<tr><td>' + r[0] + '%</td><td>' + r[1] + ' weeks, by ' + at(r[1]) + '</td><td>' + r[2] + '</td></tr>';
+        }).join('');
+        chart.innerHTML = bars(out, 'weeks to finish ' + items + ' items (number of runs per week, 10,000 runs)', [
+          { v: p50, label: '50%: ' + p50 + ' wk', cls: 'k-line-helm', tcls: 'k-t-helm' },
+          { v: p85, label: '85%: ' + p85 + ' wk', cls: 'k-line-ok', tcls: 'k-t-ok' },
+          { v: p95, label: '95%: ' + p95 + ' wk', cls: 'k-line-bad', tcls: 'k-t-bad', right: true }
+        ], function (v) { return String(v); });
+        res.className = 'play-result ok';
+        res.innerHTML = 'Say: "With 85% confidence we finish the ' + items + ' items by <strong>' + at(p85) + '</strong>; half the time it will be by ' + at(p50) + '." The average of ' + sdFmt(mean) + ' items a week alone would have said ' + Math.ceil(items / mean) + ' weeks, which is close to the 50% line: a single-number estimate is a coin toss.';
+      } else {
+        var tg = ldParseDate(f('target').value) || target;
+        var weeks = Math.floor((tg - st) / (7 * 86400000));
+        if (weeks < 1) { rows.innerHTML = ''; chart.innerHTML = ''; res.className = 'play-result bad'; res.textContent = 'Pick a target date at least a week after the start date.'; return; }
+        for (i = 0; i < N; i++) {
+          var sum = 0;
+          for (var w = 0; w < weeks; w++) sum += hist[Math.floor(rnd() * hist.length)];
+          out.push(sum);
+        }
+        out.sort(function (a, b) { return a - b; });
+        var q50 = ldPct(out, 50), q85 = ldPct(out, 15), q95 = ldPct(out, 5);
+        rows.innerHTML = [[50, q50, 'half the runs did more'], [85, q85, 'plan on this many'], [95, q95, 'almost certainly at least this many']].map(function (r) {
+          return '<tr><td>' + r[0] + '%</td><td>at least ' + r[1] + ' items</td><td>' + r[2] + '</td></tr>';
+        }).join('');
+        chart.innerHTML = bars(out, 'items finished in ' + weeks + ' weeks (number of runs, 10,000 runs)', [
+          { v: q95, label: '95%: ' + q95, cls: 'k-line-bad', tcls: 'k-t-bad' },
+          { v: q85, label: '85%: ' + q85, cls: 'k-line-ok', tcls: 'k-t-ok' },
+          { v: q50, label: '50%: ' + q50, cls: 'k-line-helm', tcls: 'k-t-helm', right: true }
+        ], function (v) { return String(v); });
+        res.className = 'play-result ok';
+        res.innerHTML = 'In the ' + weeks + ' weeks to ' + ldDate(tg) + ', plan on <strong>' + q85 + ' items</strong> (85% confidence). Rank the backlog and draw the line there: items above it are likely, items just below it are possible, the rest are not this time.';
+      }
+    }
+    $all('[data-m]', box).forEach(function (b) {
+      b.addEventListener('click', function () {
+        mode = b.getAttribute('data-m');
+        $all('[data-m]', box).forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+        $all('[data-w]', box).forEach(function (el) { el.hidden = el.getAttribute('data-w') !== mode; });
+        run();
+      });
+    });
+    $all('[data-f]', box).forEach(function (el) { el.addEventListener('input', debounce(run, 200)); });
+    run();
+  };
+
+  /* teamcap: turn a team into plannable capacity */
+  PLAY.teamcap = function (box) {
+    var PRE = {
+      sprint: ['A two-week sprint (Developer Experience)', [6, 2, 5, 4, 5, 5, 75, 60, 25, 15]],
+      quarter: ['A 13-week quarter (Runtime and Infrastructure)', [6, 13, 5, 30, 13, 4, 70, 60, 25, 15]]
+    };
+    var F = [['people', 'People'], ['weeks', 'Weeks'], ['days', 'Working days a week'], ['leave', 'Leave and holidays (person-days)'],
+      ['oncall', 'On-call or interrupt duty (person-days)'], ['meet', 'Meetings (hours a person a week)'], ['focus', 'Focus factor (%)'],
+      ['road', 'Roadmap (%)'], ['ktlo', 'Keeping the lights on (%)'], ['debt', 'Tech debt and improvement (%)']];
+    var p0 = opt(box, 'weeks', '') && +opt(box, 'weeks', '2') > 4 ? 'quarter' : 'sprint';
+    frame(box, 'Team capacity calculator', '' +
+      '<div class="db-presets">' + Object.keys(PRE).map(function (k) {
+        return '<button type="button" class="play-btn ghost sm" data-p="' + k + '" aria-pressed="false">' + esc(PRE[k][0]) + '</button>';
+      }).join('') + '</div>' +
+      '<div class="sd-grid">' + F.map(function (x) { return sdField(x[0], x[1], ''); }).join('') + '</div>' +
+      '<p class="play-label">Where the time goes (person-days)</p>' +
+      '<div class="mat-bars" data-o="bars"></div>' +
+      '<p class="play-result" data-o="res"></p>' +
+      '<p class="play-msg">The focus factor is the share of the remaining time that turns into planned work after code review, helping colleagues, context switching and small unplanned tasks; 60% to 80% is common, and your own history is the best source. The three allocation percentages split the plannable time; at the shop each platform team plans about 60% roadmap, 25% keeping the lights on and 15% technical debt. Track interrupts for a few sprints to check the split is real.</p>');
+    function f(n) { return $('[data-f=' + n + ']', box); }
+    function v(n) { return Math.max(0, sdN(f(n).value, 0)); }
+    function preset(k) {
+      var p = PRE[k]; F.forEach(function (x, i) { f(x[0]).value = p[1][i]; });
+      $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-p') === k ? 'true' : 'false'); });
+      run();
+    }
+    function bar(label, val, max, cls) {
+      return '<div class="mat-bar' + (cls || '') + '"><span>' + esc(label) + '</span><span class="mb-track"><span class="mb-fill" style="width:' + (max ? Math.max(0, Math.min(100, val / max * 100)).toFixed(1) : 0) + '%"></span></span><span class="mb-lvl">' + sdFmt(Math.round(val * 10) / 10) + '</span></div>';
+    }
+    function run() {
+      var people = v('people'), weeks = v('weeks'), days = v('days'), gross = people * weeks * days;
+      var leave = Math.min(gross, v('leave')), avail = gross - leave;
+      var oncall = Math.min(avail, v('oncall')), afterOn = avail - oncall;
+      var meet = Math.min(afterOn, v('meet') * weeks * Math.max(0, people - oncall / Math.max(1, weeks * days)) / 8), afterMeet = afterOn - meet;
+      var focus = Math.min(100, v('focus')) / 100, plan = afterMeet * focus;
+      var r = v('road'), k = v('ktlo'), d = v('debt'), tot = r + k + d;
+      var html = bar('Gross', gross, gross) + bar('After leave', avail, gross) + bar('After on-call', afterOn, gross) +
+        bar('After meetings', afterMeet, gross) + bar('Plannable', plan, gross, ' is-low') +
+        bar('Roadmap', tot ? plan * r / tot : 0, gross) + bar('Keep the lights on', tot ? plan * k / tot : 0, gross) + bar('Debt, improvement', tot ? plan * d / tot : 0, gross);
+      $('[data-o=bars]', box).innerHTML = html;
+      var res = $('[data-o=res]', box);
+      if (Math.abs(tot - 100) > 0.01) {
+        res.className = 'play-result bad';
+        res.textContent = 'The three allocations add up to ' + sdFmt(tot) + '%, not 100%. The split above is scaled to 100%; fix the percentages so the plan says what you mean.';
+        return;
+      }
+      res.className = 'play-result ok';
+      res.innerHTML = 'Of ' + sdFmt(gross) + ' person-days on paper, about <strong>' + sdFmt(Math.round(plan)) + '</strong> are plannable (' + (gross ? Math.round(plan / gross * 100) : 0) + '%), and <strong>' + sdFmt(Math.round(plan * r / 100)) + ' person-days</strong> go to roadmap work: roughly ' + sdFmt(Math.round(plan * r / 100 / Math.max(1, days) * 10) / 10) + ' person-weeks. Plan the roadmap against that number, not against ' + sdFmt(people) + ' people &times; ' + sdFmt(weeks) + ' weeks.';
+    }
+    $all('[data-f]', box).forEach(function (el) {
+      el.addEventListener('input', debounce(function () { $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', 'false'); }); run(); }, 150));
+    });
+    $all('[data-p]', box).forEach(function (b) { b.addEventListener('click', function () { preset(b.getAttribute('data-p')); }); });
+    preset(p0);
+    if (opt(box, 'people', '')) { f('people').value = opt(box, 'people', '6'); run(); }
+  };
+
+  /* roi: business case with ROI, NPV and payback, low / expected / high */
+  PLAY.roi = function (box) {
+    var PRE = {
+      aiteam: ['Data and AI Platform team', [100000, 1160000, 1820000, 40, 3, 10, 60, 130]],
+      portal: ['Buy a commercial portal', [90000, 210000, 330000, 70, 3, 10, 70, 120]]
+    };
+    var F = [['once', 'One-off cost (year 0)'], ['yearly', 'Running cost a year'], ['benefit', 'Benefit a year at full speed'], ['ramp', 'Benefit in year 1 (%)'],
+      ['years', 'Years'], ['rate', 'Discount rate (%)'], ['low', 'Low case: benefit (%)'], ['high', 'High case: benefit (%)']];
+    frame(box, 'Business case calculator', '' +
+      '<div class="db-presets">' + Object.keys(PRE).map(function (k) {
+        return '<button type="button" class="play-btn ghost sm" data-p="' + k + '" aria-pressed="false">' + esc(PRE[k][0]) + '</button>';
+      }).join('') + '</div>' +
+      '<div class="sd-grid">' + F.map(function (x) { return sdField(x[0], x[1], ''); }).join('') + '</div>' +
+      '<table class="play-table sd-calc"><thead><tr><th>Case</th><th>NPV</th><th>ROI and payback</th></tr></thead><tbody data-o="rows"></tbody></table>' +
+      '<svg class="ld-chart" viewBox="0 0 560 235" role="img" aria-label="Cumulative discounted cash flow for the low, expected and high cases" data-o="chart"></svg>' +
+      '<p class="play-result" data-o="res"></p>' +
+      '<p class="play-msg">Amounts are in any currency. ROI here is (total benefit &minus; total cost) &divide; total cost over the whole period, undiscounted; NPV discounts each year\'s net by (1 + rate)<sup>year</sup>; payback is when the cumulative undiscounted net turns positive. Benefits that are engineers\' time are capacity, not cash, unless you really hire fewer people: say so in the case. The low and high cases scale the benefit only, because benefits are almost always the uncertain side.</p>');
+    function f(n) { return $('[data-f=' + n + ']', box); }
+    function v(n) { return Math.max(0, sdN(f(n).value, 0)); }
+    function preset(k) {
+      var p = PRE[k] || PRE.aiteam; F.forEach(function (x, i) { f(x[0]).value = p[1][i]; });
+      $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-p') === k ? 'true' : 'false'); });
+      run();
+    }
+    function caseOf(mult) {
+      var once = v('once'), yearly = v('yearly'), ben = v('benefit') * mult, ramp = Math.min(100, v('ramp')) / 100;
+      var years = Math.max(1, Math.min(10, Math.round(v('years')))), rate = v('rate') / 100;
+      var cum = -once, dcum = -once, npv = -once, tc = once, tb = 0, payback = null, pts = [dcum];
+      for (var y = 1; y <= years; y++) {
+        var b = y === 1 ? ben * ramp : ben, net = b - yearly;
+        tc += yearly; tb += b;
+        var prev = cum; cum += net;
+        if (payback === null && cum >= 0 && net > 0) payback = y - 1 + (-prev / net);
+        var dnet = net / Math.pow(1 + rate, y); npv += dnet; dcum += dnet; pts.push(dcum);
+      }
+      return { npv: npv, roi: tc ? (tb - tc) / tc : 0, payback: payback, pts: pts, years: years };
+    }
+    function run() {
+      var cs = [['Low', v('low') / 100, 'k-line-bad', 'k-t-bad'], ['Expected', 1, 'k-line-helm', 'k-t-helm'], ['High', v('high') / 100, 'k-line-ok', 'k-t-ok']].map(function (c) {
+        var r = caseOf(c[1]); r.name = c[0]; r.cls = c[2]; r.tcls = c[3]; r.mult = c[1]; return r;
+      });
+      $('[data-o=rows]', box).innerHTML = cs.map(function (c) {
+        return '<tr><td>' + c.name + ' (' + Math.round(c.mult * 100) + '% of benefit)</td><td>' + ldMoney(c.npv) + '</td><td>' + (c.roi >= 0 ? '+' : '') + Math.round(c.roi * 100) + '%, ' + (c.payback === null ? 'no payback in ' + c.years + ' years' : 'pays back in ' + sdFmt(Math.round(c.payback * 10) / 10) + ' years') + '</td></tr>';
+      }).join('');
+      var all = []; cs.forEach(function (c) { all = all.concat(c.pts); });
+      var lo = Math.min(0, Math.min.apply(null, all)), hi = Math.max(0, Math.max.apply(null, all)), years = cs[0].years;
+      if (hi === lo) hi = lo + 1;
+      var x0 = 70, x1 = 530, y0 = 16, y1 = 184;
+      function X(i) { return x0 + i / years * (x1 - x0); }
+      function Y(val) { return y1 - (val - lo) / (hi - lo) * (y1 - y0); }
+      var svg = '<path class="k-line" d="M' + x0 + ' ' + Y(0).toFixed(1) + 'H' + x1 + '"/>';
+      svg += '<text class="k-t-sm k-t-e" x="' + (x0 - 6) + '" y="' + (Y(0) + 4).toFixed(1) + '">0</text>';
+      svg += '<text class="k-t-sm k-t-e" x="' + (x0 - 6) + '" y="' + (Y(hi) + 4).toFixed(1) + '">' + esc(sdNum(hi)) + '</text>';
+      if (lo < 0) svg += '<text class="k-t-sm k-t-e" x="' + (x0 - 6) + '" y="' + (Y(lo) + 4).toFixed(1) + '">' + esc(sdNum(lo)) + '</text>';
+      for (var i = 0; i <= years; i++) svg += '<text class="k-t-sm k-t-c" x="' + X(i).toFixed(1) + '" y="206">year ' + i + '</text>';
+      cs.forEach(function (c) {
+        svg += '<path class="' + c.cls + '" fill="none" d="' + c.pts.map(function (p, j) { return (j ? 'L' : 'M') + X(j).toFixed(1) + ' ' + Y(p).toFixed(1); }).join('') + '"/>';
+        c.pts.forEach(function (p, j) { svg += '<circle class="' + (c.cls === 'k-line-bad' ? 'k-pod-bad' : c.cls === 'k-line-helm' ? 'k-pod-new' : 'k-pod') + '" cx="' + X(j).toFixed(1) + '" cy="' + Y(p).toFixed(1) + '" r="3.5"/>'; });
+      });
+      svg += '<text class="k-t-sm" x="' + x0 + '" y="226">cumulative discounted net: red low, blue expected, green high</text>';
+      $('[data-o=chart]', box).innerHTML = svg;
+      var res = $('[data-o=res]', box), e = cs[1], l = cs[0];
+      if (l.npv >= 0) { res.className = 'play-result ok'; res.innerHTML = 'Even the low case has a positive NPV (' + ldMoney(l.npv) + '): a robust case. Lead with the expected NPV of <strong>' + ldMoney(e.npv) + '</strong> and show the range.'; }
+      else if (e.npv >= 0) { res.className = 'play-result ok'; res.innerHTML = 'Positive in the expected case (<strong>' + ldMoney(e.npv) + '</strong>) but negative in the low case. Name the assumption that decides it, and propose a cheap way to test it before the full spend (a pilot, a staged hire).'; }
+      else { res.className = 'play-result bad'; res.innerHTML = 'The expected NPV is negative (<strong>' + ldMoney(e.npv) + '</strong>). Either the benefit is understated (find evidence) or this is not worth doing on these terms: try a smaller scope, a longer horizon only if the benefits really last, or doing nothing.'; }
+    }
+    $all('[data-f]', box).forEach(function (el) {
+      el.addEventListener('input', debounce(function () { $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', 'false'); }); run(); }, 150));
+    });
+    $all('[data-p]', box).forEach(function (b) { b.addEventListener('click', function () { preset(b.getAttribute('data-p')); }); });
+    preset(opt(box, 'preset', 'aiteam'));
+  };
+
+  /* wsjf: prioritise a backlog with WSJF or RICE */
+  PLAY.wsjf = function (box) {
+    var mode = opt(box, 'mode', 'wsjf') === 'rice' ? 'rice' : 'wsjf';
+    var ITEMS = [
+      ['Preview environments', 8, 3, 2, 8, 150, 1, 50, 5],
+      ['Marketplace migration, wave 1', 8, 13, 8, 13, 40, 2, 50, 8],
+      ['GPU pool pilot', 3, 2, 8, 5, 25, 2, 50, 4],
+      ['Checkout failover', 13, 8, 13, 8, 70, 3, 80, 5],
+      ['Self-service secrets', 8, 8, 5, 5, 180, 2, 80, 3],
+      ['Mobile pipeline template', 5, 3, 1, 3, 30, 2, 80, 2],
+      ['Cost showback for all teams', 5, 5, 3, 3, 120, 1, 100, 2]
+    ];
+    function head() {
+      return mode === 'wsjf'
+        ? '<tr><th>Item</th><th>Business value</th><th>Time criticality</th><th>Risk reduction, opportunity</th><th>Job size</th><th>Cost of delay</th><th>WSJF</th><th>Rank</th></tr>'
+        : '<tr><th>Item</th><th>Reach (devs a quarter)</th><th>Impact (0.25 to 3)</th><th>Confidence (%)</th><th>Effort (person-months)</th><th>RICE</th><th>Rank</th></tr>';
+    }
+    function cell(i, k, val) { return '<td><input class="play-input num" data-i="' + i + '" data-k="' + k + '" inputmode="decimal" value="' + esc(val) + '" aria-label="' + esc(ITEMS[i][0]) + ', ' + k + '"></td>'; }
+    function build() {
+      frame(box, mode === 'wsjf' ? 'Prioritise with WSJF' : 'Prioritise with RICE', '' +
+        '<div class="db-presets">' +
+          '<button type="button" class="play-btn ghost sm" data-m="wsjf" aria-pressed="' + (mode === 'wsjf') + '">WSJF (SAFe, cost of delay)</button>' +
+          '<button type="button" class="play-btn ghost sm" data-m="rice" aria-pressed="' + (mode === 'rice') + '">RICE (reach, impact, confidence, effort)</button>' +
+        '</div>' +
+        '<div class="ld-wsjf"><table class="play-table"><thead>' + head() + '</thead><tbody>' + ITEMS.map(function (it, i) {
+          return '<tr><td>' + esc(it[0]) + '</td>' + (mode === 'wsjf'
+            ? cell(i, 1, it[1]) + cell(i, 2, it[2]) + cell(i, 3, it[3]) + cell(i, 4, it[4]) + '<td data-o="cod' + i + '"></td><td data-o="sc' + i + '"></td><td data-o="rk' + i + '"></td>'
+            : cell(i, 5, it[5]) + cell(i, 6, it[6]) + cell(i, 7, it[7]) + cell(i, 8, it[8]) + '<td data-o="sc' + i + '"></td><td data-o="rk' + i + '"></td>') + '</tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<p class="play-label" data-o="olabel"></p>' +
+        '<div class="mat-bars" data-o="order"></div>' +
+        '<p class="play-result" data-o="res"></p>' +
+        '<p class="play-msg">' + (mode === 'wsjf'
+          ? 'Scores are relative: give the smallest item in each column a 1 and score the others against it on a Fibonacci-like scale (1, 2, 3, 5, 8, 13, 20). Cost of delay = business value + time criticality + risk reduction or opportunity enablement; WSJF = cost of delay &divide; job size. The bars compare the total cost of delay (each item\'s cost of delay &times; the time until it is finished) for different orders: doing the highest WSJF first keeps it lowest.'
+          : 'RICE = reach &times; impact &times; confidence &divide; effort (Intercom\'s formula). Impact uses 3 (massive), 2 (high), 1 (medium), 0.5 (low) and 0.25 (minimal); confidence is 100% (evidence), 80% or 50% (a hunch). A low-confidence item near the top is a research task before it is a build task.') + '</p>');
+      $all('[data-m]', box).forEach(function (b) { b.addEventListener('click', function () { if (b.getAttribute('data-m') !== mode) { mode = b.getAttribute('data-m'); build(); } }); });
+      $all('input[data-i]', box).forEach(function (el) {
+        el.addEventListener('input', debounce(function () { ITEMS[+el.getAttribute('data-i')][+el.getAttribute('data-k')] = Math.max(0, sdN(el.value, 0)); run(); }, 150));
+      });
+      run();
+    }
+    function run() {
+      var rows = ITEMS.map(function (it, i) {
+        var cod = it[1] + it[2] + it[3], size = Math.max(0.0001, it[4]);
+        var score = mode === 'wsjf' ? cod / size : it[5] * it[6] * (it[7] / 100) / Math.max(0.0001, it[8]);
+        return { i: i, name: it[0], cod: cod, size: it[4], score: score };
+      });
+      var ranked = rows.slice().sort(function (a, b) { return b.score - a.score; });
+      ranked.forEach(function (r, k) { r.rank = k + 1; });
+      rows.forEach(function (r) {
+        if (mode === 'wsjf') $('[data-o=cod' + r.i + ']', box).textContent = sdFmt(r.cod);
+        $('[data-o=sc' + r.i + ']', box).textContent = sdFmt(Math.round(r.score * 100) / 100);
+        $('[data-o=rk' + r.i + ']', box).textContent = r.rank;
+      });
+      var res = $('[data-o=res]', box);
+      if (mode === 'wsjf') {
+        var orders = [
+          ['Highest WSJF first', ranked],
+          ['Highest value first', rows.slice().sort(function (a, b) { return b.cod - a.cod; })],
+          ['Smallest job first', rows.slice().sort(function (a, b) { return a.size - b.size; })],
+          ['Order in the list', rows]
+        ].map(function (o) {
+          var t = 0, total = 0; o[1].forEach(function (r) { t += r.size; total += r.cod * t; }); return [o[0], total];
+        });
+        var mx = Math.max.apply(null, orders.map(function (o) { return o[1]; })) || 1;
+        $('[data-o=olabel]', box).textContent = 'Total cost of delay for each order (lower is better)';
+        $('[data-o=order]', box).innerHTML = orders.map(function (o, k) {
+          return '<div class="mat-bar' + (k ? '' : ' is-low') + '"><span>' + esc(o[0]) + '</span><span class="mb-track"><span class="mb-fill" style="width:' + (o[1] / mx * 100).toFixed(1) + '%"></span></span><span class="mb-lvl">' + sdFmt(Math.round(o[1])) + '</span></div>';
+        }).join('');
+        res.className = 'play-result ok';
+        res.innerHTML = 'Do first: <strong>' + esc(ranked[0].name) + '</strong> (WSJF ' + sdFmt(Math.round(ranked[0].score * 100) / 100) + '). Highest WSJF first costs ' + sdFmt(Math.round(orders[0][1])) + ' units of delay against ' + sdFmt(Math.round(orders[3][1])) + ' for the list as written. Treat the ranking as the start of a conversation: a hard deadline or a dependency can still move an item up.';
+      } else {
+        var mxs = ranked[0].score || 1;
+        $('[data-o=olabel]', box).textContent = 'RICE order';
+        $('[data-o=order]', box).innerHTML = ranked.map(function (r) {
+          var lowConf = ITEMS[r.i][7] < 60;
+          return '<div class="mat-bar' + (lowConf ? ' is-low' : '') + '"><span>' + esc(r.name) + '</span><span class="mb-track"><span class="mb-fill" style="width:' + (r.score / mxs * 100).toFixed(1) + '%"></span></span><span class="mb-lvl">' + sdFmt(Math.round(r.score)) + (lowConf ? ', low conf.' : '') + '</span></div>';
+        }).join('');
+        res.className = 'play-result ok';
+        res.innerHTML = 'Top of the list: <strong>' + esc(ranked[0].name) + '</strong>. Yellow bars have confidence below 60%: raise the confidence cheaply (interviews, a spike, a manual trial) before committing a team to them.';
+      }
+    }
+    build();
+  };
+
+  /* ---------- AI track ---------- */
+  /* Nine playgrounds for the Artificial Intelligence track: gradient, neuralnet,
+     convolution, tokenizer, attention, diffusion, sampling, vram, chunking.
+     Everything is computed here with small toy data, and each widget's note
+     says what is simplified. Canvas colours come from the theme's CSS custom
+     properties and are redrawn when the theme changes; animations run only
+     while playing and on screen. Classes are prefixed pg-ai-. */
+  function aiRng(seed) { // mulberry32: small, fast and repeatable
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      var t = Math.imul(a ^ (a >>> 15), a | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function aiGauss(rnd) { var u = 1 - rnd(), v = rnd(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+  function aiHash(str) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
+    return h >>> 0;
+  }
+  function aiN(v, d) { // fixed decimals with a real minus sign
+    if (v === Infinity) return '\u221e';
+    if (v === -Infinity) return '\u2212\u221e';
+    if (typeof v !== 'number' || isNaN(v)) return '\u2013';
+    var s = Math.abs(v) >= 1e6 ? v.toExponential(2) : v.toFixed(d == null ? 2 : d);
+    if (/^-0\.?0*$/.test(s)) s = s.slice(1);
+    return s.replace('-', '\u2212');
+  }
+  function aiPct(p, d) { return aiN(p * 100, d == null ? 1 : d) + '%'; }
+  function aiInt(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function aiVec(v, d) { return '[' + v.map(function (x) { return aiN(x, d == null ? 2 : d); }).join(', ') + ']'; }
+  function aiSoftmax(xs) { // -Infinity entries get weight 0
+    var m = -Infinity, i, s = 0, out = [];
+    for (i = 0; i < xs.length; i++) if (xs[i] > m) m = xs[i];
+    for (i = 0; i < xs.length; i++) { out[i] = xs[i] === -Infinity ? 0 : Math.exp(xs[i] - m); s += out[i]; }
+    return out.map(function (e) { return s ? e / s : 0; });
+  }
+  var AI_VARS = ['ink', 'ink-2', 'ink-3', 'line', 'line-soft', 'surface', 'paper', 'rail', 'helm', 'hull', 'kelp', 'signal', 'plum'];
+  function aiColors(el) {
+    var cs = window.getComputedStyle(el), c = {};
+    AI_VARS.forEach(function (n) { c[n] = String(cs.getPropertyValue('--' + n) || '').trim() || 'gray'; });
+    c.font = String(cs.getPropertyValue('--font-body') || '').trim() || 'sans-serif';
+    return c;
+  }
+  var aiProbe = null;
+  function aiRGB(s) { // any CSS colour to [r, g, b]
+    s = String(s || '').trim();
+    var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+    if (!m && !/^rgba?\(/i.test(s)) {
+      if (aiProbe === null) { try { aiProbe = document.createElement('canvas').getContext('2d') || false; } catch (e) { aiProbe = false; } }
+      if (aiProbe) { aiProbe.fillStyle = '#808080'; aiProbe.fillStyle = s; s = String(aiProbe.fillStyle); m = /^#([0-9a-f]{6})$/i.exec(s); }
+    }
+    if (m) { var h = m[1]; if (h.length === 3) h = h.replace(/./g, '$&$&'); return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]; }
+    m = /rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(s);
+    return m ? [+m[1], +m[2], +m[3]] : [128, 128, 128];
+  }
+  function aiMix(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+  function aiRgbStr(c) { return 'rgb(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ')'; }
+  function aiGray(v) { var g = Math.round(Math.max(0, Math.min(255, v))); return 'rgb(' + g + ',' + g + ',' + g + ')'; }
+  var aiThemed = [], aiObs = null;
+  function aiOnTheme(box, fn) { // redraw canvases when the light or dark theme is switched
+    aiThemed.push([box, fn]);
+    if (aiObs || !window.MutationObserver) return;
+    aiObs = new MutationObserver(function () {
+      aiThemed = aiThemed.filter(function (p) { return p[0].isConnected; });
+      aiThemed.forEach(function (p) { try { p[1](); } catch (e) { /* keep the others drawing */ } });
+    });
+    aiObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
+  function aiCanvas(cv, w, h) { // size for the screen's pixel ratio; returns null where canvas is unsupported
+    var r = Math.min(2, window.devicePixelRatio || 1), ctx = null;
+    if (cv.width !== Math.round(w * r) || cv.height !== Math.round(h * r)) { cv.width = Math.round(w * r); cv.height = Math.round(h * r); }
+    try { ctx = cv.getContext('2d'); } catch (e) { ctx = null; }
+    if (ctx) { ctx.setTransform(r, 0, 0, r, 0, 0); ctx.clearRect(0, 0, w, h); }
+    return ctx || null;
+  }
+  function aiCv(name, w, h, label, still) {
+    return '<canvas class="pg-ai-cv' + (still ? ' still' : '') + '" data-o="' + name + '" width="' + w + '" height="' + h + '" style="max-width:' + w + 'px" role="img" aria-label="' + esc(label) + '"></canvas>';
+  }
+  function aiAt(cv, e, w, h) { // pointer position in the canvas's own units
+    var r = cv.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return { x: (e.clientX - r.left) / r.width * w, y: (e.clientY - r.top) / r.height * h };
+  }
+  function aiRange(name, label, min, max, step, value) {
+    return '<label class="play-mini pg-ai-rng">' + esc(label) + ' <span><input type="range" data-f="' + name + '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + value + '" aria-label="' + esc(label) + '"><output data-o="' + name + '-v"></output></span></label>';
+  }
+  function aiSelect(name, label, options, value) {
+    return '<label class="play-mini">' + esc(label) + ' <select class="play-select" data-f="' + name + '">' + options.map(function (o) {
+      return '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(value) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+    }).join('') + '</select></label>';
+  }
+  function aiBtn(a, text, ghost) { return '<button type="button" class="play-btn' + (ghost ? ' ghost' : '') + '" data-a="' + a + '">' + text + '</button>'; }
+  /* A start/stop loop that only runs while playing and on screen. tick() returns
+     false to stop; ms is a number or a function (0 = every animation frame). */
+  function aiLoop(box, tick, ms, onChange) {
+    var on = false, seen = true, h = null, timer = false;
+    function wait() { return typeof ms === 'function' ? ms() : ms; }
+    function run() {
+      h = null;
+      if (!on) return;
+      if (!box.isConnected) { on = false; return; }
+      if (!seen) return;
+      if (tick() === false) { api.stop(); return; }
+      go();
+    }
+    function go() {
+      if (h != null || !on || !seen) return;
+      var d = wait();
+      timer = !!d || !window.requestAnimationFrame;
+      h = timer ? setTimeout(run, d || 16) : window.requestAnimationFrame(run);
+    }
+    function halt() { if (h != null) { if (timer) clearTimeout(h); else window.cancelAnimationFrame(h); h = null; } }
+    if (window.IntersectionObserver) {
+      new IntersectionObserver(function (es) { seen = es[es.length - 1].isIntersecting; if (seen) go(); else halt(); }).observe(box);
+    }
+    var api = {
+      start: function () { if (on) return; on = true; go(); if (onChange) onChange(true); },
+      stop: function () { if (!on) return; on = false; halt(); if (onChange) onChange(false); },
+      toggle: function () { if (on) api.stop(); else api.start(); },
+      running: function () { return on; }
+    };
+    return api;
+  }
+
+  /* gradient: gradient descent on a one-dimensional loss curve */
+  var AI_CURVES = {
+    bowl: { lo: -4, hi: 10, top: 50, mins: [[3, 'minimum']], txt: 'L(w) = (w \u2212 3)\u00b2, so L\u2032(w) = 2(w \u2212 3)',
+      f: function (w) { return (w - 3) * (w - 3); }, g: function (w) { return 2 * (w - 3); } },
+    valleys: { lo: -6, hi: 6, top: 16, mins: [[-3.72, 'global minimum'], [3.32, 'local minimum']], txt: 'L(w) = 0.02w\u2074 \u2212 0.5w\u00b2 + 0.4w + 5, so L\u2032(w) = 0.08w\u00b3 \u2212 w + 0.4',
+      f: function (w) { return 0.02 * w * w * w * w - 0.5 * w * w + 0.4 * w + 5; }, g: function (w) { return 0.08 * w * w * w - w + 0.4; } }
+  };
+  function aiDescend(curve, w0, lr, steps) { // pure: the path gradient descent takes
+    var C = AI_CURVES[curve], w = w0, out = [{ w: w, L: C.f(w), g: C.g(w) }];
+    for (var i = 0; i < steps && isFinite(w) && Math.abs(w) < 1e6; i++) { w = w - lr * C.g(w); out.push({ w: w, L: C.f(w), g: C.g(w) }); }
+    return out;
+  }
+  PLAY.gradient = function (box) {
+    var MAX = 500, W = 640, H = 270;
+    var curve0 = AI_CURVES[opt(box, 'curve', 'bowl')] ? opt(box, 'curve', 'bowl') : 'bowl';
+    var lr0 = Math.max(0.01, Math.min(1.2, parseFloat(opt(box, 'lr', '0.1')) || 0.1));
+    var st0 = parseFloat(opt(box, 'start', curve0 === 'bowl' ? '-2' : '5'));
+    if (!isFinite(st0)) st0 = curve0 === 'bowl' ? -2 : 5;
+    frame(box, 'Gradient descent on a loss curve', '' +
+      '<div class="play-row wrap">' +
+        aiSelect('curve', 'Loss curve', [['bowl', 'Bowl (one minimum)'], ['valleys', 'Two valleys']], curve0) +
+        aiRange('lr', 'Learning rate', 0.01, 1.2, 0.01, lr0) +
+        aiRange('start', 'Starting w', AI_CURVES[curve0].lo, AI_CURVES[curve0].hi, 0.1, st0) +
+      '</div>' +
+      '<div class="play-row wrap">' + aiBtn('step', 'Step') + aiBtn('play', 'Play', 1) + aiBtn('reset', 'Reset', 1) +
+        '<span class="play-hint">Or click the chart to start from that w.</span></div>' +
+      aiCv('plot', W, H, 'Loss curve with the path gradient descent has taken') +
+      '<p class="pg-ai-eq" data-o="fn"></p>' +
+      '<p class="pg-ai-eq" data-o="eq"></p>' +
+      '<div class="pg-ai-scroll"><table class="play-table pg-ai-t"><thead><tr><th>Step</th><th>w</th><th>Loss L(w)</th><th>Gradient L\u2032(w)</th><th>Change = \u2212lr \u00d7 previous gradient</th></tr></thead><tbody data-o="rows"></tbody></table></div>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-msg">Each step measures the slope (the gradient) where you stand and moves w against it by learning rate \u00d7 slope. On the bowl, a learning rate below 0.5 slides smoothly into the minimum, between 0.5 and 1 it zig-zags across it but still converges, exactly 1 bounces between two points forever, and above 1 it overshoots further every step and diverges. On the two valleys, the starting point decides which minimum you end in. Real training does the same with billions of weights at once, using the gradient of the loss on a small batch of examples.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, cv = $('[data-o=plot]', box), C, hist, lastKey = '';
+    var loop = aiLoop(box, function () { return step(); }, function () { return hist.length < 8 ? 320 : 90; }, function (on) {
+      $('[data-a=play]', box).textContent = on ? 'Pause' : 'Play';
+      if (!on) report(true);
+    });
+    function lr() { return parseFloat(f('lr').value) || 0.1; }
+    function cur() { return hist[hist.length - 1]; }
+    function finished() { var h = cur(); return !isFinite(h.w) || Math.abs(h.w) > 1e6 || Math.abs(h.g) < 1e-3 || hist.length > MAX; }
+    function reset() {
+      loop.stop();
+      C = AI_CURVES[f('curve').value] || AI_CURVES.bowl;
+      var s = f('start'); s.min = C.lo; s.max = C.hi;
+      var w0 = Math.max(C.lo, Math.min(C.hi, parseFloat(s.value)));
+      if (!isFinite(w0)) w0 = C.lo;
+      s.value = w0;
+      hist = [{ w: w0, L: C.f(w0), g: C.g(w0) }];
+      $('[data-o=fn]', box).textContent = C.txt;
+      draw(); report(true);
+    }
+    function step() {
+      if (finished()) return false;
+      var h = cur(), r = lr(), w = h.w - r * h.g;
+      hist.push({ w: w, L: C.f(w), g: C.g(w), d: w - h.w, lr: r });
+      draw(); report(!loop.running());
+      return !finished();
+    }
+    function draw() {
+      var ctx = aiCanvas(cv, W, H);
+      if (!ctx) return;
+      var c = aiColors(box), L = 44, R = W - 12, T = 14, B = H - 34, i, v;
+      function X(x) { return L + (x - C.lo) / (C.hi - C.lo) * (R - L); }
+      function Y(y) { return B - y / C.top * (B - T); }
+      ctx.font = '11px ' + c.font; ctx.lineWidth = 1; ctx.strokeStyle = c['line-soft']; ctx.fillStyle = c['ink-3'];
+      ctx.textAlign = 'center';
+      var stepX = C.hi - C.lo > 10 ? 2 : 1;
+      for (v = Math.ceil(C.lo / stepX) * stepX; v <= C.hi; v += stepX) {
+        ctx.beginPath(); ctx.moveTo(X(v), T); ctx.lineTo(X(v), B); ctx.stroke();
+        ctx.fillText(String(v).replace('-', '\u2212'), X(v), B + 14);
+      }
+      ctx.textAlign = 'right';
+      for (i = 0; i <= 4; i++) { v = C.top * i / 4; ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(R, Y(v)); ctx.stroke(); ctx.fillText(aiN(v, v % 1 ? 1 : 0), L - 6, Y(v) + 4); }
+      ctx.fillStyle = c['ink-2']; ctx.textAlign = 'center'; ctx.fillText('w (the weight)', (L + R) / 2, H - 4);
+      ctx.save(); ctx.translate(11, (T + B) / 2); ctx.rotate(-Math.PI / 2); ctx.fillText('loss', 0, 0); ctx.restore();
+      ctx.save(); ctx.beginPath(); ctx.rect(L, T - 6, R - L, B - T + 6); ctx.clip();
+      ctx.strokeStyle = c.helm; ctx.lineWidth = 2.5; ctx.beginPath();
+      for (i = 0; i <= 320; i++) { v = C.lo + (C.hi - C.lo) * i / 320; if (i) ctx.lineTo(X(v), Y(C.f(v))); else ctx.moveTo(X(v), Y(C.f(v))); }
+      ctx.stroke();
+      ctx.fillStyle = c['ink-3']; ctx.textAlign = 'center';
+      C.mins.forEach(function (m) { ctx.beginPath(); ctx.arc(X(m[0]), Y(C.f(m[0])), 3, 0, 7); ctx.fill(); ctx.fillText(m[1], X(m[0]), Y(C.f(m[0])) - 9); });
+      /* the path taken */
+      ctx.strokeStyle = c.signal; ctx.fillStyle = c.signal; ctx.lineWidth = 1.6;
+      var pts = hist.filter(function (h) { return isFinite(h.w) && isFinite(h.L); });
+      ctx.beginPath();
+      pts.forEach(function (h, k) { var x = X(h.w), y = Y(Math.min(h.L, C.top * 50)); if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+      ctx.stroke();
+      pts.forEach(function (h) { ctx.beginPath(); ctx.arc(X(h.w), Y(h.L), 3.2, 0, 7); ctx.fill(); });
+      var h = cur();
+      if (isFinite(h.w) && isFinite(h.L)) {
+        var x0 = X(h.w), y0 = Y(h.L), s = -h.g * ((C.hi - C.lo) / (R - L)) * ((B - T) / C.top), dx = 46 / Math.sqrt(1 + s * s);
+        ctx.strokeStyle = c.hull; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(x0 - dx, y0 - s * dx); ctx.lineTo(x0 + dx, y0 + s * dx); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = c.hull; ctx.beginPath(); ctx.arc(x0, y0, 6, 0, 7); ctx.fill();
+      }
+      ctx.restore();
+      if (isFinite(h.w)) { /* the next step, drawn on the axis */
+        var nx = h.w - lr() * h.g, a = X(h.w), b = X(Math.max(C.lo - 1, Math.min(C.hi + 1, nx)));
+        ctx.strokeStyle = c.hull; ctx.fillStyle = c.hull; ctx.lineWidth = 2;
+        if (Math.abs(b - a) > 3 && !finished()) {
+          ctx.beginPath(); ctx.moveTo(a, B - 6); ctx.lineTo(b, B - 6); ctx.stroke();
+          var dir = b > a ? 1 : -1; ctx.beginPath(); ctx.moveTo(b, B - 6); ctx.lineTo(b - dir * 7, B - 10); ctx.lineTo(b - dir * 7, B - 2); ctx.fill();
+        }
+      }
+      if (!isFinite(h.w) || h.w < C.lo || h.w > C.hi || h.L > C.top) {
+        ctx.fillStyle = c.hull; ctx.textAlign = 'right'; ctx.font = '700 12px ' + c.font;
+        ctx.fillText('w = ' + aiN(h.w) + ' is off the chart', R - 4, T + 12);
+      }
+      cv.setAttribute('aria-label', 'Loss curve. Gradient descent is at w = ' + aiN(h.w) + ', loss ' + aiN(h.L) + ', after ' + (hist.length - 1) + ' steps.');
+    }
+    function verdict() {
+      var n = hist.length - 1, h = cur(), r = lr();
+      if (!isFinite(h.w) || Math.abs(h.w) > 1e6) return ['div', 'Diverged after ' + n + ' steps: each step overshot the minimum by more than the last, until w ran off to ' + aiN(h.w) + '. Lower the learning rate and press Reset.'];
+      if (Math.abs(h.g) < 1e-3) {
+        var m = 'Converged after ' + n + ' step' + (n === 1 ? '' : 's') + ' at w = ' + aiN(h.w, 3) + ' (loss ' + aiN(h.L, 3) + '): the slope is flat, so the steps have shrunk to nothing.';
+        if (C === AI_CURVES.valleys && h.w > 0.41) m += ' But this is only the local minimum. Gradient descent sees only the slope where it stands, so it never finds the deeper valley at w \u2248 \u22123.7: start left of w \u2248 0.4, or try a bigger learning rate to jump across.';
+        return ['conv', m];
+      }
+      if (n === 0) return ['start', 'You start at w = ' + aiN(h.w) + ' with loss ' + aiN(h.L) + '. The slope there is ' + aiN(h.g) + ', so the first step moves w by \u2212' + aiN(r) + ' \u00d7 ' + aiN(h.g) + ' = ' + aiN(-r * h.g) + '. Press Step or Play.'];
+      if (n >= MAX) return ['max', 'Stopped after ' + MAX + ' steps without settling: the loss is still ' + aiN(h.L) + '. Try a different learning rate.'];
+      var p = hist[n - 1], d1 = h.d, d0 = n > 1 ? hist[n - 1].d : 0;
+      if (n > 1 && d1 * d0 < 0) {
+        if (Math.abs(Math.abs(d1) - Math.abs(d0)) <= 1e-9 * Math.abs(d0)) return ['bounce', 'Bouncing: every step jumps across the minimum and lands exactly as far away on the other side, so the loss stays at ' + aiN(h.L) + ' for ever. Any learning rate a little below this converges; any above it diverges.'];
+        if (Math.abs(d1) < Math.abs(d0)) return ['zig', 'Zig-zag: the learning rate is big enough that each step jumps across the minimum, but it lands a little closer each time, so it still converges, just less directly than a smaller rate would.'];
+        return ['div', 'Overshooting: each step jumps across the minimum and lands further away than before (the loss rose from ' + aiN(p.L) + ' to ' + aiN(h.L) + '). This is diverging: lower the learning rate.'];
+      }
+      if (h.L > p.L + 1e-12) return ['up', 'The loss went up, from ' + aiN(p.L) + ' to ' + aiN(h.L) + ': the step was too big for the curve here.'];
+      if (C === AI_CURVES.bowl && r < 0.1) {
+        var left = Math.max(1, Math.ceil(Math.log(5e-4 / Math.abs(h.w - 3)) / Math.log(1 - 2 * r)));
+        return ['crawl', 'Crawling: with a learning rate of ' + aiN(r) + ' each step removes only ' + aiPct(2 * r, 0) + ' of the remaining distance to the minimum, so it needs about ' + aiInt(left) + ' more steps. Raise the learning rate to get there faster.'];
+      }
+      if (Math.abs(d1) < 0.004 * (C.hi - C.lo) && Math.abs(h.g) > 0.05) return ['crawl', 'Crawling: the steps are tiny compared with the distance still to go. A bigger learning rate would get there in far fewer steps.'];
+      return ['go', 'Converging: every step goes downhill, and the steps shrink by themselves as the slope flattens near the minimum.'];
+    }
+    function report(full) {
+      var h = cur(), r = lr(), n = hist.length - 1, rows = [];
+      $('[data-o=lr-v]', box).textContent = aiN(r, 2);
+      $('[data-o=start-v]', box).textContent = aiN(+f('start').value, 1);
+      $('[data-o=eq]', box).textContent = finished() ? 'Step ' + n + ': w = ' + aiN(h.w, 3) + ', loss = ' + aiN(h.L, 3) + ', gradient = ' + aiN(h.g, 3) + '.' :
+        'Step ' + n + ': w = ' + aiN(h.w, 3) + ', loss = ' + aiN(h.L, 3) + '. Next: w \u2190 w \u2212 lr \u00d7 L\u2032(w) = ' + aiN(h.w, 3) + ' \u2212 ' + aiN(r) + ' \u00d7 (' + aiN(h.g, 3) + ') = ' + aiN(h.w - r * h.g, 3);
+      for (var i = hist.length - 1; i >= Math.max(0, hist.length - 6); i--) {
+        var e = hist[i];
+        rows.push('<tr><td>' + i + '</td><td>' + aiN(e.w, 3) + '</td><td>' + aiN(e.L, 3) + '</td><td>' + aiN(e.g, 3) + '</td><td>' + (i ? (e.d >= 0 ? '+' : '') + aiN(e.d, 3) : 'start') + '</td></tr>');
+      }
+      $('[data-o=rows]', box).innerHTML = rows.join('');
+      var v = verdict(), say = $('[data-o=say]', box);
+      if (full || v[0] !== lastKey) {
+        lastKey = v[0];
+        say.className = 'play-result' + (v[0] === 'conv' && !(C === AI_CURVES.valleys && h.w > 0.41) ? ' ok' : (v[0] === 'div' || v[0] === 'up' || v[0] === 'max' ? ' bad' : ''));
+        say.textContent = v[1];
+      }
+    }
+    $('[data-a=step]', box).addEventListener('click', function () { loop.stop(); step(); report(true); });
+    $('[data-a=play]', box).addEventListener('click', function () { if (finished()) reset(); loop.toggle(); });
+    $('[data-a=reset]', box).addEventListener('click', reset);
+    f('curve').addEventListener('change', function () { var C2 = AI_CURVES[f('curve').value]; f('start').min = C2.lo; f('start').max = C2.hi; f('start').value = f('curve').value === 'bowl' ? -2 : 5; reset(); });
+    f('start').addEventListener('input', reset);
+    f('lr').addEventListener('input', function () { draw(); report(true); });
+    cv.addEventListener('click', function (e) {
+      var p = aiAt(cv, e, W, H); if (!p) return;
+      var w = C.lo + (p.x - 44) / (W - 12 - 44) * (C.hi - C.lo);
+      f('start').value = Math.max(C.lo, Math.min(C.hi, Math.round(w * 10) / 10)); reset();
+    });
+    aiOnTheme(box, draw);
+    reset();
+  };
+
+  /* neuralnet: a tiny multilayer perceptron trained live with gradient descent */
+  function aiDataset(kind) { // 200 labelled points in [-1, 1]\u00b2, the same every time
+    var rnd = aiRng(kind === 'xor' ? 11 : kind === 'circles' ? 23 : kind === 'spiral' ? 37 : 5), pts = [], i, c, r, a, x, y;
+    if (kind === 'xor') {
+      while (pts.length < 200) {
+        x = rnd() * 2 - 1; y = rnd() * 2 - 1;
+        if (Math.abs(x) > 0.12 && Math.abs(y) > 0.12) pts.push({ x: x * 0.92, y: y * 0.92, c: x * y > 0 ? 1 : 0 });
+      }
+    } else if (kind === 'circles') {
+      for (i = 0; i < 200; i++) { c = i % 2; r = c ? rnd() * 0.42 : 0.62 + rnd() * 0.3; a = rnd() * 2 * Math.PI; pts.push({ x: r * Math.cos(a), y: r * Math.sin(a), c: c }); }
+    } else if (kind === 'spiral') {
+      for (i = 0; i < 200; i++) {
+        c = i % 2; var t = Math.floor(i / 2) / 100;
+        r = 0.1 + t * 0.85; a = t * 2.4 * Math.PI + c * Math.PI + aiGauss(rnd) * 0.08;
+        pts.push({ x: r * Math.cos(a), y: r * Math.sin(a), c: c });
+      }
+    } else {
+      for (i = 0; i < 200; i++) { c = i % 2; pts.push({ x: (c ? 0.4 : -0.4) + aiGauss(rnd) * 0.22, y: (c ? 0.3 : -0.3) + aiGauss(rnd) * 0.22, c: c }); }
+    }
+    return pts;
+  }
+  function aiNet(hidden, act, seed) { // 2 inputs, `hidden` units (tanh or ReLU), 1 sigmoid output
+    var rnd = aiRng(seed), net = { H: hidden, act: act, w1: [], b1: [], w2: [], b2: 0 };
+    for (var j = 0; j < hidden; j++) {
+      net.w1.push(aiGauss(rnd) * 1.5, aiGauss(rnd) * 1.5);
+      net.b1.push(act === 'relu' ? 0.1 + rnd() * 0.3 : aiGauss(rnd) * 0.5);
+      net.w2.push(aiGauss(rnd) / Math.sqrt(hidden));
+    }
+    return net;
+  }
+  function aiNetFwd(net, x, y, a) {
+    var z2 = net.b2;
+    for (var j = 0; j < net.H; j++) {
+      var z = net.w1[2 * j] * x + net.w1[2 * j + 1] * y + net.b1[j], h = net.act === 'relu' ? (z > 0 ? z : 0) : Math.tanh(z);
+      if (a) a[j] = h;
+      z2 += net.w2[j] * h;
+    }
+    return 1 / (1 + Math.exp(-z2));
+  }
+  function aiNetStep(net, pts, lr) { // one full-batch step on the mean cross-entropy; lr 0 only measures
+    var H = net.H, n = pts.length, a = [], loss = 0, ok = 0, j, gb2 = 0, gw1 = [], gb1 = [], gw2 = [];
+    for (j = 0; j < H; j++) { gw1.push(0, 0); gb1.push(0); gw2.push(0); }
+    pts.forEach(function (p) {
+      var q = aiNetFwd(net, p.x, p.y, a), e = q - p.c;
+      loss -= p.c ? Math.log(Math.max(q, 1e-12)) : Math.log(Math.max(1 - q, 1e-12));
+      if ((q > 0.5) === (p.c === 1)) ok++;
+      if (!lr) return;
+      gb2 += e;
+      for (var k = 0; k < H; k++) {
+        gw2[k] += e * a[k];
+        var d = e * net.w2[k] * (net.act === 'relu' ? (a[k] > 0 ? 1 : 0) : 1 - a[k] * a[k]);
+        gw1[2 * k] += d * p.x; gw1[2 * k + 1] += d * p.y; gb1[k] += d;
+      }
+    });
+    if (lr) {
+      for (j = 0; j < H; j++) {
+        net.w1[2 * j] -= lr * gw1[2 * j] / n; net.w1[2 * j + 1] -= lr * gw1[2 * j + 1] / n;
+        net.b1[j] -= lr * gb1[j] / n; net.w2[j] -= lr * gw2[j] / n;
+      }
+      net.b2 -= lr * gb2 / n;
+    }
+    return { loss: loss / n, acc: ok / n };
+  }
+  PLAY.neuralnet = function (box) {
+    var S = 300, G = 60, SPAN = 1.2, SPF = 4;
+    var DATA = [['blobs', 'Two blobs'], ['xor', 'XOR (four corners)'], ['circles', 'Circles'], ['spiral', 'Spiral']];
+    var ds0 = opt(box, 'dataset', 'xor'); if (!DATA.some(function (d) { return d[0] === ds0; })) ds0 = 'xor';
+    var h0 = Math.max(2, Math.min(8, parseInt(opt(box, 'hidden', '4'), 10) || 4));
+    var act0 = opt(box, 'activation', 'tanh') === 'relu' ? 'relu' : 'tanh';
+    frame(box, 'Train a tiny neural network', '' +
+      '<div class="play-row wrap">' +
+        aiSelect('ds', 'Data', DATA, ds0) +
+        aiSelect('hid', 'Hidden units', [2, 3, 4, 5, 6, 7, 8].map(function (n) { return [n, String(n)]; }), h0) +
+        aiSelect('act', 'Activation', [['tanh', 'tanh'], ['relu', 'ReLU']], act0) +
+        aiSelect('lr', 'Learning rate', [['0.03', '0.03'], ['0.1', '0.1'], ['0.3', '0.3'], ['1', '1'], ['3', '3'], ['10', '10']], opt(box, 'lr', '1')) +
+      '</div>' +
+      '<div class="play-row wrap">' + aiBtn('play', 'Play') + aiBtn('step', 'Step', 1) + aiBtn('reset', 'Reset weights', 1) + '</div>' +
+      '<div class="pg-ai-two">' +
+        '<div>' + aiCv('map', S, S, 'Training points and the decision boundary the network has learned', 1) +
+          '<p class="pg-ai-legend"><span><i class="pg-ai-sw a"></i>class A (circles)</span><span><i class="pg-ai-sw b"></i>class B (squares)</span><span>shading: the network\'s guess, paler near 50/50</span></p></div>' +
+        '<div class="pg-ai-side">' +
+          '<p class="pg-ai-big" data-o="nums"></p>' +
+          aiCv('loss', 300, 80, 'Loss over training steps', 1) +
+          '<p class="play-label">The network <span class="play-hint" data-o="pc"></span></p>' +
+          '<svg class="pg-ai-net" viewBox="0 0 230 178" role="img" aria-label="Network diagram: 2 inputs, the hidden units and 1 output; line thickness shows the size of each weight" data-o="net"></svg>' +
+          '<p class="play-hint"><span class="pg-ai-key pos"></span> positive weight <span class="pg-ai-key neg"></span> negative weight; thicker means larger.</p>' +
+        '</div>' +
+      '</div>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-msg">Each step runs all 200 points through the network, measures the cross-entropy loss (how surprised it is by the true labels), works out the gradient of that loss for every weight by backpropagation, and moves every weight a little downhill: plain full-batch gradient descent, done in JavaScript as you watch. Each hidden unit can draw one soft line (tanh) or one bent line (ReLU) across the plane, and the output combines them, so more units allow more complicated boundaries. Real networks have millions to billions of weights and train on mini-batches, but the loop is the same.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, map = $('[data-o=map]', box), lossCv = $('[data-o=loss]', box);
+    var pts, net, seed = 1, steps = 0, every = 1, hist = [], stat, lastSay = 0, off = null;
+    var loop = aiLoop(box, function () {
+      for (var i = 0; i < SPF; i++) train();
+      draw();
+      if (Date.now() - lastSay > 900) say();
+      if (!isFinite(stat.loss)) return false;
+    }, 0, function (on) { $('[data-a=play]', box).textContent = on ? 'Pause' : 'Play'; if (!on) say(); });
+    function lr() { return parseFloat(f('lr').value) || 1; }
+    function reset(newSeed) {
+      loop.stop();
+      if (newSeed) seed += 1;
+      pts = aiDataset(f('ds').value);
+      net = aiNet(parseInt(f('hid').value, 10) || 4, f('act').value, seed * 7919);
+      steps = 0; every = 1; hist = [];
+      stat = aiNetStep(net, pts, 0); hist.push(stat.loss);
+      draw(); say();
+    }
+    function train() {
+      stat = aiNetStep(net, pts, lr());
+      steps++;
+      stat = aiNetStep(net, pts, 0);
+      if (steps % every === 0) hist.push(stat.loss);
+      if (hist.length > 600) { hist = hist.filter(function (v, i) { return i % 2 === 0; }); every *= 2; }
+    }
+    function draw() {
+      var c = aiColors(box), ca = aiRGB(c.helm), cb = aiRGB(c.signal), bg = aiRGB(c.surface), a = [];
+      var ctx = aiCanvas(map, S, S);
+      if (ctx) {
+        if (!off) { off = document.createElement('canvas'); off.width = G; off.height = G; }
+        var octx = null;
+        try { octx = off.getContext('2d'); } catch (e) { octx = null; }
+        if (octx && octx.createImageData) {
+          var img = octx.createImageData(G, G), d = img.data;
+          for (var r = 0; r < G; r++) {
+            for (var q = 0; q < G; q++) {
+              var p = aiNetFwd(net, -SPAN + (q + 0.5) / G * 2 * SPAN, SPAN - (r + 0.5) / G * 2 * SPAN, a);
+              var col = aiMix(bg, p > 0.5 ? cb : ca, 0.1 + 0.55 * Math.abs(p - 0.5) * 2), o = (r * G + q) * 4;
+              d[o] = col[0]; d[o + 1] = col[1]; d[o + 2] = col[2]; d[o + 3] = 255;
+            }
+          }
+          octx.putImageData(img, 0, 0);
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(off, 0, 0, S, S);
+        }
+        ctx.strokeStyle = c['line-soft']; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(S / 2, 0); ctx.lineTo(S / 2, S); ctx.moveTo(0, S / 2); ctx.lineTo(S, S / 2); ctx.stroke();
+        ctx.lineWidth = 1.2; ctx.strokeStyle = c.surface;
+        pts.forEach(function (pt) {
+          var x = (pt.x + SPAN) / (2 * SPAN) * S, y = (SPAN - pt.y) / (2 * SPAN) * S, wrong = (aiNetFwd(net, pt.x, pt.y) > 0.5) !== (pt.c === 1);
+          ctx.fillStyle = pt.c ? c.signal : c.helm;
+          ctx.beginPath();
+          if (pt.c) ctx.rect(x - 3.6, y - 3.6, 7.2, 7.2); else ctx.arc(x, y, 4, 0, 7);
+          ctx.fill(); ctx.strokeStyle = wrong ? c.hull : c.surface; ctx.lineWidth = wrong ? 2 : 1.2; ctx.stroke();
+        });
+      }
+      var lc = aiCanvas(lossCv, 300, 80);
+      if (lc) {
+        var top = Math.max(0.8, Math.min(3, Math.max.apply(null, hist.filter(isFinite).concat([0]))));
+        lc.strokeStyle = c['line-soft']; lc.lineWidth = 1; lc.beginPath(); lc.moveTo(30, 6); lc.lineTo(30, 66); lc.lineTo(296, 66); lc.stroke();
+        lc.fillStyle = c['ink-3']; lc.font = '10px ' + c.font; lc.textAlign = 'right';
+        lc.fillText(aiN(top, 1), 27, 12); lc.fillText('0', 27, 68);
+        lc.textAlign = 'left'; lc.fillText('loss over ' + aiInt(steps) + ' steps', 34, 78);
+        lc.strokeStyle = c.kelp; lc.lineWidth = 2; lc.beginPath();
+        var n = Math.max(2, hist.length);
+        hist.forEach(function (v, i) { var x = 30 + i / (n - 1) * 266, y = 66 - Math.min(v, top) / top * 60; if (i) lc.lineTo(x, y); else lc.moveTo(x, y); });
+        lc.stroke();
+      }
+      var acc = stat.acc, H = net.H;
+      $('[data-o=nums]', box).innerHTML = 'Step <strong>' + aiInt(steps) + '</strong><br>Loss <strong>' + aiN(stat.loss, 3) + '</strong><br>Accuracy <strong>' + Math.round(acc * 100) + '%</strong> <span class="play-hint">(' + Math.round(acc * pts.length) + ' of ' + pts.length + ')</span>';
+      $('[data-o=pc]', box).textContent = '2 \u2192 ' + H + ' \u2192 1: ' + (4 * H + 1) + ' weights and biases';
+      map.setAttribute('aria-label', 'Decision boundary after ' + steps + ' steps: ' + Math.round(acc * 100) + '% of points on the right side.');
+      var svg = '', ys = [], i;
+      for (i = 0; i < H; i++) ys.push(14 + (H === 1 ? 66 : i * 132 / (H - 1)));
+      for (i = 0; i < H; i++) {
+        [57, 103].forEach(function (yIn, k) { var w = net.w1[2 * i + k]; svg += '<path class="' + (w >= 0 ? 'pg-ai-wp' : 'pg-ai-wn') + '" stroke-width="' + (0.6 + Math.min(5, Math.abs(w) * 1.1)).toFixed(2) + '" d="M30 ' + yIn + ' L115 ' + ys[i].toFixed(1) + '"/>'; });
+        var w2 = net.w2[i];
+        svg += '<path class="' + (w2 >= 0 ? 'pg-ai-wp' : 'pg-ai-wn') + '" stroke-width="' + (0.6 + Math.min(5, Math.abs(w2) * 0.8)).toFixed(2) + '" d="M115 ' + ys[i].toFixed(1) + ' L200 80"/>';
+      }
+      svg += '<circle class="pg-ai-node" cx="30" cy="57" r="11"/><circle class="pg-ai-node" cx="30" cy="103" r="11"/>';
+      svg += '<text class="pg-ai-nt" x="30" y="61">x</text><text class="pg-ai-nt" x="30" y="107">y</text>';
+      ys.forEach(function (y) { svg += '<circle class="pg-ai-node" cx="115" cy="' + y.toFixed(1) + '" r="8"/>'; });
+      svg += '<circle class="pg-ai-node out" cx="200" cy="80" r="12"/><text class="pg-ai-nt" x="200" y="84">\u03c3</text>';
+      svg += '<text class="pg-ai-nl" x="30" y="172">inputs</text><text class="pg-ai-nl" x="115" y="172">' + (f('act').value === 'relu' ? 'ReLU' : 'tanh') + '</text><text class="pg-ai-nl" x="200" y="172">output</text>';
+      $('[data-o=net]', box).innerHTML = svg;
+    }
+    function say() {
+      lastSay = Date.now();
+      var el = $('[data-o=say]', box), ds = f('ds').value, H = net.H, relu = f('act').value === 'relu', msg, cls = '';
+      var n = hist.length, recent = n > 60 ? hist[n - 60] - hist[n - 1] : 1;
+      if (!isFinite(stat.loss)) { msg = 'The loss blew up: the learning rate is far too high for this network. Lower it and press Reset weights.'; cls = 'bad'; }
+      else if (!steps) msg = 'The weights start random, so the shading is an arbitrary guess (' + Math.round(stat.acc * 100) + '% right, loss ' + aiN(stat.loss, 3) + '). Press Play: every step moves all ' + (4 * H + 1) + ' weights a little downhill on the loss.';
+      else if (stat.acc >= 0.98) { msg = 'After ' + aiInt(steps) + ' steps the network separates the classes: loss ' + aiN(stat.loss, 3) + ', ' + Math.round(stat.acc * 100) + '% right. ' + (ds === 'blobs' ? 'Two blobs can be split by one straight line, so even the simplest network manages.' : 'No single straight line could do this; the hidden units bend the boundary.') + ' The loss keeps falling slowly as the network grows more confident.'; cls = 'ok'; }
+      else if (n > 2 && hist[n - 1] > hist[n - 2] + 0.02 && lr() >= 3) { msg = 'The loss is jumping around instead of falling: steps of this size overshoot. Try a smaller learning rate.'; cls = 'bad'; }
+      else if (steps > 1500 && recent < 0.002) {
+        msg = 'Step ' + aiInt(steps) + ': stuck at loss ' + aiN(stat.loss, 3) + ' and ' + Math.round(stat.acc * 100) + '% right. ';
+        if (ds === 'spiral' && H < 8) msg += 'A spiral needs many bends; ' + H + ' hidden units cannot make enough of them. Try 8.';
+        else if (relu && H <= 3) msg += 'With few ReLU units some can die (output 0 for every point) and stop learning. Press Reset weights for a new start, or add units.';
+        else msg += 'Gradient descent has settled in a poor spot. Press Reset weights to try different starting weights, or add hidden units.';
+        cls = 'bad';
+      } else if (lr() <= 0.1 && steps > 200 && stat.acc < 0.9) msg = 'Step ' + aiInt(steps) + ': loss ' + aiN(stat.loss, 3) + ', ' + Math.round(stat.acc * 100) + '% right. Learning, but slowly: with a learning rate of ' + lr() + ' each step is tiny.';
+      else msg = 'Step ' + aiInt(steps) + ': loss ' + aiN(stat.loss, 3) + ' and falling, ' + Math.round(stat.acc * 100) + '% of points right. Watch the boundary bend towards the points it still gets wrong (outlined in red).';
+      el.className = 'play-result' + (cls ? ' ' + cls : '');
+      el.textContent = msg;
+    }
+    $('[data-a=play]', box).addEventListener('click', loop.toggle);
+    $('[data-a=step]', box).addEventListener('click', function () { loop.stop(); train(); draw(); say(); });
+    $('[data-a=reset]', box).addEventListener('click', function () { reset(true); });
+    ['ds', 'hid', 'act'].forEach(function (n) { f(n).addEventListener('change', function () { reset(false); }); });
+    f('lr').addEventListener('change', function () { say(); });
+    aiOnTheme(box, draw);
+    if (!$('option[selected]', f('lr'))) f('lr').value = '1';
+    reset(false);
+  };
+
+  /* convolution: a 3x3 kernel sliding over a small greyscale image */
+  var AI_KERNELS = {
+    identity: ['Identity (changes nothing)', [0, 0, 0, 0, 1, 0, 0, 0, 0], 1],
+    blur: ['Box blur', [1, 1, 1, 1, 1, 1, 1, 1, 1], 9],
+    gaussian: ['Gaussian blur', [1, 2, 1, 2, 4, 2, 1, 2, 1], 16],
+    sharpen: ['Sharpen', [0, -1, 0, -1, 5, -1, 0, -1, 0], 1],
+    edge: ['Edges (Laplacian)', [-1, -1, -1, -1, 8, -1, -1, -1, -1], 1],
+    sobel: ['Vertical edges (Sobel x)', [-1, 0, 1, -2, 0, 2, -1, 0, 1], 1],
+    custom: ['Custom', null, 1]
+  };
+  var AI_BAG = [ // a shopping bag: . background, # bag, = logo
+    '............', '....####....', '...#....#...', '...#....#...', '.##########.', '.##########.',
+    '.###====###.', '.###====###.', '.##########.', '.##########.', '.##########.', '............'
+  ].map(function (row) { return row.split('').map(function (ch) { return ch === '#' ? 40 : ch === '=' ? 150 : 230; }); });
+  function aiConvAt(img, k, div, r, c, pad) { // output value at input centre (r, c); pad: zero padding
+    var n = img.length, sum = 0, cells = [];
+    for (var i = -1; i <= 1; i++) {
+      for (var j = -1; j <= 1; j++) {
+        var rr = r + i, cc = c + j, inside = rr >= 0 && rr < n && cc >= 0 && cc < n, p = inside ? img[rr][cc] : 0, w = k[(i + 1) * 3 + j + 1];
+        cells.push({ p: p, w: w, pad: !inside && pad });
+        sum += p * w;
+      }
+    }
+    return { sum: sum, val: sum / (div || 1), cells: cells };
+  }
+  PLAY.convolution = function (box) {
+    var N = 12, CS = 20, SZ = N * CS;
+    var k0 = AI_KERNELS[opt(box, 'kernel', 'blur')] ? opt(box, 'kernel', 'blur') : 'blur';
+    var kernel = (AI_KERNELS[k0][1] || AI_KERNELS.edge[1]).slice(), div = AI_KERNELS[k0][2];
+    var cells = '';
+    for (var i = 0; i < 9; i++) cells += '<input class="play-input num" type="number" step="1" data-k="' + i + '" aria-label="Kernel weight, row ' + (Math.floor(i / 3) + 1) + ', column ' + (i % 3 + 1) + '">';
+    frame(box, 'Convolution: a 3\u00d73 kernel sliding over an image', '' +
+      '<div class="play-row wrap">' +
+        aiSelect('kern', 'Kernel', Object.keys(AI_KERNELS).map(function (k) { return [k, AI_KERNELS[k][0]]; }), k0) +
+        aiSelect('pad', 'Edges', [['valid', 'No padding (output 10\u00d710)'], ['zero', 'Zero padding (output 12\u00d712)']], 'valid') +
+      '</div>' +
+      '<div class="pg-ai-kern"><div><p class="play-label">Kernel weights</p><div class="pg-ai-k3">' + cells + '</div></div>' +
+        '<label class="play-mini">Divide by <input class="play-input num" type="number" step="1" min="1" data-f="div"></label></div>' +
+      '<div class="play-row wrap">' + aiBtn('step', 'Step') + aiBtn('play', 'Play', 1) + aiBtn('all', 'Fill all', 1) + aiBtn('reset', 'Reset', 1) +
+        '<span class="play-hint">Click either image to jump to a position.</span></div>' +
+      '<div class="pg-ai-pair">' +
+        '<figure>' + aiCv('in', SZ, SZ, 'Input image, 12 by 12 pixels, with the kernel window') + '<figcaption>Input (12\u00d712 pixels)</figcaption></figure>' +
+        '<figure>' + aiCv('out', SZ, SZ, 'Output image built so far') + '<figcaption data-o="outcap">Output</figcaption></figure>' +
+      '</div>' +
+      '<p class="play-label" data-o="where"></p>' +
+      '<div class="pg-ai-scroll"><table class="pg-ai-calc"><tbody data-o="calc"></tbody></table></div>' +
+      '<p class="pg-ai-eq" data-o="sum"></p>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-msg">Each output pixel is the sum of the nine input pixels under the window, each multiplied by the kernel weight on top of it, then divided by the divisor. Values outside 0 to 255 are clipped to show them as grey. Like deep-learning libraries, this slides the kernel without flipping it (strictly a cross-correlation). A convolutional network learns its kernels\' weights from data, with dozens to hundreds of kernels per layer, and stacks layers so later kernels see edges, then shapes, then objects.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, cin = $('[data-o=in]', box), cout = $('[data-o=out]', box);
+    var pos = 0, done = [], out = [];
+    var loop = aiLoop(box, function () { return advance(); }, 140, function (on) { $('[data-a=play]', box).textContent = on ? 'Pause' : 'Play'; if (!on) render(true); });
+    function pad() { return f('pad').value === 'zero'; }
+    function O() { return pad() ? N : N - 2; }
+    function centre(p) { var o = O(), r = Math.floor(p / o), c = p % o; return pad() ? [r, c] : [r + 1, c + 1]; }
+    function compute() {
+      out = [];
+      for (var p = 0; p < O() * O(); p++) { var rc = centre(p); out.push(aiConvAt(AI_BAG, kernel, div, rc[0], rc[1], pad()).val); }
+    }
+    function showKernel() {
+      $all('[data-k]', box).forEach(function (el) { el.value = kernel[+el.getAttribute('data-k')]; });
+      f('div').value = div;
+    }
+    function reset() { loop.stop(); pos = 0; done = []; compute(); done[0] = true; render(true); }
+    function advance() {
+      if (pos >= O() * O() - 1) return false;
+      pos++; done[pos] = true; render(false);
+      return pos < O() * O() - 1;
+    }
+    function draw() {
+      var c = aiColors(box), rc = centre(pos), ctx = aiCanvas(cin, SZ, SZ), r, q;
+      if (ctx) {
+        for (r = 0; r < N; r++) for (q = 0; q < N; q++) { ctx.fillStyle = aiGray(AI_BAG[r][q]); ctx.fillRect(q * CS, r * CS, CS, CS); }
+        ctx.strokeStyle = c['line-soft']; ctx.lineWidth = 0.5; ctx.beginPath();
+        for (r = 1; r < N; r++) { ctx.moveTo(0, r * CS); ctx.lineTo(SZ, r * CS); ctx.moveTo(r * CS, 0); ctx.lineTo(r * CS, SZ); }
+        ctx.stroke();
+        ctx.font = '700 8px ' + c.font; ctx.textAlign = 'center';
+        for (r = -1; r <= 1; r++) for (q = -1; q <= 1; q++) {
+          var rr = rc[0] + r, cc = rc[1] + q;
+          if (rr < 0 || cc < 0 || rr >= N || cc >= N) continue;
+          ctx.fillStyle = AI_BAG[rr][cc] > 128 ? 'rgb(0,0,0)' : 'rgb(255,255,255)';
+          ctx.fillText(String(AI_BAG[rr][cc]), cc * CS + CS / 2, rr * CS + CS / 2 + 3);
+        }
+        ctx.strokeStyle = c.signal; ctx.lineWidth = 3;
+        ctx.strokeRect((rc[1] - 1) * CS + 1.5, (rc[0] - 1) * CS + 1.5, 3 * CS - 3, 3 * CS - 3);
+        ctx.strokeStyle = c.hull; ctx.lineWidth = 2; ctx.strokeRect(rc[1] * CS + 1, rc[0] * CS + 1, CS - 2, CS - 2);
+      }
+      var o = O(), octx = aiCanvas(cout, SZ, SZ), off = pad() ? 0 : 1;
+      if (octx) {
+        octx.fillStyle = c['line-soft']; octx.fillRect(0, 0, SZ, SZ);
+        for (var p = 0; p < o * o; p++) {
+          var x = (p % o + off) * CS, y = (Math.floor(p / o) + off) * CS;
+          octx.fillStyle = done[p] ? aiGray(out[p]) : c.rail; octx.fillRect(x, y, CS, CS);
+        }
+        octx.strokeStyle = c.line; octx.lineWidth = 0.5; octx.beginPath();
+        for (r = 1; r < N; r++) { octx.moveTo(0, r * CS); octx.lineTo(SZ, r * CS); octx.moveTo(r * CS, 0); octx.lineTo(r * CS, SZ); }
+        octx.stroke();
+        octx.strokeStyle = c.hull; octx.lineWidth = 3;
+        octx.strokeRect(rc[1] * CS + 1.5, rc[0] * CS + 1.5, CS - 3, CS - 3);
+      }
+      cout.setAttribute('aria-label', 'Output image: ' + done.filter(Boolean).length + ' of ' + o * o + ' pixels computed.');
+    }
+    function render(full) {
+      var rc = centre(pos), o = O(), res = aiConvAt(AI_BAG, kernel, div, rc[0], rc[1], pad()), v = res.val, shown = Math.max(0, Math.min(255, Math.round(v)));
+      draw();
+      $('[data-o=outcap]', box).textContent = 'Output (' + o + '\u00d7' + o + '), ' + done.filter(Boolean).length + ' of ' + o * o + ' computed' + (pad() ? '' : '; the empty border has no output, as the window would hang off the edge');
+      $('[data-o=where]', box).textContent = 'Output pixel row ' + (Math.floor(pos / o) + 1) + ', column ' + (pos % o + 1) + ': the window is centred on input row ' + (rc[0] + 1) + ', column ' + (rc[1] + 1);
+      var rows = '';
+      for (var r = 0; r < 3; r++) {
+        rows += '<tr>';
+        for (var q = 0; q < 3; q++) {
+          var cl = res.cells[r * 3 + q];
+          rows += '<td' + (cl.w === 0 ? ' class="z"' : '') + '><span>' + (cl.pad ? '<em>0 (pad)</em>' : cl.p) + ' \u00d7 ' + aiN(cl.w, 0) + '</span><b>' + aiN(cl.p * cl.w, 0) + '</b></td>';
+        }
+        rows += '</tr>';
+      }
+      $('[data-o=calc]', box).innerHTML = rows;
+      $('[data-o=sum]', box).textContent = 'Sum of the nine products = ' + aiN(res.sum, 0) + (div !== 1 ? ', \u00f7 ' + div + ' = ' + aiN(v, 1) : '') +
+        (shown !== Math.round(v) ? ', clipped to ' + shown : ', shown as grey level ' + shown) + ' (0 is black, 255 is white).';
+      if (!full && loop.running()) return;
+      var ps = res.cells.filter(function (x) { return !x.pad; }).map(function (x) { return x.p; }), lo = Math.min.apply(null, ps), hi = Math.max.apply(null, ps);
+      var sumW = kernel.reduce(function (a, b) { return a + b; }, 0), name = f('kern').value, msg;
+      if (res.cells.some(function (x) { return x.pad; })) msg = 'The window hangs over the edge, so zero padding fills the missing pixels with 0 (black). That is why the border of the output comes out darker or as false edges.';
+      else if (hi - lo < 1) msg = 'The patch is flat (every pixel is ' + lo + '). ' + (sumW === 0 ? 'The weights add up to 0, so they cancel out and the output is 0: edge detectors ignore flat areas.' : sumW === div ? 'The weights add up to the divisor, so a flat patch keeps its brightness.' : 'The weights add up to ' + sumW + ' (divided by ' + div + '), so a flat patch is scaled by ' + aiN(sumW / div) + '.');
+      else {
+        msg = 'The patch crosses an edge (from ' + lo + ' to ' + hi + '). ';
+        msg += { identity: 'Only the centre weight is 1, so the output copies the centre pixel.', blur: 'All nine weights are equal, so the output is the average: the edge gets softer.', gaussian: 'The weights favour the centre, so the output is a weighted average: a gentler blur than the box.', sharpen: 'The centre is weighted 5 and its four neighbours \u22121, so the output exaggerates the difference: edges get crisper.', edge: 'The weights add up to 0 but the patch is not flat, so the output is large where brightness changes.', sobel: 'Right column minus left column: positive when the image gets brighter to the right, negative when darker.', custom: 'Your weights add up to ' + sumW + '.' }[name] || '';
+      }
+      if (shown !== Math.round(v)) msg += ' The raw value ' + aiN(v, 0) + ' is outside 0 to 255, so it is clipped for display; a network would keep the real number.';
+      $('[data-o=say]', box).textContent = msg;
+    }
+    f('kern').addEventListener('change', function () {
+      var k = AI_KERNELS[f('kern').value];
+      if (k[1]) { kernel = k[1].slice(); div = k[2]; }
+      showKernel(); compute(); render(true);
+    });
+    f('pad').addEventListener('change', reset);
+    $all('[data-k]', box).forEach(function (el) {
+      el.addEventListener('input', function () {
+        var v = parseFloat(el.value); kernel[+el.getAttribute('data-k')] = isFinite(v) ? v : 0;
+        f('kern').value = 'custom'; compute(); render(true);
+      });
+    });
+    f('div').addEventListener('input', function () { var v = parseFloat(f('div').value); div = isFinite(v) && v !== 0 ? v : 1; f('kern').value = 'custom'; compute(); render(true); });
+    $('[data-a=step]', box).addEventListener('click', function () { loop.stop(); advance(); render(true); });
+    $('[data-a=play]', box).addEventListener('click', function () {
+      if (!loop.running() && pos >= O() * O() - 1) { pos = 0; done = [true]; render(false); }
+      loop.toggle();
+    });
+    $('[data-a=all]', box).addEventListener('click', function () { loop.stop(); for (var p = 0; p < O() * O(); p++) done[p] = true; render(true); });
+    $('[data-a=reset]', box).addEventListener('click', reset);
+    function jump(cv, e) {
+      var p = aiAt(cv, e, SZ, SZ); if (!p) return;
+      var r = Math.floor(p.y / CS), c = Math.floor(p.x / CS), o = O();
+      if (!pad()) { r -= 1; c -= 1; }
+      r = Math.max(0, Math.min(o - 1, r)); c = Math.max(0, Math.min(o - 1, c));
+      loop.stop(); pos = r * o + c; done[pos] = true; render(true);
+    }
+    cin.addEventListener('click', function (e) { jump(cin, e); });
+    cout.addEventListener('click', function (e) { jump(cout, e); });
+    aiOnTheme(box, draw);
+    showKernel(); reset();
+  };
+
+  /* tokenizer: a toy byte-pair encoding (BPE) learned in the browser */
+  var AI_REVIEWS = [
+    'These trail shoes run small, so order half a size up.',
+    'Great grip on wet rocks, and the shoes dried quickly.',
+    'The rain jacket kept me dry on a long walk in heavy rain.',
+    'Shipping was fast and the shoes fit true to size.',
+    'Comfortable running shoes for rocky trails.',
+    'The jacket runs large, so I returned it for a smaller size.',
+    'Delivery took three days. The box was damaged but the shoes were fine.',
+    'Light and comfortable, and the grip is great on muddy trails.',
+    'I ordered a size up and they fit perfectly.',
+    'The tent was easy to set up in the rain.',
+    'These boots are warm and waterproof, but they run narrow.',
+    'Fast shipping, great price, would order again.'
+  ];
+  var AI_PRE = / ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu; // GPT-style pre-split: a word keeps its leading space
+  function aiPieces(text) { return String(text).match(AI_PRE) || []; }
+  function aiMerge(seq, a, b) {
+    var out = [];
+    for (var i = 0; i < seq.length; i++) {
+      if (i + 1 < seq.length && seq[i] === a && seq[i + 1] === b) { out.push(a + b); i++; } else out.push(seq[i]);
+    }
+    return out;
+  }
+  function aiBpeLearn(text, max) { // returns { base: [characters], merges: [{a, b, t, n}] }
+    var freq = Object.create(null), words = [];
+    aiPieces(String(text).replace(/\u0000/g, '')).forEach(function (w) { if (!freq[w]) { freq[w] = 0; words.push(w); } freq[w]++; });
+    var seqs = words.map(function (w) { return Array.from(w); }), counts = words.map(function (w) { return freq[w]; });
+    var seen = Object.create(null);
+    seqs.forEach(function (s) { s.forEach(function (ch) { seen[ch] = 1; }); });
+    var merges = [];
+    while (merges.length < max) {
+      var pc = Object.create(null), first = Object.create(null), order = 0, best = null, key;
+      for (var i = 0; i < seqs.length; i++) {
+        for (var j = 0; j + 1 < seqs[i].length; j++) {
+          key = seqs[i][j] + '\u0000' + seqs[i][j + 1];
+          if (!(key in pc)) { pc[key] = 0; first[key] = order++; }
+          pc[key] += counts[i];
+        }
+      }
+      for (key in pc) if (best === null || pc[key] > pc[best] || (pc[key] === pc[best] && first[key] < first[best])) best = key;
+      if (best === null || pc[best] < 2) break;
+      var ab = best.split('\u0000');
+      merges.push({ a: ab[0], b: ab[1], t: ab[0] + ab[1], n: pc[best] });
+      seqs = seqs.map(function (s) { return aiMerge(s, ab[0], ab[1]); });
+    }
+    return { base: Object.keys(seen).sort(), merges: merges };
+  }
+  function aiBpeEncode(text, model, k) { // apply the first k merges, in the order they were learned
+    var out = [];
+    aiPieces(String(text).replace(/\u0000/g, '')).forEach(function (w) {
+      var s = Array.from(w);
+      for (var m = 0; m < k && m < model.merges.length && s.length > 1; m++) s = aiMerge(s, model.merges[m].a, model.merges[m].b);
+      out.push.apply(out, s);
+    });
+    return out;
+  }
+  function aiBpeIds(model) { // token string to ID: characters first, then one ID per merge
+    var ids = Object.create(null);
+    model.base.forEach(function (ch, i) { ids[ch] = i; });
+    model.merges.forEach(function (m, i) { if (!(m.t in ids)) ids[m.t] = model.base.length + i; });
+    return ids;
+  }
+  function aiTokHtml(t) { return esc(t).replace(/ /g, '<span class="pg-ai-sp">\u00b7</span>').replace(/\n/g, '<span class="pg-ai-sp">\u21b5</span>').replace(/\t/g, '<span class="pg-ai-sp">\u2192</span>'); }
+  PLAY.tokenizer = function (box) {
+    var MAX = 120;
+    var text0 = opt(box, 'value', 'The trail running shoes fit great, but order a size up.');
+    var k0 = parseInt(opt(box, 'merges', '30'), 10); if (!isFinite(k0)) k0 = 30;
+    frame(box, 'Byte-pair encoding, step by step', '' +
+      '<label class="play-mini">Your text (it is also added to the training text) <textarea class="play-input" rows="2" data-f="text" maxlength="2000"></textarea></label>' +
+      '<div class="play-row wrap">' +
+        aiRange('k', 'Merges applied', 0, MAX, 1, 0) +
+        aiBtn('prev', '\u22121 merge', 1) + aiBtn('next', '+1 merge') + aiBtn('play', 'Play', 1) +
+      '</div>' +
+      '<p class="play-label">Your text as tokens <span class="play-hint">(\u00b7 is a space; the small number is the token ID)</span></p>' +
+      '<div class="pg-ai-chips" data-o="chips"></div>' +
+      '<div class="pg-ai-bars" data-o="counts"></div>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<div class="pg-ai-two">' +
+        '<div><p class="play-label">Merges, in the order they were learned <span class="play-hint" data-o="mcount"></span></p><ol class="pg-ai-merges" data-o="merges"></ol></div>' +
+        '<div><p class="play-label">Training text: twelve shop reviews and your text</p><ul class="pg-ai-corpus">' + AI_REVIEWS.map(function (r) { return '<li>' + esc(r) + '</li>'; }).join('') + '</ul></div>' +
+      '</div>' +
+      '<p class="play-msg">Byte-pair encoding starts with every character as its own token, counts every pair of neighbouring tokens in the training text, and merges the most frequent pair into a new token, again and again. Text is first split into words, each keeping the space in front of it, and merges never cross those splits. Real tokenizers start from the 256 possible bytes, so any text (emoji, code, any language) can be encoded, and learn 50,000 to 200,000 merges from a huge corpus; English then averages about four characters per token. This toy starts from the characters it has seen and learns at most ' + MAX + ' merges from about a dozen reviews, so its tokens are shorter.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, model, ids, k = 0;
+    var loop = aiLoop(box, function () { if (k >= model.merges.length) return false; k++; render(); return k < model.merges.length; }, 450, function (on) {
+      $('[data-a=play]', box).textContent = on ? 'Pause' : 'Play';
+      if (!on) render();
+    });
+    function learn() {
+      model = aiBpeLearn(AI_REVIEWS.join('\n') + '\n' + f('text').value, MAX);
+      ids = aiBpeIds(model);
+      f('k').max = model.merges.length;
+      k = Math.min(k, model.merges.length);
+      $('[data-o=mcount]', box).textContent = '(' + model.merges.length + (model.merges.length < MAX ? ', until no pair appears twice' : '') + ')';
+    }
+    function render() {
+      var text = f('text').value, toks = aiBpeEncode(text, model, k), prev = k ? aiBpeEncode(text, model, k - 1) : toks, m = model.merges[k - 1];
+      f('k').value = k; $('[data-o=k-v]', box).textContent = k + ' of ' + model.merges.length;
+      $('[data-o=chips]', box).innerHTML = toks.length ? toks.map(function (t, i) {
+        return '<span class="pg-ai-tok t' + (i % 5) + (m && t === m.t ? ' is-new' : '') + '"><span>' + aiTokHtml(t) + '</span><small>' + (t in ids ? ids[t] : '?') + '</small></span>';
+      }).join('') : '<span class="play-hint">Type some text above.</span>';
+      var chars = Array.from(text).length, words = (text.trim().match(/\S+/g) || []).length, max = Math.max(1, chars);
+      $('[data-o=counts]', box).innerHTML = [['Characters', chars, ''], ['Words', words, ''], ['BPE tokens', toks.length, ' (' + (toks.length ? aiN(chars / toks.length, 1) : '0') + ' characters per token)']].map(function (r, i) {
+        return '<div class="pg-ai-bar' + (i === 2 ? ' hi' : '') + '"><span>' + r[0] + '</span><span class="pg-ai-track"><b style="width:' + (r[1] / max * 100).toFixed(1) + '%"></b></span><span>' + r[1] + '<small>' + r[2] + '</small></span></div>';
+      }).join('');
+      $('[data-o=merges]', box).innerHTML = model.merges.map(function (x, i) {
+        return '<li class="' + (i < k ? 'done' : '') + (i === k - 1 ? ' cur' : '') + '"><button type="button" data-m="' + (i + 1) + '"><span class="pg-ai-mt">' + aiTokHtml(x.a) + '</span> + <span class="pg-ai-mt">' + aiTokHtml(x.b) + '</span> \u2192 <span class="pg-ai-mt">' + aiTokHtml(x.t) + '</span> <small>\u00d7' + x.n + ', ID ' + ids[x.t] + '</small></button></li>';
+      }).join('');
+      var list = $('[data-o=merges]', box), li = list.children[Math.max(0, k - 1)];
+      if (li && list.scrollHeight > list.clientHeight) list.scrollTop = Math.max(0, li.offsetTop - list.offsetTop - list.clientHeight / 2);
+      var say;
+      if (!text.trim()) say = 'Type something to tokenize.';
+      else if (!k) say = 'No merges yet: every character is its own token, so your text is ' + toks.length + ' tokens for ' + chars + ' characters. The vocabulary is just the ' + model.base.length + ' different characters in the training text. Press +1 merge.';
+      else {
+        var hits = 0; for (var i = 0; i < toks.length; i++) if (toks[i] === m.t) hits++;
+        say = 'Merge ' + k + ' joined \u201c' + m.a.replace(/ /g, '\u00b7') + '\u201d and \u201c' + m.b.replace(/ /g, '\u00b7') + '\u201d into \u201c' + m.t.replace(/ /g, '\u00b7') + '\u201d, because that pair was the most frequent left in the training text (' + m.n + ' times). ' +
+          (prev.length !== toks.length ? 'It appears ' + hits + ' time' + (hits === 1 ? '' : 's') + ' in your text, so your count fell from ' + prev.length + ' to ' + toks.length + ' tokens.' : 'It does not occur in your text, so your count stays at ' + toks.length + ' tokens.') +
+          ' Vocabulary: ' + model.base.length + ' characters + ' + k + ' merges = ' + (model.base.length + k) + ' tokens.';
+      }
+      $('[data-o=say]', box).textContent = say;
+    }
+    var relearn = debounce(function () { loop.stop(); learn(); render(); }, 250);
+    f('text').value = text0;
+    f('text').addEventListener('input', relearn);
+    f('k').addEventListener('input', function () { loop.stop(); k = parseInt(f('k').value, 10) || 0; render(); });
+    $('[data-a=prev]', box).addEventListener('click', function () { loop.stop(); k = Math.max(0, k - 1); render(); });
+    $('[data-a=next]', box).addEventListener('click', function () { loop.stop(); k = Math.min(model.merges.length, k + 1); render(); });
+    $('[data-a=play]', box).addEventListener('click', function () { if (!loop.running() && k >= model.merges.length) { k = 0; render(); } loop.toggle(); });
+    $('[data-o=merges]', box).addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-m]') : null;
+      if (b) { loop.stop(); k = +b.getAttribute('data-m'); render(); }
+    });
+    learn(); k = Math.max(0, Math.min(model.merges.length, k0)); render();
+  };
+
+  /* attention: scaled dot-product attention for one head, with toy vectors */
+  var AI_DM = 8, AI_DK = 4;
+  function aiMat(seed, rows, cols, sd) { // a fixed random-looking matrix, rounded like printed weights
+    var rnd = aiRng(seed), m = [];
+    for (var i = 0; i < rows; i++) { m.push([]); for (var j = 0; j < cols; j++) m[i].push(Math.round(aiGauss(rnd) * sd * 100) / 100); }
+    return m;
+  }
+  var AI_WQ = aiMat(101, AI_DM, AI_DK, 0.7), AI_WK = aiMat(202, AI_DM, AI_DK, 0.7), AI_WV = aiMat(303, AI_DM, AI_DK, 0.7);
+  function aiEmbed(word, pos) { // hash-seeded word vector plus a sinusoidal position signal
+    var rnd = aiRng(aiHash(word)), v = [];
+    for (var i = 0; i < AI_DM; i++) {
+      var pe = i % 2 === 0 ? Math.sin(pos / Math.pow(10000, i / AI_DM)) : Math.cos(pos / Math.pow(10000, (i - 1) / AI_DM));
+      v.push(Math.round((rnd() * 2 - 1) * 100) / 100 + 0.3 * pe);
+    }
+    return v;
+  }
+  function aiMatVec(v, M) { var out = []; for (var j = 0; j < M[0].length; j++) { var s = 0; for (var i = 0; i < v.length; i++) s += v[i] * M[i][j]; out.push(s); } return out; }
+  function aiDot(a, b) { var s = 0; for (var i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }
+  function aiAttention(words, causal, scale) { // returns q, k, v per token and the full weight matrix
+    var X = words.map(function (w, i) { return aiEmbed(w, i); });
+    var Q = X.map(function (x) { return aiMatVec(x, AI_WQ); }), K = X.map(function (x) { return aiMatVec(x, AI_WK); }), V = X.map(function (x) { return aiMatVec(x, AI_WV); });
+    var s = scale ? Math.sqrt(AI_DK) : 1, raw = [], scaled = [], A = [];
+    Q.forEach(function (q, i) {
+      raw.push(K.map(function (k) { return aiDot(q, k); }));
+      scaled.push(raw[i].map(function (r, j) { return causal && j > i ? -Infinity : r / s; }));
+      A.push(aiSoftmax(scaled[i]));
+    });
+    var O = A.map(function (row) { var o = [0, 0, 0, 0]; row.forEach(function (w, j) { for (var d = 0; d < AI_DK; d++) o[d] += w * V[j][d]; }); return o; });
+    return { X: X, Q: Q, K: K, V: V, raw: raw, scaled: scaled, A: A, O: O, s: s };
+  }
+  function aiVecS(v) { return '[' + v.map(function (x) { return aiN(x, 2); }).join(' ') + ']'; }
+  function aiWords(text) { return (String(text).toLowerCase().match(/[\p{L}\p{N}']+/gu) || []).slice(0, 10); }
+  PLAY.attention = function (box) {
+    var text0 = opt(box, 'value', 'the trail shoes run small so order a size up');
+    function matHtml(name, M) {
+      return '<div><p class="play-label">' + name + ' (8 \u00d7 4)</p><table class="pg-ai-mat"><tbody>' + M.map(function (r) { return '<tr>' + r.map(function (x) { return '<td>' + aiN(x) + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>';
+    }
+    frame(box, 'Scaled dot-product attention', '' +
+      '<label class="play-mini">Sentence (up to 10 words) <input class="play-input" data-f="text" maxlength="120"></label>' +
+      '<div class="play-row wrap">' +
+        '<label class="play-check"><input type="checkbox" data-f="causal"> <span>Causal mask (a token sees only itself and earlier tokens)</span></label>' +
+        '<label class="play-check"><input type="checkbox" data-f="scale" checked> <span>Divide scores by \u221ad<sub>k</sub> = 2</span></label>' +
+      '</div>' +
+      '<p class="play-label">Click a token to make it the query</p>' +
+      '<div class="pg-ai-chips" data-o="toks" role="group" aria-label="Tokens"></div>' +
+      '<p class="pg-ai-eq" data-o="q"></p>' +
+      '<div class="pg-ai-scroll"><table class="play-table pg-ai-t pg-ai-att"><thead><tr><th>Key token</th><th>Key k<sub>j</sub></th><th>Score q\u00b7k<sub>j</sub></th><th data-o="sh">\u00f7 2</th><th>Softmax weight</th><th>Value v<sub>j</sub></th></tr></thead><tbody data-o="rows"></tbody></table></div>' +
+      '<p class="pg-ai-eq" data-o="out"></p>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-label">All attention weights in % (rows: queries, columns: keys; click a row to select it)</p>' +
+      '<div class="pg-ai-scroll"><table class="pg-ai-hm" data-o="hm"></table></div>' +
+      '<details class="pg-ai-det"><summary>Show the toy weight matrices</summary><div class="pg-ai-mats">' + matHtml('W<sub>Q</sub>', AI_WQ) + matHtml('W<sub>K</sub>', AI_WK) + matHtml('W<sub>V</sub>', AI_WV) + '</div></details>' +
+      '<p class="play-msg">Each token\'s vector x (d<sub>model</sub> = 8) is multiplied by three matrices to give a query q = xW<sub>Q</sub>, a key k = xW<sub>K</sub> and a value v = xW<sub>V</sub> (d<sub>k</sub> = 4). The query is compared with every key by a dot product, the scores are divided by \u221ad<sub>k</sub> so they do not grow with the vector size, softmax turns them into weights that add up to 1, and the output for the query is the weighted sum of the values: softmax(QK<sup>T</sup>/\u221ad<sub>k</sub>)V. <strong>The numbers are toy values:</strong> each word\'s vector comes from a hash of the word plus a small position signal, and the three matrices are fixed random-looking numbers, so which word attends to which means nothing here. In a trained model all of these are learned, and real models run dozens of such heads in parallel in every layer, with vectors of thousands of dimensions.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, words = [], sel = 0, R;
+    function run() {
+      words = aiWords(f('text').value);
+      if (!words.length) words = ['type', 'a', 'sentence'];
+      if (sel >= words.length) sel = words.length - 1;
+      var causal = f('causal').checked, scale = f('scale').checked;
+      R = aiAttention(words, causal, scale);
+      var other = aiAttention(words, causal, !scale);
+      $('[data-o=toks]', box).innerHTML = words.map(function (w, i) {
+        return '<button type="button" class="pg-ai-tok t' + (i % 5) + (i === sel ? ' is-sel' : '') + '" data-i="' + i + '" aria-pressed="' + (i === sel) + '"><span>' + esc(w) + '</span><small>' + i + '</small></button>';
+      }).join('');
+      var q = R.Q[sel], row = R.A[sel];
+      $('[data-o=q]', box).innerHTML = 'Query for \u201c' + esc(words[sel]) + '\u201d: x = ' + aiVec(R.X[sel]) + '<br>q = x W<sub>Q</sub> = ' + aiVec(q);
+      $('[data-o=sh]', box).textContent = scale ? '\u00f7 \u221a4 = \u00f7 2' : 'not scaled';
+      var top = row.indexOf(Math.max.apply(null, row));
+      $('[data-o=rows]', box).innerHTML = words.map(function (w, j) {
+        var masked = R.scaled[sel][j] === -Infinity;
+        return '<tr class="' + (masked ? 'is-out' : '') + (j === top ? ' is-top' : '') + '"><td>' + esc(w) + '</td><td class="v" title="' + aiVec(R.K[j], 3) + '">' + aiVecS(R.K[j]) + '</td><td>' + aiN(R.raw[sel][j]) + '</td><td>' + (masked ? 'masked (\u2212\u221e)' : aiN(R.scaled[sel][j])) + '</td>' +
+          '<td><span class="pg-ai-wbar"><b style="width:' + (row[j] * 100).toFixed(1) + '%"></b></span> ' + aiPct(row[j]) + '</td><td class="v" title="' + aiVec(R.V[j], 3) + '">' + aiVecS(R.V[j]) + '</td></tr>';
+      }).join('');
+      var contrib = row.map(function (w, j) { return [w, j]; }).sort(function (a, b) { return b[0] - a[0]; }).slice(0, 3);
+      $('[data-o=out]', box).innerHTML = 'Output for \u201c' + esc(words[sel]) + '\u201d = \u03a3 weight \u00d7 v<sub>j</sub> = ' +
+        contrib.map(function (c) { return aiN(c[0]) + ' \u00d7 v(' + esc(words[c[1]]) + ')'; }).join(' + ') + (row.length > 3 ? ' + \u2026' : '') + ' = <strong>' + aiVec(R.O[sel]) + '</strong>';
+      var hm = '<thead><tr><th></th>' + words.map(function (w, j) { return '<th scope="col"><span>' + esc(w) + '</span></th>'; }).join('') + '</tr></thead><tbody>';
+      R.A.forEach(function (r, i) {
+        hm += '<tr class="' + (i === sel ? 'is-sel' : '') + '" data-i="' + i + '"><th scope="row">' + esc(words[i]) + '</th>' + r.map(function (w, j) {
+          var masked = R.scaled[i][j] === -Infinity;
+          return '<td class="' + (masked ? 'm' : '') + '" title="' + esc(words[i]) + ' \u2192 ' + esc(words[j]) + ': ' + aiPct(w) + '"><i style="opacity:' + (masked ? 0 : (0.06 + 0.94 * w)).toFixed(3) + '"></i><span>' + (masked ? '' : Math.round(w * 100)) + '</span></td>';
+        }).join('') + '</tr>';
+      });
+      $('[data-o=hm]', box).innerHTML = hm + '</tbody>';
+      var second = contrib[1], msg = '\u201c' + words[sel] + '\u201d attends most to \u201c' + words[top] + '\u201d (' + aiPct(row[top], 0) + ')' + (second && second[0] > 0 ? ', then \u201c' + words[second[1]] + '\u201d (' + aiPct(second[0], 0) + ')' : '') + '. Its output is that mix of the value vectors: it is what the next layer sees for \u201c' + words[sel] + '\u201d.';
+      if (causal) msg += sel < words.length - 1 ? ' The causal mask hides the ' + (words.length - 1 - sel) + ' later token' + (words.length - 1 - sel === 1 ? '' : 's') + ', as in a model that writes left to right.' : ' As the last token it can see the whole sentence even with the causal mask.';
+      if (causal && sel === 0) msg = '\u201c' + words[0] + '\u201d is the first token, so with the causal mask it can only attend to itself: 100%.';
+      var otop = Math.max.apply(null, other.A[sel]);
+      if (!(causal && sel === 0)) msg += scale ? ' Without dividing by 2 the top weight would be ' + aiPct(otop, 0) + ' instead of ' + aiPct(row[top], 0) + ': bigger scores make softmax peakier.' : ' Unscaled scores are twice as big, so softmax is peakier; scaled, the top weight would be ' + aiPct(otop, 0) + '.';
+      $('[data-o=say]', box).textContent = msg;
+    }
+    f('text').value = text0;
+    f('text').addEventListener('input', debounce(run, 200));
+    f('causal').checked = opt(box, 'causal', 'off') === 'on';
+    f('causal').addEventListener('change', run);
+    f('scale').addEventListener('change', run);
+    box.addEventListener('click', function (e) {
+      var t = e.target.closest ? e.target.closest('[data-i]') : null;
+      if (!t || !box.contains(t)) return;
+      sel = +t.getAttribute('data-i'); run();
+      if (t.tagName === 'BUTTON') { var b = $('[data-o=toks] [data-i="' + sel + '"]', box); if (b) b.focus(); }
+    });
+    sel = Math.min(3, aiWords(text0).length - 1); if (sel < 0) sel = 0;
+    run();
+  };
+
+  /* diffusion: DDPM forward noising and an oracle reverse process on a tiny image */
+  function aiSchedule(kind, T) { // beta[t] and alpha-bar[t] for t = 0..T (t = 0 is the clean image)
+    var beta = [0], ab = [1], t, b;
+    if (kind === 'cosine') { // Nichol and Dhariwal (2021), s = 0.008, betas clipped at 0.999
+      var s = 0.008, fc = function (u) { var c = Math.cos((u / T + s) / (1 + s) * Math.PI / 2); return c * c; }, f0 = fc(0);
+      for (t = 1; t <= T; t++) { b = Math.min(0.999, 1 - (fc(t) / f0) / (fc(t - 1) / f0)); beta.push(b); ab.push(ab[t - 1] * (1 - b)); }
+    } else { // Ho et al. (2020): linear from 0.0001 to 0.02
+      for (t = 1; t <= T; t++) { b = 1e-4 + (0.02 - 1e-4) * (t - 1) / (T - 1); beta.push(b); ab.push(ab[t - 1] * (1 - b)); }
+    }
+    return { beta: beta, ab: ab };
+  }
+  function aiPicture(kind) { // 24 x 24 pixels in [-1, 1], anti-aliased by 3 x 3 supersampling
+    var N = 24, img = [], BG = -0.85;
+    function poly(x, y, P) { var inside = false; for (var i = 0, j = P.length - 1; i < P.length; j = i++) { if ((P[i][1] > y) !== (P[j][1] > y) && x < (P[j][0] - P[i][0]) * (y - P[i][1]) / (P[j][1] - P[i][1]) + P[i][0]) inside = !inside; } return inside; }
+    var UPPER = [[3, 17.5], [3, 9], [6.5, 7.5], [9, 10.5], [13, 12.5], [19, 14], [22, 15.8], [22.6, 17.5]];
+    function at(x, y) {
+      if (kind === 'shoe') {
+        if (y >= 17 && y <= 19.6 && x >= 2 && x <= 23 - Math.max(0, y - 18) * 0.8) return 0.95;
+        if (poly(x, y, UPPER)) return [[8.4, 10.6], [10.3, 11.7], [12.2, 12.6]].some(function (p) { return Math.hypot(x - p[0], y - p[1]) < 0.8; }) ? -0.4 : 0.55;
+        return BG;
+      }
+      var d = Math.hypot(x - 12, y - 12);
+      if (d > 10) return BG;
+      if (Math.hypot(x - 8.5, y - 9) < 1.8 || Math.hypot(x - 15.5, y - 9) < 1.8) return BG;
+      var m = Math.hypot(x - 12, y - 11.5);
+      if (y > 13.2 && m > 4.6 && m < 6.2) return BG;
+      return 0.85;
+    }
+    for (var r = 0; r < N; r++) {
+      for (var c = 0; c < N; c++) {
+        var s = 0;
+        for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) s += at(c + (j + 0.5) / 3, r + (i + 0.5) / 3);
+        img.push(s / 9);
+      }
+    }
+    return img;
+  }
+  function aiNoise(seed, n) { var rnd = aiRng(seed), e = []; for (var i = 0; i < n; i++) e.push(aiGauss(rnd)); return e; }
+  function aiReverseStep(x, x0, sch, t, rnd) { // one DDPM step t -> t-1 with a perfect denoiser that knows x0
+    var b = sch.beta[t], abt = sch.ab[t], abp = sch.ab[t - 1], c0 = Math.sqrt(abp) * b / (1 - abt), ct = Math.sqrt(1 - b) * (1 - abp) / (1 - abt), sd = t > 1 ? Math.sqrt((1 - abp) / (1 - abt) * b) : 0;
+    return x.map(function (v, i) { return c0 * x0[i] + ct * v + (sd ? sd * aiGauss(rnd) : 0); });
+  }
+  PLAY.diffusion = function (box) {
+    var T = 1000, N = 24, PX = 5, P = N * PX, CW = 640, CH = 150;
+    var SCH = { linear: aiSchedule('linear', T), cosine: aiSchedule('cosine', T) };
+    frame(box, 'Diffusion: adding noise and taking it away', '' +
+      '<div class="play-row wrap">' +
+        aiSelect('img', 'Image', [['smiley', 'Smiley'], ['shoe', 'Shoe']], opt(box, 'image', 'smiley') === 'shoe' ? 'shoe' : 'smiley') +
+        '<label class="play-mini grow pg-ai-rng">Timestep t <span><input type="range" data-f="t" min="0" max="' + T + '" step="1" value="' + Math.max(0, Math.min(T, parseInt(opt(box, 't', '250'), 10) || 0)) + '" aria-label="Timestep t"><output data-o="t-v"></output></span></label>' +
+      '</div>' +
+      '<div class="play-row wrap">' + aiBtn('rev', 'Denoise from t = 1000') + aiBtn('noise', 'New noise', 1) + '<span class="play-hint">Click a pixel in any image to see its sum below.</span></div>' +
+      '<div class="pg-ai-panels">' +
+        '<figure>' + aiCv('x0', P, P, 'The clean image') + '<figcaption>Clean image x<sub>0</sub></figcaption></figure>' +
+        '<figure>' + aiCv('eps', P, P, 'The Gaussian noise') + '<figcaption>Noise \u03b5</figcaption></figure>' +
+        '<figure>' + aiCv('lin', P, P, 'Noisy image with the linear schedule') + '<figcaption data-o="cl">Linear schedule x<sub>t</sub></figcaption></figure>' +
+        '<figure>' + aiCv('cos', P, P, 'Noisy image with the cosine schedule') + '<figcaption data-o="cc">Cosine schedule x<sub>t</sub></figcaption></figure>' +
+      '</div>' +
+      '<div class="pg-ai-scroll"><table class="play-table pg-ai-t"><thead><tr><th>Schedule</th><th>\u03b2<sub>t</sub></th><th>\u1fb1<sub>t</sub></th><th>Signal \u221a\u1fb1<sub>t</sub></th><th>Noise \u221a(1\u2212\u1fb1<sub>t</sub>)</th><th data-o="pxh">Selected pixel</th></tr></thead><tbody data-o="rows"></tbody></table></div>' +
+      aiCv('chart', CW, CH, 'How much of the image survives at each timestep under the two schedules', 1) +
+      '<p class="pg-ai-legend"><span><i class="pg-ai-ln helm"></i>linear: signal \u221a\u1fb1<sub>t</sub></span><span><i class="pg-ai-ln kelp"></i>cosine: signal \u221a\u1fb1<sub>t</sub></span><span><i class="pg-ai-ln hull"></i>current t</span></p>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-msg">The forward process needs no learning: x<sub>t</sub> = \u221a\u1fb1<sub>t</sub> \u00b7 x<sub>0</sub> + \u221a(1 \u2212 \u1fb1<sub>t</sub>) \u00b7 \u03b5, where \u1fb1<sub>t</sub> is the product of (1 \u2212 \u03b2) over the first t steps of the schedule (T = 1,000 steps here, as in the original DDPM paper). Pixels run from \u22121 (black) to 1 (white). <strong>The reverse animation cheats:</strong> it uses the clean image to know exactly which noise to remove, a perfect denoiser. A real diffusion model never sees the clean image; a neural network is trained to predict the noise \u03b5 from x<sub>t</sub> and t, and generation runs this same reverse loop starting from pure noise, steered by a text prompt. Image models also work on a compressed latent rather than the pixels, and modern samplers need far fewer than 1,000 steps.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, cvs = {}, x0, eps, seed = 1, px = 12 * N + 12, rev = null, lastSay = 0;
+    ['x0', 'eps', 'lin', 'cos', 'chart'].forEach(function (k) { cvs[k] = $('[data-o=' + k + ']', box); });
+    var loop = aiLoop(box, function () {
+      for (var i = 0; i < 10 && rev.t > 0; i++) {
+        rev.lin = aiReverseStep(rev.lin, x0, SCH.linear, rev.t, rev.rnd);
+        rev.cos = aiReverseStep(rev.cos, x0, SCH.cosine, rev.t, rev.rnd);
+        rev.t--;
+      }
+      f('t').value = rev.t; render(Date.now() - lastSay > 1000 || rev.t === 0);
+      return rev.t > 0;
+    }, 33, function (on) { $('[data-a=rev]', box).textContent = on ? 'Stop' : 'Denoise from t = 1000'; if (!on) render(true); });
+    function forward(sch, t) { var a = Math.sqrt(sch.ab[t]), b = Math.sqrt(1 - sch.ab[t]); return x0.map(function (v, i) { return a * v + b * eps[i]; }); }
+    function paint(cv, vals, scale, c) {
+      var ctx = aiCanvas(cv, P, P); if (!ctx) return;
+      for (var i = 0; i < N * N; i++) { ctx.fillStyle = aiGray((Math.max(-1, Math.min(1, vals[i] / scale)) + 1) * 127.5); ctx.fillRect((i % N) * PX, Math.floor(i / N) * PX, PX, PX); }
+      ctx.strokeStyle = c.hull; ctx.lineWidth = 1.5; ctx.strokeRect((px % N) * PX - 0.75, Math.floor(px / N) * PX - 0.75, PX + 1.5, PX + 1.5);
+    }
+    function render(full) {
+      var t = parseInt(f('t').value, 10) || 0, c = aiColors(box), L = SCH.linear, C = SCH.cosine;
+      if (rev && rev.t !== t) rev = loop.running() ? rev : null;
+      var xl = rev ? rev.lin : forward(L, t), xc = rev ? rev.cos : forward(C, t);
+      $('[data-o=t-v]', box).textContent = t + ' of ' + T;
+      paint(cvs.x0, x0, 1, c); paint(cvs.eps, eps, 3, c); paint(cvs.lin, xl, 1, c); paint(cvs.cos, xc, 1, c);
+      $('[data-o=cl]', box).innerHTML = 'Linear schedule x<sub>' + t + '</sub>' + (rev ? ' (reverse)' : '');
+      $('[data-o=cc]', box).innerHTML = 'Cosine schedule x<sub>' + t + '</sub>' + (rev ? ' (reverse)' : '');
+      $('[data-o=pxh]', box).textContent = 'Pixel (row ' + (Math.floor(px / N) + 1) + ', column ' + (px % N + 1) + ')';
+      $('[data-o=rows]', box).innerHTML = [['Linear', L, xl], ['Cosine', C, xc]].map(function (r) {
+        var s = r[1], a = Math.sqrt(s.ab[t]), b = Math.sqrt(1 - s.ab[t]);
+        return '<tr><td>' + r[0] + '</td><td>' + (t ? aiN(s.beta[t], 4) : '\u2013') + '</td><td>' + aiN(s.ab[t], 4) + '</td><td>' + aiN(a, 3) + '</td><td>' + aiN(b, 3) + '</td><td>' +
+          (rev ? aiN(r[2][px], 2) + ' (reverse chain)' : aiN(a, 2) + ' \u00d7 ' + aiN(x0[px], 2) + ' + ' + aiN(b, 2) + ' \u00d7 ' + aiN(eps[px], 2) + ' = ' + aiN(r[2][px], 2)) + '</td></tr>';
+      }).join('');
+      var ctx = aiCanvas(cvs.chart, CW, CH);
+      if (ctx) {
+        var l = 40, rgt = CW - 18, top = 10, bot = CH - 26;
+        ctx.strokeStyle = c['line-soft']; ctx.lineWidth = 1; ctx.font = '11px ' + c.font; ctx.fillStyle = c['ink-3'];
+        for (var g = 0; g <= 4; g++) { var y = bot - g / 4 * (bot - top); ctx.beginPath(); ctx.moveTo(l, y); ctx.lineTo(rgt, y); ctx.stroke(); ctx.textAlign = 'right'; ctx.fillText(aiN(g / 4, 2), l - 5, y + 4); }
+        ctx.textAlign = 'center';
+        for (g = 0; g <= T; g += 200) ctx.fillText(String(g), l + g / T * (rgt - l), bot + 14);
+        ctx.fillText('timestep t', (l + rgt) / 2, CH - 2);
+        [[L, c.helm], [C, c.kelp]].forEach(function (p) {
+          ctx.strokeStyle = p[1]; ctx.lineWidth = 2.2; ctx.beginPath();
+          for (var u = 0; u <= T; u += 5) { var yy = bot - Math.sqrt(p[0].ab[u]) * (bot - top), xx = l + u / T * (rgt - l); if (u) ctx.lineTo(xx, yy); else ctx.moveTo(xx, yy); }
+          ctx.stroke();
+          ctx.fillStyle = p[1]; ctx.beginPath(); ctx.arc(l + t / T * (rgt - l), bot - Math.sqrt(p[0].ab[t]) * (bot - top), 4, 0, 7); ctx.fill();
+        });
+        ctx.strokeStyle = c.hull; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(l + t / T * (rgt - l), top); ctx.lineTo(l + t / T * (rgt - l), bot); ctx.stroke();
+      }
+      if (!full) return;
+      lastSay = Date.now();
+      var sl = Math.sqrt(L.ab[t]), sc = Math.sqrt(C.ab[t]), msg;
+      if (rev) msg = rev.t === 0 ? 'Done: after 1,000 reverse steps both chains land exactly on the clean image. With a perfect denoiser the schedule hardly matters; with a real, imperfect one, the cosine schedule\'s gentler start makes the early steps easier to learn.' :
+        'Reverse step ' + (T - t) + ' of 1,000 (now at t = ' + t + '): each step predicts the noise in x<sub>t</sub>, removes a little of it and adds back a smaller amount of fresh noise, so the image emerges gradually.';
+      else if (t === 0) msg = 't = 0 is the clean image: nothing added yet.';
+      else {
+        msg = 'At t = ' + t + ' the linear schedule keeps ' + aiN(sl, 2) + ' of the image and mixes in ' + aiN(Math.sqrt(1 - L.ab[t]), 2) + ' of noise; the cosine schedule keeps ' + aiN(sc, 2) + ' and mixes in ' + aiN(Math.sqrt(1 - C.ab[t]), 2) + '. ';
+        if (sl > 0.9 && sc > 0.9) msg += 'Early steps add very little noise, so both images are still clear.';
+        else if (sl < 0.05 && sc < 0.05) msg += 'Both are now essentially pure noise: this is where generation starts.';
+        else if (sl < 0.15 && sc > 0.25) msg += 'The linear schedule has already all but destroyed the image while cosine still keeps some: linear wastes its last few hundred steps on near-pure noise, which is why the cosine schedule was proposed.';
+        else if (sc > sl) msg += 'Cosine destroys the image more evenly over the 1,000 steps; linear destroys it faster in the middle.';
+        else msg += 'Both are partway: drag on and watch where each one loses the shape.';
+      }
+      var say = $('[data-o=say]', box); say.innerHTML = msg; say.className = 'play-result' + (rev && rev.t === 0 ? ' ok' : '');
+    }
+    function setImage() { x0 = aiPicture(f('img').value); }
+    f('img').addEventListener('change', function () { loop.stop(); rev = null; setImage(); render(true); });
+    f('t').addEventListener('input', function () { loop.stop(); rev = null; render(true); });
+    $('[data-a=noise]', box).addEventListener('click', function () { loop.stop(); rev = null; seed++; eps = aiNoise(seed * 131, N * N); render(true); });
+    $('[data-a=rev]', box).addEventListener('click', function () {
+      if (loop.running()) { loop.stop(); return; }
+      var start = T; f('t').value = start;
+      rev = { t: start, lin: forward(SCH.linear, start), cos: forward(SCH.cosine, start), rnd: aiRng(seed * 977 + 5) };
+      render(true); loop.start();
+    });
+    ['x0', 'eps', 'lin', 'cos'].forEach(function (k) {
+      cvs[k].addEventListener('click', function (e) {
+        var p = aiAt(cvs[k], e, P, P); if (!p) return;
+        px = Math.max(0, Math.min(N - 1, Math.floor(p.y / PX))) * N + Math.max(0, Math.min(N - 1, Math.floor(p.x / PX)));
+        render(true);
+      });
+    });
+    aiOnTheme(box, function () { render(false); });
+    setImage(); eps = aiNoise(seed * 131, N * N); render(true);
+  };
+
+  /* sampling: temperature, top-k, top-p and min-p on a next-token distribution */
+  var AI_NEXT = [ // made-up logits for the token after "These trail shoes run"
+    [' small', 3.1], [' true', 2.8], [' large', 2.3], [' big', 1.9], [' narrow', 1.6], [' half', 1.1], [' well', 0.9],
+    [' fast', 0.6], [' wide', 0.5], [' great', 0.2], [' smoothly', -0.4], [' out', -0.8], [' hot', -1.3], [' purple', -2.6], [' banana', -3.6]
+  ];
+  function aiFilter(logits, temp, topK, topP, minP) { // temperature, then top-k, then top-p, then min-p
+    var n = logits.length, i, keep = [], why = [], probs;
+    for (i = 0; i < n; i++) { keep.push(true); why.push(''); }
+    if (temp <= 0) { // greedy: only the most likely token survives
+      var best = 0; for (i = 1; i < n; i++) if (logits[i] > logits[best]) best = i;
+      probs = logits.map(function (l, j) { return j === best ? 1 : 0; });
+      for (i = 0; i < n; i++) if (i !== best) { keep[i] = false; why[i] = 'T = 0'; }
+    } else probs = aiSoftmax(logits.map(function (l) { return l / temp; }));
+    var order = probs.map(function (p, j) { return j; }).sort(function (a, b) { return probs[b] - probs[a] || a - b; });
+    function renorm() { var s = 0; for (var j = 0; j < n; j++) if (keep[j]) s += probs[j]; return s; }
+    if (topK > 0) order.forEach(function (j, r) { if (r >= topK && keep[j]) { keep[j] = false; why[j] = 'top-k'; } });
+    var cum = [], s = renorm(), acc = 0;
+    if (topP < 1) {
+      order.forEach(function (j) {
+        if (!keep[j]) return;
+        if (acc >= topP - 1e-12) { keep[j] = false; why[j] = 'top-p'; } else { acc += probs[j] / s; cum[j] = acc; }
+      });
+    }
+    if (minP > 0) {
+      var pmax = 0; for (i = 0; i < n; i++) if (keep[i] && probs[i] > pmax) pmax = probs[i];
+      for (i = 0; i < n; i++) if (keep[i] && probs[i] < minP * pmax) { keep[i] = false; why[i] = 'min-p'; }
+    }
+    s = renorm();
+    var fin = probs.map(function (p, j) { return keep[j] && s ? p / s : 0; });
+    return { temp: probs, final: fin, keep: keep, why: why, order: order, cum: cum };
+  }
+  function aiDraw(final, r) { var acc = 0; for (var i = 0; i < final.length; i++) { acc += final[i]; if (r < acc) return i; } for (i = final.length - 1; i >= 0; i--) if (final[i] > 0) return i; return 0; }
+  function aiEntropy(p) { var h = 0; p.forEach(function (x) { if (x > 0) h -= x * Math.log2(x); }); return h; }
+  PLAY.sampling = function (box) {
+    var t0 = Math.max(0, Math.min(2, parseFloat(opt(box, 'temperature', '1'))));
+    if (!isFinite(t0)) t0 = 1;
+    var base = aiSoftmax(AI_NEXT.map(function (x) { return x[1]; }));
+    frame(box, 'Choosing the next token', '' +
+      '<p class="pg-ai-prompt">These trail shoes run <span data-o="last">\u2026</span></p>' +
+      '<div class="play-row wrap">' +
+        aiRange('temp', 'Temperature', 0, 2, 0.05, t0) +
+        aiSelect('k', 'Top-k', [['0', 'off'], ['1', '1'], ['2', '2'], ['3', '3'], ['5', '5'], ['10', '10']], '0') +
+        aiRange('p', 'Top-p', 0.05, 1, 0.05, 1) +
+        aiRange('minp', 'Min-p', 0, 0.5, 0.01, 0) +
+      '</div>' +
+      '<div class="play-row wrap"><span class="play-hint">Presets:</span>' +
+        '<button type="button" class="play-btn ghost sm" data-preset="0,0,1,0">Greedy</button>' +
+        '<button type="button" class="play-btn ghost sm" data-preset="0.7,0,0.9,0">Focused (T 0.7, top-p 0.9)</button>' +
+        '<button type="button" class="play-btn ghost sm" data-preset="1,0,1,0">Plain sampling (T 1)</button>' +
+        '<button type="button" class="play-btn ghost sm" data-preset="1.5,0,1,0.1">Creative (T 1.5, min-p 0.1)</button>' +
+      '</div>' +
+      '<div class="pg-ai-scroll"><table class="play-table pg-ai-t pg-ai-samp"><thead><tr><th>Token</th><th>Logit</th><th>At T = 1</th><th>After temperature</th><th>Final probability</th><th>Drawn</th></tr></thead><tbody data-o="rows"></tbody></table></div>' +
+      '<p class="pg-ai-eq" data-o="ent"></p>' +
+      '<div class="play-row wrap">' + aiBtn('s1', 'Sample 1') + aiBtn('s20', 'Sample 20', 1) + aiBtn('s100', 'Sample 100', 1) + aiBtn('clear', 'Clear', 1) + '</div>' +
+      '<p class="pg-ai-runs" data-o="runs"></p>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-msg">A language model ends every step with a score (logit) for every token in its vocabulary, about 128,000 of them for Llama 3; this shows 15 made-up candidates and ignores the rest. Softmax turns logits divided by the temperature into probabilities: below 1 sharpens the distribution, above 1 flattens it, and 0 means always take the top token (greedy). Top-k keeps the k most likely tokens, top-p keeps the smallest set whose probabilities add up to p, and min-p drops tokens less likely than min-p times the top token\'s probability. The survivors are rescaled to add up to 100% and one is drawn at random. They are applied here in that order; serving engines differ slightly in order and defaults. Changing a setting clears the tally.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, tally = [], runs = [], drawn = 0, D;
+    function settings() { return { T: parseFloat(f('temp').value), k: parseInt(f('k').value, 10) || 0, p: parseFloat(f('p').value), m: parseFloat(f('minp').value) }; }
+    function run() {
+      var s = settings();
+      D = aiFilter(AI_NEXT.map(function (x) { return x[1]; }), s.T, s.k, s.p, s.m);
+      $('[data-o=temp-v]', box).textContent = s.T === 0 ? '0 (greedy)' : aiN(s.T, 2);
+      $('[data-o=p-v]', box).textContent = s.p >= 1 ? '1 (off)' : aiN(s.p, 2);
+      $('[data-o=minp-v]', box).textContent = s.m <= 0 ? '0 (off)' : aiN(s.m, 2);
+      var max = Math.max.apply(null, D.final.concat(D.temp));
+      $('[data-o=rows]', box).innerHTML = D.order.map(function (i) {
+        var tok = AI_NEXT[i][0], out = !D.keep[i];
+        return '<tr class="' + (out ? 'is-out' : '') + '"><td><code>' + aiTokHtml(tok) + '</code></td><td>' + aiN(AI_NEXT[i][1], 1) + '</td><td>' + aiPct(base[i]) + '</td><td>' + aiPct(D.temp[i]) +
+          (D.cum[i] != null ? ' <small>(cumulative ' + aiPct(D.cum[i], 0) + ')</small>' : '') + '</td>' +
+          '<td><span class="pg-ai-wbar"><b style="width:' + (D.final[i] / max * 100).toFixed(1) + '%"></b></span> ' + (out ? '<span class="pg-ai-why">removed by ' + D.why[i] + '</span>' : aiPct(D.final[i])) + '</td>' +
+          '<td>' + (tally[i] ? tally[i] + (drawn ? ' <small>(' + aiPct(tally[i] / drawn, 0) + ')</small>' : '') : '') + '</td></tr>';
+      }).join('');
+      var kept = D.keep.filter(Boolean).length, H = aiEntropy(D.final);
+      $('[data-o=ent]', box).textContent = kept + ' of ' + AI_NEXT.length + ' tokens can be drawn. Entropy ' + aiN(H, 2) + ' bits, like choosing evenly among ' + aiN(Math.pow(2, H), 1) + ' tokens.';
+      var top = D.order[0], msg = [];
+      if (s.T === 0) msg.push('Temperature 0 is greedy decoding: \u201c' + AI_NEXT[top][0].trim() + '\u201d every time, so every reply to the same prompt is identical.');
+      else if (Math.abs(s.T - 1) > 0.001) msg.push('Temperature ' + aiN(s.T, 2) + ' divides every logit by ' + aiN(s.T, 2) + ', which ' + (s.T < 1 ? 'stretches the gaps: \u201c' : 'shrinks the gaps: \u201c') + AI_NEXT[top][0].trim() + '\u201d goes from ' + aiPct(base[top], 0) + ' to ' + aiPct(D.temp[top], 0) + '.');
+      else msg.push('Temperature 1 leaves the model\'s probabilities as they are.');
+      var by = function (w) { return D.why.filter(function (x) { return x === w; }).length; };
+      if (s.k > 0 && by('top-k')) msg.push('Top-k ' + s.k + ' removed ' + by('top-k') + '.');
+      if (s.p < 1 && by('top-p')) msg.push('Top-p ' + aiN(s.p, 2) + ' kept the most likely tokens until they added up to ' + aiN(s.p, 2) + ' and removed ' + by('top-p') + ' more.');
+      if (s.m > 0 && by('min-p')) msg.push('Min-p ' + aiN(s.m, 2) + ' removed ' + by('min-p') + ' below ' + aiPct(s.m * D.temp[top], 1) + ' (' + aiN(s.m, 2) + ' \u00d7 the top token).');
+      if (kept > 1 && kept < AI_NEXT.length) msg.push('The ' + kept + ' survivors are rescaled to add up to 100%.');
+      if (drawn) {
+        var most = 0; tally.forEach(function (c, i) { if ((c || 0) > (tally[most] || 0)) most = i; });
+        msg.push('So far ' + drawn + ' draw' + (drawn === 1 ? '' : 's') + ' gave ' + (function (d) { return d === 1 ? '1 token' : d + ' different tokens'; })(tally.filter(Boolean).length) + '; \u201c' + AI_NEXT[most][0].trim() + '\u201d came up ' + tally[most] + ' times (' + aiPct(tally[most] / drawn, 0) + ', expected ' + aiPct(D.final[most], 0) + ' with these settings).');
+      }
+      $('[data-o=say]', box).textContent = msg.join(' ');
+    }
+    function sample(n) {
+      for (var i = 0; i < n; i++) {
+        var j = aiDraw(D.final, Math.random());
+        tally[j] = (tally[j] || 0) + 1; drawn++;
+        runs.push(j);
+      }
+      runs = runs.slice(-12);
+      var last = runs[runs.length - 1];
+      $('[data-o=last]', box).innerHTML = '<mark>' + esc(AI_NEXT[last][0].trim()) + '</mark>';
+      $('[data-o=runs]', box).innerHTML = '<span class="play-hint">Last draws:</span> ' + runs.map(function (j) { return '<span class="pg-ai-pill">' + esc(AI_NEXT[j][0].trim()) + '</span>'; }).join(' ');
+      run();
+    }
+    function clear() { tally = []; runs = []; drawn = 0; $('[data-o=last]', box).textContent = '\u2026'; $('[data-o=runs]', box).innerHTML = ''; }
+    function changed() { if (drawn) clear(); run(); }
+    ['temp', 'p', 'minp'].forEach(function (n) { f(n).addEventListener('input', changed); });
+    f('k').addEventListener('change', changed);
+    $('[data-a=s1]', box).addEventListener('click', function () { sample(1); });
+    $('[data-a=s20]', box).addEventListener('click', function () { sample(20); });
+    $('[data-a=s100]', box).addEventListener('click', function () { sample(100); });
+    $('[data-a=clear]', box).addEventListener('click', function () { clear(); run(); });
+    $all('[data-preset]', box).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var v = b.getAttribute('data-preset').split(',');
+        f('temp').value = v[0]; f('k').value = v[1]; f('p').value = v[2]; f('minp').value = v[3];
+        clear(); run();
+      });
+    });
+    run();
+  };
+
+  /* vram: memory needed to serve a model (weights, KV cache, overhead) */
+  var AI_MODELS = { // published configurations: parameters (billions), layers, KV heads, head dimension
+    'llama-1b': { name: 'Llama 3.2 1B', p: 1.23, layers: 16, kv: 8, hd: 64 },
+    'llama-8b': { name: 'Llama 3.1 8B', p: 8.03, layers: 32, kv: 8, hd: 128 },
+    'llama-70b': { name: 'Llama 3.1 or 3.3 70B', p: 70.6, layers: 80, kv: 8, hd: 128 },
+    'llama-405b': { name: 'Llama 3.1 405B', p: 405, layers: 126, kv: 8, hd: 128 },
+    'mixtral': { name: 'Mixtral 8x7B (MoE)', p: 46.7, active: 12.9, layers: 32, kv: 8, hd: 128 },
+    'qwen-30b': { name: 'Qwen3-30B-A3B (MoE)', p: 30.5, active: 3.3, layers: 48, kv: 4, hd: 128 },
+    'qwen-235b': { name: 'Qwen3-235B-A22B (MoE)', p: 235, active: 22, layers: 94, kv: 4, hd: 128 }
+  };
+  var AI_GPUS = [ // [name, usable GB, how many can share one model, short name]
+    ['Consumer GPU, 24 GB', 24, 2, 'a 24 GB consumer GPU'], ['NVIDIA H100, 80 GB', 80, 8, 'an H100'],
+    ['Mac with 128 GB unified memory (about 96 GB usable by the GPU by default)', 96, 1, 'a 128 GB Mac'],
+    ['NVIDIA H200, 141 GB', 141, 8, 'an H200'], ['NVIDIA B200, 192 GB', 192, 8, 'a B200'], ['NVIDIA B300, 288 GB', 288, 8, 'a B300']
+  ];
+  var AI_OVER = { share: 0.1, fixed: 1e9 }; // the overhead assumption: 10% of weights and KV cache, plus 1 GB
+  function aiVram(m, wBytes, kvBytes, ctx, seqs) { // all results in bytes
+    var weights = m.p * 1e9 * wBytes, perTok = 2 * m.layers * m.kv * m.hd * kvBytes, kv = perTok * ctx * seqs, over = AI_OVER.share * (weights + kv) + AI_OVER.fixed;
+    return { weights: weights, perTok: perTok, perSeq: perTok * ctx, kv: kv, over: over, total: weights + kv + over };
+  }
+  function aiFit(r, gb, maxN) { // GPUs needed, rounded up to 1, 2, 4 or 8 for tensor parallelism
+    var need = r.total / (gb * 1e9), n = 1;
+    while (n < need && n < maxN) n *= 2;
+    if (n < need) return { n: 0, need: Math.ceil(need) };
+    var room = Math.floor(((n * gb * 1e9 - AI_OVER.fixed) / (1 + AI_OVER.share) - r.weights) / r.perSeq);
+    return { n: n, fill: r.total / (n * gb * 1e9), room: room };
+  }
+  function aiGB(b) { var g = b / 1e9; return (g >= 100 ? aiN(g, 0) : g >= 10 ? aiN(g, 1) : aiN(g, 2)) + ' GB'; }
+  PLAY.vram = function (box) {
+    var ALIAS = { '1b': 'llama-1b', '8b': 'llama-8b', '70b': 'llama-70b', '405b': 'llama-405b', moe: 'mixtral' };
+    var p0 = opt(box, 'preset', 'llama-8b'); p0 = ALIAS[p0] || p0; if (!AI_MODELS[p0]) p0 = 'llama-8b';
+    var CTX = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
+    function num(name, label, min, step) { return '<label class="play-mini">' + label + ' <input class="play-input num" type="number" data-f="' + name + '" min="' + min + '" step="' + step + '"></label>'; }
+    frame(box, 'How much GPU memory does serving a model need?', '' +
+      '<div class="play-row wrap">' +
+        aiSelect('model', 'Model', Object.keys(AI_MODELS).map(function (k) { return [k, AI_MODELS[k].name]; }).concat([['custom', 'Custom']]), p0) +
+        aiSelect('wp', 'Weights', [['2', 'FP16 / BF16 (2 bytes)'], ['1', 'FP8 or INT8 (1 byte)'], ['0.5', 'INT4 or FP4 (half a byte)']], opt(box, 'weights', '2')) +
+        aiSelect('kp', 'KV cache', [['2', 'FP16 / BF16 (2 bytes)'], ['1', 'FP8 (1 byte)']], '2') +
+        aiSelect('ctx', 'Context per sequence', CTX.map(function (c) { return [c, (c / 1024) + 'K tokens (' + aiInt(c) + ')']; }), opt(box, 'context', '8192')) +
+        aiSelect('seq', 'Concurrent sequences', [1, 2, 4, 8, 16, 32, 64, 128, 256].map(function (n) { return [n, String(n)]; }), opt(box, 'sequences', '1')) +
+      '</div>' +
+      '<div class="sd-grid">' + num('p', 'Parameters (billions)', 0.1, 0.1) + num('layers', 'Layers', 1, 1) + num('kv', 'KV heads', 1, 1) + num('hd', 'Head dimension', 16, 8) + '</div>' +
+      '<div class="pg-ai-stack" data-o="stack" role="img"></div>' +
+      '<p class="pg-ai-legend"><span><i class="pg-ai-sw w"></i>weights</span><span><i class="pg-ai-sw k"></i>KV cache</span><span><i class="pg-ai-sw o"></i>overhead (assumed)</span></p>' +
+      '<div class="pg-ai-scroll"><table class="play-table sd-calc"><thead><tr><th>Part</th><th>Memory</th><th>How</th></tr></thead><tbody data-o="rows"></tbody></table></div>' +
+      '<p class="play-label">Where it fits</p>' +
+      '<div class="pg-ai-scroll"><table class="play-table pg-ai-t pg-ai-gpus"><thead><tr><th>Hardware</th><th>Fits?</th><th>How full</th></tr></thead><tbody data-o="gpus"></tbody></table></div>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-msg">Weights = parameters \u00d7 bytes per parameter. The KV cache stores a key and a value vector for every token of every sequence in every layer: 2 \u00d7 layers \u00d7 KV heads \u00d7 head dimension \u00d7 bytes, per token. Overhead is <strong>an assumption here</strong> (10% of weights and KV cache, plus 1 GB) for activations, the CUDA context and fragmentation; real engines differ, and vLLM, for example, takes 90% of the GPU by default and fills what is left after the weights with KV cache blocks. GB means 10<sup>9</sup> bytes, and usable memory is a little below each card\'s label. Several GPUs are counted as 1, 2, 4 or 8 because tensor parallelism splits a model in powers of two; the 24 GB card is allowed two. The model numbers are from the published configurations; parameter counts are rounded.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); };
+    function fill(k) { var m = AI_MODELS[k]; if (!m) return; f('p').value = m.p; f('layers').value = m.layers; f('kv').value = m.kv; f('hd').value = m.hd; }
+    function model() {
+      var k = f('model').value, m = AI_MODELS[k] || {};
+      function v(n, d) { var x = parseFloat(f(n).value); return isFinite(x) && x > 0 ? x : d; }
+      return { name: k === 'custom' ? 'Your model' : m.name, p: v('p', 8), layers: Math.round(v('layers', 32)), kv: Math.round(v('kv', 8)), hd: Math.round(v('hd', 128)), active: k === 'custom' ? 0 : m.active };
+    }
+    function run() {
+      var m = model(), wb = parseFloat(f('wp').value), kb = parseFloat(f('kp').value), ctx = parseInt(f('ctx').value, 10), seqs = parseInt(f('seq').value, 10);
+      var r = aiVram(m, wb, kb, ctx, seqs), scale = Math.max(r.total, 1);
+      var st = $('[data-o=stack]', box);
+      st.innerHTML = [['w', r.weights], ['k', r.kv], ['o', r.over]].map(function (p) { return '<span class="' + p[0] + '" style="width:' + (p[1] / scale * 100).toFixed(2) + '%"></span>'; }).join('') + '<strong>' + aiGB(r.total) + '</strong>';
+      st.setAttribute('aria-label', 'Total ' + aiGB(r.total) + ': weights ' + aiGB(r.weights) + ', KV cache ' + aiGB(r.kv) + ', overhead ' + aiGB(r.over));
+      var wName = { 2: '2 bytes', 1: '1 byte', 0.5: 'half a byte' };
+      $('[data-o=rows]', box).innerHTML = [
+        ['Weights', aiGB(r.weights), aiN(m.p, m.p < 10 ? 2 : 1) + ' billion parameters \u00d7 ' + wName[wb] + (m.active ? '; all ' + m.p + ' billion must be loaded even though only ' + m.active + ' billion are active for each token' : '')],
+        ['KV cache per token', aiInt(r.perTok) + ' bytes', '2 (key and value) \u00d7 ' + m.layers + ' layers \u00d7 ' + m.kv + ' KV heads \u00d7 ' + m.hd + ' dimensions \u00d7 ' + wName[kb] + (r.perTok >= 1024 ? ' = ' + aiN(r.perTok / 1024, 0) + ' KiB' : '')],
+        ['KV cache per sequence', aiGB(r.perSeq), 'per token \u00d7 ' + aiInt(ctx) + ' tokens'],
+        ['KV cache in total', aiGB(r.kv), 'per sequence \u00d7 ' + seqs + ' concurrent sequence' + (seqs === 1 ? '' : 's')],
+        ['Overhead (assumed)', aiGB(r.over), '10% of weights and KV cache, plus 1 GB'],
+        ['Total', '<strong>' + aiGB(r.total) + '</strong>', 'weights + KV cache + overhead']
+      ].map(function (x) { return '<tr><td>' + x[0] + '</td><td>' + x[1] + '</td><td>' + x[2] + '</td></tr>'; }).join('');
+      var fits = [];
+      $('[data-o=gpus]', box).innerHTML = AI_GPUS.map(function (g) {
+        var q = aiFit(r, g[1], g[2]), txt, cls;
+        if (q.n === 1) { txt = 'Yes, on one'; cls = 'ok'; fits.push(g[3]); }
+        else if (q.n) { txt = 'On ' + q.n + ' together'; cls = 'mid'; }
+        else { txt = g[2] === 1 ? 'No' : 'No, needs about ' + q.need + (g[2] >= 8 ? ' (several servers)' : ''); cls = 'bad'; }
+        var bar = q.n ? '<span class="pg-ai-fill ' + cls + '"><b style="width:' + Math.min(100, q.fill * 100).toFixed(1) + '%"></b></span> ' + aiPct(q.fill, 0) + (q.room > seqs ? ' <small>(room for about ' + aiInt(q.room) + ' sequences at this length)</small>' : '') : '<span class="pg-ai-fill bad"><b style="width:100%"></b></span> over';
+        return '<tr class="' + cls + '"><td>' + esc(g[0]) + '</td><td>' + txt + '</td><td>' + bar + '</td></tr>';
+      }).join('');
+      var msg = m.name + ' with ' + { 2: '16-bit', 1: '8-bit', 0.5: '4-bit' }[wb] + ' weights needs ' + aiGB(r.weights) + ' for the weights alone. ';
+      msg += 'Each token of context costs ' + (r.perTok >= 1024 * 1024 ? aiN(r.perTok / 1048576, 2) + ' MiB' : aiN(r.perTok / 1024, 0) + ' KiB') + ' of KV cache, so ' + seqs + ' \u00d7 ' + aiInt(ctx) + ' tokens add ' + aiGB(r.kv) + ' (' + (r.kv / r.total < 0.01 ? 'under 1%' : aiPct(r.kv / r.total, 0)) + ' of the total ' + aiGB(r.total) + '). ';
+      if (r.kv > r.weights) msg += 'The KV cache is now bigger than the model: long contexts and many users are what fill GPUs. ';
+      if (m.active) msg += 'Mixture of experts saves compute, not memory: every expert must be loaded. ';
+      msg += fits.length ? 'The smallest single device that holds it is ' + fits[0] + '.' : 'No single device listed can hold it: use lower precision, a shorter context, fewer sequences, or several GPUs.';
+      $('[data-o=say]', box).textContent = msg;
+    }
+    f('model').addEventListener('change', function () { if (f('model').value !== 'custom') fill(f('model').value); run(); });
+    ['p', 'layers', 'kv', 'hd'].forEach(function (n) { f(n).addEventListener('input', debounce(function () { f('model').value = 'custom'; run(); }, 150)); });
+    ['wp', 'kp', 'ctx', 'seq'].forEach(function (n) { f(n).addEventListener('change', run); });
+    fill(p0); run();
+  };
+
+  /* chunking: split a document for retrieval, then search it with BM25, a toy semantic score and RRF */
+  var AI_DOC = '# Ridgeline WP trail running shoe\n\n' +
+    '## Overview\n\nThe Ridgeline WP is a waterproof trail running shoe for wet, rocky and muddy routes. A breathable membrane keeps your feet dry in rain and puddles, and the sticky rubber sole grips on slippery rock.\n\n' +
+    'It weighs 310 grams per shoe in a men\'s UK 9, with a 6 mm drop and a rock plate under the forefoot.\n\n' +
+    '## Specifications\n\n- Upper: recycled mesh with a waterproof membrane\n- Sole: sticky rubber with 5 mm lugs\n- Weight: 310 g (men\'s UK 9), 265 g (women\'s UK 5)\n- Drop: 6 mm (heel 30 mm, forefoot 24 mm)\n- Sizes: UK 3 to 13, in regular and wide fits\n\n' +
+    '## Sizing and fit\n\nThe Ridgeline fits snug through the midfoot and the toe box. Most customers find it runs small, so we suggest ordering half a size up. If you have wide feet, choose the wide fit.\n\n' +
+    '## Care\n\nBrush off dried mud and rinse the shoes with cold water. Do not put them in a washing machine or a tumble dryer. Stuff them with newspaper and let them dry away from radiators.\n\n' +
+    '## Delivery and returns\n\nDelivery is free on orders over a small minimum. You can return unworn shoes within 30 days for a full refund or an exchange.\n\n' +
+    '## Reviews\n\n' +
+    '### Great grip, a bit tight (4 stars)\n\nBrilliant traction on wet rocks and mud. They felt tight at first, so I swapped them for half a size bigger and now they are perfect.\n\n' +
+    '### Dry feet all winter (5 stars)\n\nI ran through streams and heavy rain and my socks stayed dry. The cushioning is firm but comfortable on long runs.\n\n' +
+    '### Not for wide feet (2 stars)\n\nThe toe box is narrow and pinched my little toes after an hour. I returned them for a refund.\n';
+  var AI_STOP = Object.create(null);
+  'a about after all an and any are as at be been but by can could do does did for from get got had has have how i if in into is it its me my no now of on or our so than that the their them then there these they this to too up us was we were what when where which who will with would you your'.split(' ').forEach(function (w) { AI_STOP[w] = 1; });
+  function aiStem(w) { // a crude plural stemmer: shoes -> shoe, lugs -> lug, boxes -> box
+    if (w.length > 4 && /ies$/.test(w)) return w.slice(0, -3) + 'y';
+    if (/(ss|us|is)$/.test(w)) return w;
+    if (w.length > 4 && /(x|z|ch|sh)es$/.test(w)) return w.slice(0, -2);
+    if (w.length > 3 && /s$/.test(w)) return w.slice(0, -1);
+    return w;
+  }
+  function aiTerms(text) { return (String(text).toLowerCase().replace(/'s\b/g, '').match(/[a-z0-9]+/g) || []).filter(function (w) { return !AI_STOP[w]; }).map(aiStem); }
+  var AI_SYN = Object.create(null); // a tiny synonym table: each word maps to a concept
+  [['small', 'small tight snug narrow pinched pinch smaller little'], ['big', 'big bigger large larger roomy wide loose'],
+    ['size', 'size sizing fit fits fitting'], ['wet', 'waterproof water wet rain dry puddles streams membrane leak'],
+    ['grip', 'grip grips traction lugs slippery slip rubber sole'], ['comfort', 'comfortable comfort cushioning cushioned soft firm'],
+    ['refund', 'return returns returned refund exchange swap swapped money'], ['weight', 'weight weigh weighs heavy light grams g'],
+    ['clean', 'clean wash washing rinse brush mud muddy care dirty'], ['delivery', 'delivery deliver shipping ship arrive post'],
+    ['foot', 'foot feet toe toes midfoot heel forefoot'], ['cold', 'winter cold warm snow']
+  ].forEach(function (g) { g[1].split(' ').forEach(function (w) { AI_SYN[aiStem(w)] = g[0]; }); });
+  function aiConcepts(terms) { var v = Object.create(null); terms.forEach(function (t) { var k = AI_SYN[t] || t; v[k] = (v[k] || 0) + 1; }); return v; }
+  function aiCosine(a, b) {
+    var dot = 0, na = 0, nb = 0, k;
+    for (k in a) { na += a[k] * a[k]; if (b[k]) dot += a[k] * b[k]; }
+    for (k in b) nb += b[k] * b[k];
+    return na && nb ? dot / Math.sqrt(na * nb) : 0;
+  }
+  function aiBm25(docs, query, k1, b) { // docs and query are arrays of terms; returns score and per-term parts
+    var N = docs.length, avg = docs.reduce(function (s, d) { return s + d.length; }, 0) / Math.max(1, N), df = Object.create(null), q = [];
+    docs.forEach(function (d) { var seen = Object.create(null); d.forEach(function (t) { if (!seen[t]) { seen[t] = 1; df[t] = (df[t] || 0) + 1; } }); });
+    query.forEach(function (t) { if (q.indexOf(t) < 0) q.push(t); });
+    return docs.map(function (d) {
+      var tf = Object.create(null), parts = [], score = 0;
+      d.forEach(function (t) { tf[t] = (tf[t] || 0) + 1; });
+      q.forEach(function (t) {
+        if (!tf[t]) return;
+        var idf = Math.log(1 + (N - df[t] + 0.5) / (df[t] + 0.5)), s = idf * tf[t] * (k1 + 1) / (tf[t] + k1 * (1 - b + b * d.length / (avg || 1)));
+        parts.push([t, s]); score += s;
+      });
+      return { score: score, parts: parts };
+    });
+  }
+  function aiRrf(lists, k) { // reciprocal rank fusion of ranked lists of ids
+    var s = Object.create(null), from = Object.create(null);
+    lists.forEach(function (l, li) { l.forEach(function (d, r) { s[d] = (s[d] || 0) + 1 / (k + r + 1); (from[d] = from[d] || [])[li] = r + 1; }); });
+    return Object.keys(s).map(Number).sort(function (a, b) { return s[b] - s[a] || a - b; }).map(function (d) { return { d: d, s: s[d], ranks: from[d] }; });
+  }
+  function aiChunkChars(text, size, overlap) {
+    var out = [], step = Math.max(1, size - overlap);
+    for (var s = 0; s < text.length; s += step) { var e = Math.min(text.length, s + size); out.push({ s: s, e: e }); if (e >= text.length) break; }
+    return out;
+  }
+  function aiChunkWords(text, size, overlap) {
+    var w = [], re = /\S+/g, m, out = [], step = Math.max(1, size - overlap);
+    while ((m = re.exec(text))) w.push([m.index, m.index + m[0].length]);
+    for (var i = 0; i < w.length; i += step) { var j = Math.min(w.length, i + size); out.push({ s: w[i][0], e: w[j - 1][1] }); if (j >= w.length) break; }
+    return out;
+  }
+  var AI_SEPS = [/\n[ \t]*\n\s*/g, /\n\s*/g, /[.!?]["')\]]?\s+/g, /\s+/g]; // paragraph, line, sentence, word
+  function aiSplit(text, s, e, size, level) { // spans no longer than size, splitting at the coarsest separator that works
+    if (e - s <= size) return e > s ? [{ s: s, e: e }] : [];
+    if (level >= AI_SEPS.length) { var hard = []; for (var p = s; p < e; p += size) hard.push({ s: p, e: Math.min(e, p + size) }); return hard; }
+    var re = new RegExp(AI_SEPS[level].source, 'g'), sub = text.slice(s, e), parts = [], last = 0, m;
+    while ((m = re.exec(sub))) {
+      var kl = level === 2 ? m[0].length - /\s*$/.exec(m[0])[0].length : 0;
+      if (m.index + kl > last) parts.push([last, m.index + kl]);
+      last = m.index + m[0].length;
+    }
+    if (last < sub.length) parts.push([last, sub.length]);
+    if (parts.length <= 1) return aiSplit(text, s, e, size, level + 1);
+    var out = [];
+    parts.forEach(function (q) { out = out.concat(aiSplit(text, s + q[0], s + q[1], size, level + 1)); });
+    return out;
+  }
+  function aiPack(pieces, size, overlap) { // join neighbouring pieces up to size, repeating trailing pieces up to overlap
+    var out = [], cur = [];
+    pieces.forEach(function (p) {
+      if (cur.length && p.e - cur[0].s > size) {
+        out.push({ s: cur[0].s, e: cur[cur.length - 1].e });
+        var keep = [];
+        for (var i = cur.length - 1; i >= 0; i--) { if (cur[cur.length - 1].e - cur[i].s <= overlap && p.e - cur[i].s <= size) keep.unshift(cur[i]); else break; }
+        cur = keep;
+      }
+      cur.push(p);
+    });
+    if (cur.length) out.push({ s: cur[0].s, e: cur[cur.length - 1].e });
+    return out;
+  }
+  function aiChunkRecursive(text, size, overlap) { return aiPack(aiSplit(text, 0, text.replace(/\s+$/, '').length, size, 0), size, overlap); }
+  function aiChunkHeadings(text, size, overlap) { // one chunk per section, each carrying its heading path
+    var heads = [], re = /^(#{1,6})[ \t]+(.*)$/gm, m, out = [], trail = [];
+    while ((m = re.exec(text))) heads.push({ s: m.index, level: m[1].length, title: m[2].trim(), body: m.index + m[0].length });
+    if (!heads.length || heads[0].s > 0) heads.unshift({ s: 0, level: 0, title: '', body: 0 });
+    heads.forEach(function (h, i) {
+      var e = i + 1 < heads.length ? heads[i + 1].s : text.length;
+      trail = trail.filter(function (t) { return t.level < h.level; });
+      if (h.level) trail.push(h);
+      if (!text.slice(h.body, e).trim()) return;
+      while (e > h.s && /\s/.test(text.charAt(e - 1))) e--;
+      var path = trail.map(function (t) { return t.title; }).join(' \u203a ');
+      var parts = e - h.s <= size ? [{ s: h.s, e: e }] : aiPack(aiSplit(text, h.s, e, size, 0), size, overlap);
+      parts.forEach(function (c) { c.path = path; out.push(c); });
+    });
+    return out;
+  }
+  PLAY.chunking = function (box) {
+    var STRATS = [['chars', 'Fixed size, characters'], ['words', 'Fixed size, words'], ['recursive', 'Recursive (paragraph, then sentence)'], ['heading', 'By heading']];
+    var s0 = opt(box, 'strategy', 'chars'); if (!STRATS.some(function (x) { return x[0] === s0; })) s0 = 'chars';
+    var QS = ['do they run small?', 'are they waterproof?', 'how do I clean them?', 'can I get a refund?', 'how heavy are they?'];
+    frame(box, 'Chunking a document for retrieval', '' +
+      '<label class="play-mini">Document (edit it or paste your own) <textarea class="play-input pg-ai-src" rows="6" data-f="doc"></textarea></label>' +
+      '<div class="play-row wrap">' + aiBtn('sample', 'Restore the sample', 1) + '</div>' +
+      '<div class="play-row wrap">' +
+        aiSelect('strat', 'Strategy', STRATS, s0) +
+        aiRange('size', 'Chunk size', 100, 1500, 50, 300) +
+        aiRange('ov', 'Overlap', 0, 50, 5, 10) +
+      '</div>' +
+      '<p class="pg-ai-eq" data-o="stats"></p>' +
+      '<div class="pg-ai-two wide">' +
+        '<div><p class="play-label">The document, chunk by chunk <span class="play-hint">(alternating colours; overlaps in yellow; outlined: the top hybrid result)</span></p><div class="pg-ai-doc" data-o="doc"></div></div>' +
+        '<div><p class="play-label">Chunks</p><ol class="pg-ai-clist" data-o="list"></ol></div>' +
+      '</div>' +
+      '<p class="play-label">Search the chunks</p>' +
+      '<div class="play-row wrap"><label class="play-mini grow">Query <input class="play-input" data-f="q" maxlength="200"></label></div>' +
+      '<div class="db-presets">' + QS.map(function (q) { return '<button type="button" class="play-btn ghost sm" data-q="' + esc(q) + '">' + esc(q) + '</button>'; }).join('') + '</div>' +
+      '<div class="play-cols three" data-o="res"></div>' +
+      '<p class="play-result" data-o="say" aria-live="polite"></p>' +
+      '<p class="play-msg">Fixed-size chunking cuts every N characters or words, wherever that falls; recursive chunking splits at paragraphs first and only falls back to lines, sentences and words for pieces that are still too big, then packs neighbours together up to the size; heading chunking keeps each section whole and adds its heading path to the text that is searched. Overlap repeats the end of one chunk at the start of the next so a fact cut in two still appears whole somewhere. <strong>What is simplified:</strong> sizes are characters or words, not model tokens (tokens are estimated as characters \u00f7 4); BM25 is the standard formula (k1 = 1.2, b = 0.75) over just these chunks, with lower-casing, a stop-word list and a crude plural stemmer; the \u201csemantic\u201d score is not an embedding model but word overlap after mapping words through a hand-written table of about 80 words in a dozen groups of synonyms, which only hints at how embeddings match meaning rather than spelling; reciprocal rank fusion uses k = 60 as is common.</p>');
+    var f = function (n) { return $('[data-f=' + n + ']', box); }, sizes = { chars: 300, words: 50 }, chunks = [], text = '';
+    function unit() { return f('strat').value === 'words' ? 'words' : 'chars'; }
+    function setSlider() {
+      var u = unit(), el = f('size');
+      if (u === 'words') { el.min = 20; el.max = 250; el.step = 5; } else { el.min = 100; el.max = 1500; el.step = 50; }
+      el.value = sizes[u];
+    }
+    function chunk() {
+      text = f('doc').value.replace(/\r\n?/g, '\n');
+      var st = f('strat').value, size = parseInt(f('size').value, 10), ov = Math.round(size * (parseInt(f('ov').value, 10) || 0) / 100);
+      sizes[unit()] = size;
+      $('[data-o=size-v]', box).textContent = size + (unit() === 'words' ? ' words' : ' chars');
+      $('[data-o=ov-v]', box).textContent = f('ov').value + '% = ' + ov + (unit() === 'words' ? ' words' : ' chars');
+      chunks = st === 'words' ? aiChunkWords(text, size, ov) : st === 'recursive' ? aiChunkRecursive(text, size, ov) : st === 'heading' ? aiChunkHeadings(text, size, ov) : aiChunkChars(text, size, ov);
+      chunks.forEach(function (c, i) {
+        c.i = i; c.text = text.slice(c.s, c.e);
+        c.terms = aiTerms((c.path ? c.path + '\n' : '') + c.text);
+        c.words = (c.text.match(/\S+/g) || []).length;
+      });
+      var lens = chunks.map(function (c) { return c.e - c.s; }), covered = lens.reduce(function (a, b) { return a + b; }, 0), useful = text.replace(/\s+$/, '').length;
+      var cut = chunks.filter(function (c) { return (c.s > 0 && /\w/.test(text.charAt(c.s - 1)) && /\w/.test(text.charAt(c.s))) || (c.e < text.length && /\w/.test(text.charAt(c.e - 1)) && /\w/.test(text.charAt(c.e))); }).length;
+      $('[data-o=stats]', box).textContent = chunks.length ? chunks.length + ' chunks, ' + aiInt(Math.round(covered / chunks.length)) + ' characters on average (shortest ' + Math.min.apply(null, lens) + ', longest ' + Math.max.apply(null, lens) + '). ' +
+        (covered > useful ? 'Overlap repeats ' + aiPct((covered - useful) / Math.max(1, useful), 0) + ' of the text. ' : '') + (cut ? cut + ' chunk' + (cut === 1 ? '' : 's') + ' start or end in the middle of a word.' : 'No chunk cuts a word in half.') : 'The document is empty.';
+      search();
+    }
+    function search() {
+      var q = f('q').value, qt = aiTerms(q), res = $('[data-o=res]', box), say = $('[data-o=say]', box), hits = [];
+      var bm = aiBm25(chunks.map(function (c) { return c.terms; }), qt, 1.2, 0.75), qc = aiConcepts(qt);
+      chunks.forEach(function (c, i) { c.bm = bm[i]; c.sem = aiCosine(qc, aiConcepts(c.terms)); });
+      var byBm = chunks.filter(function (c) { return c.bm.score > 0; }).sort(function (a, b) { return b.bm.score - a.bm.score || a.i - b.i; }).map(function (c) { return c.i; });
+      var bySem = chunks.filter(function (c) { return c.sem > 0; }).sort(function (a, b) { return b.sem - a.sem || a.i - b.i; }).map(function (c) { return c.i; });
+      var fused = aiRrf([byBm, bySem], 60);
+      if (fused.length) hits = [fused[0].d];
+      function li(i, extra, how) { var c = chunks[i]; return '<li><strong>Chunk ' + (i + 1) + '</strong> ' + extra + '<br><span class="play-hint">' + snippet(c, qt, how) + '</span></li>'; }
+      if (!qt.length) {
+        res.innerHTML = '';
+        say.className = 'play-result'; say.textContent = q.trim() ? 'Every word in that query is a stop word; try a more specific query.' : 'Type a query or pick one above to see which chunks keyword, semantic and hybrid search would return.';
+      } else {
+        res.innerHTML =
+          '<div class="play-col"><p class="play-col-title">Keyword (BM25)</p><ol class="pg-ai-rank">' + (byBm.slice(0, 3).map(function (i, r) {
+            return li(i, aiN(chunks[i].bm.score, 2) + (r === 0 ? '<br><small>' + chunks[i].bm.parts.map(function (p) { return esc(p[0]) + ' ' + aiN(p[1], 2); }).join(' + ') + '</small>' : ''), 'word');
+          }).join('') || '<li class="miss">No chunk contains a query word</li>') + '</ol></div>' +
+          '<div class="play-col"><p class="play-col-title">Semantic (toy)</p><ol class="pg-ai-rank">' + (bySem.slice(0, 3).map(function (i) { return li(i, 'similarity ' + aiN(chunks[i].sem, 2), 'concept'); }).join('') || '<li class="miss">Nothing related</li>') + '</ol></div>' +
+          '<div class="play-col"><p class="play-col-title">Hybrid (RRF, k = 60)</p><ol class="pg-ai-rank">' + (fused.slice(0, 3).map(function (x) {
+            var parts = x.ranks.map(function (r) { return r ? '1/(60+' + r + ')' : null; }).filter(Boolean);
+            return li(x.d, aiN(x.s, 4) + '<br><small>' + parts.join(' + ') + (x.ranks[0] ? '' : ', keyword missed it') + (x.ranks[1] ? '' : ', semantic missed it') + '</small>', 'concept');
+          }).join('') || '<li class="miss">No results</li>') + '</ol></div>';
+        var msg = '', b0 = byBm[0], s0b = bySem[0];
+        if (b0 == null && s0b == null) msg = 'No chunk shares a word or a synonym with the query.';
+        else {
+          if (b0 != null) msg += 'Keyword search ranks chunk ' + (b0 + 1) + ' first, because it contains ' + chunks[b0].bm.parts.map(function (p) { return '\u201c' + p[0] + '\u201d'; }).join(' and ') + ' (rarer words score more). ';
+          else msg += 'Keyword search finds nothing: no chunk contains these exact words. ';
+          if (s0b != null && s0b !== b0) msg += 'The toy semantic score prefers chunk ' + (s0b + 1) + ', which matches the meaning through synonyms rather than the exact words. ';
+          else if (s0b != null) msg += 'The toy semantic score agrees. ';
+          msg += 'Fusing the two rankings, chunk ' + (fused[0].d + 1) + ' comes first with ' + aiN(fused[0].s, 4) + '.';
+          if (chunks[fused[0].d].path) msg += ' Its heading path, \u201c' + chunks[fused[0].d].path + '\u201d, was searched along with its text.';
+        }
+        say.className = 'play-result'; say.textContent = msg;
+      }
+      renderDoc(hits);
+    }
+    function snippet(c, qt, how) { // about 70 characters around the first matching word, which is marked
+      var want = Object.create(null), re = /[A-Za-z0-9']+/g, m, hit = null;
+      qt.forEach(function (t) { want[how === 'word' ? t : (AI_SYN[t] || t)] = 1; });
+      while ((m = re.exec(c.text))) {
+        var t = aiStem(m[0].toLowerCase().replace(/'s$/, ''));
+        if (want[how === 'word' ? t : (AI_SYN[t] || t)]) { hit = m; break; }
+      }
+      if (!hit) return esc(preview(c, 70));
+      var a = Math.max(0, hit.index - 30), b = Math.min(c.text.length, hit.index + hit[0].length + 40);
+      return (a ? '\u2026' : '') + esc(c.text.slice(a, hit.index).replace(/\s+/g, ' ')) + '<mark>' + esc(hit[0]) + '</mark>' + esc(c.text.slice(hit.index + hit[0].length, b).replace(/\s+/g, ' ')) + (b < c.text.length ? '\u2026' : '');
+    }
+    function preview(c, n) { var t = c.text.replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '\u2026' : t; }
+    function renderDoc(hits) {
+      var pts = [0, text.length];
+      chunks.forEach(function (c) { pts.push(c.s, c.e); });
+      pts = pts.filter(function (v, i, a) { return a.indexOf(v) === i; }).sort(function (a, b) { return a - b; });
+      var html = '', starts = Object.create(null);
+      chunks.forEach(function (c) { if (!(c.s in starts)) starts[c.s] = c.i; });
+      for (var k = 0; k + 1 < pts.length; k++) {
+        var a = pts[k], b = pts[k + 1], cov = chunks.filter(function (c) { return c.s <= a && c.e >= b; });
+        if (a in starts) html += '<sup class="pg-ai-cn' + (hits.indexOf(starts[a]) >= 0 ? ' hit' : '') + '">' + (starts[a] + 1) + '</sup>';
+        var seg = esc(text.slice(a, b));
+        if (!cov.length) html += seg;
+        else html += '<span class="pg-ai-ck ' + (cov.length > 1 ? 'ov' : 'c' + (cov[0].i % 2)) + (cov.some(function (c) { return hits.indexOf(c.i) >= 0; }) ? ' hit' : '') + '">' + seg + '</span>';
+      }
+      $('[data-o=doc]', box).innerHTML = html;
+      $('[data-o=list]', box).innerHTML = chunks.map(function (c) {
+        var len = c.e - c.s;
+        return '<li class="' + (hits.indexOf(c.i) >= 0 ? 'hit' : '') + '"><strong>' + (c.i + 1) + '.</strong> ' + aiInt(len) + ' chars, ' + c.words + ' words, \u2248' + Math.ceil(len / 4) + ' tokens' +
+          (c.path ? '<br><small>' + esc(c.path) + '</small>' : '') + '<br><span class="play-hint">' + esc(preview(c, 60)) + '</span></li>';
+      }).join('');
+    }
+    f('doc').value = AI_DOC;
+    f('q').value = opt(box, 'query', QS[0]);
+    setSlider();
+    f('strat').addEventListener('change', function () { setSlider(); chunk(); });
+    f('size').addEventListener('input', chunk);
+    f('ov').addEventListener('input', chunk);
+    f('doc').addEventListener('input', debounce(chunk, 300));
+    f('q').addEventListener('input', debounce(search, 200));
+    $('[data-a=sample]', box).addEventListener('click', function () { f('doc').value = AI_DOC; chunk(); });
+    $all('[data-q]', box).forEach(function (b) { b.addEventListener('click', function () { f('q').value = b.getAttribute('data-q'); search(); }); });
+    chunk();
+  };
+
+  /* ==========================================================================
+     Software Lifecycle track: reqlint (requirement quality checker) and
+     gatesim (pipeline quality gate simulator)
+     ========================================================================== */
+  var LC_REQ_PRESETS = {
+    bad: ['Weak requirements', [
+      'CC-01 The pickup page should be fast and user-friendly.',
+      'CC-02 The system shall send the pickup code and refund the customer if needed.',
+      'CC-03 Pickup points shall be displayed as appropriate.',
+      'CC-04 The pickup service shall be highly available.',
+      'CC-05 Customers can choose a locker or a store etc.',
+      'CC-06 The pickup code shall be secure and easy to use.'
+    ]],
+    mixed: ['A mixed draft', [
+      'CC-FR-001 The checkout shall display up to 10 pickup points nearest to the delivery postcode, sorted by distance.',
+      'CC-FR-002 When the customer selects a pickup point, the checkout should quickly show the collection date.',
+      'CC-FR-004 When a parcel is scanned in at the pickup point, the system shall send the customer a pickup code by email and push notification within 5 minutes.',
+      'CC-FR-006 If a parcel is not collected, the system shall return it to the warehouse and/or refund the customer.',
+      'CC-NFR-001 Pickup point search shall be fast under load.',
+      'CC-NFR-004 The pickup point selector shall meet WCAG 2.2 level AA.',
+      'CC-UR-01 As a customer, I want to choose a pickup point near me at checkout, so that I can collect my order when it suits me.'
+    ]],
+    good: ['Baselined requirements', [
+      'CC-FR-001 The checkout shall display up to 10 pickup points nearest to the delivery postcode, sorted by distance.',
+      'CC-FR-002 When the customer selects a pickup point, the checkout shall show the earliest collection date.',
+      'CC-FR-003 If a pickup point has no free capacity on the expected arrival date, then the checkout shall not offer it.',
+      'CC-FR-005 While a parcel is awaiting collection, the system shall hold it for 7 days.',
+      'CC-FR-007 Where an order contains age-restricted items, the system shall require an ID check at collection.',
+      'CC-NFR-001 Pickup point search shall respond within 300 ms at the 95th percentile at 200 requests per second.',
+      'CC-NFR-002 pickup-api shall be available 99.9% of each calendar month.'
+    ]]
+  };
+  var LC_WEAK = [
+    ['fast', 'say how fast: "within 300 ms at the 95th percentile"'], ['quick', 'give a time limit'], ['quickly', 'give a time limit'],
+    ['slow', 'give a measurable limit'], ['user-friendly', 'name a usability measure: "a first-time customer completes it in under 2 minutes without help"'],
+    ['easy', 'name a usability measure or remove it'], ['easily', 'name a usability measure or remove it'], ['simple', 'say what makes it simple, or remove it'],
+    ['intuitive', 'replace with a usability test result'], ['flexible', 'say which change must be possible and how fast'], ['robust', 'say which failures it must survive'],
+    ['efficient', 'give a resource or time budget'], ['efficiently', 'give a resource or time budget'], ['adequate', 'state the threshold'],
+    ['appropriate', 'say exactly when or what'], ['as appropriate', 'say exactly when or what'], ['as needed', 'state the condition'], ['if needed', 'state the condition'],
+    ['if possible', 'decide: either it is required or it is not'], ['where possible', 'decide: either it is required or it is not'],
+    ['approximately', 'give a tolerance: "300 ms plus or minus 10%"'], ['about', 'give an exact value or a tolerance'], ['around', 'give an exact value or a tolerance'],
+    ['several', 'give a number'], ['some', 'give a number or a list'], ['many', 'give a number'], ['few', 'give a number'], ['various', 'list them'],
+    ['minimal', 'give a maximum value'], ['optimal', 'state the measure and the target'], ['optimise', 'state the measure and the target'], ['optimize', 'state the measure and the target'],
+    ['seamless', 'describe the behaviour you can test'], ['highly', 'give the number: "99.9% of each calendar month"'], ['secure', 'name the threat and the control, or cite a security standard'],
+    ['scalable', 'give the load it must handle'], ['reliable', 'give an availability or error-rate target'], ['modern', 'remove it or name the standard'],
+    ['state-of-the-art', 'remove it or name the standard'], ['best', 'state the measure'], ['better', 'state the measure and the baseline'], ['sufficient', 'state the threshold'],
+    ['reasonable', 'state the threshold'], ['normal', 'define normal: which load, which data'], ['etc', 'list every item: "etc." hides scope'],
+    ['and so on', 'list every item'], ['tbd', 'resolve it before the baseline (G2)'], ['tbc', 'resolve it before the baseline (G2)'], ['support', 'say what the system does: display, store, accept, reject'],
+    ['handle', 'say what the system does in that case'], ['user friendly', 'name a usability measure']
+  ];
+  var LC_NFR = /\b(respond|response|latency|performance|perform|available|availability|uptime|secure|security|scal\w*|load|concurrent|throughput|accessib\w*|usab\w*|reliab\w*|fast|quick\w*|slow|highly)\b/i;
+  var LC_MEASURE = /\d+(\.\d+)?\s*(ms|milliseconds?|s\b|seconds?|minutes?|hours?|days?|working days|%|percent|requests?|rps|users|characters|level\s+aa?a?|th percentile)|\bwcag\s*\d|\blevel\s+aa?a?\b/i;
+  var LC_VERBS = '(send|display|show|store|return|refund|notify|create|delete|update|log|record|allow|reject|hold|issue|book|calculate|validate|require|offer|email|cancel|print|label)';
+
+  function lcEars(t) {
+    var s = t.toLowerCase();
+    if (/^as an? [^,]+,?\s+i want\b/.test(s)) return ['story', 'User story'];
+    var lead = s.match(/^(where|while|when|if)\b/), clauses = (s.match(/(^|,\s*)(where|while|when|if)\b/g) || []).length;
+    if (!/\bshall\b/.test(s)) return ['free', 'Not EARS'];
+    if (lead && clauses > 1) return ['complex', 'Complex'];
+    if (!lead) return /^[^,]{2,80}?\bshall\b/.test(s) ? ['ubiquitous', 'Ubiquitous'] : ['free', 'Not EARS'];
+    return { where: ['optional', 'Optional feature'], while: ['state', 'State-driven'], when: ['event', 'Event-driven'], 'if': ['unwanted', 'Unwanted behaviour'] }[lead[1]];
+  }
+  function lcLint(line) {
+    var raw = line.trim(), id = '', text = raw, m = raw.match(/^([A-Z][A-Z0-9]*(?:[-_][A-Z0-9]+)*[-_]?\d+)\s*[:.\u2013-]?\s+(.+)$/);
+    if (m) { id = m[1]; text = m[2]; }
+    var low = ' ' + text.toLowerCase().replace(/[.,;:!?()"]/g, ' ') + ' ', issues = [], weakFound = [];
+    var ears = lcEars(text);
+    function add(sev, msg) { issues.push([sev, msg]); }
+    if (ears[0] === 'story') {
+      if (!/\bso that\b/i.test(text)) add('warn', 'User story without "so that": say why the user wants it.');
+      add('info', 'A user story is a placeholder for a conversation. Add acceptance criteria or derive "shall" requirements before the baseline.');
+    } else {
+      var modal = text.match(/\b(should|may|might|could|can|will|must)\b/i);
+      if (!/\bshall\b/i.test(text)) add('err', modal ? '"' + modal[1].toLowerCase() + '" is not an obligation: write "shall" so it is clear the requirement is mandatory.' : 'No "shall": state it as an obligation, for example "The checkout shall ...".');
+      var shalls = (text.match(/\bshall\b/gi) || []).length;
+      if (shalls > 1) add('err', 'Two "shall"s: this is two requirements in one. Split it so each can be traced and tested on its own.');
+      if (/\band\/or\b/i.test(text)) add('err', '"and/or" is ambiguous: decide whether both, either or one of them is required.');
+      else {
+        var after = text.split(/\bshall\b/i)[1] || '';
+        if (new RegExp('\\band\\s+(the\\s+)?' + LC_VERBS + '\\b', 'i').test(after)) add('warn', 'Two actions joined by "and": consider two requirements, each with its own test.');
+        if (new RegExp('\\bor\\s+(the\\s+)?' + LC_VERBS + '\\b', 'i').test(after)) add('warn', 'Alternatives joined by "or": say which one, or when each applies.');
+      }
+      if (ears[0] === 'unwanted' && !/,\s*then\b/i.test(text)) add('warn', 'EARS unwanted behaviour reads "If <trigger>, then the <system> shall <response>": add "then".');
+      if (ears[0] === 'free') add('warn', 'Does not follow an EARS pattern. Start with "The <system> shall", "When", "While", "If ..., then" or "Where".');
+      if (/\bshall\s+be\s+\w+(ed|en)\b(?!\s+by\b)/i.test(text)) add('info', 'Passive voice: name the system or actor that is responsible.');
+    }
+    LC_WEAK.forEach(function (w) {
+      var re = new RegExp('(^|\\s)' + w[0].replace(/[-/]/g, '\\$&') + '(\\s|$)');
+      if (re.test(low) && weakFound.every(function (f) { return f.indexOf(w[0]) === -1 && w[0].indexOf(f) === -1; })) {
+        weakFound.push(w[0]); add('warn', 'Weak word "' + w[0] + '": ' + w[1] + '.');
+      }
+    });
+    if (ears[0] !== 'story' && LC_NFR.test(text) && !LC_MEASURE.test(text)) add('err', 'Quality requirement without a measurable value: add a number and a unit (ms, %, requests per second, days, a WCAG level) so it can be tested.');
+    if (ears[0] !== 'story' && /\bshall\b/i.test(text) && /\b(it|they|this)\b/i.test(text.split(/\bshall\b/i)[0].split(',').pop())) add('info', 'Pronoun as the subject: name the system or actor explicitly.');
+    var words = text.split(/\s+/).length;
+    if (words > 40) add('warn', 'Long requirement (' + words + ' words): long sentences usually hide several requirements.');
+    if (/\b(always|never)\b/i.test(text)) add('info', '"always" or "never": confirm it is meant literally and can be tested.');
+    var score = 100;
+    issues.forEach(function (i) { score -= i[0] === 'err' ? 25 : i[0] === 'warn' ? 10 : 3; });
+    var marked = esc(text);
+    weakFound.forEach(function (w) {
+      marked = marked.replace(new RegExp('(^|[^A-Za-z-])(' + w.replace(/[-/]/g, '\\$&') + ')(?=[^A-Za-z-]|$)', 'gi'), '$1<mark class="lc-weak">$2</mark>');
+    });
+    return { id: id, text: text, html: marked, ears: ears, issues: issues, score: Math.max(0, score) };
+  }
+
+  PLAY.reqlint = function (box) {
+    var start = opt(box, 'preset', 'bad');
+    if (!LC_REQ_PRESETS[start]) start = 'bad';
+    frame(box, 'Requirement quality checker', '' +
+      '<div class="db-presets">' + Object.keys(LC_REQ_PRESETS).map(function (k) {
+        return '<button type="button" class="play-btn ghost sm" data-p="' + k + '" aria-pressed="' + (k === start) + '">' + esc(LC_REQ_PRESETS[k][0]) + '</button>';
+      }).join('') + '</div>' +
+      '<label class="play-label" for="' + id('rl') + '">Requirements, one per line (an ID such as CC-FR-001 at the start is optional)</label>' +
+      '<textarea class="play-input code lc-req-input" rows="7" spellcheck="false" data-f="reqs" id="pg-rl-' + uid + '"></textarea>' +
+      '<p class="play-result" data-o="sum"></p>' +
+      '<ol class="lc-req-list" data-o="list"></ol>' +
+      '<p class="play-msg">The checks follow the requirement-quality rules in ISO/IEC/IEEE 29148 and the EARS patterns (ubiquitous, event-driven, state-driven, unwanted behaviour, optional feature, complex). They are heuristics: a clean score means the wording is testable, not that the requirement is right. Errors cost 25 points, warnings 10, notes 3.</p>');
+    var ta = $('[data-f=reqs]', box);
+    function run() {
+      var lines = ta.value.split('\n').filter(function (l) { return l.trim(); });
+      var res = lines.map(lcLint), clean = 0, errs = 0, warns = 0;
+      res.forEach(function (r) {
+        var e = r.issues.filter(function (i) { return i[0] === 'err'; }).length, w = r.issues.filter(function (i) { return i[0] === 'warn'; }).length;
+        if (e) errs++; else if (w) warns++; else clean++;
+      });
+      var sum = $('[data-o=sum]', box);
+      sum.className = 'play-result' + (errs ? ' bad' : warns ? '' : ' ok');
+      sum.innerHTML = res.length ? '<strong>' + res.length + ' requirement' + (res.length === 1 ? '' : 's') + ':</strong> ' + clean + ' ready to baseline, ' + warns + ' with warnings, ' + errs + ' with errors. ' +
+        (errs || warns ? 'Fix the errors before the requirements baseline (G2).' : 'This set is worded well enough to baseline at G2.') : '';
+      $('[data-o=list]', box).innerHTML = res.map(function (r) {
+        var cls = r.score >= 90 ? 'ok' : r.score >= 60 ? 'mid' : 'bad';
+        return '<li class="lc-req ' + cls + '"><div class="lc-req-head">' + (r.id ? '<code>' + esc(r.id) + '</code>' : '') +
+          '<span class="lc-badge ears-' + r.ears[0] + '">' + esc(r.ears[1]) + '</span><span class="lc-score">' + r.score + '/100</span></div>' +
+          '<p class="lc-req-text">' + r.html + '</p>' +
+          (r.issues.length ? '<ul class="lc-issues">' + r.issues.map(function (i) {
+            return '<li class="' + i[0] + '"><strong>' + (i[0] === 'err' ? 'Error' : i[0] === 'warn' ? 'Warning' : 'Note') + '</strong> ' + esc(i[1]) + '</li>';
+          }).join('') + '</ul>' : '<p class="lc-clean">No problems found: singular, verifiable and in an EARS pattern.</p>') + '</li>';
+      }).join('');
+    }
+    function load(k) {
+      ta.value = LC_REQ_PRESETS[k][1].join('\n');
+      $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-p') === k ? 'true' : 'false'); });
+      run();
+    }
+    $all('[data-p]', box).forEach(function (b) { b.addEventListener('click', function () { load(b.getAttribute('data-p')); }); });
+    ta.addEventListener('input', debounce(function () {
+      $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+      run();
+    }, 200));
+    load(start);
+  };
+
+  var LC_GATE_PRESETS = {
+    clean: ['Clean change', { tests: 0, cov: 86, vulns: 0, secret: false, reviews: 1, type: 'normal', err: 0.3, p95: 240 }],
+    coverage: ['Low coverage', { tests: 0, cov: 72, vulns: 0, secret: false, reviews: 1, type: 'normal', err: 0.3, p95: 240 }],
+    vuln: ['Critical vulnerability', { tests: 0, cov: 88, vulns: 1, secret: false, reviews: 1, type: 'normal', err: 0.3, p95: 240 }],
+    canary: ['Bad canary', { tests: 0, cov: 84, vulns: 0, secret: false, reviews: 2, type: 'normal', err: 2.4, p95: 410 }],
+    emergency: ['Emergency fix', { tests: 0, cov: 61, vulns: 0, secret: false, reviews: 1, type: 'emergency', err: 0.4, p95: 250 }]
+  };
+  PLAY.gatesim = function (box) {
+    var start = opt(box, 'preset', 'clean');
+    if (!LC_GATE_PRESETS[start]) start = 'clean';
+    frame(box, 'Pipeline quality gate simulator', '' +
+      '<div class="db-presets">' + Object.keys(LC_GATE_PRESETS).map(function (k) {
+        return '<button type="button" class="play-btn ghost sm" data-p="' + k + '" aria-pressed="' + (k === start) + '">' + esc(LC_GATE_PRESETS[k][0]) + '</button>';
+      }).join('') + '</div>' +
+      '<div class="sd-grid">' +
+        '<label class="play-mini">Failing unit tests <input class="play-input num" type="number" min="0" step="1" data-f="tests"></label>' +
+        '<label class="play-mini">Coverage on new code (%) <input class="play-input num" type="number" min="0" max="100" step="1" data-f="cov"></label>' +
+        '<label class="play-mini">New critical or high vulnerabilities <input class="play-input num" type="number" min="0" step="1" data-f="vulns"></label>' +
+        '<label class="play-mini">Code owner approvals <input class="play-input num" type="number" min="0" max="5" step="1" data-f="reviews"></label>' +
+        '<label class="play-mini">Change type <select class="play-select" data-f="type"><option value="standard">Standard (pre-approved)</option><option value="normal">Normal</option><option value="emergency">Emergency</option></select></label>' +
+        '<label class="play-mini">Canary error rate (%) <input class="play-input num" type="number" min="0" step="0.1" data-f="err"></label>' +
+        '<label class="play-mini">Canary p95 latency (ms) <input class="play-input num" type="number" min="0" step="10" data-f="p95"></label>' +
+        '<label class="play-mini lc-check"><span>Secret found in the diff</span><input type="checkbox" data-f="secret"></label>' +
+      '</div>' +
+      '<svg class="ld-chart lc-pipe" viewBox="0 0 720 150" role="img" aria-label="The change moving through the pipeline gates" data-o="pipe"></svg>' +
+      '<p class="play-result" data-o="res"></p>' +
+      '<table class="play-table lc-gates"><thead><tr><th>Gate</th><th>Rule</th><th>Result</th><th>Why, and what unblocks it</th></tr></thead><tbody data-o="rows"></tbody></table>' +
+      '<p class="play-msg">The rules mirror the shop\'s pipeline for <code>pickup-api</code>: tests must pass, at least 80% coverage on new code, no new critical or high vulnerabilities or secrets, one code-owner approval, and an automated canary that compares the new version with the baseline (error rate 0.3%, p95 budget 300 ms). An emergency change keeps the safety gates but turns coverage into a warning and asks for a review afterwards. Real pipelines use the same idea with more checks.</p>');
+    var F = {};
+    ['tests', 'cov', 'vulns', 'reviews', 'type', 'err', 'p95', 'secret'].forEach(function (k) { F[k] = $('[data-f=' + k + ']', box); });
+    function num(k) { var v = parseFloat(F[k].value); return isFinite(v) ? v : 0; }
+    function set(p) {
+      Object.keys(p).forEach(function (k) { if (k === 'secret') F[k].checked = p[k]; else F[k].value = p[k]; });
+    }
+    function run() {
+      var tests = num('tests'), cov = num('cov'), vulns = num('vulns'), reviews = num('reviews'), type = F.type.value, err = num('err'), p95 = num('p95'), secret = F.secret.checked;
+      var emerg = type === 'emergency', G = [];
+      function g(name, short, rule, ok, warn, why, fix) { G.push({ name: name, short: short, rule: rule, st: ok ? (warn ? 'warn' : 'pass') : 'fail', why: why, fix: fix }); }
+      g('Build, lint and unit tests', 'Tests', 'Build succeeds, lint clean, 0 failing tests', tests === 0, false,
+        tests ? tests + ' unit test' + (tests === 1 ? '' : 's') + ' failing.' : 'All tests pass.', 'Fix the code or the test, then push again.');
+      var covOk = cov >= 80 || emerg;
+      g('Coverage on new code', 'Coverage', 'At least 80% of new lines covered', covOk, emerg && cov < 80,
+        cov >= 80 ? cov + '% of new code is covered.' : emerg ? cov + '% is below 80%, allowed for an emergency change.' : cov + '% of new code is covered, below the 80% threshold.',
+        cov >= 80 ? '' : emerg ? 'Open a follow-up ticket to add the missing tests within two working days.' : 'Add tests for the new branches. Old code does not count against you.');
+      g('Security scans', 'Security', 'No new critical or high vulnerabilities, no secrets', vulns === 0 && !secret, false,
+        (vulns ? vulns + ' new critical or high vulnerabilit' + (vulns === 1 ? 'y' : 'ies') + ' in dependencies or code. ' : '') + (secret ? 'A secret was found in the diff. ' : '') + (!vulns && !secret ? 'SAST, dependency and secret scans are clean.' : ''),
+        secret ? 'Remove the secret, rotate it (it is compromised once pushed) and load it from the secret store.' : vulns ? 'Upgrade the dependency or fix the code. A documented, time-limited exception needs the security champion.' : '');
+      g('Code owner review', 'Review', 'At least 1 approval from a code owner', reviews >= 1, false,
+        reviews >= 1 ? reviews + ' approval' + (reviews === 1 ? '' : 's') + ' from code owners.' : 'No approving review yet.', 'Ask a code owner to review. Small pull requests get reviewed faster.');
+      g('Merge queue', 'Merge', 'Tests pass again on top of the latest main', tests === 0, false, tests === 0 ? 'Rebased onto main and re-tested.' : 'Not merged while tests fail.', 'Fix the failing tests.');
+      g('Build, sign and scan image', 'Image', 'Image built once, signed, no critical findings', vulns === 0, false, vulns === 0 ? 'Image signed, SBOM attached, scan clean.' : 'The image scan repeats the vulnerability finding.', 'Fix the vulnerability, then rebuild.');
+      g('Staging: smoke and contract tests', 'Staging', 'Smoke and contract tests pass in staging', tests === 0, false, 'Deployed to staging. Smoke tests and the Pickup API v2 contract tests pass.', '');
+      var chOk = type === 'standard' || reviews >= 1;
+      g('Change approval', 'Change', type === 'standard' ? 'Standard change: pre-approved' : type === 'emergency' ? 'Emergency: 1 approval, review afterwards' : 'Normal change: peer review plus automated record', chOk, emerg,
+        type === 'standard' ? 'Pre-approved change type, recorded automatically.' : emerg ? 'Emergency change approved by one person. A review is due within two working days.' : reviews >= 1 ? 'Peer-reviewed. The change record was created by the pipeline.' : 'No approval recorded.',
+        emerg ? 'Hold the post-change review and add the missing tests.' : 'Get a code owner approval.');
+      var errOk = err <= 1 && err <= 0.3 + 0.5, latOk = p95 <= 300, near = (err > 0.6 || p95 > 270);
+      g('Production canary analysis', 'Canary', 'Error rate at most 0.5 points above baseline (0.3%), p95 at most 300 ms', errOk && latOk, near && errOk && latOk,
+        'Canary: ' + err + '% errors (baseline 0.3%), p95 ' + p95 + ' ms (budget 300 ms).' + (!errOk || !latOk ? ' Automatic rollback.' : near ? ' Close to the limit: the rollout continues more slowly.' : ' Promoted to 25%, then 100%.'),
+        !errOk || !latOk ? 'Roll back, look at the canary\'s logs and traces, fix and release again.' : '');
+      var blockedAt = -1;
+      G.forEach(function (x, i) { if (blockedAt === -1 && x.st === 'fail') blockedAt = i; });
+      G.forEach(function (x, i) { if (blockedAt !== -1 && i > blockedAt) x.st = 'skip'; });
+      /* parallel PR gates: the first four run together, so show every failure among them */
+      if (blockedAt !== -1 && blockedAt < 4) {
+        for (var j = 0; j < 4; j++) {
+          var again = [tests === 0, covOk, vulns === 0 && !secret, reviews >= 1][j];
+          if (G[j].st === 'skip') G[j].st = again ? (j === 1 && emerg && cov < 80 ? 'warn' : 'pass') : 'fail';
+        }
+      }
+      var W = 72, gap = 6, x0 = 12, svg = '';
+      svg += '<path class="k-line" d="M' + x0 + ' 62H' + (x0 + 9 * W + 8 * gap) + '"/>';
+      G.forEach(function (x, i) {
+        var X = x0 + i * (W + gap), cls = { pass: 'k-pod', warn: 'k-svc', fail: 'k-pod-bad', skip: 'k-ghost' }[x.st];
+        svg += '<rect class="' + cls + '" x="' + X + '" y="40" width="' + W + '" height="44" rx="6"/>' +
+          '<text class="k-t-sm k-t-b k-t-c" x="' + (X + W / 2) + '" y="66">' + esc(x.short) + '</text>' +
+          '<text class="k-t-sm k-t-c' + (x.st === 'fail' ? ' k-t-bad' : x.st === 'pass' ? ' k-t-ok' : '') + '" x="' + (X + W / 2) + '" y="104">' + { pass: 'pass', warn: 'warning', fail: 'blocked', skip: 'not reached' }[x.st] + '</text>';
+        if (i < 4) svg += '';
+      });
+      svg += '<text class="k-t-sm" x="' + x0 + '" y="24">PULL REQUEST GATES (RUN TOGETHER)</text>';
+      svg += '<path class="k-line k-dash" d="M' + x0 + ' 30H' + (x0 + 4 * W + 3 * gap) + '"/>';
+      svg += '<text class="k-t-sm" x="' + (x0 + 4 * (W + gap)) + '" y="24">AFTER MERGE</text>';
+      var stop = blockedAt === -1 ? 8 : blockedAt;
+      svg += '<g class="lc-token" style="transform: translateX(' + (x0 + stop * (W + gap) + W / 2) + 'px)"><circle class="' + (blockedAt === -1 ? 'k-dot' : 'k-dot-bad') + '" cx="0" cy="128" r="7"/></g>';
+      svg += '<text class="k-t-sm' + (blockedAt === -1 ? ' k-t-ok' : ' k-t-bad') + '" x="' + (blockedAt === -1 ? 708 : x0) + '" y="146"' + (blockedAt === -1 ? ' text-anchor="end"' : '') + '>' +
+        (blockedAt === -1 ? 'in production for every customer' : 'the change stops at: ' + esc(G[blockedAt].name)) + '</text>';
+      $('[data-o=pipe]', box).innerHTML = svg;
+      $('[data-o=rows]', box).innerHTML = G.map(function (x) {
+        return '<tr class="lc-g-' + x.st + '"><td>' + esc(x.name) + '</td><td>' + esc(x.rule) + '</td><td>' + { pass: 'Pass', warn: 'Warning', fail: 'Blocked', skip: 'Not reached' }[x.st] + '</td><td>' + esc(x.st === 'skip' ? 'An earlier gate stopped the change.' : x.why) + (x.fix && x.st !== 'pass' && x.st !== 'skip' ? ' <em>' + esc(x.fix) + '</em>' : '') + '</td></tr>';
+      }).join('');
+      var res = $('[data-o=res]', box), warns = G.filter(function (x) { return x.st === 'warn'; }).length;
+      var fails = G.filter(function (x) { return x.st === 'fail'; });
+      res.className = 'play-result' + (fails.length ? ' bad' : warns ? '' : ' ok');
+      res.innerHTML = blockedAt === 8 ? '<strong>Rolled back.</strong> The new version reached only the canary\'s small slice of production traffic, the automated analysis saw it was worse than the baseline, and the rollout reversed itself before most customers noticed.'
+        : fails.length ? '<strong>Blocked.</strong> ' + fails.map(function (x) { return esc(x.name); }).join(', ') + (fails.length > 1 ? ' fail' : ' fails') + '. Nothing after the first blocking gate runs, so the change never reaches customers.'
+        : '<strong>Shipped.</strong> Every blocking gate passed' + (warns ? ', with ' + warns + ' warning' + (warns === 1 ? '' : 's') + ' to follow up' : '') + '. Nobody had to stop the line or call a meeting: the gates are automated, so a clean change goes from pull request to production in under an hour.';
+    }
+    function load(k) {
+      set(LC_GATE_PRESETS[k][1]);
+      $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-p') === k ? 'true' : 'false'); });
+      run();
+    }
+    $all('[data-p]', box).forEach(function (b) { b.addEventListener('click', function () { load(b.getAttribute('data-p')); }); });
+    Object.keys(F).forEach(function (k) {
+      F[k].addEventListener(k === 'type' || k === 'secret' ? 'change' : 'input', function () {
+        $all('[data-p]', box).forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+        run();
+      });
+    });
+    load(start);
+  };
+
   /* ---------- boot ---------- */
   Array.prototype.forEach.call(document.querySelectorAll('.play[data-play]'), function (box) {
     var fn = PLAY[box.getAttribute('data-play')];

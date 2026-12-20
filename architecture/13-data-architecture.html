@@ -1,0 +1,1564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data architecture: from shared databases to data mesh | Software Architecture | Field Guide</title>
+<meta name="description" content="Data architecture explained: shared databases and database per service, polyglot persistence, operational and analytical data, Inmon and Kimball warehouses with star schemas, data lakes, lakehouses and the medallion layout, Lambda and Kappa, data mesh, data fabric, data contracts, master data and governance, with a sqlite3 and Python medallion lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="architecture" data-module="data-architecture">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">13</p>
+  <h1>Data architecture: from shared databases to data mesh</h1>
+  <p class="plate-lede">Decide where the shop's data lives, who owns it, how it moves and how it is shaped for each use: from one shared database to database per service, from warehouses and lakes to lakehouses with medallion layers, from Lambda to Kappa, and from a central data team to data mesh held together by data contracts.</p>
+</header>
+
+<p class="lede">Applications are rewritten every few years; the data they create outlives all of them. Where data lives, who may change it and how it flows to the people who analyse it decide how fast teams can move and whether anyone trusts the numbers on the dashboard. This module gives you the vocabulary and the trade-offs of data architecture, from the shop's single PostgreSQL database in 2015 to the data products of 2026.</p>
+
+<p>It builds on <a href="08-service-architectures.html">SOA, microservices and serverless</a> (each service owns its data), <a href="09-event-driven-reactive.html">event-driven architecture</a> (events between services) and <a href="12-domain-driven-design.html">domain-driven design</a> (bounded contexts, which become data ownership boundaries). The mechanics of keeping many databases consistent (dual writes, outboxes, change data capture, sagas) are taught in <a href="../system-design/12-distributed-data-patterns.html">System Design: data patterns for distributed systems</a>, and the engines themselves (warehouses, table formats, query engines) in the <a href="../databases/07-analytics-olap.html">Databases track</a>. Here you decide <em>which</em> shape to use and <em>why</em>. As everywhere in this track, the shop's dates, team sizes and numbers are illustrative.</p>
+
+<h2 id="water-system">From a village well to a city's water system</h2>
+
+<p>A village starts with <strong>one well</strong>. Everyone draws from it, it is simple, and everyone sees the same water. As the village grows, people queue, someone drops something in and everyone gets ill, and nobody can repair the well without stopping the whole village. So households get <strong>their own tanks and taps</strong>, refilled through pipes from a common supply: each household controls its own tap, and the pipes carry water between them.</p>
+
+<p>A city needs more. Rain and rivers flow into a <strong>reservoir</strong> as they come. A <strong>treatment works</strong> passes the water through stages, from raw intake to filtered to drinkable, and tests it at each stage. Every handover point has a <strong>specification</strong> (pressure, purity) so a supplier cannot quietly send something different. And a whole region often lets each town run <strong>its own water board</strong>, following national standards, because one central office cannot know every town's pipes.</p>
+
+<table>
+  <thead><tr><th>Water</th><th>Data architecture</th><th>Section</th></tr></thead>
+  <tbody>
+    <tr><td>One village well</td><td>Several applications sharing one database</td><td><a href="#shared-database">Shared database</a></td></tr>
+    <tr><td>Household tanks fed by pipes</td><td>Database per service plus an events feed</td><td><a href="#database-per-service">Database per service</a></td></tr>
+    <tr><td>Bottled water, labelled and ready</td><td>The data warehouse</td><td><a href="#data-warehouse">Data warehouse</a></td></tr>
+    <tr><td>The reservoir</td><td>The data lake and the lakehouse</td><td><a href="#data-lake">Data lake</a>, <a href="#lakehouse">Lakehouse</a></td></tr>
+    <tr><td>Treatment stages</td><td>Bronze, silver and gold layers</td><td><a href="#medallion">Medallion layout</a></td></tr>
+    <tr><td>The handover specification</td><td>Data contracts</td><td><a href="#data-contracts">Data contracts</a></td></tr>
+    <tr><td>Town water boards under national standards</td><td>Data mesh</td><td><a href="#data-mesh">Data mesh</a></td></tr>
+  </tbody>
+</table>
+
+<h2 id="data-architect">What a data architect does</h2>
+
+<p>A <strong>data architect</strong> designs how an organisation's data is structured, stored, moved, secured and governed so that it serves both the systems that run the business and the people who analyse it. In a small company this is part of a software architect's job; in a large one it is a role of its own, working alongside solution and enterprise architects (<a href="01-what-is-software-architecture.html">module 01</a> describes the kinds of architect). The questions are always the same:</p>
+
+<ul>
+  <li><strong>Ownership:</strong> which team may change which data, and who answers when it is wrong?</li>
+  <li><strong>Placement and movement:</strong> which kind of store holds it, and how does it travel from where it is created to where it is used (APIs, events, change data capture, batch files)?</li>
+  <li><strong>Shape:</strong> normalised for transactions, dimensional for reports, features for machine learning?</li>
+  <li><strong>Trust and protection:</strong> how consumers learn what a field means and whether a change will break them, plus classification, access, retention, deletion and lineage.</li>
+</ul>
+
+<p>Data architects describe a design at three levels of detail:</p>
+
+<dl class="terms">
+  <dt>Conceptual data model</dt><dd>The business things and how they relate, with no technology: a customer places orders, an order has lines, a line refers to a product. This is where <a href="12-domain-driven-design.html">bounded contexts</a> show that "product" means different things to catalog, inventory and shipping.</dd>
+  <dt>Logical data model</dt><dd>Entities, attributes, keys and relationships in detail, still independent of a product: an <code>Order</code> has an <code>order_id</code>, a <code>placed_at</code> timestamp and one or more <code>OrderLine</code> rows.</dd>
+  <dt>Physical data model</dt><dd>The actual tables, columns, types, indexes, partitions and files in a specific engine: a PostgreSQL table with a B-tree index, or an Iceberg table partitioned by day.</dd>
+</dl>
+
+<p>The shop's data history, which this module follows, looks like this:</p>
+
+<pre class="diagram">2015  one PostgreSQL database behind shop-web; reports run on the same database
+2019  modular monolith, ~80 engineers; modules read and write each other's tables
+2021  payments and search extracted, each with its own store; order events on Kafka
+2023  checkout becomes an event-driven saga; a lakehouse with bronze, silver and gold
+2025  the AI assistant reads product and review data products (module 14)
+2026  the bazaar acquisition brings a second customer base: master data questions</pre>
+
+<h2 id="two-kinds-of-data">Operational and analytical data</h2>
+
+<p>The shop has two very different kinds of data work. <strong>Operational</strong> data runs the business right now: placing <code>ord_42</code>, reserving stock, charging alice's card. <strong>Analytical</strong> data explains the business afterwards: revenue per category last quarter, which campaign worked, what to stock for winter. The first is served by <strong>OLTP</strong> (online transaction processing) systems, the second by <strong>OLAP</strong> (online analytical processing) systems, and they want almost opposite things. The <a href="../databases/07-analytics-olap.html#oltp-vs-olap">Databases track explains why the engines differ</a>; the architectural point is that one store rarely serves both well.</p>
+
+<table>
+  <thead><tr><th></th><th>Operational (OLTP)</th><th>Analytical (OLAP)</th></tr></thead>
+  <tbody>
+    <tr><td>Typical question</td><td>"What is the status of <code>ord_42</code>?"</td><td>"Revenue per category per week, last two years"</td></tr>
+    <tr><td>Access pattern</td><td>Many small reads and writes by key</td><td>Few huge scans and aggregations</td></tr>
+    <tr><td>Data shape</td><td>Normalised, current state</td><td>Denormalised, full history</td></tr>
+    <tr><td>Freshness</td><td>Now</td><td>Minutes to a day old is usually fine</td></tr>
+    <tr><td>Users</td><td>Applications and their customers</td><td>Analysts, data scientists, finance, ML pipelines</td></tr>
+    <tr><td>Owned by</td><td>Product teams</td><td>Traditionally a central data team; in a data mesh, the domain teams</td></tr>
+  </tbody>
+</table>
+
+<p>Data moves from the first world to the second through pipelines. <strong>ETL</strong> (extract, transform, load) transforms data before loading it into the analytical store; <strong>ELT</strong> (extract, load, transform) loads raw data first and transforms it inside the analytical store, which became the norm once cloud warehouses and lakehouses made storage cheap and compute elastic (<a href="../databases/07-analytics-olap.html#elt-dbt">ELT and dbt in the Databases track</a>). Zhamak Dehghani, who defined data mesh, calls these two worlds the <strong>operational plane</strong> and the <strong>analytical plane</strong>, and much of this module is about the bridge between them.</p>
+
+<h2 id="shared-database">Integration through a shared database</h2>
+
+<h3 id="shared-database-what">What it is</h3>
+
+<p>The village well. In a <strong>shared database</strong>, several applications or modules read and write the same tables: integration happens through the data, not through APIs. Gregor Hohpe and Bobby Woolf listed it in <em>Enterprise Integration Patterns</em> (2003) as one of the four integration styles, next to file transfer, remote procedure invocation and messaging (<a href="10-integration-architecture.html">module 10</a> covers all four). Its appeal is real: there is one copy of the truth, everything is immediately consistent, and a database transaction can cover work from several modules at once.</p>
+
+<p>Its cost is coupling. The schema becomes a public API that nobody designed as one: every table and every column value can be read by someone you do not know about, so every change is a negotiation, and a slow query from one module slows all of them.</p>
+
+<h3 id="shared-database-shop">The shop's shared database in 2019</h3>
+
+<p>By 2019 the shop's modular monolith had enforced boundaries in its <em>code</em>, but the modules still shared one PostgreSQL database and reached into each other's tables. Two incidents made the cost visible. First, the shipping module wrote straight into checkout's <code>orders</code> table, and one sprint it changed the status value it wrote from <code>'sent'</code> to <code>'shipped'</code>. Finance's nightly revenue report, which counted <code>'sent'</code> orders, quietly reported zero shipments for a week. No code in finance had changed, so no test in finance failed.</p>
+
+<pre class="code" data-lang="Python"><code># shipping/tasks.py, 2019: shipping writes into a table that checkout owns
+def mark_dispatched(db, order_id: str) -&gt; None:
+    # was 'sent' until this sprint; finance's report still filters on 'sent'
+    db.execute("UPDATE orders SET status = 'shipped' WHERE id = %s", (order_id,))</code></pre>
+
+<pre class="code" data-lang="SQL"><code>-- finance/nightly_revenue.sql, 2019: one query that depends on three modules' tables
+SELECT date(o.placed_at)          AS day,
+       p.category,
+       count(*)                   AS shipped_orders,
+       sum(o.total_cents) / 100.0 AS revenue
+FROM orders o                              -- owned by checkout
+JOIN order_lines l ON l.order_id = o.id    -- owned by checkout
+JOIN products p    ON p.id = l.product_id  -- owned by catalog
+WHERE o.status = 'sent'                    -- a value that shipping writes
+GROUP BY 1, 2;</code></pre>
+
+<p>Second, on Black Friday the finance team ran an ad hoc version of that report at midday. Its full scans of <code>orders</code> competed with checkout's inserts for the same CPU, memory and buffer cache, and checkout's latency rose sharply until someone cancelled the query. The fix was not better SQL; it was deciding that each table has one owner and that analytics reads somewhere else. The walkthrough in the next section shows the move.</p>
+
+<h3 id="shared-database-when">When a shared database is fine</h3>
+
+<ul>
+  <li><strong>One application, one team.</strong> A monolith owning its own database is not "integration through a shared database"; it is just a database (<a href="04-monoliths-layers-tiers.html">module 04</a>).</li>
+  <li><strong>A modular monolith with a schema per module.</strong> One database server, but each module owns its own schema and other modules may only call its code. This gets most of the benefit of database per service without the network.</li>
+  <li><strong>A read-only reporting replica</strong> for a small company, as long as everyone accepts that reports can break when the schema changes.</li>
+  <li><strong>Packaged software</strong> (an ERP system) whose vendor documents and versions its tables as an integration surface.</li>
+</ul>
+
+<p>Common mistakes: letting a second application <em>write</em> to tables it does not own; treating column values (status codes) as private when other teams filter on them; running analytical queries on the primary database at peak time; and assuming a view or a stored procedure solves the coupling (it narrows the surface, but it is still shared).</p>
+
+<h2 id="database-per-service">Database per service with an events feed</h2>
+
+<p>The household tanks. In <strong>database per service</strong>, each service (or each bounded context in a modular monolith) is the only code that reads and writes its data. Everyone else asks through its API or listens to the events it publishes. The database becomes an implementation detail that the owning team can reshape freely, and the API and event schemas become the deliberate, versioned contract. The <a href="../system-design/12-distributed-data-patterns.html#database-per-service">System Design track teaches the mechanics</a>; this section is about the decision.</p>
+
+<figure class="anim" data-interval="3600">
+<figcaption class="anim-title">From one shared database to database per service with an events feed</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="m13-split-title">
+  <title id="m13-split-title">Checkout, shipping and finance move from one shared database to their own databases connected by an order events topic</title>
+
+  <g data-show="-3">
+    <rect class="k-store" x="20" y="95" width="180" height="110" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="110" y="145">shop database</text>
+    <text class="k-t-sm k-t-c" x="110" y="166">every module's tables</text>
+    <path class="k-line" d="M250 52 L202 118" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M250 150 H203" marker-end="url(#k-arrow)"/>
+  </g>
+  <path class="k-line" d="M250 248 L202 182" marker-end="url(#k-arrow)" data-show="1"/>
+  <path class="k-line-bad" d="M250 248 L202 182" marker-end="url(#k-arrow-bad)" data-show="2"/>
+  <path class="k-line-helm k-flow" d="M250 248 L202 182" marker-end="url(#k-arrow-helm)" data-show="3"/>
+
+  <g data-show="4-">
+    <rect class="k-store" x="20" y="24" width="180" height="56" rx="10" data-hl="6"/>
+    <text class="k-t k-t-b k-t-c" x="110" y="47">orders DB</text>
+    <text class="k-t-sm k-t-c" x="110" y="66">owned by checkout</text>
+    <rect class="k-store" x="20" y="122" width="180" height="56" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="110" y="145">shipments DB</text>
+    <text class="k-t-sm k-t-c" x="110" y="164">owned by shipping</text>
+    <rect class="k-store" x="20" y="220" width="180" height="56" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="110" y="243">warehouse</text>
+    <text class="k-t-sm k-t-c" x="110" y="262">analytics copy</text>
+    <path class="k-line" d="M250 52 H203" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M250 150 H203" marker-end="url(#k-arrow)"/>
+    <path class="k-line" d="M250 248 H203" marker-end="url(#k-arrow)"/>
+  </g>
+
+  <rect class="k-box" x="250" y="20" width="200" height="64" rx="10" data-cls="1:k-box;3:s-warn;4:k-box"/>
+  <text class="k-t k-t-b k-t-c" x="350" y="47">checkout</text>
+  <text class="k-t-sm k-t-c" x="350" y="68" data-text="1:writes orders;3:slowed by report scans;4:owns the orders DB;5:publishes OrderPlaced;6:renamed a column, safely">writes orders</text>
+  <rect class="k-box" x="250" y="118" width="200" height="64" rx="10" data-cls="1:k-box;6:k-pod" data-hl="2"/>
+  <text class="k-t k-t-b k-t-c" x="350" y="145">shipping</text>
+  <text class="k-t-sm k-t-c" x="350" y="166" data-text="1:reads and writes orders;2:changed a status value;4:owns the shipments DB;5:subscribes, keeps a copy">reads and writes orders</text>
+  <rect class="k-box" x="250" y="216" width="200" height="64" rx="10" data-cls="1:k-box;2:k-pod-bad;3:k-box;6:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="350" y="243">finance reports</text>
+  <text class="k-t-sm k-t-c" x="350" y="264" data-text="1:reads orders nightly;2:report silently wrong;3:big scans at peak time;4:reads the warehouse;5:events loaded into it">reads orders nightly</text>
+
+  <g data-show="5-">
+    <rect class="k-svc" x="520" y="40" width="180" height="220" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="610" y="140">order events</text>
+    <text class="k-t-sm k-t-c" x="610" y="160">Kafka topic</text>
+    <path class="k-line-ok" d="M450 52 L517 78" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M520 150 H453" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M520 222 L453 246" marker-end="url(#k-arrow-ok)"/>
+    <circle class="k-dot" r="5">
+      <animateMotion dur="2.6s" repeatCount="indefinite" path="M450 52 L520 80 L520 150 L455 150"/>
+    </circle>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>2019: checkout, shipping and the finance reports all use one shared PostgreSQL database. Any module can join any table.</li>
+  <li>Shipping changes the status value it writes into checkout's <code>orders</code> table from <code>'sent'</code> to <code>'shipped'</code>. Finance's report filters on <code>'sent'</code>, so it is now silently wrong, although nobody touched finance's code.</li>
+  <li>Black Friday: a big finance query scans <code>orders</code> at midday and competes with checkout's writes. Checkout slows down for every shopper.</li>
+  <li>The split: each service gets a database only it may touch, and finance reads an analytical copy (a warehouse) instead of production.</li>
+  <li>Checkout publishes an <code>OrderPlaced</code> event for every order (reliably, through a <a href="../system-design/12-distributed-data-patterns.html#transactional-outbox">transactional outbox</a>). Shipping keeps a local copy of only the fields it needs; a loader feeds the warehouse from the same topic.</li>
+  <li>Later, checkout renames a column inside its own database. Only checkout's code changes. The event schema, which is the real contract, stays the same, so shipping and finance never notice.</li>
+</ol>
+</figure>
+
+<h3 id="per-service-how">How data leaves a service</h3>
+
+<p>Once a service owns its data, other parts of the system get it in one of three ways, and choosing between them is an architecture decision:</p>
+
+<dl class="terms">
+  <dt>Ask (request and response)</dt><dd>Call the owner's API when you need fresh data now: checkout calls payments to authorise a card. Simple and always current, but it couples availability: if payments is down, checkout cannot complete.</dd>
+  <dt>Listen (events)</dt><dd>The owner publishes facts (<code>OrderPlaced</code>, <code>PaymentCaptured</code>, <code>OrderShipped</code>) and each consumer keeps the copy it needs. Consumers keep working when the owner is down, at the price of <strong>eventual consistency</strong>: the copy lags by milliseconds to seconds. Fowler calls this <em>event-carried state transfer</em> (<a href="09-event-driven-reactive.html">module 09</a>).</dd>
+  <dt>Replicate (change data capture)</dt><dd><strong>Change data capture (CDC)</strong> reads the owner's database log and streams row changes out. It needs no code change in the owner, which makes it the usual way to feed analytics and to migrate away from a shared database, but it exposes the owner's internal tables unless you publish curated events instead (<a href="../system-design/12-distributed-data-patterns.html#cdc">CDC in System Design</a>).</dd>
+</dl>
+
+<p>Writing to your own database <em>and</em> publishing an event is the <a href="../system-design/12-distributed-data-patterns.html#dual-write">dual-write problem</a>; the transactional outbox or CDC solves it. A business process that spans services, such as checkout reserving stock and charging a card, replaces one database transaction with a <a href="../system-design/12-distributed-data-patterns.html#sagas">saga</a>. Both are the price of database per service.</p>
+
+<h3 id="per-service-example">Example: checkout's event and shipping's copy</h3>
+
+<p>The event is checkout's published language: a small, versioned schema it promises to keep. Shipping stores only what it needs, in its own database, and handles redelivered events idempotently.</p>
+
+<pre class="code" data-lang="Python"><code>import sqlite3
+from dataclasses import dataclass
+from datetime import datetime
+
+
+@dataclass(frozen=True)
+class OrderPlaced:
+    """Published language: checkout's promise to every consumer (version 1)."""
+    event_id: str
+    order_id: str
+    customer_id: str
+    lines: tuple[tuple[str, int], ...]   # (product_id, quantity)
+    total_cents: int
+    currency: str
+    occurred_at: datetime
+
+
+class ParcelsToPack:
+    """Shipping's own copy: only the fields shipping needs, in shipping's own database."""
+
+    def __init__(self, db: sqlite3.Connection) -&gt; None:
+        self.db = db
+        db.execute("CREATE TABLE IF NOT EXISTS parcels_to_pack ("
+                   "order_id TEXT PRIMARY KEY, items INTEGER, created_at TEXT)")
+
+    def on_order_placed(self, e: OrderPlaced) -&gt; None:
+        # Idempotent: a redelivered event must not create a second parcel.
+        self.db.execute(
+            "INSERT INTO parcels_to_pack (order_id, items, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (order_id) DO NOTHING",
+            (e.order_id, sum(q for _, q in e.lines), e.occurred_at.isoformat()))</code></pre>
+
+<p>Separation comes in degrees you can move along over time: <strong>private tables</strong> in one shared schema (ownership by convention), a <strong>schema per service</strong> with no grants on other schemas (enforced and cheap, ideal for a modular monolith), and a <strong>database server per service</strong> (independent scaling, failure isolation and a free choice of engine).</p>
+
+<h3 id="per-service-real">Real systems</h3>
+
+<p>Amazon is the classic example: its rule that teams expose data and functionality only through service interfaces, never by reading another team's database, became widely known through Steve Yegge's 2011 post about Amazon's platform mandate. Netflix's move to microservices on AWS between 2008 and 2016 gave each service its own data stores. Shopify took the modular route instead: its 2019 modular monolith kept one application while making each component own its data.</p>
+
+<h3 id="per-service-tradeoffs">Trade-offs, and when to use it</h3>
+
+<table>
+  <thead><tr><th>Quality</th><th>Shared database</th><th>Database per service with events</th></tr></thead>
+  <tbody>
+    <tr><td>Simplicity</td><td>High</td><td>Low: events, outboxes, sagas, copies</td></tr>
+    <tr><td>Consistency</td><td>High: one transaction</td><td>Medium: eventual across services</td></tr>
+    <tr><td>Team autonomy</td><td>Low</td><td>High</td></tr>
+    <tr><td>Safety of schema change</td><td>Low</td><td>High inside a service; the event contract still needs care</td></tr>
+    <tr><td>Ad hoc querying across domains</td><td>High</td><td>Low on operational stores; you need an analytical copy</td></tr>
+    <tr><td>Failure isolation</td><td>Low</td><td>High</td></tr>
+  </tbody>
+</table>
+
+<p>Use database per service when several teams change their parts of the system independently, or when parts have different scaling or compliance needs (payments was extracted in 2021 partly to shrink the PCI compliance scope). Stay with a shared database, or a schema per module, while one or two teams own everything.</p>
+
+<p>Common mistakes: splitting the database before the domain boundaries are clear (you will move data between services for months); publishing events that mirror internal tables, which recreates the shared-schema coupling over Kafka; joining across services with synchronous calls in a loop instead of keeping a local copy or using an analytical store; and forgetting that reporting now needs its own architecture, which is the rest of this module.</p>
+
+<h2 id="polyglot-persistence">Polyglot persistence</h2>
+
+<p>A kitchen has a fridge, a freezer, a spice rack and a bread bin, because no single cupboard keeps everything fresh. <strong>Polyglot persistence</strong>, a term popularised by Pramod Sadalage and Martin Fowler in <em>NoSQL Distilled</em> (2012), is the same idea for data: use the kind of store that fits each workload rather than forcing everything into one engine. Database per service makes it possible, because each owner can choose; it does not make it compulsory.</p>
+
+<p>The shop in 2026 uses a handful of stores, each chosen for a reason (the <a href="../databases/10-choosing-a-database.html#polyglot-shop">Databases track walks through the shop's fleet</a> and <a href="../databases/10-choosing-a-database.html#keeping-in-sync">how the copies are kept in sync</a>):</p>
+
+<table>
+  <thead><tr><th>Data</th><th>Owner</th><th>Store</th><th>Why that store</th></tr></thead>
+  <tbody>
+    <tr><td>Orders, payments</td><td>checkout, payments</td><td>PostgreSQL</td><td>Transactions, constraints, mature tooling</td></tr>
+    <tr><td>Carts and sessions</td><td>cart</td><td>Redis</td><td>Small, hot, short-lived key-value data</td></tr>
+    <tr><td>Product search</td><td>search</td><td>A search engine (OpenSearch)</td><td>Full-text relevance, facets, typo tolerance</td></tr>
+    <tr><td>Product and review embeddings</td><td>search, assistant</td><td>A vector index</td><td>Similarity search for the AI assistant (<a href="14-ai-system-architecture.html">module 14</a>)</td></tr>
+    <tr><td>Order events</td><td>checkout (producer)</td><td>Kafka</td><td>An ordered, replayable log for many consumers</td></tr>
+    <tr><td>History for analytics</td><td>data platform and domains</td><td>A lakehouse on object storage</td><td>Cheap storage, many engines, full history</td></tr>
+  </tbody>
+</table>
+
+<table>
+  <thead><tr><th>Quality</th><th>One engine for everything</th><th>Polyglot persistence</th></tr></thead>
+  <tbody>
+    <tr><td>Fit for each workload</td><td>Medium</td><td>High</td></tr>
+    <tr><td>Operational cost and skills needed</td><td>Low</td><td>High: backups, upgrades and on-call for each engine</td></tr>
+    <tr><td>Consistency across stores</td><td>High</td><td>Low to medium: copies must be kept in sync</td></tr>
+  </tbody>
+</table>
+
+<p>Common mistakes: adding a new engine for a workload that PostgreSQL would have handled (it now does JSON documents, full-text search and vectors reasonably well); letting copies drift without an owner for the sync; and choosing engines per developer preference rather than per access pattern.</p>
+
+<h2 id="cqrs-es-choices">CQRS and event sourcing as architecture choices</h2>
+
+<p>Two patterns change the shape of a service's data so deeply that they are architecture decisions, not implementation details. <strong>CQRS</strong> (command query responsibility segregation) splits the model that handles writes from the models that serve reads, so each can be shaped and scaled for its job: checkout validates orders in a normalised model and serves "my orders" pages from a denormalised read model. <strong>Event sourcing</strong> stores the sequence of events (<code>OrderPlaced</code>, <code>ItemRemoved</code>, <code>OrderRefunded</code>) as the source of truth and derives current state by replaying them. The mechanics, projections and pitfalls are taught in <a href="../system-design/12-distributed-data-patterns.html#cqrs">CQRS</a> and <a href="../system-design/12-distributed-data-patterns.html#event-sourcing">event sourcing</a> in the System Design track, and their place in event-driven systems in <a href="09-event-driven-reactive.html">module 09</a>.</p>
+
+<p>The data-architecture view: a read model is just a <a href="../system-design/12-distributed-data-patterns.html#materialised-views">materialised view</a> that you can throw away and rebuild from the log. That is the same idea as the lakehouse's bronze layer later in this module, applied inside one service:</p>
+
+<pre class="code" data-lang="Python"><code>from collections import defaultdict
+
+
+def daily_revenue(events: list[dict]) -&gt; dict[str, int]:
+    """A read model rebuilt from the event log: replay every event and fold it into a view."""
+    view: dict[str, int] = defaultdict(int)
+    for e in events:
+        day = e["occurred_at"][:10]
+        if e["type"] == "OrderPlaced":
+            view[day] += e["total_cents"]
+        elif e["type"] == "OrderRefunded":
+            view[day] -= e["refund_cents"]
+    return dict(view)</code></pre>
+
+<table>
+  <thead><tr><th>Quality</th><th>CQRS</th><th>Event sourcing</th></tr></thead>
+  <tbody>
+    <tr><td>Read performance and flexibility</td><td>High</td><td>High, through projections</td></tr>
+    <tr><td>Auditability and history</td><td>Medium</td><td>High: every change is kept</td></tr>
+    <tr><td>Complexity</td><td>Medium</td><td>High: versioned events, snapshots, replays</td></tr>
+    <tr><td>Consistency of reads</td><td>Medium: read models lag</td><td>Medium: projections lag</td></tr>
+  </tbody>
+</table>
+
+<p>Choose CQRS when reads and writes have very different shapes or loads; choose event sourcing when the history itself is valuable (ledgers, audit, "what did the cart look like before the discount?"). Do not apply either to a whole system: they belong in the one or two bounded contexts that need them. The common mistake is event sourcing a simple CRUD context and then spending a year on event versioning.</p>
+
+<h2 id="data-warehouse">The data warehouse</h2>
+
+<h3 id="warehouse-what">What a warehouse is</h3>
+
+<p>Bottled water: collected from many sources, treated, labelled and arranged on shelves so anyone can pick one up and drink. A <strong>data warehouse</strong> is a database built for analysis that integrates data from many operational systems into one consistent, historical, query-friendly model. Bill Inmon, often called the father of the data warehouse, defined it in <em>Building the Data Warehouse</em> (1992) as, in paraphrase, a collection of data that is organised by business subject, integrated across sources, kept with its history over time, and not changed once loaded, in support of management decisions.</p>
+
+<p>The warehouse exists because analytics on operational databases hurts both sides (the Black Friday story above) and because questions such as "revenue per customer segment per quarter" need data from checkout, catalog, customers and marketing joined consistently. Its classic pipeline is ETL: extract from sources every night, transform into the warehouse model, load.</p>
+
+<h3 id="inmon-kimball">Inmon and Kimball</h3>
+
+<p>Two schools shaped how warehouses are built, and architects still argue about them.</p>
+
+<table>
+  <thead><tr><th></th><th>Inmon (top-down)</th><th>Kimball (bottom-up)</th></tr></thead>
+  <tbody>
+    <tr><td>Key book</td><td><em>Building the Data Warehouse</em>, 1992</td><td><em>The Data Warehouse Toolkit</em>, 1996</td></tr>
+    <tr><td>Core model</td><td>An enterprise-wide, normalised (third normal form) warehouse first; departmental data marts are built from it</td><td>Dimensional models (star schemas) per business process, joined by shared "conformed" dimensions</td></tr>
+    <tr><td>Start</td><td>Model the whole enterprise, then deliver</td><td>Deliver one business process (orders), then the next</td></tr>
+    <tr><td>Strength</td><td>One integrated, consistent source; resilient to new questions</td><td>Fast to deliver, easy for analysts and BI tools to query</td></tr>
+    <tr><td>Weakness</td><td>Slow and expensive to start</td><td>Consistency depends on discipline with conformed dimensions</td></tr>
+  </tbody>
+</table>
+
+<p>Kimball's <strong>four-step design process</strong> is still the best way to start an analytical model: choose the business process (placing orders), declare the <strong>grain</strong> (one row per order line), identify the <strong>dimensions</strong> that describe it (customer, product, date) and identify the <strong>facts</strong>, the numeric measures (quantity, revenue). A <strong>bus matrix</strong> then lists every business process against the dimensions they share, so the orders mart and the returns mart use the same <code>dim_product</code> and their numbers can be compared.</p>
+
+<h3 id="star-schema">Star schemas</h3>
+
+<p>A <strong>star schema</strong> puts one <strong>fact table</strong> of events in the middle and small, wide <strong>dimension tables</strong> around it. Facts are long and narrow (millions of order lines, a few keys and numbers each); dimensions are short and wide (thousands of products, many descriptive columns). A query filters and groups by dimension attributes and sums facts, which is exactly what columnar engines and BI tools are optimised for (<a href="../databases/07-analytics-olap.html#analytics-modelling">modelling for analytics in the Databases track</a>).</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="m13-star-title m13-star-desc">
+  <title id="m13-star-title">A star schema for the shop's orders</title>
+  <desc id="m13-star-desc">The fact table fact_orders sits in the middle with order_id, three foreign keys and two measures, quantity and revenue_cents. It links to dim_customer, dim_date and dim_product, each with a primary key and descriptive columns. A dashed fourth dimension, dim_promotion, shows that dimensions can be added later without changing existing rows.</desc>
+
+  <rect class="s-trust" x="20" y="20" width="190" height="124" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="115" y="44">dim_customer</text>
+  <path class="k-line" d="M32 54 H198"/>
+  <text class="k-t-sm k-t-mono k-t-helm" x="34" y="73">customer_key (PK)</text>
+  <text class="k-t-sm k-t-mono" x="34" y="92">customer_id</text>
+  <text class="k-t-sm k-t-mono" x="34" y="111">name</text>
+  <text class="k-t-sm k-t-mono" x="34" y="130">country</text>
+
+  <rect class="s-trust" x="20" y="176" width="190" height="124" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="115" y="200">dim_date</text>
+  <path class="k-line" d="M32 210 H198"/>
+  <text class="k-t-sm k-t-mono k-t-helm" x="34" y="229">date_key (PK)</text>
+  <text class="k-t-sm k-t-mono" x="34" y="248">date</text>
+  <text class="k-t-sm k-t-mono" x="34" y="267">weekday</text>
+  <text class="k-t-sm k-t-mono" x="34" y="286">month</text>
+
+  <rect class="s-trust" x="510" y="20" width="190" height="124" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="605" y="44">dim_product</text>
+  <path class="k-line" d="M522 54 H688"/>
+  <text class="k-t-sm k-t-mono k-t-helm" x="524" y="73">product_key (PK)</text>
+  <text class="k-t-sm k-t-mono" x="524" y="92">product_id</text>
+  <text class="k-t-sm k-t-mono" x="524" y="111">name</text>
+  <text class="k-t-sm k-t-mono" x="524" y="130">category</text>
+
+  <rect class="k-ghost" x="510" y="176" width="190" height="124" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="605" y="200">dim_promotion</text>
+  <text class="k-t-sm k-t-c" x="605" y="234">added later</text>
+  <text class="k-t-sm k-t-c" x="605" y="254">old fact rows unchanged</text>
+
+  <rect class="k-svc" x="250" y="70" width="220" height="180" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="94">fact_orders</text>
+  <path class="k-line" d="M262 104 H458"/>
+  <text class="k-t-sm k-t-mono" x="266" y="123">order_id</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="266" y="142">date_key (FK)</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="266" y="161">customer_key (FK)</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="266" y="180">product_key (FK)</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="266" y="199">quantity</text>
+  <text class="k-t-sm k-t-mono k-t-b" x="266" y="218">revenue_cents</text>
+
+  <path class="k-line" d="M250 140 L210 92"/>
+  <path class="k-line" d="M250 200 L210 240"/>
+  <path class="k-line" d="M470 140 L510 92"/>
+  <path class="k-line k-dash" d="M470 200 L510 240"/>
+
+  <text class="k-t-sm k-t-c" x="360" y="276">grain: one row per order line</text>
+  <text class="k-t-sm k-t-c" x="360" y="296">facts hold measures, dimensions describe them</text>
+</svg>
+<figcaption>The shop's orders star. Every query is "filter and group by dimension columns, sum the facts": revenue by <code>category</code> and <code>country</code> for each <code>month</code>. Blue fields are keys; bold fields are the measures you add up. A new dimension (promotions) can be added later without touching the existing rows.</figcaption>
+</figure>
+
+<p>The shop's star in SQL. Dimensions get <strong>surrogate keys</strong> (plain integers owned by the warehouse) rather than reusing operational IDs, so the warehouse can keep history and survive changes in the source systems:</p>
+
+<pre class="code" data-lang="SQL"><code>CREATE TABLE dim_customer (customer_key INTEGER PRIMARY KEY, customer_id TEXT,
+                           name TEXT, country TEXT,
+                           valid_from DATE, valid_to DATE);      -- type 2 history
+CREATE TABLE dim_product  (product_key INTEGER PRIMARY KEY, product_id TEXT,
+                           name TEXT, category TEXT);
+CREATE TABLE dim_date     (date_key INTEGER PRIMARY KEY,        -- 20261201
+                           date DATE, weekday TEXT, month TEXT);
+CREATE TABLE fact_orders  (order_id TEXT,
+                           date_key INTEGER REFERENCES dim_date,
+                           customer_key INTEGER REFERENCES dim_customer,
+                           product_key INTEGER REFERENCES dim_product,
+                           quantity INTEGER, revenue_cents INTEGER);
+
+-- Revenue by category and customer country, per month
+SELECT d.month, p.category, c.country, sum(f.revenue_cents) / 100.0 AS revenue
+FROM fact_orders f
+JOIN dim_date d     USING (date_key)
+JOIN dim_product p  USING (product_key)
+JOIN dim_customer c USING (customer_key)
+GROUP BY d.month, p.category, c.country;</code></pre>
+
+<p>Two details matter in practice. <strong>Slowly changing dimensions</strong>: when alice moves from France to Germany, a type 1 dimension overwrites her country (history is rewritten), a type 2 dimension adds a new row with validity dates (old orders stay attributed to France) and a type 3 dimension keeps the previous value in an extra column. And a <strong>snowflake schema</strong> normalises dimensions further (product points to a separate category table), which saves a little space and costs more joins; most teams keep stars.</p>
+
+<h3 id="warehouse-real">Real systems, when to use a warehouse, and mistakes</h3>
+
+<p>Warehouses began on dedicated appliances and relational databases (Teradata, Oracle, IBM, Microsoft SQL Server) and moved to cloud services that separate storage from compute: Snowflake, Google BigQuery, Amazon Redshift, Azure Synapse and Microsoft Fabric, and Databricks SQL. The <a href="../databases/07-analytics-olap.html#warehouses">Databases track compares them</a>. Use a warehouse when the main consumers are BI dashboards and SQL analysts working on structured data, and when consistent, governed numbers matter more than storing every raw byte.</p>
+
+<p>Common mistakes: no declared grain (facts at mixed levels double-count); operational IDs as keys (history breaks when the source changes); one central team that must build every report (the bottleneck data mesh was invented to fix); and copying production tables one to one into the warehouse, which recreates the shared-database coupling one hop later.</p>
+
+<h2 id="data-lake">The data lake</h2>
+
+<p>James Dixon, then chief technology officer of Pentaho, coined the term <strong>data lake</strong> in 2010 with a water analogy of his own: a data mart is like bottled water, cleaned and packaged for easy use, while a data lake is a large body of water in its natural state, which many users can come to examine, dive into or sample. A data lake stores raw data of every kind (tables, JSON events, CSV files, logs, images) cheaply, in its original form, and applies a schema only when someone reads it: <strong>schema on read</strong>, the opposite of the warehouse's <strong>schema on write</strong>.</p>
+
+<p>The first lakes ran on Apache Hadoop's distributed file system; today they are almost always object storage (Amazon S3, Azure Data Lake Storage, Google Cloud Storage) holding open file formats such as Apache Parquet, read by engines such as Spark, Trino and DuckDB. A typical layout partitions by source and date so engines can skip folders:</p>
+
+<pre class="diagram">s3://shop-lake/
+  raw/
+    checkout/orders_cdc/date=2026-12-01/part-0000.json.gz
+    checkout/order_events/date=2026-12-01/hour=09/events-0042.json
+    partners/acme-logistics/shipments/2026-12-01.csv
+    web/clickstream/date=2026-12-01/hour=09/part-0007.parquet
+  curated/
+    orders/date=2026-12-01/part-0000.parquet
+  sandbox/
+    dev-sam/review_sentiment_test.parquet</pre>
+
+<p>The lake solved real problems: storing data before anyone knew the question, feeding data science and machine learning that need raw detail, and handling semi-structured data that warehouses then struggled with. Its failure mode has a name too: the <strong>data swamp</strong>, a lake where nobody knows which files are current, what the columns mean or whether a half-written file is safe to read. Plain files on object storage have no transactions, no schema enforcement and no safe concurrent writers.</p>
+
+<p>Use a raw lake as the landing zone for everything, especially semi-structured and unstructured data and machine-learning inputs. Do not make plain files the thing analysts query directly. The common mistakes are a lake without a catalog or ownership, partitions so fine that every query opens thousands of tiny files, and personal data dumped without classification or retention.</p>
+
+<h2 id="lakehouse">The lakehouse and open table formats</h2>
+
+<p>By the late 2010s many companies ran both: a lake for raw data and machine learning, and a warehouse fed from the lake for BI. That meant two copies, two security models and pipelines to keep them in step. Databricks argued in a paper at CIDR (the Conference on Innovative Data Systems Research) in 2021, "Lakehouse: A New Generation of Open Platforms that Unify Data Warehousing and Advanced Analytics", that one platform could do both: keep data in open formats on object storage, and add a metadata layer that gives it warehouse features.</p>
+
+<p>That metadata layer is an <strong>open table format</strong>. It turns a folder of immutable Parquet files into a table with ACID (atomic, consistent, isolated, durable) commits, an enforced and evolvable schema, snapshots you can query as of a past time (time travel), and statistics that let engines skip files. The three formats are Apache Iceberg (created at Netflix, an Apache project since 2018), Delta Lake (created by Databricks, open-sourced in 2019 and hosted by the Linux Foundation) and Apache Hudi (from Uber). How commits, snapshots and compaction work is taught in the Databases track (<a href="../databases/07-analytics-olap.html#lakehouses">lakehouses</a>, <a href="../databases/07-analytics-olap.html#table-formats">table formats</a>, <a href="../databases/07-analytics-olap.html#iceberg-delta-hudi">Iceberg, Delta and Hudi compared</a>), as is the <a href="../databases/07-analytics-olap.html#catalogs">catalog</a> that holds each table's current pointer.</p>
+
+<p>The shop's silver orders table as an Iceberg table, created and queried with Spark SQL:</p>
+
+<pre class="code" data-lang="SQL"><code>CREATE TABLE lake.silver.orders (
+  event_id    STRING,
+  order_id    STRING,
+  customer_id STRING,
+  product_id  STRING,
+  quantity    INT,
+  unit_price  DECIMAL(10, 2),
+  currency    STRING,
+  occurred_at TIMESTAMP
+) USING iceberg
+PARTITIONED BY (days(occurred_at));
+
+-- Time travel: the table as it was before last night's load
+SELECT count(*) FROM lake.silver.orders TIMESTAMP AS OF '2026-12-01 00:00:00';</code></pre>
+
+<table>
+  <thead><tr><th>Quality</th><th>Warehouse</th><th>Data lake (plain files)</th><th>Lakehouse</th></tr></thead>
+  <tbody>
+    <tr><td>Structured BI performance</td><td>High</td><td>Low</td><td>Medium to high</td></tr>
+    <tr><td>Semi-structured and unstructured data</td><td>Low to medium</td><td>High</td><td>High</td></tr>
+    <tr><td>Governance and reliability</td><td>High</td><td>Low</td><td>High, once a catalog is in place</td></tr>
+    <tr><td>Openness (many engines, no lock-in)</td><td>Low to medium</td><td>High</td><td>High</td></tr>
+    <tr><td>Storage cost</td><td>Medium</td><td>Low</td><td>Low</td></tr>
+    <tr><td>Operational complexity</td><td>Low for managed services</td><td>Medium</td><td>Medium: compaction, snapshot expiry, catalogs</td></tr>
+  </tbody>
+</table>
+
+<p>By 2026 the line between warehouse and lakehouse has blurred: the major warehouses read and write Iceberg tables, and lakehouse platforms offer warehouse-grade SQL. The architectural question is now less "warehouse or lake?" and more "which open table format and catalog, and which engines may read it?". Common mistakes: adopting a lakehouse platform but still copying everything into a separate warehouse; skipping table maintenance until thousands of small files slow every query; and letting each engine keep its own catalog, so the same table has two truths.</p>
+
+<h2 id="medallion">The medallion layout</h2>
+
+<p>A water treatment works does not turn river water into drinking water in one step: it screens, settles, filters and disinfects, testing at each stage, and it keeps the raw intake so a stage can be rerun. The <strong>medallion architecture</strong>, a name popularised by Databricks and now used across lakehouse platforms (Microsoft Fabric's documentation uses it too), organises a lakehouse the same way, in three layers of increasing quality: <strong>bronze</strong>, <strong>silver</strong> and <strong>gold</strong>.</p>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">From a data lake to a lakehouse with bronze, silver and gold layers</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="m13-medal-title">
+  <title id="m13-medal-title">Sources land files in object storage, a table format turns it into a lakehouse, and data flows through bronze, silver and gold layers to dashboards, machine learning and SQL users</title>
+
+  <rect class="k-box" x="20" y="40" width="130" height="40" rx="8"/>
+  <text class="k-t-sm k-t-c" x="85" y="64">orders DB (CDC)</text>
+  <rect class="k-box" x="20" y="100" width="130" height="40" rx="8"/>
+  <text class="k-t-sm k-t-c" x="85" y="124">order events</text>
+  <rect class="k-box" x="20" y="160" width="130" height="40" rx="8"/>
+  <text class="k-t-sm k-t-c" x="85" y="184">partner CSV files</text>
+  <rect class="k-box" x="20" y="220" width="130" height="40" rx="8"/>
+  <text class="k-t-sm k-t-c" x="85" y="244">clickstream</text>
+  <path class="k-line" d="M150 60 H177" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M150 120 H177" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M150 180 H177" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M150 240 H177" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-panel" x="180" y="20" width="400" height="280" rx="12"/>
+  <text class="k-t k-t-b k-t-c" x="380" y="44" data-text="1:object storage: a data lake;3:a lakehouse: lake plus table format;4:medallion layers in the lakehouse">object storage: a data lake</text>
+
+  <g data-show="-2">
+    <rect class="k-store" x="200" y="120" width="110" height="30" rx="6"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="255" y="140">o1.json</text>
+    <rect class="k-store" x="330" y="120" width="110" height="30" rx="6"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="385" y="140">ship.csv</text>
+    <rect class="k-store" x="460" y="120" width="110" height="30" rx="6"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="515" y="140">clicks.gz</text>
+    <rect class="k-store" x="200" y="170" width="110" height="30" rx="6"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="255" y="190">o2.json</text>
+    <rect class="k-store" x="330" y="170" width="110" height="30" rx="6" data-cls="1:k-store;2:k-pod-bad"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="385" y="190">o2_fix.json</text>
+    <rect class="k-store" x="460" y="170" width="110" height="30" rx="6" data-cls="1:k-store;2:k-pod-bad"/>
+    <text class="k-t-sm k-t-mono k-t-c" x="515" y="190">tmp.parquet</text>
+    <text class="k-t-sm k-t-c" x="380" y="245" data-text="1:files land exactly as they arrive;2:a swamp: no schema, no transactions" data-cls="1:;2:k-t-bad">files land exactly as they arrive</text>
+  </g>
+
+  <g data-show="3-">
+    <rect class="s-trust" x="190" y="58" width="380" height="36" rx="8"/>
+    <text class="k-t-sm k-t-c" x="380" y="81">table format: ACID commits, schema, time travel</text>
+  </g>
+  <text class="k-t-sm k-t-c" x="380" y="180" data-show="3">files now belong to tables with snapshots</text>
+
+  <g data-show="4-" data-hl="4">
+    <rect class="k-store" x="190" y="112" width="112" height="150" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="246" y="138">bronze</text>
+    <text class="k-t-sm k-t-c" x="246" y="164">as received</text>
+    <text class="k-t-sm k-t-c" x="246" y="182">append-only</text>
+    <text class="k-t-sm k-t-c" x="246" y="200">replayable</text>
+  </g>
+  <g data-show="5-" data-hl="5">
+    <rect class="k-box" x="324" y="112" width="112" height="150" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="380" y="138">silver</text>
+    <text class="k-t-sm k-t-c" x="380" y="164">cleaned</text>
+    <text class="k-t-sm k-t-c" x="380" y="182">deduplicated</text>
+    <text class="k-t-sm k-t-c" x="380" y="200">conformed</text>
+    <path class="k-line-ok" d="M302 187 H321" marker-end="url(#k-arrow-ok)"/>
+  </g>
+  <g data-show="6-" data-hl="6">
+    <rect class="s-warn" x="458" y="112" width="112" height="150" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="514" y="138">gold</text>
+    <text class="k-t-sm k-t-c" x="514" y="164">star schemas</text>
+    <text class="k-t-sm k-t-c" x="514" y="182">aggregates</text>
+    <text class="k-t-sm k-t-c" x="514" y="200">ML features</text>
+    <path class="k-line-ok" d="M436 187 H455" marker-end="url(#k-arrow-ok)"/>
+  </g>
+
+  <g data-show="6-">
+    <path class="k-line-ok" d="M570 150 H624" marker-end="url(#k-arrow-ok)"/>
+    <use href="#i-chart" x="630" y="50" width="36" height="36" class="i-helm"/>
+    <text class="k-t-sm k-t-c" x="648" y="104">dashboards</text>
+    <use href="#i-robot" x="630" y="130" width="36" height="36" class="i-helm"/>
+    <text class="k-t-sm k-t-c" x="648" y="184">ML and AI</text>
+    <use href="#i-search" x="630" y="210" width="36" height="36" class="i-helm"/>
+    <text class="k-t-sm k-t-c" x="648" y="264">SQL users</text>
+    <circle class="k-dot" r="5">
+      <animateMotion dur="3.2s" repeatCount="indefinite" path="M150 236 H600"/>
+    </circle>
+  </g>
+  <text class="k-t-sm k-t-c" x="380" y="284" data-show="7">one copy, many engines; rebuild any time from bronze</text>
+</svg>
+<ol class="anim-steps">
+  <li>Sources land in cheap object storage exactly as they arrive: change data capture from the orders database, the order events topic, acme-logistics' CSV files and the website's clickstream. Store first, decide the schema when you read: this is a data lake.</li>
+  <li>A year later nobody knows which file is current: <code>o2_fix.json</code> silently replaced part of <code>o2.json</code> and a job crashed half way through <code>tmp.parquet</code>. Without schemas or transactions the lake has become a swamp.</li>
+  <li>An open table format (Apache Iceberg or Delta Lake) adds a metadata layer: each table is a list of immutable files plus snapshots, commits are atomic, schemas are enforced and you can read the table as of any past snapshot. Lake plus warehouse-like tables is a lakehouse.</li>
+  <li><strong>Bronze</strong> holds everything as received, append-only, with the source and ingestion time added. Nobody edits it. It is the evidence when a number is questioned, and the point you replay from when logic changes.</li>
+  <li><strong>Silver</strong> parses, validates against the data contract, casts types, removes redelivered duplicates, conforms codes (<code>eur</code> becomes <code>EUR</code>) and quarantines bad rows. Each business entity now has one clean, queryable table.</li>
+  <li><strong>Gold</strong> shapes silver for a use: star schemas for dashboards, daily aggregates for finance, feature tables for machine learning and the AI assistant. Every gold table has a named consumer and an owner.</li>
+  <li>One copy of the data serves every engine that reads the table format. When the silver logic has a bug, you fix it and rebuild silver and gold from bronze. You build this pipeline in the lab.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Layer</th><th>Contents</th><th>Quality rules</th><th>Who reads it</th></tr></thead>
+  <tbody>
+    <tr><td>Bronze (raw)</td><td>Source data as received, plus ingestion metadata</td><td>None beyond "landed completely"; append-only</td><td>Data engineers, replays, audits</td></tr>
+    <tr><td>Silver (cleaned)</td><td>One validated, deduplicated, typed table per entity</td><td>Contract checks, deduplication, conformed codes, quarantine</td><td>Data engineers, analysts, data scientists</td></tr>
+    <tr><td>Gold (curated)</td><td>Use-specific models: stars, aggregates, features</td><td>Business rules, reconciled totals, tests on metrics</td><td>BI tools, finance, ML and AI applications</td></tr>
+  </tbody>
+</table>
+
+<p>The shop names its tables by layer and domain, and builds silver incrementally with a <code>MERGE</code>, so that a redelivered event never becomes a second row:</p>
+
+<pre class="diagram">lake.bronze.checkout_order_events      raw JSON, one row per message, with batch id
+lake.bronze.acme_logistics_shipments   raw CSV rows from the partner
+lake.silver.orders                     one row per order-line event, typed and deduplicated
+lake.silver.shipments                  partner statuses translated to the shop's model
+lake.gold.fact_orders, gold.dim_*      the orders star for BI
+lake.gold.daily_revenue_by_category    finance's aggregate
+lake.gold.product_features             inputs for recommendations (module 14)</pre>
+
+<pre class="code" data-lang="SQL"><code>MERGE INTO lake.silver.orders AS t
+USING (SELECT * FROM lake.bronze.checkout_order_events_parsed
+       WHERE batch_id = '2026-12-01') AS s
+ON t.event_id = s.event_id
+WHEN NOT MATCHED THEN INSERT *;</code></pre>
+
+<p>When to use it: almost any lakehouse benefits from separating raw, clean and curated data, and the names are a useful shared vocabulary. When not to take it literally: the layers are a convention, not a law; some teams need a fourth "platinum" or "semantic" layer, and a small team on a warehouse may only need raw and modelled schemas. Common mistakes: letting dashboards read bronze or silver directly (they will break on the next schema change); cleaning data in bronze, which destroys the evidence; one gold table per dashboard, which becomes a second swamp; and no owner for silver, the layer every other one depends on.</p>
+
+<h2 id="lambda-kappa">Lambda and Kappa architectures</h2>
+
+<p>A newspaper used to have two products: the printed edition, carefully checked and complete but a day late, and the live website, fast but provisional, corrected when the next print edition came out. Readers combined both. Two architectures answer the same question for data: how do you get answers that are both <em>fresh</em> and <em>correct</em>?</p>
+
+<h3 id="lambda">Lambda: a batch path and a speed path</h3>
+
+<p>Nathan Marz, then at BackType and Twitter, described the <strong>Lambda architecture</strong> around 2011 (his blog post "How to beat the CAP theorem" set out the idea, later expanded into a book with James Warren). It has three layers. The <strong>batch layer</strong> keeps an immutable master dataset of everything that ever happened and periodically recomputes views from all of it, so the views are accurate but hours old. The <strong>speed layer</strong> processes only recent data as a stream, giving fresh but approximate views that are thrown away once the batch layer catches up. The <strong>serving layer</strong> answers queries by merging the two.</p>
+
+<h3 id="kappa">Kappa: one streaming path and a replayable log</h3>
+
+<p>Jay Kreps, one of Kafka's creators at LinkedIn, questioned this in 2014 in "Questioning the Lambda Architecture". The pain of Lambda is that the same logic is written and debugged twice, in a batch framework and in a streaming framework, and the two drift apart. His alternative, soon called the <strong>Kappa architecture</strong>, keeps only the stream path: all data goes into a durable, replayable log with long retention, one stream processing job computes the views, and when the logic changes you start version 2 of the job reading the log from the beginning, let it catch up, switch readers to its output and retire version 1.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="m13-lk-title m13-lk-desc">
+  <title id="m13-lk-title">Lambda and Kappa architectures side by side</title>
+  <desc id="m13-lk-desc">On the left, Lambda: order events feed both a batch layer that recomputes from all history and a speed layer that processes recent data, and a serving layer merges both views. On the right, Kappa: an event log with long retention feeds one stream job; a second version of the job replays the log from the start, and both write to serving tables.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="345" height="310" rx="12"/>
+  <text class="k-t k-t-b" x="24" y="36">Lambda: two paths</text>
+  <text class="k-t-sm" x="24" y="54">Nathan Marz, around 2011</text>
+  <rect class="k-box" x="110" y="68" width="145" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="182" y="95">order events</text>
+  <rect class="k-store" x="24" y="140" width="150" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="99" y="164">batch layer</text>
+  <text class="k-t-sm k-t-c" x="99" y="184">all history, nightly</text>
+  <text class="k-t-sm k-t-c" x="99" y="202">accurate, slow</text>
+  <rect class="s-warn" x="190" y="140" width="150" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="265" y="164">speed layer</text>
+  <text class="k-t-sm k-t-c" x="265" y="184">stream, recent only</text>
+  <text class="k-t-sm k-t-c" x="265" y="202">fast, approximate</text>
+  <rect class="k-svc" x="40" y="244" width="285" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="182" y="271">serving layer merges both</text>
+  <path class="k-line" d="M150 112 L112 138" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M215 112 L253 138" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M99 214 L118 242" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M265 214 L246 242" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c k-t-bad" x="182" y="308">cost: the same logic in two code bases</text>
+
+  <rect class="k-panel" x="365" y="10" width="345" height="310" rx="12"/>
+  <text class="k-t k-t-b" x="379" y="36">Kappa: one path</text>
+  <text class="k-t-sm" x="379" y="54">Jay Kreps, 2014</text>
+  <rect class="k-store" x="450" y="68" width="175" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="537" y="95">event log (Kafka)</text>
+  <rect class="s-warn" x="455" y="140" width="165" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="537" y="164">stream job v1</text>
+  <text class="k-t-sm k-t-c" x="537" y="184">one code path</text>
+  <text class="k-t-sm k-t-c" x="537" y="202">live data</text>
+  <rect class="k-ghost" x="375" y="140" width="72" height="74" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="411" y="172">job v2</text>
+  <text class="k-t-sm k-t-c" x="411" y="192">replays</text>
+  <rect class="k-svc" x="420" y="244" width="235" height="44" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="537" y="271">serving tables</text>
+  <path class="k-line" d="M537 112 V137" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M537 214 V241" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M470 112 L425 138" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M411 214 L448 242" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c k-t-ok" x="537" y="308">reprocess: replay the log into job v2</text>
+</svg>
+<figcaption>Lambda keeps a slow, complete path and a fast, approximate one and merges them. Kappa keeps one streaming path and gets correctness by replaying the log whenever the logic changes. Both rely on an immutable record of events.</figcaption>
+</figure>
+
+<h3 id="lambda-kappa-shop">Example: revenue in the last hour</h3>
+
+<p>The shop's operations dashboard shows revenue per category for every hour of the day. In a Lambda design, a nightly Spark job recomputes yesterday's hours from the full order history while a streaming job counts today's hours, and the dashboard's API adds the two. In a Kappa design, one Apache Flink job reads the order events topic and maintains hourly windows; when finance decides that refunds should be subtracted, the team deploys the new job reading the topic from the earliest retained offset and switches the dashboard once it has caught up. In Flink SQL the whole computation is one query:</p>
+
+<pre class="code" data-lang="SQL"><code>-- Flink SQL: hourly revenue per category from the order_lines stream
+SELECT window_start, category, SUM(quantity * unit_price) AS revenue
+FROM TABLE(
+  TUMBLE(TABLE order_lines, DESCRIPTOR(occurred_at), INTERVAL '1' HOUR))
+GROUP BY window_start, window_end, category;</code></pre>
+
+<p>Real systems: Lambda grew up around Hadoop batch jobs plus Apache Storm, which Marz created, for the speed layer; Twitter's open-source Summingbird library let one job definition run on both. Kappa rests on Kafka's long retention and on stream processors that handle event time and state well: Apache Flink, Kafka Streams and Apache Beam, whose model comes from Google's Dataflow paper (Akidau and others, 2015), which argued that batch is just a bounded stream. Streaming is taught in <a href="../system-design/10-messaging-streaming.html#stream-processing">System Design's stream processing section</a> and its architecture in <a href="09-event-driven-reactive.html">module 09</a>.</p>
+
+<table>
+  <thead><tr><th>Quality</th><th>Lambda</th><th>Kappa</th></tr></thead>
+  <tbody>
+    <tr><td>Freshness</td><td>High (speed layer)</td><td>High</td></tr>
+    <tr><td>Correctness after a logic change</td><td>High: batch recomputes everything</td><td>High, if the log keeps enough history to replay</td></tr>
+    <tr><td>Code duplication</td><td>High</td><td>Low</td></tr>
+    <tr><td>Operational complexity</td><td>High: two systems and a merge</td><td>Medium: stateful streaming, long log retention</td></tr>
+    <tr><td>Cost of reprocessing years of data</td><td>Medium: batch engines are good at it</td><td>Medium to high: replaying a long log is slow</td></tr>
+  </tbody>
+</table>
+
+<p>When to use which: most new designs are Kappa-like for fresh metrics, with a lakehouse holding history for heavy recomputation, which is a pragmatic blend of both. Choose a true Lambda design only when batch and stream genuinely need different logic. Common mistakes: Kappa with a log retention of seven days (you cannot replay what you deleted); counting by processing time instead of event time, so late events land in the wrong hour; and a speed layer that nobody ever reconciles with the batch numbers.</p>
+
+<h2 id="data-mesh">Data mesh</h2>
+
+<h3 id="mesh-why">Why data mesh exists</h3>
+
+<p>By 2023 the shop had about 160 engineers in 20 teams, and one central data team of a dozen people building every pipeline. Every new question queued behind them, and the data team did not understand the domains: they did not know that an order in <code>'on_hold'</code> was a fraud review, not a stock problem. Producers changed their schemas and the data team found out from broken dashboards. The central lake was the data equivalent of the 2019 shared database.</p>
+
+<p>Back to the water analogy: one national office cannot run every town's pipes, so each town runs its own water board, following national standards on purity and pressure, using shared equipment and testing labs. <strong>Data mesh</strong>, defined by Zhamak Dehghani of Thoughtworks in her 2019 article "How to Move Beyond a Monolithic Data Lake to a Distributed Data Mesh" and in her 2022 book <em>Data Mesh: Delivering Data-Driven Value at Scale</em>, applies that idea to analytical data. It is as much an operating model as an architecture: it changes who owns data, and the technology follows.</p>
+
+<h3 id="mesh-principles">The four principles</h3>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="m13-mesh-title m13-mesh-desc">
+  <title id="m13-mesh-title">Data mesh's four principles</title>
+  <desc id="m13-mesh-desc">Four cards. One, domain ownership: teams that run a domain own its analytical data, for example checkout owns orders and catalog owns products. Two, data as a product, with a schema, SLOs, documentation and access. Three, a self-serve data platform offering storage, pipelines and a catalog. Four, federated computational governance: global rules such as PII masking, retention and shared IDs written as code.</desc>
+
+  <rect class="k-box" x="20" y="20" width="330" height="130" rx="10"/>
+  <use href="#i-team" x="34" y="34" width="40" height="40" class="i-helm"/>
+  <text class="k-t k-t-b" x="88" y="56">1. Domain ownership</text>
+  <text class="k-t-sm" x="88" y="78">teams that run a domain own its data</text>
+  <text class="k-t-sm" x="88" y="96">and serve it to everyone else</text>
+  <rect class="s-trust" x="88" y="109" width="122" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="149" y="126">checkout: orders</text>
+  <rect class="s-trust" x="216" y="109" width="126" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="279" y="126">catalog: products</text>
+
+  <rect class="k-box" x="370" y="20" width="330" height="130" rx="10"/>
+  <use href="#i-package" x="384" y="34" width="40" height="40" class="i-ok"/>
+  <text class="k-t k-t-b" x="438" y="56">2. Data as a product</text>
+  <text class="k-t-sm" x="438" y="78">discoverable, addressable, trustworthy</text>
+  <text class="k-t-sm" x="438" y="96">with an owner, docs and promises</text>
+  <rect class="s-good" x="438" y="109" width="56" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="466" y="126">schema</text>
+  <rect class="s-good" x="502" y="109" width="44" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="524" y="126">SLOs</text>
+  <rect class="s-good" x="554" y="109" width="44" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="576" y="126">docs</text>
+  <rect class="s-good" x="606" y="109" width="58" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="635" y="126">access</text>
+
+  <rect class="k-box" x="20" y="170" width="330" height="130" rx="10"/>
+  <use href="#i-road" x="34" y="184" width="40" height="40" class="i-helm"/>
+  <text class="k-t k-t-b" x="88" y="206">3. Self-serve platform</text>
+  <text class="k-t-sm" x="88" y="228">a platform team makes data products</text>
+  <text class="k-t-sm" x="88" y="246">cheap to build, run and find</text>
+  <rect class="k-store" x="88" y="259" width="62" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="119" y="276">storage</text>
+  <rect class="k-store" x="158" y="259" width="74" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="195" y="276">pipelines</text>
+  <rect class="k-store" x="240" y="259" width="62" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="271" y="276">catalog</text>
+
+  <rect class="k-box" x="370" y="170" width="330" height="130" rx="10"/>
+  <use href="#i-shield" x="384" y="184" width="40" height="40" class="i-secret"/>
+  <text class="k-t k-t-b" x="438" y="206">4. Federated governance</text>
+  <text class="k-t-sm" x="438" y="228">global rules decided together, written</text>
+  <text class="k-t-sm" x="438" y="246">as code, applied by the platform</text>
+  <rect class="s-secret" x="438" y="259" width="80" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="478" y="276">PII masked</text>
+  <rect class="s-secret" x="526" y="259" width="74" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="563" y="276">retention</text>
+  <rect class="s-secret" x="608" y="259" width="80" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="648" y="276">shared IDs</text>
+
+  <text class="k-t-sm k-t-c" x="360" y="326">1 and 2 decentralise; 3 and 4 stop decentralisation turning into chaos</text>
+</svg>
+<figcaption>The four principles only work together. Ownership without a platform makes every team rebuild pipelines; ownership without governance gives twenty incompatible definitions of "customer".</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>Domain-oriented ownership</dt><dd>The team that runs a business domain owns its analytical data too, because it understands it: checkout owns <code>orders</code>, catalog owns <code>products</code>. Boundaries come from <a href="12-domain-driven-design.html">domain-driven design</a>.</dd>
+  <dt>Data as a product</dt><dd>Data is published like an API: discoverable in a catalog, addressable at a stable location, described, versioned, with quality promises and an owner who answers questions. Dehghani calls the deployable unit of data, code and policies a <strong>data product quantum</strong>.</dd>
+  <dt>Self-serve data infrastructure as a platform</dt><dd>A platform team offers storage, pipelines, a catalog, access control and monitoring as self-service, so domain teams need not become infrastructure experts (compare <a href="../platform-engineering/07-golden-paths.html">golden paths</a>).</dd>
+  <dt>Federated computational governance</dt><dd>Domains and platform agree global rules (customer identifiers, classification and masking of personal data, retention, interoperability), and the platform enforces them in code rather than in review meetings.</dd>
+</dl>
+
+<h3 id="data-products">Example: the orders data product</h3>
+
+<p>A data product is described by a specification that the platform reads to provision storage, register it in the catalog, apply access policies and monitor its promises. There is no single standard format for it in 2026; this one is illustrative:</p>
+
+<pre class="yaml" data-file="orders.dataproduct.yaml"><code># The "orders" data product, owned by the checkout team
+name: orders
+domain: checkout
+owner: team-checkout                 # accountable for quality and support
+support: "#data-orders"
+description: One row per order line placed on www.shop.example and the mobile app.
+output_ports:
+  - name: orders_v1                  # for SQL engines and BI
+    type: iceberg-table
+    location: lake.checkout.orders_v1
+  - name: order-events               # for streaming consumers
+    type: kafka-topic
+    location: order-events
+contract: contracts/orders.contract.yaml   # schema, semantics, quality rules
+slos:
+  freshness: 15 minutes              # from order placed to row queryable
+  completeness: 99.9% of orders per day
+  availability: 99.5% of queries succeed
+access:
+  default: internal
+  pii_columns: [customer_id]         # masked unless the reader holds the pii role
+  request_url: https://data.shop.example/access/orders
+inputs:
+  - checkout orders database, through change data capture</code></pre>
+
+<h3 id="mesh-real">Real-world use, when to use it, and mistakes</h3>
+
+<p>Several large organisations have described data mesh adoptions publicly, among them Zalando and JPMorgan Chase, usually after years of a central lake that could not keep up. Tooling has followed the idea rather than defined it: catalogs with ownership and data product pages (DataHub, OpenMetadata, Databricks Unity Catalog, cloud catalogs), table formats that many engines can read, and contract checks in continuous integration.</p>
+
+<table>
+  <thead><tr><th>Quality</th><th>Central data team and lake</th><th>Data mesh</th></tr></thead>
+  <tbody>
+    <tr><td>Time to first value</td><td>High (fast start)</td><td>Low: platform and governance come first</td></tr>
+    <tr><td>Scales with the number of domains</td><td>Low: one team is the bottleneck</td><td>High</td></tr>
+    <tr><td>Domain understanding in the data</td><td>Low to medium</td><td>High</td></tr>
+    <tr><td>Consistency across domains</td><td>High, if the team keeps up</td><td>Medium: depends on governance</td></tr>
+    <tr><td>Cost of duplicated effort</td><td>Low</td><td>Medium to high</td></tr>
+  </tbody>
+</table>
+
+<p>Use data mesh when you have many domains and teams, a central data team that has become a bottleneck, and domain teams mature enough to own production systems. Do not adopt it in a company of 30 engineers or before you have a platform: a mesh without a self-serve platform is just many small swamps. Common mistakes: renaming the central team's tables "data products" and calling it a mesh; asking domain teams to own data without giving them time, skills or tooling; governance as a committee that publishes documents instead of rules in code; and skipping shared identifiers, so no two products can be joined.</p>
+
+<h2 id="data-fabric">Data fabric</h2>
+
+<p>A <strong>data fabric</strong> takes the opposite route to the same goal. Instead of changing who owns data, it adds an intelligent integration layer over data where it already lives. The term has been promoted mainly by analyst firms, Gartner in particular, and describes a design built on <strong>active metadata</strong>: the fabric continuously collects metadata about every source (schemas, usage, lineage, quality), links it in a knowledge graph, and uses it to recommend and automate integration, from data virtualisation (querying sources in place) to generated pipelines and policy enforcement.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="m13-fabric-title m13-fabric-desc">
+  <title id="m13-fabric-title">Data fabric compared with data mesh</title>
+  <desc id="m13-fabric-desc">On the left, a data fabric: a central fabric layer with active metadata, a knowledge graph, virtual queries and automated pipelines sits between sources such as CRM, ERP, orders and the lake, and consumers such as BI, analysts and AI apps. On the right, a data mesh: checkout, catalog and shipping domains each publish data products on a shared self-serve platform under federated governance.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="340" height="280" rx="12"/>
+  <text class="k-t k-t-b" x="24" y="36">Data fabric</text>
+  <text class="k-t-sm" x="24" y="54">connect data where it lives</text>
+  <use href="#i-chart" x="60" y="64" width="30" height="30" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="75" y="108">BI</text>
+  <use href="#i-user" x="165" y="64" width="30" height="30" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="180" y="108">analysts</text>
+  <use href="#i-robot" x="270" y="64" width="30" height="30" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="285" y="108">AI apps</text>
+  <rect class="s-trust" x="24" y="120" width="312" height="72" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="180" y="143">fabric layer</text>
+  <text class="k-t-sm k-t-c" x="180" y="162">active metadata, knowledge graph</text>
+  <text class="k-t-sm k-t-c" x="180" y="180">virtual queries, automated pipelines</text>
+  <use href="#i-db" x="45" y="216" width="30" height="30" class="i-mute"/>
+  <text class="k-t-sm k-t-c" x="60" y="262">CRM</text>
+  <use href="#i-db" x="120" y="216" width="30" height="30" class="i-mute"/>
+  <text class="k-t-sm k-t-c" x="135" y="262">ERP</text>
+  <use href="#i-db" x="195" y="216" width="30" height="30" class="i-mute"/>
+  <text class="k-t-sm k-t-c" x="210" y="262">orders</text>
+  <use href="#i-bucket" x="270" y="216" width="30" height="30" class="i-mute"/>
+  <text class="k-t-sm k-t-c" x="285" y="262">lake</text>
+  <path class="k-line" d="M60 214 V195" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M135 214 V195" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M210 214 V195" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M285 214 V195" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c" x="180" y="282">who: a central team with smart tooling</text>
+
+  <rect class="k-panel" x="370" y="10" width="340" height="280" rx="12"/>
+  <text class="k-t k-t-b" x="384" y="36">Data mesh</text>
+  <text class="k-t-sm" x="384" y="54">change who owns data</text>
+  <rect class="k-box" x="384" y="66" width="98" height="86" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="433" y="88">checkout</text>
+  <use href="#i-package" x="421" y="98" width="24" height="24" class="i-ok"/>
+  <text class="k-t-sm k-t-c" x="433" y="142">orders</text>
+  <rect class="k-box" x="492" y="66" width="98" height="86" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="541" y="88">catalog</text>
+  <use href="#i-package" x="529" y="98" width="24" height="24" class="i-ok"/>
+  <text class="k-t-sm k-t-c" x="541" y="142">products</text>
+  <rect class="k-box" x="600" y="66" width="98" height="86" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="649" y="88">shipping</text>
+  <use href="#i-package" x="637" y="98" width="24" height="24" class="i-ok"/>
+  <text class="k-t-sm k-t-c" x="649" y="142">shipments</text>
+  <rect class="k-store" x="384" y="166" width="314" height="34" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="541" y="188">self-serve data platform</text>
+  <rect class="s-secret" x="384" y="210" width="314" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c" x="541" y="232">federated governance: policies as code</text>
+  <text class="k-t-sm k-t-c" x="540" y="282">who: domain teams, helped by a platform team</text>
+</svg>
+<figcaption>A fabric changes the technology and keeps data where it is, under central integration. A mesh changes the organisation and gives each domain ownership. They are not exclusive: a mesh's self-serve platform can use fabric-style metadata and virtualisation.</figcaption>
+</figure>
+
+<p>Virtualisation is the fabric's most visible tool: a federated query engine joins data across systems without first copying it. With Trino, which reads many sources through connectors, finance can join the gold orders star in the lakehouse with customer segments that still live in the CRM's PostgreSQL database:</p>
+
+<pre class="code" data-lang="SQL"><code>-- Trino: one query across two catalogs, no copy made first
+SELECT s.segment, sum(f.revenue_cents) / 100.0 AS revenue_eur
+FROM iceberg.gold.fact_orders AS f
+JOIN iceberg.gold.dim_customer AS d ON d.customer_key = f.customer_key
+JOIN postgresql.crm.customer_segments AS s ON s.customer_id = d.customer_id
+GROUP BY s.segment;</code></pre>
+
+<table>
+  <thead><tr><th></th><th>Data fabric</th><th>Data mesh</th></tr></thead>
+  <tbody>
+    <tr><td>Main lever</td><td>Technology: metadata, automation, virtualisation</td><td>Organisation: ownership, products, platform</td></tr>
+    <tr><td>Who builds the integration</td><td>A central team, helped by tooling</td><td>Each domain team, on a shared platform</td></tr>
+    <tr><td>Data movement</td><td>Prefers querying in place</td><td>Domains publish copies as data products</td></tr>
+    <tr><td>Time to first value</td><td>Medium to high</td><td>Low to medium</td></tr>
+    <tr><td>Dependence on vendor tooling</td><td>High</td><td>Medium</td></tr>
+  </tbody>
+</table>
+
+<p>Products marketed for data fabrics include IBM's Cloud Pak for Data, Informatica's platform, and data virtualisation tools such as Denodo. Beware the names: Microsoft Fabric, despite its name, is an analytics platform built around a lakehouse (OneLake), not a data fabric in Gartner's sense. Use fabric ideas when data must stay in many existing systems (an enterprise after several acquisitions) and a central team needs a governed view across them. Common mistakes: expecting a product to deliver a fabric out of the box; virtualising heavy analytical queries onto operational databases (the Black Friday problem again); and metadata that is collected but never acted on.</p>
+
+<h2 id="data-contracts">Data contracts</h2>
+
+<p>When a water company hands water to a town, the handover point has a written specification: flow, pressure, purity, what happens when it is out of range, and who to call. A <strong>data contract</strong> is that specification for data passed between a producer and its consumers. It makes the implicit agreement explicit and, crucially, checkable by machines: the schema (fields and types), the semantics (what <code>unit_price</code> means, in which currency, with or without VAT), quality rules, service levels such as freshness, the owner, and the rules for changing it. It is what would have caught the shop's <code>'sent'</code> to <code>'shipped'</code> change in 2019.</p>
+
+<pre class="yaml" data-file="orders.contract.yaml"><code># Loosely modelled on the Open Data Contract Standard; field names are illustrative
+contract: orders
+version: 1.0.0
+owner: team-checkout
+status: active
+schema:
+  - name: event_id
+    type: string
+    required: true
+    unique: true
+    description: Unique per event; identical when an event is redelivered
+  - name: order_id
+    type: string
+    required: true
+  - name: customer_id
+    type: string
+    required: true
+    nullable: true
+    classification: pii
+  - name: quantity
+    type: integer
+    required: true
+  - name: unit_price
+    type: decimal
+    description: Unit price in major units as a string ("12.00"), excluding VAT
+  - name: currency
+    type: string
+    description: ISO 4217 code, upper case
+  - name: occurred_at
+    type: timestamp
+quality:
+  - customer_id is not null for orders that reach silver
+  - quantity &gt; 0
+service_levels:
+  freshness: 15 minutes
+change_policy:
+  breaking: new major version, both versions published for 90 days
+  additive: new minor version, announced in #data-orders</code></pre>
+
+<p>Which changes break consumers is worth learning by heart:</p>
+
+<table>
+  <thead><tr><th>Change by the producer</th><th>Effect on consumers</th></tr></thead>
+  <tbody>
+    <tr><td>Add an optional field</td><td>Non-breaking for well-behaved readers (they ignore unknown fields)</td></tr>
+    <tr><td>Remove or rename a field</td><td>Breaking: a rename is a removal plus an addition</td></tr>
+    <tr><td>Change a type (integer to string)</td><td>Breaking</td></tr>
+    <tr><td>Add or rename an allowed value (<code>'sent'</code> to <code>'shipped'</code>)</td><td>Breaking for anyone who filters or switches on it</td></tr>
+    <tr><td>Change meaning, same schema (prices now include VAT)</td><td>Breaking, and invisible to schema checks: only semantics in the contract and tests on values catch it</td></tr>
+    <tr><td>Make a required field nullable</td><td>Breaking for readers that assumed a value</td></tr>
+  </tbody>
+</table>
+
+<p>Contracts are enforced at three points, and mature teams use all three. In the <strong>producer's continuous integration</strong>, a check fails the build when a change breaks the contract, so the problem never ships. At the <strong>schema registry</strong>, for event streams: Confluent Schema Registry and its alternatives reject a new Avro, Protobuf or JSON Schema version that breaks the configured compatibility mode (backward, forward or full; <a href="../system-design/10-messaging-streaming.html#schemas">schemas and evolution in System Design</a>). And at the <strong>pipeline boundary</strong>, as in this module's lab: a check between bronze and silver stops a batch that breaks the contract, so bad data never reaches gold. The Open Data Contract Standard (ODCS), maintained by the Bitol project under the Linux Foundation, is the most widely used open format for writing contracts down.</p>
+
+<p>Common mistakes: contracts written as documents that no check reads; contracts on the analytical side only, so producers learn about them from an outage; and versioning without an overlap period, so every breaking change is a coordinated release across teams.</p>
+
+<h2 id="master-reference-data">Master and reference data</h2>
+
+<p>Some data is shared by almost every domain. <strong>Master data</strong> describes the core business entities that many processes use: customers, products, suppliers, locations. <strong>Reference data</strong> is the small, slowly changing sets of codes that classify other data: country codes (ISO 3166), currency codes (ISO 4217), order statuses, product categories. Getting either wrong multiplies errors everywhere: three spellings of "Germany" break every revenue-by-country report.</p>
+
+<p>In 2026 the shop buys <code>bazaar</code>, a marketplace company (<a href="18-togaf.html">module 18</a> follows the acquisition). Many of bazaar's customers already shop at the shop under the same email address, and the support tool has its own customer list. <strong>Master data management (MDM)</strong> is the discipline and tooling that matches these records, merges them into a <strong>golden record</strong> and distributes or references it. A minimal match-and-merge:</p>
+
+<pre class="code" data-lang="Python"><code>from collections import defaultdict
+from dataclasses import dataclass
+
+
+@dataclass
+class CustomerRecord:
+    source: str        # "shop", "bazaar" or "support"
+    source_id: str
+    email: str
+    name: str
+    updated_at: str    # ISO 8601
+
+
+def golden_records(records: list[CustomerRecord]) -&gt; dict[str, dict]:
+    """Match records on a normalised email, then take each field from the newest record."""
+    groups: dict[str, list[CustomerRecord]] = defaultdict(list)
+    for r in records:
+        groups[r.email.strip().lower()].append(r)
+    golden = {}
+    for email, matched in groups.items():
+        newest = max(matched, key=lambda r: r.updated_at)
+        golden[email] = {"name": newest.name,
+                         "sources": sorted(f"{r.source}:{r.source_id}" for r in matched)}
+    return golden</code></pre>
+
+<p>Real matching uses several attributes, fuzzy comparison and human review queues, but the architecture question is where the golden record lives. The four classic MDM implementation styles answer it:</p>
+
+<table>
+  <thead><tr><th>Style</th><th>How it works</th><th>Fits when</th></tr></thead>
+  <tbody>
+    <tr><td>Registry</td><td>Sources keep their data; the MDM hub stores only cross-references and match results</td><td>You cannot change the sources (straight after an acquisition)</td></tr>
+    <tr><td>Consolidation</td><td>The hub copies and merges records into golden records for analytics; sources are unchanged</td><td>Analytics and reporting need one customer view</td></tr>
+    <tr><td>Coexistence</td><td>Golden records are synchronised back to the sources</td><td>Operational systems should converge over time</td></tr>
+    <tr><td>Centralised (transaction hub)</td><td>Master data is created and changed only in the hub; sources subscribe</td><td>Strong governance; highest effort</td></tr>
+  </tbody>
+</table>
+
+<p>Products in this space include Informatica MDM, SAP Master Data Governance and Reltio. In a data mesh, master data becomes a set of data products with especially strict governance (the customer identifier is one of the global rules). Common mistakes: treating MDM as a one-off clean-up rather than an ongoing process with owners; matching on names alone; and every domain inventing its own customer ID.</p>
+
+<h2 id="governance-lineage">Data governance, catalogs and lineage</h2>
+
+<p><strong>Data governance</strong> is the set of roles, rules and processes that decide how data may be used and keep it trustworthy. The usual roles are the <strong>data owner</strong> (accountable for a dataset, usually a business leader or the owning team), the <strong>data steward</strong> (looks after definitions and quality day to day) and the <strong>custodian</strong> (runs the systems that store it). The rules cover classification (public, internal, confidential, personal), access, retention and deletion, and quality targets. Privacy law makes some of them non-negotiable: the EU's General Data Protection Regulation (GDPR), in force since May 2018, gives people the right to have their personal data erased, which an architecture of immutable files and long event logs must be designed for.</p>
+
+<p>Two tools make governance usable. A <strong>data catalog</strong> is the searchable inventory of datasets with owners, descriptions, schemas, classifications and usage: open-source options include DataHub (originally from LinkedIn) and OpenMetadata, and the lakehouse platforms ship their own (Databricks open-sourced Unity Catalog in 2024; the clouds offer AWS Glue Data Catalog, Microsoft Purview and Google Dataplex). <strong>Lineage</strong> records which datasets and jobs produced which: when finance asks why yesterday's revenue changed, lineage shows the path back to the source. OpenLineage, an open standard hosted by the Linux Foundation's AI and Data foundation, defines how pipeline tools report lineage events, with Marquez as its reference implementation.</p>
+
+<pre class="diagram">gold.daily_revenue_by_category
+  &lt;- gold.fact_orders            (job build_gold, owner team-data-platform)
+       &lt;- silver.orders          (job build_silver, owner team-checkout)
+            &lt;- bronze.checkout_order_events  (ingest from Kafka topic order-events)
+                 &lt;- checkout service, outbox table orders_outbox
+       &lt;- gold.dim_product       &lt;- silver.products &lt;- catalog service</pre>
+
+<p>Common mistakes: governance as a gate that slows every request instead of guardrails the platform enforces automatically (the same lesson as <a href="16-decisions-evaluation.html">architecture governance in module 16</a>); catalogs filled once and never updated; and lineage at table level only, when the question is usually about one column.</p>
+
+<h2 id="going-deeper">Going deeper</h2>
+
+<h3 id="modelling-debates">Modelling schools beyond the star</h3>
+
+<p>Kimball and Inmon are not the only schools. <strong>Data Vault</strong>, created by Dan Linstedt, models the integration layer as <em>hubs</em> (business keys such as a customer ID), <em>links</em> (relationships between hubs) and <em>satellites</em> (descriptive attributes with full history). It absorbs new sources and changing rules without remodelling, which suits large, regulated enterprises with many sources, at the cost of many joins; teams usually publish star schemas on top of it. At the other extreme, <strong>one big table</strong> (a fully denormalised, wide table per use) trades storage and update cost for the fastest, simplest queries on columnar engines. Many lakehouses mix all three: a Data Vault or normalised silver layer, stars and wide tables in gold.</p>
+
+<h3 id="convergence">The convergence of operational and analytical</h3>
+
+<p>The wall between the two planes is getting thinner. Managed "zero-ETL" replication from operational databases into warehouses is CDC run for you; <strong>HTAP</strong> (hybrid transactional and analytical processing) databases serve both workloads from one system (<a href="../databases/07-analytics-olap.html#htap">HTAP</a>); streaming engines write straight into Iceberg and Delta tables; and <strong>semantic layers</strong> define metrics such as "net revenue" once for every BI tool (<a href="../databases/07-analytics-olap.html#semantic-layers">semantic layers</a>). None of this removes the need to decide ownership and contracts; it only shortens the pipes.</p>
+
+<h3 id="deleting-immutable">Deleting data from immutable architectures</h3>
+
+<p>Event logs, bronze layers and snapshots are built never to change, and privacy law says some data must be erased on request. Architectures handle the tension in three ways. Keep personal data <em>out</em> of events and logs, carrying an identifier that points to a deletable store instead. Use the table format's row-level deletes, then compaction and snapshot expiry, so the deleted rows physically disappear after the retention period (time travel stops at that point). Or use <strong>crypto-shredding</strong>: encrypt each customer's personal fields with a per-customer key and delete the key, which makes every copy unreadable at once. Decide which before the first event is published; retrofitting it means rewriting history.</p>
+
+<h3 id="data-for-ai">Data architecture for AI</h3>
+
+<p>AI features are data consumers with unusual needs: machine-learning models need point-in-time correct training data, which <a href="../databases/09-vector-ai-databases.html#feature-stores">feature stores</a> provide, and retrieval-augmented generation needs vector indexes derived from product descriptions and reviews. Treat both as derived data products with owners, freshness promises, lineage and access rules, so the assistant never retrieves what the user may not see. <a href="14-ai-system-architecture.html">Module 14</a> places them in the AI system.</p>
+
+<h3 id="what-architects-argue-about">What architects argue about</h3>
+
+<ul>
+  <li><strong>Is data mesh an architecture?</strong> Critics say it is an organisational change with a technical name, and that most companies lack the domain maturity to make it work; supporters answer that the organisational change <em>is</em> the point, because the bottleneck was never the technology.</li>
+  <li><strong>What is a data product?</strong> A table with an owner, or a deployable unit with code, data, policies and promises?</li>
+  <li><strong>Warehouse or lakehouse?</strong> With warehouses reading Iceberg and lakehouses serving SQL fast, the difference is now mostly about who stores the files and who you are locked into.</li>
+  <li><strong>Shift left.</strong> How far upstream should data quality move: into the producer's code and CI? The further left, the cheaper the fix, and the more producers must care about consumers they never meet.</li>
+  <li><strong>Copy or query in place?</strong> Every copy adds cost, lag and another thing to govern; every federated query adds load and fragility on the source. Fabric and mesh sit on opposite sides.</li>
+  <li><strong>How many layers?</strong> Bronze, silver and gold are a naming convention. Arguing about a fourth layer is less useful than agreeing who owns each table and what it promises.</li>
+</ul>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Approach</th><th>Best when</th><th>Main benefit</th><th>Main cost</th></tr></thead>
+  <tbody>
+    <tr><td>Shared database</td><td>One application or a small team</td><td>Simple, one transaction, one truth</td><td>Schema and load coupling between teams</td></tr>
+    <tr><td>Database per service with events</td><td>Several teams releasing independently</td><td>Autonomy, safe internal change, isolation</td><td>Eventual consistency, outboxes, sagas, copies</td></tr>
+    <tr><td>Polyglot persistence</td><td>Workloads with very different access patterns</td><td>The right engine for each job</td><td>More engines to run and keep in sync</td></tr>
+    <tr><td>CQRS, event sourcing</td><td>A context with lopsided reads and writes, or valuable history</td><td>Shaped read models, full audit trail</td><td>Complexity, event versioning, lag</td></tr>
+    <tr><td>Data warehouse (Inmon, Kimball)</td><td>Structured data, BI and SQL analysts</td><td>Consistent, fast, governed numbers</td><td>Central bottleneck, poor fit for raw and unstructured data</td></tr>
+    <tr><td>Data lake</td><td>Landing everything cheaply, ML inputs</td><td>Cheap, open, any format</td><td>Becomes a swamp without tables and ownership</td></tr>
+    <tr><td>Lakehouse</td><td>One platform for BI and ML on open formats</td><td>Warehouse features on cheap, open storage</td><td>Table maintenance and catalog operations</td></tr>
+    <tr><td>Medallion layout</td><td>Any lakehouse</td><td>Clear quality stages, rebuild from bronze</td><td>Extra copies; layers without owners</td></tr>
+    <tr><td>Lambda</td><td>Batch and stream need different logic</td><td>Fresh and accurate views</td><td>The same logic in two code bases</td></tr>
+    <tr><td>Kappa</td><td>Fresh metrics with one code path</td><td>Simplicity, reprocess by replay</td><td>Long log retention, stateful streaming</td></tr>
+    <tr><td>Data mesh</td><td>Many domains, a central data team as bottleneck</td><td>Scales with the organisation, domain knowledge in the data</td><td>Platform and governance investment, duplicated effort</td></tr>
+    <tr><td>Data fabric</td><td>Data that must stay in many existing systems</td><td>Integration without moving ownership</td><td>Tool dependence, load on sources</td></tr>
+    <tr><td>Data contracts</td><td>Any producer with consumers it does not control</td><td>Breaking changes caught before they ship</td><td>Discipline, versioning and overlap periods</td></tr>
+    <tr><td>Master data management</td><td>Shared entities across systems and acquisitions</td><td>One golden record per customer or product</td><td>Ongoing stewardship, matching effort</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: a medallion pipeline with a data contract</h2>
+<p class="lab-goal">Goal: build the shop's orders pipeline on your laptop. Raw JSON order events land in a bronze table exactly as received; a contract check and cleaning rules produce a deduplicated silver table with a quarantine for bad rows; gold rebuilds a star schema (<code>fact_orders</code> with <code>dim_customer</code>, <code>dim_product</code> and <code>dim_date</code>) and a daily aggregate. You query the star with the <code>sqlite3</code> shell, then watch the contract stop the pipeline when the producer makes a breaking change, and pass an additive one. You need Python 3.11 or later and the <code>sqlite3</code> command-line shell (preinstalled on macOS and most Linux distributions); everything is standard library. It takes about 25 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create the lab folder and check your tools.</p>
+<pre class="shell"><code>mkdir -p ~/arch-labs/13 &amp;&amp; cd ~/arch-labs/13
+python3 --version
+sqlite3 --version</code></pre>
+</li>
+<li>
+<p>Write the reference data the dimensions are built from. In the real shop these come from the catalog and customers data products; here they are two small CSV files.</p>
+<pre class="shell"><code>cat &gt; products.csv &lt;&lt;'EOF'
+product_id,name,category
+p_1,Coffee mug,kitchen
+p_2,Tea towel,kitchen
+p_3,Desk lamp,home office
+p_4,Notebook,home office
+EOF
+cat &gt; customers.csv &lt;&lt;'EOF'
+customer_id,name,country
+alice,Alice,FR
+bob,Bob,DE
+carol,Carol,FR
+EOF</code></pre>
+</li>
+<li>
+<p>Write the first day of raw order events, one JSON object per line, as they would arrive from the <code>order-events</code> topic. They contain the problems real feeds have: <code>e2</code> is delivered twice, <code>e3</code> has a lower-case currency, <code>e4</code> has no customer, <code>e6</code> has a quantity of zero, and the last line was cut off mid-write.</p>
+<pre class="shell"><code>cat &gt; events-day1.jsonl &lt;&lt;'EOF'
+{"event_id": "e1", "event_type": "OrderPlaced", "order_id": "ord_40", "customer_id": "alice", "product_id": "p_1", "quantity": 2, "unit_price": "12.00", "currency": "EUR", "occurred_at": "2026-12-01T09:15:00Z"}
+{"event_id": "e2", "event_type": "OrderPlaced", "order_id": "ord_41", "customer_id": "bob", "product_id": "p_3", "quantity": 1, "unit_price": "39.90", "currency": "EUR", "occurred_at": "2026-12-01T10:02:00Z"}
+{"event_id": "e2", "event_type": "OrderPlaced", "order_id": "ord_41", "customer_id": "bob", "product_id": "p_3", "quantity": 1, "unit_price": "39.90", "currency": "EUR", "occurred_at": "2026-12-01T10:02:00Z"}
+{"event_id": "e3", "event_type": "OrderPlaced", "order_id": "ord_42", "customer_id": "alice", "product_id": "p_2", "quantity": 3, "unit_price": "6.50", "currency": "eur", "occurred_at": "2026-12-01T18:40:00Z"}
+{"event_id": "e4", "event_type": "OrderPlaced", "order_id": "ord_43", "customer_id": null, "product_id": "p_4", "quantity": 1, "unit_price": "4.20", "currency": "EUR", "occurred_at": "2026-12-01T19:05:00Z"}
+{"event_id": "e5", "event_type": "OrderPlaced", "order_id": "ord_44", "customer_id": "carol", "product_id": "p_4", "quantity": 5, "unit_price": "4.20", "currency": "EUR", "occurred_at": "2026-12-02T08:30:00Z"}
+{"event_id": "e6", "event_type": "OrderPlaced", "order_id": "ord_45", "customer_id": "bob", "product_id": "p_1", "quantity": 0, "unit_price": "12.00", "currency": "EUR", "occurred_at": "2026-12-02T11:11:00Z"}
+{"event_id": "e7", "event_type": "OrderPlaced", "order_id": "ord_46", "customer_id": "carol", "product_id": "p_3", "quantity": 1, "unit_price": "39.90", "currency": "EUR", "occurred_at": "2026-12-02T12:00:00Z"
+EOF</code></pre>
+</li>
+<li>
+<p>Write the data contract for the <code>orders</code> data product. It is the JSON form of the YAML contract earlier in the module: each field's type and whether it may be null, plus the quality rules that decide what is quarantined.</p>
+<pre class="shell"><code>cat &gt; contract.json &lt;&lt;'EOF'
+{
+  "data_product": "orders",
+  "version": "1.0.0",
+  "owner": "checkout-team",
+  "fields": {
+    "event_id":    {"type": "string"},
+    "event_type":  {"type": "string"},
+    "order_id":    {"type": "string"},
+    "customer_id": {"type": "string", "nullable": true},
+    "product_id":  {"type": "string"},
+    "quantity":    {"type": "integer"},
+    "unit_price":  {"type": "decimal"},
+    "currency":    {"type": "string"},
+    "occurred_at": {"type": "timestamp"}
+  },
+  "quality": {"not_null": ["customer_id"], "positive": ["quantity"]}
+}
+EOF</code></pre>
+</li>
+<li>
+<p>Write the contract checker. Missing fields, wrong types and unexpected nulls are <em>breaking</em>; a field the contract does not know is only a warning, because adding a field is non-breaking. Run on its own, it is the check a producer runs in continuous integration; the pipeline imports the same function.</p>
+<pre class="shell"><code>cat &gt; contract_check.py &lt;&lt;'EOF'
+"""Check records against a data contract. Standard library only."""
+import json
+import re
+from datetime import datetime
+
+DECIMAL = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def type_ok(value, kind: str) -&gt; bool:
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "decimal":
+        return isinstance(value, str) and bool(DECIMAL.match(value))
+    if kind == "timestamp":
+        try:
+            datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return True
+        except ValueError:
+            return False
+    raise ValueError("unknown type in contract: " + kind)
+
+
+def check(records: list[dict], contract: dict) -&gt; tuple[list[str], list[str]]:
+    """Return (breaking, warnings). Any breaking problem must stop the pipeline."""
+    fields = contract["fields"]
+    breaking: set[str] = set()
+    warnings: set[str] = set()
+    for rec in records:
+        for name, spec in fields.items():
+            if name not in rec:
+                breaking.add(f"required field '{name}' is missing")
+            elif rec[name] is None:
+                if not spec.get("nullable", False):
+                    breaking.add(f"field '{name}' is null but the contract says not nullable")
+            elif not type_ok(rec[name], spec["type"]):
+                got = type(rec[name]).__name__
+                breaking.add(f"field '{name}' should be {spec['type']}, got {got}")
+        for name in rec:
+            if name not in fields:
+                warnings.add(f"new field '{name}' is not in the contract (additive, allowed)")
+    return sorted(breaking), sorted(warnings)
+
+
+if __name__ == "__main__":
+    import sys
+    contract = json.load(open("contract.json"))
+    rows = []
+    for line in open(sys.argv[1]):
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    bad, warn = check(rows, contract)
+    for w in warn:
+        print("warning: ", w)
+    for b in bad:
+        print("BREAKING:", b)
+    name = f"{contract['data_product']} v{contract['version']}"
+    print(f"{len(rows)} records checked against {name}:", "BROKEN" if bad else "OK")
+    sys.exit(1 if bad else 0)
+EOF</code></pre>
+</li>
+<li>
+<p>Write the pipeline. <code>land_bronze</code> stores every line untouched (keyed by batch and line number, so landing the same file twice adds nothing). <code>build_silver</code> parses, checks the contract and stops on a breaking change, applies the quality rules, converts prices to integer cents, normalises the currency and uses the <code>event_id</code> primary key to drop redelivered events. <code>build_gold</code> rebuilds the star schema and the daily aggregate from silver.</p>
+<pre class="shell"><code>cat &gt; pipeline.py &lt;&lt;'EOF'
+"""A tiny medallion pipeline: bronze (raw), silver (clean), gold (star schema)."""
+import csv
+import json
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from contract_check import check
+
+DB = "shop.db"
+CONTRACT = json.load(open("contract.json"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS bronze_orders (
+    batch TEXT, line_no INTEGER, raw TEXT, ingested_at TEXT,
+    PRIMARY KEY (batch, line_no));
+CREATE TABLE IF NOT EXISTS silver_orders (
+    event_id TEXT PRIMARY KEY, order_id TEXT, customer_id TEXT, product_id TEXT,
+    quantity INTEGER, unit_price_cents INTEGER, currency TEXT, occurred_at TEXT);
+CREATE TABLE IF NOT EXISTS silver_quarantine (
+    batch TEXT, line_no INTEGER, reason TEXT, raw TEXT, PRIMARY KEY (batch, line_no));
+"""
+
+
+def land_bronze(db, path: Path) -&gt; str:
+    """Bronze: store every line exactly as received. Never edit it, never drop it."""
+    batch = path.stem
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    lines = path.read_text().splitlines()
+    cur = db.executemany(
+        "INSERT OR IGNORE INTO bronze_orders VALUES (?, ?, ?, ?)",
+        [(batch, n, line, now) for n, line in enumerate(lines, 1)])
+    print(f"bronze: {cur.rowcount} new lines landed from {path.name} (batch {batch})")
+    return batch
+
+
+def build_silver(db, batch: str) -&gt; None:
+    """Silver: parse, check the contract, clean, deduplicate, quarantine bad rows."""
+    raw = db.execute(
+        "SELECT line_no, raw FROM bronze_orders WHERE batch = ?", (batch,)).fetchall()
+    parsed, quarantine = [], []
+    for line_no, text in raw:
+        try:
+            parsed.append((line_no, text, json.loads(text)))
+        except json.JSONDecodeError:
+            quarantine.append((batch, line_no, "not valid JSON", text))
+
+    name = f"{CONTRACT['data_product']} v{CONTRACT['version']}"
+    breaking, warnings = check([rec for _, _, rec in parsed], CONTRACT)
+    for w in warnings:
+        print("contract warning:", w)
+    if breaking:
+        print(f"contract {name} BROKEN by batch {batch}:")
+        for b in breaking:
+            print("  -", b)
+        print("pipeline stopped: bronze kept the batch, silver and gold are unchanged")
+        sys.exit(1)
+    print(f"contract {name}: OK ({len(parsed)} records checked)")
+
+    rules = CONTRACT["quality"]
+    new = dupes = 0
+    for line_no, text, rec in parsed:
+        reason = next((f"{f} is null" for f in rules["not_null"] if rec.get(f) is None), None)
+        reason = reason or next(
+            (f"{f} must be &gt; 0" for f in rules["positive"] if rec[f] &lt;= 0), None)
+        if reason:
+            quarantine.append((batch, line_no, reason, text))
+            continue
+        cents = int(Decimal(rec["unit_price"]) * 100)
+        cur = db.execute(
+            "INSERT OR IGNORE INTO silver_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (rec["event_id"], rec["order_id"], rec["customer_id"], rec["product_id"],
+             rec["quantity"], cents, rec["currency"].upper(), rec["occurred_at"]))
+        new, dupes = new + cur.rowcount, dupes + (1 - cur.rowcount)
+    db.executemany("INSERT OR IGNORE INTO silver_quarantine VALUES (?, ?, ?, ?)", quarantine)
+    print(f"silver: {new} new rows, {dupes} skipped as duplicates, "
+          f"{len(quarantine)} quarantined")
+
+
+def build_gold(db) -&gt; None:
+    """Gold: rebuild the star schema and a daily aggregate from silver."""
+    db.executescript("""
+    DROP TABLE IF EXISTS dim_customer; DROP TABLE IF EXISTS dim_product;
+    DROP TABLE IF EXISTS dim_date; DROP TABLE IF EXISTS fact_orders;
+    DROP TABLE IF EXISTS gold_daily_revenue;
+    CREATE TABLE dim_customer (customer_key INTEGER PRIMARY KEY,
+                               customer_id TEXT, name TEXT, country TEXT);
+    CREATE TABLE dim_product (product_key INTEGER PRIMARY KEY,
+                              product_id TEXT, name TEXT, category TEXT);
+    CREATE TABLE dim_date (date_key INTEGER PRIMARY KEY, date TEXT, weekday TEXT, month TEXT);
+    """)
+    with open("customers.csv") as f:
+        db.executemany("INSERT INTO dim_customer (customer_id, name, country) VALUES (?, ?, ?)",
+                       [(r["customer_id"], r["name"], r["country"]) for r in csv.DictReader(f)])
+    with open("products.csv") as f:
+        db.executemany("INSERT INTO dim_product (product_id, name, category) VALUES (?, ?, ?)",
+                       [(r["product_id"], r["name"], r["category"]) for r in csv.DictReader(f)])
+    db.executescript("""
+    INSERT INTO dim_date
+      SELECT DISTINCT CAST(strftime('%Y%m%d', occurred_at) AS INTEGER), date(occurred_at),
+             CASE strftime('%w', occurred_at) WHEN '0' THEN 'Sun' WHEN '1' THEN 'Mon'
+               WHEN '2' THEN 'Tue' WHEN '3' THEN 'Wed' WHEN '4' THEN 'Thu'
+               WHEN '5' THEN 'Fri' ELSE 'Sat' END,
+             strftime('%Y-%m', occurred_at)
+      FROM silver_orders;
+    CREATE TABLE fact_orders AS
+      SELECT s.order_id, CAST(strftime('%Y%m%d', s.occurred_at) AS INTEGER) AS date_key,
+             c.customer_key, p.product_key, s.quantity,
+             s.quantity * s.unit_price_cents AS revenue_cents
+      FROM silver_orders s
+      JOIN dim_customer c ON c.customer_id = s.customer_id
+      JOIN dim_product p ON p.product_id = s.product_id;
+    CREATE TABLE gold_daily_revenue AS
+      SELECT d.date, p.category, COUNT(DISTINCT f.order_id) AS orders,
+             SUM(f.quantity) AS units,
+             printf('%.2f', SUM(f.revenue_cents) / 100.0) AS revenue_eur
+      FROM fact_orders f JOIN dim_date d USING (date_key) JOIN dim_product p USING (product_key)
+      GROUP BY d.date, p.category ORDER BY d.date, p.category;
+    """)
+    facts = db.execute("SELECT COUNT(*) FROM fact_orders").fetchone()[0]
+    days = db.execute("SELECT COUNT(*) FROM gold_daily_revenue").fetchone()[0]
+    print(f"gold: fact_orders has {facts} rows, gold_daily_revenue has {days} rows")
+
+
+if __name__ == "__main__":
+    with sqlite3.connect(DB) as db:
+        db.executescript(SCHEMA)
+        batch = land_bronze(db, Path(sys.argv[1]))
+        db.commit()
+        build_silver(db, batch)
+        build_gold(db)
+EOF</code></pre>
+</li>
+<li>
+<p>Run the pipeline on day 1, then run it again. The second run is the important one: nothing doubles, because bronze is keyed by batch and line and silver by event ID. Idempotent pipelines can be rerun safely after any failure.</p>
+<pre class="shell"><code>python3 pipeline.py events-day1.jsonl
+python3 pipeline.py events-day1.jsonl</code></pre>
+<pre class="output"><code>bronze: 8 new lines landed from events-day1.jsonl (batch events-day1)
+contract orders v1.0.0: OK (7 records checked)
+silver: 4 new rows, 1 skipped as duplicates, 3 quarantined
+gold: fact_orders has 4 rows, gold_daily_revenue has 3 rows
+bronze: 0 new lines landed from events-day1.jsonl (batch events-day1)
+contract orders v1.0.0: OK (7 records checked)
+silver: 0 new rows, 5 skipped as duplicates, 3 quarantined
+gold: fact_orders has 4 rows, gold_daily_revenue has 3 rows</code></pre>
+</li>
+<li>
+<p>Look at the layers with the <code>sqlite3</code> shell: the tables, the row counts per layer and the reasons rows were quarantined. Bronze kept all eight lines, including the broken one, as evidence.</p>
+<pre class="shell"><code>sqlite3 shop.db ".tables"
+sqlite3 -header -column shop.db "SELECT 'bronze' AS layer, COUNT(*) AS row_count FROM bronze_orders \
+UNION ALL SELECT 'silver', COUNT(*) FROM silver_orders \
+UNION ALL SELECT 'quarantine', COUNT(*) FROM silver_quarantine \
+UNION ALL SELECT 'gold facts', COUNT(*) FROM fact_orders;"
+sqlite3 -header -column shop.db "SELECT line_no, reason FROM silver_quarantine ORDER BY line_no;"</code></pre>
+<pre class="output"><code>bronze_orders     dim_date        fact_orders            silver_orders
+dim_customer      dim_product     gold_daily_revenue     silver_quarantine
+  layer     row_count
+----------  ---------
+bronze              8
+silver              4
+quarantine          3
+gold facts          4
+line_no         reason
+-------  --------------------
+      5  customer_id is null
+      7  quantity must be &gt; 0
+      8  not valid JSON</code></pre>
+</li>
+<li>
+<p>Query the star schema the way a BI tool would: join the fact table to its dimensions, filter and group by dimension columns, and sum the measures. Then read finance's ready-made gold aggregate.</p>
+<pre class="shell"><code>sqlite3 -header -column shop.db "SELECT c.country, p.category, SUM(f.quantity) AS units, \
+printf('%.2f', SUM(f.revenue_cents) / 100.0) AS revenue_eur \
+FROM fact_orders f JOIN dim_customer c USING (customer_key) \
+JOIN dim_product p USING (product_key) \
+GROUP BY c.country, p.category ORDER BY SUM(f.revenue_cents) DESC;"
+sqlite3 -header -column shop.db "SELECT d.date, d.weekday, COUNT(DISTINCT f.order_id) AS orders, \
+printf('%.2f', SUM(f.revenue_cents) / 100.0) AS revenue_eur \
+FROM fact_orders f JOIN dim_date d USING (date_key) GROUP BY d.date ORDER BY d.date;"
+sqlite3 -header -column shop.db "SELECT * FROM gold_daily_revenue;"</code></pre>
+<pre class="output"><code>country   category    units  revenue_eur
+-------  -----------  -----  -----------
+FR       kitchen          5  43.50
+DE       home office      1  39.90
+FR       home office      5  21.00
+   date     weekday  orders  revenue_eur
+----------  -------  ------  -----------
+2026-12-01  Tue           3  83.40
+2026-12-02  Wed           1  21.00
+   date      category    orders  units  revenue_eur
+----------  -----------  ------  -----  -----------
+2026-12-01  home office       1      1  39.90
+2026-12-01  kitchen           2      5  43.50
+2026-12-02  home office       1      5  21.00</code></pre>
+</li>
+<li>
+<p>Now the producer makes a breaking change: a developer renames <code>unit_price</code> to <code>price</code>, sends it as a number, and starts sending quantities as strings. If checkout ran the contract check in its continuous integration, the build would fail here, before anything shipped.</p>
+<pre class="shell"><code>cat &gt; events-day2.jsonl &lt;&lt;'EOF'
+{"event_id": "e8", "event_type": "OrderPlaced", "order_id": "ord_47", "customer_id": "alice", "product_id": "p_3", "quantity": "1", "price": 39.9, "currency": "EUR", "occurred_at": "2026-12-03T09:00:00Z"}
+{"event_id": "e9", "event_type": "OrderPlaced", "order_id": "ord_48", "customer_id": "bob", "product_id": "p_2", "quantity": "2", "price": 6.5, "currency": "EUR", "occurred_at": "2026-12-03T09:30:00Z"}
+EOF
+python3 contract_check.py events-day2.jsonl
+echo "exit code: $?"</code></pre>
+<pre class="output"><code>warning:  new field 'price' is not in the contract (additive, allowed)
+BREAKING: field 'quantity' should be integer, got str
+BREAKING: required field 'unit_price' is missing
+2 records checked against orders v1.0.0: BROKEN
+exit code: 1</code></pre>
+</li>
+<li>
+<p>Suppose the change shipped anyway. Run the pipeline: bronze lands the batch (raw data is always kept), the contract check stops everything after it, and the non-zero exit code is what fails the scheduled job and pages the owner. Silver and gold still hold yesterday's correct data.</p>
+<pre class="shell"><code>python3 pipeline.py events-day2.jsonl
+echo "exit code: $?"
+sqlite3 -header -column shop.db "SELECT batch, COUNT(*) AS lines FROM bronze_orders GROUP BY batch; \
+SELECT COUNT(*) AS silver_rows FROM silver_orders;"</code></pre>
+<pre class="output"><code>bronze: 2 new lines landed from events-day2.jsonl (batch events-day2)
+contract warning: new field 'price' is not in the contract (additive, allowed)
+contract orders v1.0.0 BROKEN by batch events-day2:
+  - field 'quantity' should be integer, got str
+  - required field 'unit_price' is missing
+pipeline stopped: bronze kept the batch, silver and gold are unchanged
+exit code: 1
+   batch     lines
+-----------  -----
+events-day1      8
+events-day2      2
+silver_rows
+-----------
+          4</code></pre>
+</li>
+<li>
+<p>The producer fixes the field names and types, and adds a genuinely new optional field, <code>coupon</code>. Additive changes pass with a warning, which is the signal to add the field to the next minor version of the contract. Gold now includes the third day.</p>
+<pre class="shell"><code>cat &gt; events-day3.jsonl &lt;&lt;'EOF'
+{"event_id": "e8", "event_type": "OrderPlaced", "order_id": "ord_47", "customer_id": "alice", "product_id": "p_3", "quantity": 1, "unit_price": "39.90", "currency": "EUR", "occurred_at": "2026-12-03T09:00:00Z", "coupon": "WINTER10"}
+{"event_id": "e9", "event_type": "OrderPlaced", "order_id": "ord_48", "customer_id": "bob", "product_id": "p_2", "quantity": 2, "unit_price": "6.50", "currency": "EUR", "occurred_at": "2026-12-03T09:30:00Z"}
+EOF
+python3 pipeline.py events-day3.jsonl
+echo "exit code: $?"
+sqlite3 -header -column shop.db "SELECT * FROM gold_daily_revenue;"</code></pre>
+<pre class="output"><code>bronze: 2 new lines landed from events-day3.jsonl (batch events-day3)
+contract warning: new field 'coupon' is not in the contract (additive, allowed)
+contract orders v1.0.0: OK (2 records checked)
+silver: 2 new rows, 0 skipped as duplicates, 0 quarantined
+gold: fact_orders has 6 rows, gold_daily_revenue has 5 rows
+exit code: 0
+   date      category    orders  units  revenue_eur
+----------  -----------  ------  -----  -----------
+2026-12-01  home office       1      1  39.90
+2026-12-01  kitchen           2      5  43.50
+2026-12-02  home office       1      5  21.00
+2026-12-03  home office       1      1  39.90
+2026-12-03  kitchen           1      2  13.00</code></pre>
+</li>
+<li>
+<p>Optional: delete <code>shop.db</code> and run the two good batches again (day 1, then day 3). Because bronze, silver and gold are rebuilt deterministically from the raw files, you get exactly the same gold tables. That is the property that lets a real lakehouse fix a bug in silver logic and rebuild from bronze.</p>
+<pre class="shell"><code>rm shop.db
+python3 pipeline.py events-day1.jsonl
+python3 pipeline.py events-day3.jsonl
+sqlite3 -header -column shop.db "SELECT * FROM gold_daily_revenue;"</code></pre>
+</li>
+<li>
+<p>Clean up: remove the lab folder. Nothing else was installed.</p>
+<pre class="shell"><code>cd ~ &amp;&amp; rm -rf ~/arch-labs/13</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>mkdir -p ~/arch-labs/13 &amp;&amp; cd ~/arch-labs/13</code></td><td>Create and enter the lab folder</td></tr>
+    <tr><td><code>python3 pipeline.py events-day1.jsonl</code></td><td>Land a batch in bronze, check the contract, build silver and rebuild gold</td></tr>
+    <tr><td><code>python3 contract_check.py events-day2.jsonl</code></td><td>Check a file against the data contract, as a producer's CI would; exits 1 on a breaking change</td></tr>
+    <tr><td><code>echo "exit code: $?"</code></td><td>Show the exit status of the previous command (0 success, 1 contract broken)</td></tr>
+    <tr><td><code>sqlite3 shop.db ".tables"</code></td><td>List the tables in every layer</td></tr>
+    <tr><td><code>sqlite3 -header -column shop.db "SELECT line_no, reason FROM silver_quarantine ORDER BY line_no;"</code></td><td>Show which raw lines were quarantined and why</td></tr>
+    <tr><td><code>sqlite3 -header -column shop.db "SELECT * FROM gold_daily_revenue;"</code></td><td>Read the gold aggregate as a column-aligned table</td></tr>
+    <tr><td><code>sqlite3 -header -column shop.db "SELECT batch, COUNT(*) AS lines FROM bronze_orders GROUP BY batch;"</code></td><td>Count the raw lines bronze holds per batch</td></tr>
+    <tr><td><code>cd ~ &amp;&amp; rm -rf ~/arch-labs/13</code></td><td>Remove the lab folder</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>In 2019 shipping changed a status value in checkout's orders table, and finance's report broke although nobody changed finance's code. What architecture decision prevents this, and what becomes the integration point instead of the table?</summary>
+  <p>Database per service: only checkout reads and writes its tables, so shipping cannot write a status into them and finance cannot depend on their contents. Other teams integrate through checkout's API or its published events such as <code>OrderPlaced</code>, described by a data contract checked in CI, and finance reads an analytical copy fed from those events.</p>
+</details>
+
+<details class="quiz">
+  <summary>You are designing the orders star schema for a dashboard of revenue per product category per month. What grain do you declare for <code>fact_orders</code>, and why not one row per order?</summary>
+  <p>One row per order line. Category belongs to a product, and an order can contain products from several categories, so a fact row per order cannot be split by category without guessing. A fine grain can always be summed up to coarser levels, but a coarse grain can never be broken down.</p>
+</details>
+
+<details class="quiz">
+  <summary>What does an open table format such as Apache Iceberg or Delta Lake add to Parquet files on object storage, and why does that turn a lake into a lakehouse?</summary>
+  <p>A metadata layer that lists which immutable files make up each version (snapshot) of a table. Committing a new snapshot is one atomic pointer swap, so writes become ACID transactions; the metadata also enforces and evolves the schema, keeps history for time travel and stores statistics that let engines skip files. Those warehouse features on cheap, open storage that many engines read are what the CIDR 2021 paper called a lakehouse.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why does the bronze layer keep duplicated, malformed and invalid records that silver will throw away anyway?</summary>
+  <p>Because bronze is the evidence and the replay point. When a number in gold is questioned, bronze shows exactly what the source sent. When the silver logic changes or has a bug, you rebuild silver and gold from bronze without asking the sources to resend anything, which may be impossible.</p>
+</details>
+
+<details class="quiz">
+  <summary>A team proposes a Kappa architecture for the shop's revenue metrics, using a Kafka topic with seven days of retention. What is the problem?</summary>
+  <p>Kappa gets correctness by replaying the log when logic changes. With seven days of retention, a new version of the job can only recompute the last week; older results can never be corrected. Keep the log (or a tiered copy) as long as you may need to recompute, or keep history in a lakehouse for long recomputations.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your company has 25 engineers in three teams and a data team of two people. Should you adopt data mesh?</summary>
+  <p>Almost certainly not yet. Data mesh solves a scaling problem: many domains and teams waiting on one central data team that does not understand their data. With three teams there is no such bottleneck, and the platform and governance a mesh needs would cost more than they save. Borrow the cheap ideas instead: clear ownership, data contracts and a medallion layout.</p>
+</details>
+
+<details class="quiz">
+  <summary>In the lab, renaming <code>unit_price</code> to <code>price</code> produced one warning and one breaking error. Why both, and where else should the same check run?</summary>
+  <p>A rename looks like two changes: a field the contract does not know appeared (<code>price</code>, additive, so only a warning) and a required field disappeared (<code>unit_price</code>, breaking). The same check should run in the producer's continuous integration, so the change fails before it ships, and at the schema registry for event streams; the pipeline gate is the last line of defence, not the first.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Data outlives the code that writes it, so the first data architecture decision is <strong>ownership</strong>: which team may change which data, and through which contract everyone else sees it.</li>
+  <li>A <strong>shared database</strong> couples teams through its schema, its column values and its load. <strong>Database per service</strong> with events or CDC makes the interface explicit, at the price of eventual consistency, outboxes and sagas (mechanics in <a href="../system-design/12-distributed-data-patterns.html">System Design 12</a>).</li>
+  <li>Operational and analytical data want opposite shapes. Do not run analytics on production; build an analytical store fed from the operational plane.</li>
+  <li>Warehouses (Inmon 1992, Kimball 1996) and <strong>star schemas</strong> are still the language of analytics: declare the grain first.</li>
+  <li>A <strong>data lake</strong> (Dixon, 2010) is cheap and open but turns into a swamp; a <strong>lakehouse</strong> (CIDR 2021) adds open table formats such as Iceberg and Delta Lake for ACID tables, schemas and time travel.</li>
+  <li>The <strong>medallion</strong> layout keeps raw evidence in bronze, one trusted version in silver and use-specific models in gold, and lets you rebuild everything from bronze.</li>
+  <li><strong>Lambda</strong> runs batch and speed paths and pays with duplicated logic; <strong>Kappa</strong> keeps one streaming path and reprocesses by replaying a log that must be retained long enough.</li>
+  <li><strong>Data mesh</strong> (Dehghani, 2019 and 2022) decentralises ownership with four principles that only work together; <strong>data fabric</strong> keeps ownership central and automates integration with metadata.</li>
+  <li><strong>Data contracts</strong> turn the producer-consumer agreement into checks in CI, at the schema registry and at the pipeline gate; renames, type changes, new enum values and changed meanings all break consumers.</li>
+  <li>Master data management, catalogs and lineage keep shared entities consistent and numbers explainable; design erasure into immutable logs and lakes from the start.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

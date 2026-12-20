@@ -1,0 +1,1383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fine-tuning and adapting models | Artificial Intelligence | Field Guide</title>
+<meta name="description" content="Fine-tuning and adapting models explained: when to prompt, retrieve or fine-tune, full fine-tuning and continued pretraining, LoRA, QLoRA, DoRA, adapters and prompt tuning, datasets and chat templates, hyperparameters and catastrophic forgetting, evaluating a fine-tune, DPO, ORPO and KTO, distillation, model merging, serving many LoRA adapters, Hugging Face PEFT and TRL, Unsloth, Axolotl, MLX-LM and managed fine-tuning services, with a CPU-only LoRA lab.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="ai" data-module="fine-tuning">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">09</p>
+  <h1>Fine-tuning and adapting models</h1>
+  <p class="plate-lede">Decide when a prompt, retrieval or a fine-tune is the right fix, understand LoRA and QLoRA down to the matrix shapes, prepare a dataset and its chat template, train and evaluate a fine-tune without breaking the base model, use preference tuning, distillation and merging, and serve dozens of adapters from one model.</p>
+</header>
+
+<p class="lede">A pretrained model knows a lot about language and the world, but it does not know your house style, your ticket categories or the JSON your order tools expect. Fine-tuning is how you teach a model a behaviour by example instead of by instruction. Done well, it turns a general model into a small, fast specialist; done for the wrong reason, it burns a week of GPU time to teach the model facts it will still get wrong.</p>
+
+<p>This module is the practical sequel to <a href="08-training-llms.html">How large language models are trained</a>, which explains how pretraining, supervised fine-tuning, RLHF, DPO and GRPO work inside the labs. Here you adapt a model that already exists. You will often fine-tune <em>instead of</em> writing a longer prompt (<a href="15-prompt-context-engineering.html">Prompt and context engineering</a>) and almost always <em>alongside</em> retrieval (<a href="16-rag.html">Retrieval-augmented generation</a>); <a href="10-inference-serving.html">Inference, optimisation and serving</a> covers how the result is quantised and served, and <a href="18-evaluation-safety.html">Evaluation, safety and governance</a> how to prove it is better. The running example is the shop's AI: the shop assistant at <code>assistant.shop.example</code>, review summaries, review moderation and support ticket triage, built by <code>dev-sam</code> and <code>dev-kim</code>. Facts, versions and dates are as of December 2026, and nothing in this guide moves faster than AI tooling, so check the library release notes and the model card before you rely on a detail. The shop's numbers are illustrative.</p>
+
+<h2 id="tailor">A tailor, not a new suit</h2>
+
+<p>Think of a good off-the-peg suit. It was cut for millions of people, and it fits most of them reasonably well. You have four ways to make it work for a wedding. You can <strong>tell the wearer how to stand</strong> (a prompt: cheap, instant, limited). You can <strong>slip a note with the seating plan into the pocket</strong> (retrieval: the facts travel with the suit and are always current). You can <strong>take it to a tailor</strong>, who shortens the sleeves and takes in the waist without cutting a new suit (fine-tuning: small, permanent changes to an existing garment). Or, if a thousand guests need the same look, you can <strong>have a cheaper copy made from the tailored original</strong> (distillation).</p>
+
+<p>Most teams reach for the tailor too early. The tailor cannot sew the seating plan into the lining, because the plan changes next week; that is the pocket's job. But no amount of notes in the pocket will make the sleeves the right length. Keeping those two jobs apart is most of the skill in this module.</p>
+
+<dl class="terms">
+  <dt>Base model and instruct model</dt><dd>A <strong>base</strong> (pretrained) model only continues text. An <strong>instruct</strong> or <strong>chat</strong> model has already been fine-tuned by its developer to follow instructions and hold a conversation. You usually fine-tune an instruct model further.</dd>
+  <dt>Fine-tuning</dt><dd>Continuing to train a pretrained model on a smaller, task-specific dataset so that its weights, and therefore its behaviour, change.</dd>
+  <dt>Supervised fine-tuning (SFT)</dt><dd>Fine-tuning on examples of inputs and the outputs you want, with the ordinary next-token loss. Also called instruction tuning when the examples are instructions and responses.</dd>
+  <dt>Parameter-efficient fine-tuning (PEFT)</dt><dd>Training a small number of new or selected parameters while the original weights stay frozen. LoRA is the most used method; PEFT is also the name of Hugging Face's library for it.</dd>
+  <dt>Adapter</dt><dd>The small set of trained parameters that a PEFT method produces, saved separately from the base model and loaded on top of it. A LoRA adapter for an 8-billion-parameter model is tens of megabytes, not tens of gigabytes.</dd>
+  <dt>Preference tuning</dt><dd>Fine-tuning on pairs of better and worse answers (or thumbs up and down) so the model prefers the better kind. DPO is the common method.</dd>
+  <dt>Distillation</dt><dd>Training a smaller <em>student</em> model to imitate a larger <em>teacher</em> on your task, so you get most of the quality at a fraction of the cost.</dd>
+  <dt>Catastrophic forgetting</dt><dd>When fine-tuning on a narrow task makes the model worse at things it could do before.</dd>
+</dl>
+
+<h2 id="decide">Prompt, retrieve or fine-tune?</h2>
+
+<p>The order of attack that works for almost every team is: <strong>prompt first, add retrieval for knowledge, fine-tune for behaviour, distil for cost</strong>. Each step is more expensive to build and slower to change than the one before, so you only climb to it when you have evidence that the cheaper step cannot fix the problem. The walkthrough follows the shop assistant up that ladder.</p>
+
+<figure class="anim" data-autoplay data-interval="4600">
+<figcaption class="anim-title">The shop assistant's path: prompt, then retrieve, then fine-tune, then distil</figcaption>
+<svg viewBox="0 0 720 262" role="img" aria-labelledby="path-title">
+  <title id="path-title">Four stages in a row: prompting, retrieval, fine-tuning and distillation. Each stage lights up in turn, says what it fixes, and a panel below names the problem that is still left until the last stage, where each layer has fixed one problem</title>
+
+  <text class="k-t k-t-b" x="20" y="24" data-text="1:1. Start with a prompt;2:2. Add retrieval for knowledge;3:3. Fine-tune for behaviour and format;4:4. Distil for cost and speed;5:5. Each layer fixes one kind of problem">1. Start with a prompt</text>
+
+  <g data-hl="1">
+    <rect class="k-pod-new" x="20" y="40" width="155" height="62" rx="10"/>
+    <use href="#i-chat" x="30" y="55" width="32" height="32" class="i-helm"/>
+    <text class="k-t k-t-b" x="72" y="68">Prompt</text>
+    <text class="k-t-sm" x="72" y="86">instructions</text>
+  </g>
+  <path class="k-line" d="M177 71 H192" marker-end="url(#k-arrow)" data-show="2-"/>
+  <g data-hl="2">
+    <rect class="k-ghost" x="195" y="40" width="155" height="62" rx="10" data-cls="1:k-ghost;2:k-pod-new"/>
+    <use href="#i-search" x="205" y="55" width="32" height="32" class="i-mute" data-cls="1:i-mute;2:i-helm"/>
+    <text class="k-t k-t-b" x="247" y="68">Retrieve</text>
+    <text class="k-t-sm" x="247" y="86">RAG on reviews</text>
+  </g>
+  <path class="k-line" d="M352 71 H367" marker-end="url(#k-arrow)" data-show="3-"/>
+  <g data-hl="3">
+    <rect class="k-ghost" x="370" y="40" width="155" height="62" rx="10" data-cls="1:k-ghost;3:k-pod-new"/>
+    <use href="#i-neuron" x="380" y="55" width="32" height="32" class="i-mute" data-cls="1:i-mute;3:i-helm"/>
+    <text class="k-t k-t-b" x="422" y="68">Fine-tune</text>
+    <text class="k-t-sm" x="422" y="86">LoRA on examples</text>
+  </g>
+  <path class="k-line" d="M527 71 H542" marker-end="url(#k-arrow)" data-show="4-"/>
+  <g data-hl="4">
+    <rect class="k-ghost" x="545" y="40" width="155" height="62" rx="10" data-cls="1:k-ghost;4:k-pod-new"/>
+    <use href="#i-coin" x="555" y="55" width="32" height="32" class="i-mute" data-cls="1:i-mute;4:i-helm"/>
+    <text class="k-t k-t-b" x="597" y="68">Distil</text>
+    <text class="k-t-sm" x="597" y="86">small student</text>
+  </g>
+
+  <g data-show="1-">
+    <text class="k-t-sm k-t-ok" x="24" y="122">fixes: tone and rules</text>
+    <text class="k-t-sm" x="24" y="140">you change: text</text>
+  </g>
+  <g data-show="2-">
+    <text class="k-t-sm k-t-ok" x="199" y="122">fixes: facts, freshness</text>
+    <text class="k-t-sm" x="199" y="140">you change: the index</text>
+  </g>
+  <g data-show="3-">
+    <text class="k-t-sm k-t-ok" x="374" y="122">fixes: format, style</text>
+    <text class="k-t-sm" x="374" y="140">you change: an adapter</text>
+  </g>
+  <g data-show="4-">
+    <text class="k-t-sm k-t-ok" x="549" y="122">fixes: cost, latency</text>
+    <text class="k-t-sm" x="549" y="140">you change: a model</text>
+  </g>
+
+  <rect class="k-pod-bad" x="20" y="160" width="680" height="88" rx="10" data-cls="1:k-pod-bad;5:k-pod"/>
+  <text class="k-t k-t-b" x="38" y="186" data-text="1-4:Problem still left over;5:Result">Problem still left over</text>
+  <text class="k-t" x="38" y="208" data-text="1:alice asks for the jacket's price. The model guesses, because prices are not in its weights.;2:Retrieval adds today's prices and reviews, but replies ignore the house style;3:A LoRA fine-tune on 2,000 good replies fixes style and format. But the big model;4:A small student, fine-tuned on the big model's answers, matches it on the;5:Knowledge lives in retrieval, behaviour in the fine-tune, cost in distillation.">alice asks for the jacket's price. The model guesses, because prices are not in its weights.</text>
+  <text class="k-t" x="38" y="228" data-text="1:Prompting fixes tone and rules in minutes, but cannot add facts the model never saw.;2:and the JSON for the order tools breaks about one time in twenty.;3:is still slow and costly at a million chats a day.;4:shop's own questions at a fraction of the cost and latency.;5:Evaluate after every change, and keep the prompt as the first thing you try.">Prompting fixes tone and rules in minutes, but cannot add facts the model never saw.</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Prompt.</strong> <code>dev-sam</code> writes a system prompt with the shop's rules and two example replies. It takes an afternoon and fixes the tone. But when <code>alice</code> asks the price of the Storm shell jacket, the model invents one: prices change weekly and were never in its training data.</li>
+  <li><strong>Retrieve.</strong> Retrieval-augmented generation (RAG) puts today's product data and reviews into the prompt, so answers are current and can cite sources (<a href="16-rag.html">module 16</a>). Knowledge problems are solved. Behaviour problems remain: replies wander off the house style, and the JSON the order tools expect breaks now and then.</li>
+  <li><strong>Fine-tune.</strong> A LoRA fine-tune on a couple of thousand of the support team's best replies teaches the format and style directly, and lets the long style section of the prompt go. This is what fine-tuning is good at: <em>how</em> to answer, not <em>what</em> is true.</li>
+  <li><strong>Distil.</strong> At a million chats a day, the large model is the biggest line on the bill. A small model fine-tuned on the large model's answers to real questions (distillation) matches it on the shop's narrow task, faster and cheaper.</li>
+  <li><strong>The stack.</strong> Each layer fixes one kind of problem. The prompt still carries the rules that change monthly, retrieval carries the facts that change daily, and the adapter carries the behaviour that rarely changes. Every change goes through the same evaluation set.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Approach</th><th>Fixes</th><th>Does not fix</th><th>Time to change</th><th>Shop example</th></tr></thead>
+  <tbody>
+    <tr><td>Prompting (instructions, few-shot examples)</td><td>Tone, rules, simple formats, task framing</td><td>Facts the model never saw; behaviours it cannot learn from a few examples; long prompts cost tokens on every call</td><td>Minutes</td><td>"Answer in two sentences, never promise delivery dates"</td></tr>
+    <tr><td>Retrieval (RAG)</td><td>Current, private and long-tail facts, with citations</td><td>Style, format, reasoning skill, tool-calling reliability</td><td>As fast as you re-index</td><td>Prices, stock, product specs, review snippets</td></tr>
+    <tr><td>Fine-tuning (SFT, LoRA)</td><td>Consistent format and style, domain jargon, classification, tool-call shapes, shorter prompts, a small model doing a big model's narrow job</td><td>Facts that change; facts it saw only a few times (it learns them unreliably and still hallucinates)</td><td>Hours to days per retrain</td><td>House-style replies, ticket triage labels, review moderation</td></tr>
+    <tr><td>Preference tuning (DPO, KTO)</td><td>Which of two acceptable answers is better: helpfulness, concision, refusals</td><td>Missing skills (do SFT first)</td><td>Days, plus collecting pairs</td><td>Prefer replies agents rated helpful</td></tr>
+    <tr><td>Distillation</td><td>Cost and latency at volume</td><td>Quality above the teacher's</td><td>Days to weeks</td><td>Review summaries from a small model</td></tr>
+  </tbody>
+</table>
+
+<h3 id="fine-tune-signals">Good reasons to fine-tune</h3>
+
+<ul>
+  <li><strong>A format must be right every time</strong>: structured extraction into the shop's product schema, tool calls with exact argument names, a label from a fixed list of 40 ticket categories. Constrained decoding (<a href="10-inference-serving.html#structured-decoding">module 10</a>) guarantees valid JSON; fine-tuning makes the <em>content</em> of that JSON right.</li>
+  <li><strong>The behaviour is easier to show than to describe</strong>: a house style, the way the best support agents de-escalate, how a moderator decides a review is spam.</li>
+  <li><strong>The prompt has become a manual.</strong> A 6,000-token system prompt sent with every request costs money and latency (prompt caching helps, but not fully). A fine-tune can absorb most of it.</li>
+  <li><strong>A small model must do a big model's narrow job</strong>: on-device, offline, private, or simply cheaper. This is where fine-tuning and distillation pay for themselves.</li>
+  <li><strong>Classification and ranking at volume.</strong> Support ticket triage is a classic: a fine-tuned small encoder or decoder beats a prompted giant on cost and often on accuracy.</li>
+</ul>
+
+<h3 id="bad-reasons">Bad reasons to fine-tune</h3>
+
+<ul>
+  <li><strong>"Teach it our product catalogue."</strong> Two million products whose prices and stock change daily belong in retrieval. A model that saw a fact a few times in fine-tuning recalls it unreliably, cannot cite it, and keeps the stale version after it changes.</li>
+  <li><strong>"The answers are wrong."</strong> Find out why first. If retrieval returned the wrong passages, fine-tuning the generator will not help; fix retrieval (<a href="16-rag.html">module 16</a>).</li>
+  <li><strong>"We have no evaluation set yet."</strong> Without one you cannot tell whether the fine-tune helped. Build the eval first; it also tells you whether a better prompt is enough.</li>
+  <li><strong>"The provider's model is not good enough."</strong> Try a stronger model, a better prompt and few-shot examples before you start owning training runs.</li>
+</ul>
+
+<div class="callout tip">
+  <strong>A quick test before you fine-tune</strong>
+  <p>Put 20 of your best examples in the prompt as few-shot examples and measure the result on your evaluation set. If few-shot gets you most of the way, a fine-tune on a few hundred examples will very likely get you the rest, and you can now say what "better" means. If few-shot does not move the needle at all, the problem may be knowledge (retrieval) or capability (a bigger model), not behaviour.</p>
+</div>
+
+<h2 id="kinds">Kinds of fine-tuning</h2>
+
+<p>"Fine-tuning" covers several jobs that differ in data, cost and what they change. The theory of each, as the labs use it, is in <a href="08-training-llms.html">module 08</a>; here is what each means when you are the one running it.</p>
+
+<table>
+  <thead><tr><th>Kind</th><th>Data</th><th>What changes</th><th>Typical size</th><th>Shop example</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Continued pretraining</strong> (domain-adaptive pretraining)</td><td>Raw, unlabelled text from your domain</td><td>Vocabulary, domain knowledge, writing register</td><td>Millions to billions of tokens</td><td>Rarely worth it for a shop; used for law, medicine, a new language</td></tr>
+    <tr><td><strong>Supervised fine-tuning</strong> (SFT, instruction tuning)</td><td>Input and ideal-output pairs, usually chat transcripts</td><td>Format, style, task behaviour, tool use</td><td>A few hundred to tens of thousands of examples</td><td>House-style replies, attribute extraction, tool calls</td></tr>
+    <tr><td><strong>Preference tuning</strong> (DPO, ORPO, KTO)</td><td>Chosen and rejected answers, or thumbs up and down</td><td>Which acceptable answer the model prefers</td><td>A few thousand pairs</td><td>Concise answers that agents rated helpful</td></tr>
+    <tr><td><strong>Reinforcement fine-tuning</strong> (RFT, GRPO with verifiable rewards)</td><td>Prompts plus a grader that scores answers</td><td>Reasoning and multi-step skill on checkable tasks</td><td>Hundreds to thousands of prompts</td><td>Rarely; for tasks with an automatic checker, such as SQL that must return the right rows</td></tr>
+    <tr><td><strong>Classifier fine-tuning</strong></td><td>Texts with labels</td><td>A new output head and the layers below it</td><td>Thousands of labelled texts</td><td>Ticket triage on a small encoder such as ModernBERT</td></tr>
+  </tbody>
+</table>
+
+<p>Each of these can be done as <strong>full fine-tuning</strong>, updating every weight, or as <strong>parameter-efficient fine-tuning</strong>, updating a small add-on. The difference is mostly memory. Training with the AdamW optimiser (<a href="03-neural-networks.html">module 03</a>) in mixed precision keeps, for every parameter, a 16-bit weight (2 bytes), a 16-bit gradient (2 bytes), a 32-bit master copy of the weight (4 bytes) and two 32-bit optimiser moments (8 bytes): about <strong>16 bytes per parameter</strong> before activations. For an 8-billion-parameter model that is about 128 GB, more than one 80 GB H100 can hold, so full fine-tuning even a "small" 8B model needs several GPUs and sharding (ZeRO or FSDP, <a href="08-training-llms.html">module 08</a>). And every full fine-tune produces a complete new copy of the model to store and serve.</p>
+
+<h2 id="peft">Parameter-efficient fine-tuning</h2>
+
+<p>The insight behind PEFT is that adapting a model to a task changes it in only a few "directions". You do not need to move all 8 billion knobs; a small, cleverly placed set of new knobs is enough. PEFT methods fall into three families:</p>
+
+<ul>
+  <li><strong>Reparameterisation</strong>: learn a compact <em>update</em> to existing weight matrices. LoRA and its variants (QLoRA, DoRA, rsLoRA, PiSSA). Mergeable into the base, so free at inference time.</li>
+  <li><strong>Additive</strong>: insert new small modules or new input vectors and train only those. Adapters, prompt tuning, prefix tuning, IA3.</li>
+  <li><strong>Selective</strong>: unfreeze a chosen subset of existing parameters, such as biases (BitFit) or the last few layers. Simple, but less effective per parameter.</li>
+</ul>
+
+<h3 id="lora">LoRA: a small correction on top of a frozen matrix</h3>
+
+<p>Picture a large printed map of a city. A new road opens. You do not reprint the map; you lay a transparent sheet over it and draw the road on the sheet. The map stays untouched, the sheet is light and cheap, you can keep several sheets for different purposes, and you can lift one off at any time. LoRA, <strong>low-rank adaptation</strong> (Hu and colleagues at Microsoft, 2021), is that transparent sheet for a weight matrix.</p>
+
+<p>Every linear layer in a transformer multiplies its input by a weight matrix <code>W</code>. A query projection in Llama 3.1 8B is 4,096 × 4,096: almost 16.8 million numbers. Full fine-tuning learns a change <code>ΔW</code> of the same size. LoRA bets that the useful change has low <em>rank</em>, meaning it can be written as the product of two thin matrices: <code>ΔW = B · A</code>, where <code>A</code> is <code>r × 4096</code>, <code>B</code> is <code>4096 × r</code>, and the rank <code>r</code> is small, typically 8 to 64. The original <code>W</code> is frozen; only <code>A</code> and <code>B</code> are trained.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="lora-cmp-title lora-cmp-desc">
+  <title id="lora-cmp-title">Full fine-tuning compared with LoRA for one 4096 by 4096 matrix</title>
+  <desc id="lora-cmp-desc">On the left, full fine-tuning trains every one of the 16,777,216 numbers in the weight matrix. On the right, LoRA freezes the matrix and trains two thin matrices, B of 4096 by r and A of r by 4096, whose product is added to the frozen matrix. At rank 8 that is 65,536 trainable numbers, 0.39 percent of the matrix, and at rank 16 it is 131,072, 0.78 percent.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="340" height="310" rx="10"/>
+  <text class="k-t-sm k-t-b" x="24" y="32">FULL FINE-TUNING</text>
+  <rect class="s-warn" x="95" y="48" width="160" height="160"/>
+  <path class="k-line" d="M115 48V208M135 48V208M155 48V208M175 48V208M195 48V208M215 48V208M235 48V208M95 68H255M95 88H255M95 108H255M95 128H255M95 148H255M95 168H255M95 188H255"/>
+  <text class="k-t k-t-b k-t-c" x="175" y="134">ΔW</text>
+  <text class="k-t k-t-b" x="30" y="236">ΔW is 4096 × 4096</text>
+  <text class="k-t-sm" x="30" y="256">16,777,216 trainable numbers</text>
+  <text class="k-t-sm" x="30" y="274">each needs a gradient and two Adam states</text>
+  <text class="k-t-sm" x="30" y="292">a full copy of the model for every task</text>
+
+  <rect class="k-panel" x="370" y="10" width="340" height="310" rx="10"/>
+  <text class="k-t-sm k-t-b" x="384" y="32">LORA</text>
+  <rect class="k-box" x="386" y="60" width="120" height="120"/>
+  <path class="k-line" d="M406 60V180M426 60V180M446 60V180M466 60V180M486 60V180M386 80H506M386 100H506M386 120H506M386 140H506M386 160H506"/>
+  <use href="#i-lock" x="430" y="104" width="32" height="32" class="i-mute"/>
+  <text class="k-t-sm k-t-c" x="446" y="198">W, frozen</text>
+  <text class="k-t k-t-b k-t-c" x="526" y="125">+</text>
+  <rect class="s-trust" x="546" y="60" width="16" height="120"/>
+  <path class="k-line-helm" d="M546 80H562M546 100H562M546 120H562M546 140H562M546 160H562"/>
+  <text class="k-t k-t-b k-t-c" x="554" y="52">B</text>
+  <text class="k-t-sm k-t-c" x="554" y="198">4096 × r</text>
+  <text class="k-t k-t-b k-t-c" x="574" y="125">·</text>
+  <rect class="s-trust" x="584" y="112" width="120" height="16"/>
+  <path class="k-line-helm" d="M604 112V128M624 112V128M644 112V128M664 112V128M684 112V128"/>
+  <text class="k-t k-t-b k-t-c" x="644" y="104">A</text>
+  <text class="k-t-sm k-t-c" x="644" y="146">r × 4096</text>
+
+  <text class="k-t-sm k-t-b" x="386" y="226">rank r</text>
+  <text class="k-t-sm k-t-b" x="436" y="226">trainable in this matrix</text>
+  <text class="k-t-sm k-t-b k-t-e" x="698" y="226">share</text>
+  <text class="k-t k-t-mono" x="386" y="248">8</text>
+  <text class="k-t k-t-mono" x="436" y="248">8 × (4096 + 4096) = 65,536</text>
+  <text class="k-t k-t-mono k-t-e" x="698" y="248">0.39%</text>
+  <text class="k-t k-t-mono" x="386" y="268">16</text>
+  <text class="k-t k-t-mono" x="436" y="268">16 × 8192 = 131,072</text>
+  <text class="k-t k-t-mono k-t-e" x="698" y="268">0.78%</text>
+  <text class="k-t-sm" x="386" y="294">output: Wx + (α / r) · B(Ax)</text>
+  <text class="k-t-sm" x="386" y="312">B starts at zero: step 0 equals the base model</text>
+</svg>
+<figcaption>The same matrix, two ways to change it. Full fine-tuning learns all 16.8 million numbers of <code>ΔW</code> (and keeps optimiser state for each). LoRA freezes <code>W</code> and learns <code>B</code> and <code>A</code>; their product is a full-size 4096 × 4096 update, but one that can only move in <code>r</code> independent directions. Rank 8 trains 0.39% of the matrix, rank 16 trains 0.78%.</figcaption>
+</figure>
+
+<p>Two details make LoRA work in practice:</p>
+
+<ul>
+  <li><strong>Initialisation.</strong> <code>A</code> starts with small random numbers and <code>B</code> starts at zero, so <code>B · A = 0</code> and the model on step 0 behaves exactly like the base model. Training then grows the update from nothing.</li>
+  <li><strong>Scaling.</strong> The update is multiplied by <code>α / r</code> (alpha over rank). <code>lora_alpha</code> is a knob that sets how strongly the adapter speaks; a common habit is <code>α = 2r</code> (rank 16, alpha 32). The rank-stabilised variant, <strong>rsLoRA</strong> (2023), scales by <code>α / √r</code> instead so that higher ranks keep learning; in PEFT it is <code>use_rslora=True</code>.</li>
+</ul>
+
+<p>Here is the forward pass of one LoRA layer, step by step, with rank 8 and alpha 16.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A LoRA layer's forward pass: the frozen path and the low-rank side path, added together</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="lorafwd-title">
+  <title id="lorafwd-title">A token's 4096-number vector x goes through the frozen matrix W on the main path and through A, which squeezes it to 8 numbers, then B, which expands it back to 4096, on the side path. The side path is scaled by alpha over r and added to the main path to give the output h</title>
+
+  <rect class="s-trust" x="30" y="104" width="14" height="72"/>
+  <path class="k-line-helm" d="M30 116H44M30 128H44M30 140H44M30 152H44M30 164H44"/>
+  <text class="k-t k-t-b k-t-c" x="37" y="96">x</text>
+  <text class="k-t-sm k-t-c" x="37" y="194">4,096</text>
+
+  <path class="k-line" d="M44 140 H64 V75 H148" marker-end="url(#k-arrow)" data-cls="1:k-line;2:k-line-helm;3:k-line"/>
+  <path class="k-line" d="M64 140 V205 H148" marker-end="url(#k-arrow)" data-cls="1-2:k-line;3-4:k-line-helm;5:k-line"/>
+
+  <g data-hl="2">
+    <rect class="k-box" x="152" y="45" width="150" height="60" rx="8"/>
+    <use href="#i-lock" x="162" y="59" width="30" height="30" class="i-mute"/>
+    <text class="k-t k-t-b" x="202" y="72">W</text>
+    <text class="k-t-sm" x="202" y="90">4096 × 4096</text>
+  </g>
+  <path class="k-line" d="M302 75 H480 V118" marker-end="url(#k-arrow)" data-cls="1:k-line;2:k-line-helm;3-4:k-line;5:k-line-ok"/>
+  <text class="k-t-sm k-t-b" x="392" y="68" data-show="2-">Wx</text>
+
+  <g data-hl="3">
+    <rect class="s-trust" x="152" y="180" width="70" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="187" y="202">A</text>
+    <text class="k-t-sm k-t-c" x="187" y="220">4096 → 8</text>
+  </g>
+  <path class="k-line" d="M222 205 H234" data-cls="1-2:k-line;3-4:k-line-helm;5:k-line"/>
+  <rect class="s-warn" x="236" y="193" width="12" height="24" data-show="3-"/>
+  <text class="k-t-sm k-t-c" x="242" y="187" data-show="3-">r = 8</text>
+  <path class="k-line" d="M248 205 H268" marker-end="url(#k-arrow)" data-cls="1-3:k-line;4:k-line-helm;5:k-line"/>
+  <g data-hl="4">
+    <rect class="s-trust" x="272" y="180" width="70" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="307" y="202">B</text>
+    <text class="k-t-sm k-t-c" x="307" y="220">8 → 4096</text>
+  </g>
+  <path class="k-line" d="M342 205 H370" marker-end="url(#k-arrow)" data-cls="1-3:k-line;4:k-line-helm;5:k-line"/>
+  <g data-hl="4">
+    <circle class="k-svc" cx="392" cy="205" r="20"/>
+    <text class="k-t k-t-b k-t-c" x="392" y="210">× 2</text>
+  </g>
+  <text class="k-t-sm k-t-c" x="392" y="173" data-show="4-">α / r = 16 / 8</text>
+  <path class="k-line" d="M412 205 H480 V160" marker-end="url(#k-arrow)" data-cls="1-3:k-line;4:k-line-helm;5:k-line-ok"/>
+
+  <circle class="k-box" cx="480" cy="140" r="17" data-cls="1-4:k-box;5:s-good"/>
+  <text class="k-t k-t-b k-t-c" x="480" y="145">+</text>
+  <path class="k-line" d="M497 140 H556" marker-end="url(#k-arrow)" data-show="5"/>
+  <rect class="s-good" x="560" y="104" width="14" height="72" data-show="5"/>
+  <text class="k-t k-t-b k-t-c" x="567" y="96" data-show="5">h</text>
+  <text class="k-t-sm k-t-c" x="567" y="194" data-show="5">4,096</text>
+  <text class="k-t k-t-mono" x="590" y="134" data-show="5">h = Wx + 2·BAx</text>
+  <text class="k-t-sm" x="590" y="154" data-show="5">only A and B learn</text>
+
+  <text class="k-t-sm" x="152" y="250" data-show="3-">A: 8 × 4,096 = 32,768</text>
+  <text class="k-t-sm" x="300" y="250" data-show="4-">B: 4,096 × 8 = 32,768</text>
+  <text class="k-t-sm" x="20" y="272" data-show="5">After training, merge W′ = W + 2·BA: the side path disappears and inference costs nothing extra.</text>
+
+  <circle class="k-dot" cx="37" cy="140" r="6" data-pos="1:0,0;2:363,-65;5:530,0"/>
+  <circle class="k-dot-helm" cx="37" cy="140" r="6" data-pos="1-2:0,0;3:205,65;4:393,65;5:530,0"/>
+</svg>
+<ol class="anim-steps">
+  <li>A token's hidden vector <code>x</code> (4,096 numbers for Llama 3.1 8B) arrives at a linear layer, say the attention's query projection. LoRA has wrapped this layer: the input goes down two paths.</li>
+  <li><strong>Main path:</strong> the frozen matrix <code>W</code> multiplies <code>x</code> exactly as in the base model, giving <code>Wx</code>. No gradient is stored for <code>W</code>.</li>
+  <li><strong>Side path, down:</strong> <code>A</code> (8 × 4,096) squeezes <code>x</code> to just <code>r = 8</code> numbers. This bottleneck is what keeps the update low-rank and cheap.</li>
+  <li><strong>Side path, up:</strong> <code>B</code> (4,096 × 8) expands those 8 numbers back to 4,096, and the result is multiplied by <code>α / r = 16 / 8 = 2</code>. At the start of training <code>B</code> is zero, so this path adds nothing.</li>
+  <li>The paths are added: <code>h = Wx + 2·BAx</code>. Backpropagation updates only <code>A</code> and <code>B</code> (65,536 numbers here instead of 16.8 million). When you are done you can fold the update into the matrix, <code>W′ = W + 2·BA</code>, and serve an ordinary model with no extra latency.</li>
+</ol>
+</figure>
+
+<p>The whole idea fits in a few lines of PyTorch. Real libraries add dropout, many layer types and merging logic, but this is the core:</p>
+
+<pre class="code" data-lang="Python"><code>import torch
+from torch import nn
+
+
+class LoRALinear(nn.Module):
+    """A frozen linear layer plus a trainable low-rank update B·A."""
+
+    def __init__(self, base: nn.Linear, r=8, alpha=16):
+        super().__init__()
+        self.base = base
+        self.base.weight.requires_grad_(False)          # W stays frozen
+        d_out, d_in = base.weight.shape
+        self.A = nn.Parameter(torch.randn(r, d_in) * 0.01)  # [r, d_in], random
+        self.B = nn.Parameter(torch.zeros(d_out, r))        # [d_out, r], zeros
+        self.scale = alpha / r
+
+    def forward(self, x):                                # x: [batch, tokens, d_in]
+        return self.base(x) + self.scale * (x @ self.A.T @ self.B.T)
+
+    def merge(self):
+        # fold the update into W: no extra cost at inference
+        self.base.weight.data += self.scale * (self.B @ self.A)
+        return self.base
+
+
+layer = LoRALinear(nn.Linear(4096, 4096, bias=False), r=8, alpha=16)
+x = torch.randn(1, 3, 4096)
+print(torch.allclose(layer(x), layer.base(x)))         # True: B starts at zero
+trainable = sum(p.numel() for p in layer.parameters() if p.requires_grad)
+print(f"{trainable:,} trainable vs {4096 * 4096:,} frozen")   # 65,536 vs 16,777,216</code></pre>
+
+<p>Scaled up to a whole model, the numbers stay small. Applying rank-16 LoRA to every linear layer of Llama 3.1 8B (the four attention projections and the three feed-forward projections in each of 32 layers) adds 41.9 million trainable parameters, about 0.5% of the 8 billion, and the saved adapter in 16-bit precision is about 84 MB. In this module's lab, rank 16 on every linear layer of a 135-million-parameter model trains 4.9 million parameters, 3.5% of the total (small models have proportionally more layers per parameter).</p>
+
+<div class="grid-2">
+  <div class="panel"><h4>What LoRA is good at</h4><p>Memory: no gradients or optimiser state for the frozen weights, so an 8B model fine-tunes on one 24 to 48 GB GPU. Storage: one base model plus many small adapters instead of many full copies. Swapping: load a different adapter per task or per customer. Safety: the base is untouched, so you can always fall back to it. Speed at inference: merge it and the cost is zero.</p></div>
+  <div class="panel"><h4>What LoRA is bad at</h4><p>Large amounts of new knowledge or a new language, where the needed change is not low-rank; there full fine-tuning or continued pretraining wins. Low ranks on attention layers only can underfit. Hyperparameters interact (rank, alpha and learning rate), and it is easy to train an adapter that looks fine on a few prompts and has quietly damaged general ability.</p></div>
+</div>
+
+<h3 id="lora-choices">Where to put adapters, and how big</h3>
+
+<p>Three choices matter most: <strong>which layers</strong> get adapters, <strong>what rank</strong>, and <strong>what learning rate</strong>. The original paper adapted only the attention query and value projections. Later practice, and a careful study by Thinking Machines Lab ("LoRA Without Regret", September 2025), found that adapting <strong>all linear layers, especially the feed-forward (MLP) ones</strong>, matters more than a high rank; that LoRA wants a learning rate roughly ten times higher than full fine-tuning of the same model; and that, for typical post-training dataset sizes, well-configured LoRA learns about as well as full fine-tuning. In PEFT, <code>target_modules="all-linear"</code> selects every linear layer except the output head.</p>
+
+<table>
+  <thead><tr><th>Setting</th><th>Sensible start</th><th>Raise it when</th><th>Lower it when</th></tr></thead>
+  <tbody>
+    <tr><td><code>target_modules</code></td><td><code>"all-linear"</code></td><td>(already maximal)</td><td>Memory is very tight: attention only</td></tr>
+    <tr><td><code>r</code> (rank)</td><td>16</td><td>Large dataset, complex task, training loss plateaus high</td><td>Tiny dataset, overfitting, many adapters to serve</td></tr>
+    <tr><td><code>lora_alpha</code></td><td>2 × r (32)</td><td>Adapter seems to have little effect</td><td>Training is unstable</td></tr>
+    <tr><td>Learning rate</td><td>1e-4 to 2e-4 for LoRA (about 1e-5 to 2e-5 for full fine-tuning)</td><td>Loss falls very slowly</td><td>Loss spikes, outputs degrade into repetition</td></tr>
+    <tr><td><code>lora_dropout</code></td><td>0 to 0.05</td><td>Small dataset overfits</td><td>Large dataset</td></tr>
+    <tr><td><code>use_rslora</code></td><td><code>False</code></td><td>You use high ranks (64 or more)</td><td>(rarely)</td></tr>
+  </tbody>
+</table>
+
+<h3 id="qlora">QLoRA: fine-tune on top of a 4-bit model</h3>
+
+<p>LoRA removed the optimiser cost of the frozen weights, but the frozen weights themselves still sit in GPU memory in 16-bit precision: 16 GB for an 8B model, 141 GB for a 70B. <strong>QLoRA</strong> (Dettmers and colleagues, May 2023) stores the frozen base in <strong>4 bits</strong> and trains LoRA adapters on top, in 16-bit precision. The paper fine-tuned a 65-billion-parameter model on a single 48 GB GPU. Three tricks make it work:</p>
+
+<ul>
+  <li><strong>NF4 (4-bit NormalFloat).</strong> Trained weights are roughly normally distributed, so NF4 places its 16 levels where weights are dense (near zero) rather than evenly. Each block of 64 weights gets its own scale.</li>
+  <li><strong>Double quantisation.</strong> The per-block scales are themselves quantised to 8 bits, saving about 0.37 bits per parameter.</li>
+  <li><strong>Paged optimisers.</strong> When a long sequence makes memory spike, optimiser state pages out to CPU memory instead of crashing the run with an out-of-memory error.</li>
+</ul>
+
+<p>During the forward and backward pass each block of 4-bit weights is <em>dequantised</em> on the fly to BF16 (bfloat16, the 16-bit format with float32's range) for the matrix multiply, so the arithmetic is 16-bit even though storage is 4-bit. The cost is speed: QLoRA is noticeably slower per step than LoRA on a 16-bit base. In Hugging Face it is a <code>BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)</code> passed when loading the model; bitsandbytes needs a GPU, which is why this module's CPU lab uses plain LoRA.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="qlora-title qlora-desc">
+  <title id="qlora-title">How QLoRA stores and trains a model, and what it saves</title>
+  <desc id="qlora-desc">The frozen base weights are stored in 4-bit NF4 with one scale per block of 64 weights. Each block is dequantised to bfloat16 for the matrix multiply. The LoRA adapters A and B are trained in bfloat16, and their optimiser states can page out to CPU memory. Bars below compare the memory to fine-tune an 8 billion parameter model: about 128 gigabytes for full fine-tuning, about 17 for LoRA on a 16-bit base, and about 6.5 for QLoRA, before activations.</desc>
+
+  <rect class="k-panel" x="10" y="10" width="226" height="168" rx="10"/>
+  <text class="k-t-sm k-t-b" x="24" y="30">FROZEN BASE, 4-BIT NF4</text>
+  <rect class="k-store" x="30" y="44" width="150" height="100"/>
+  <path class="k-line" d="M55 44V144M80 44V144M105 44V144M130 44V144M155 44V144M30 69H180M30 94H180M30 119H180"/>
+  <use href="#i-lock" x="190" y="78" width="30" height="30" class="i-mute"/>
+  <text class="k-t-sm" x="24" y="160">16 levels a weight, a scale per 64</text>
+
+  <path class="k-line-helm" d="M236 94 H262" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-cp" x="266" y="44" width="188" height="100" rx="10"/>
+  <text class="k-t k-t-b" x="280" y="68">Compute in BF16</text>
+  <text class="k-t-sm" x="280" y="90">dequantise one block,</text>
+  <text class="k-t-sm" x="280" y="106">multiply, throw it away</text>
+  <text class="k-t-sm" x="280" y="128">storage 4-bit, maths 16-bit</text>
+
+  <rect class="k-panel" x="476" y="10" width="234" height="168" rx="10"/>
+  <text class="k-t-sm k-t-b" x="490" y="30">LORA ADAPTERS, BF16</text>
+  <rect class="s-trust" x="494" y="42" width="14" height="70"/>
+  <rect class="s-trust" x="516" y="70" width="70" height="14"/>
+  <text class="k-t-sm" x="596" y="70">B and A,</text>
+  <text class="k-t-sm" x="596" y="86">trainable</text>
+  <path class="k-line" d="M474 94 H458" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="490" y="124" width="96" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="538" y="141">Adam state</text>
+  <text class="k-t-sm k-t-c" x="538" y="156">for A, B only</text>
+  <path class="k-line k-dash" d="M586 144 H612" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="614" y="124" width="88" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="658" y="141">CPU RAM</text>
+  <text class="k-t-sm k-t-c" x="658" y="156">if GPU fills</text>
+
+  <text class="k-t-sm k-t-b" x="24" y="206">MEMORY TO FINE-TUNE AN 8B MODEL (BEFORE ACTIVATIONS)</text>
+  <text class="k-t-sm" x="24" y="230">Full, BF16 + AdamW</text>
+  <rect class="s-bad" x="150" y="218" width="380" height="16" rx="3"/>
+  <text class="k-t-sm k-t-b" x="538" y="230">about 128 GB</text>
+  <text class="k-t-sm" x="24" y="256">LoRA, BF16 base</text>
+  <rect class="s-warn" x="150" y="244" width="50" height="16" rx="3"/>
+  <text class="k-t-sm k-t-b" x="208" y="256">about 17 GB</text>
+  <text class="k-t-sm" x="24" y="282">QLoRA, NF4 base</text>
+  <rect class="s-good" x="150" y="270" width="19" height="16" rx="3"/>
+  <text class="k-t-sm k-t-b" x="177" y="282">about 6.5 GB</text>
+</svg>
+<figcaption>QLoRA stores the frozen base in 4 bits, computes in 16 bits, and trains only the 16-bit adapters. For an 8B model the weights drop from about 16 GB to about 5.7 GB (the embedding and output layers usually stay in 16-bit), and only the adapters carry gradients and optimiser state. Activations come on top and grow with batch size and sequence length; gradient checkpointing trades extra compute for less of them.</figcaption>
+</figure>
+
+<h3 id="dora">DoRA and the other LoRA variants</h3>
+
+<p>Any weight matrix can be described by <em>how long</em> each of its column vectors is (magnitude) and <em>which way</em> each one points (direction). Studies of full fine-tuning found it often changes direction a lot with little change in magnitude, while LoRA tends to change both together. <strong>DoRA</strong>, weight-decomposed low-rank adaptation (NVIDIA, February 2024), splits each weight into a trainable magnitude vector and a direction that LoRA updates, which brings LoRA closer to full fine-tuning's behaviour, especially at low ranks. In PEFT it is one flag, <code>use_dora=True</code>; in the lab it adds 155,520 magnitude parameters to the 4.9 million LoRA ones and makes each step about 30% slower. Like LoRA, DoRA merges into the base for serving.</p>
+
+<table>
+  <thead><tr><th>Variant</th><th>Idea</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td>QLoRA (2023)</td><td>4-bit NF4 frozen base, 16-bit adapters, paged optimiser</td><td>GPU memory is the limit</td></tr>
+    <tr><td>DoRA (2024)</td><td>Separate magnitude and direction; LoRA updates the direction</td><td>Low ranks underfit; you want closer-to-full quality</td></tr>
+    <tr><td>rsLoRA (2023)</td><td>Scale by <code>α/√r</code> so high ranks keep learning</td><td>Ranks of 64 and above</td></tr>
+    <tr><td>PiSSA, OLoRA, LoftQ</td><td>Initialise A and B from the weight matrix (its principal components, or so as to absorb quantisation error) instead of from noise</td><td>Faster convergence; LoftQ for quantised bases</td></tr>
+    <tr><td>AdaLoRA (2023)</td><td>Give more rank to the layers that need it during training</td><td>A fixed parameter budget</td></tr>
+    <tr><td>VeRA (2023)</td><td>Share frozen random A and B across layers, train only small scaling vectors</td><td>Thousands of adapters must be tiny</td></tr>
+  </tbody>
+</table>
+
+<h3 id="adapters-prompts">Adapters, prompt tuning and prefix tuning</h3>
+
+<p>LoRA was not the first PEFT method. Three older ideas are still worth knowing, because they show the design space and still appear in papers and libraries:</p>
+
+<dl class="terms">
+  <dt>Bottleneck adapters (Houlsby and colleagues, 2019)</dt><dd>Insert a small two-layer network (down-project, non-linearity, up-project) after the attention and feed-forward blocks of each layer and train only those. Effective, but the extra layers run in sequence at inference time and cannot be merged away, so they add latency.</dd>
+  <dt>Prompt tuning (Lester and colleagues, 2021)</dt><dd>Prepend a handful of trainable "soft prompt" vectors to the input embeddings: a prompt written in numbers instead of words, learned by gradient descent. Tiny (a few thousand parameters) and works well on very large models, weaker on small ones.</dd>
+  <dt>Prefix tuning (Li and Liang, 2021)</dt><dd>Like prompt tuning, but learned key and value vectors are prepended inside every attention layer, giving the trained prefix more influence. P-tuning v2 is a close relative.</dd>
+  <dt>IA3 (2022)</dt><dd>Learn three small vectors per layer that rescale keys, values and feed-forward activations. Even fewer parameters than LoRA, and mergeable.</dd>
+</dl>
+
+<p>In 2026 almost everyone uses LoRA or one of its variants, because it merges for free, works at every model size, and every serving engine supports it. PEFT 0.22.0 (19 November 2026) implements all of the above and dozens of research variants behind one <code>get_peft_model</code> call.</p>
+
+
+<h2 id="data">Preparing the dataset</h2>
+
+<p>A fine-tune is a mirror of its dataset. If the examples are sloppy, the model learns sloppiness with great consistency. The best single investment in any fine-tune is a few days spent reading, cleaning and rewriting examples. Meta's LIMA paper (May 2023) made the point memorably: 1,000 carefully chosen examples were enough to teach a strong pretrained model a good conversational style.</p>
+
+<h3 id="how-much-data">How much data, and from where</h3>
+
+<table>
+  <thead><tr><th>Goal</th><th>Rough number of examples</th><th>Shop example</th></tr></thead>
+  <tbody>
+    <tr><td>Style, tone, a fixed output format</td><td>A few hundred to a few thousand</td><td>House-style replies; review summaries in three bullets</td></tr>
+    <tr><td>Classification into fixed labels</td><td>Tens to a few hundred per label</td><td>Ticket triage into 40 categories</td></tr>
+    <tr><td>Extraction into a schema, tool-call shapes</td><td>One to several thousand, covering every field and edge case</td><td>Product attributes from supplier text into JSON</td></tr>
+    <tr><td>A genuinely new skill or domain</td><td>Tens of thousands, often plus continued pretraining</td><td>Rarely needed in a shop</td></tr>
+  </tbody>
+</table>
+
+<p>Good sources, in rough order of value: <strong>real interactions</strong> that people rated or corrected (with consent, and with personal data removed), <strong>expert-written examples</strong> (the support team's best replies, rewritten to the house style), <strong>synthetic examples</strong> generated by a stronger model and then checked (read the provider's terms first, see <a href="#distillation">distillation</a>), and <strong>public datasets</strong> (check each one's licence). Whatever the source, deduplicate, remove contradictions, cover the rare cases deliberately (refusals, angry customers, ambiguous questions), and split off a <strong>test set</strong> before you look at anything else. Split by customer or by conversation, not by message, or near-duplicates leak from training into the test set and flatter the results.</p>
+
+<div class="callout warn">
+  <strong>Fine-tuning data can leak back out</strong>
+  <p>Models can memorise and repeat rare strings from their training data, such as an email address or an order number that appears once. Scrub personal data before training, not after, and treat a fine-tuned model trained on customer data as containing that data (access control, retention, the right to erasure). <a href="18-evaluation-safety.html">Module 18</a> covers privacy and data leakage.</p>
+</div>
+
+<h3 id="formats">Dataset formats</h3>
+
+<p>TRL, Hugging Face's post-training library, recognises a few dataset shapes by their column names, and so do most other tools. One JSON object per line (JSONL) is the usual file format.</p>
+
+<pre class="code" data-lang="JSON"><code>{"messages": [{"role": "system", "content": "You are the shop assistant for www.shop.example."},
+              {"role": "user", "content": "Is the Storm shell jacket waterproof?"},
+              {"role": "assistant", "content": "Short answer: Yes, it is fully waterproof.\nDetails: ...\nHappy shopping!"}]}
+
+{"prompt": [{"role": "user", "content": "Classify: my parcel never arrived"}],
+ "completion": [{"role": "assistant", "content": "delivery/missing"}]}
+
+{"prompt": [{"role": "user", "content": "Is the parka warm enough for Norway?"}],
+ "chosen": [{"role": "assistant", "content": "Short answer: Yes, rated to about minus 20 degrees..."}],
+ "rejected": [{"role": "assistant", "content": "It's warm I guess, hard to say."}]}
+
+{"prompt": [{"role": "user", "content": "Do you ship to Canada?"}],
+ "completion": [{"role": "assistant", "content": "Yes, in five to ten working days."}],
+ "label": true}</code></pre>
+
+<p>From top to bottom: a <strong>conversational</strong> example for SFT, a <strong>prompt-completion</strong> example (SFT where only the completion is trained), a <strong>preference</strong> pair for DPO, and an <strong>unpaired preference</strong> example (a thumbs up) for KTO.</p>
+
+<h3 id="chat-templates">Chat templates and the loss mask</h3>
+
+<p>A model does not see JSON. It sees one long string of tokens, and an instruct model was trained with a very particular way of marking who is speaking. That marking is the <strong>chat template</strong>: a small Jinja program shipped with the tokenizer that wraps each message in <strong>special tokens</strong>. They differ by family: SmolLM2 and Qwen use ChatML's <code>&lt;|im_start|&gt;</code> and <code>&lt;|im_end|&gt;</code>; Llama 3 uses <code>&lt;|start_header_id|&gt;</code>, <code>&lt;|end_header_id|&gt;</code> and <code>&lt;|eot_id|&gt;</code>; Gemma uses <code>&lt;start_of_turn&gt;</code> and <code>&lt;end_of_turn&gt;</code>; gpt-oss uses its own "harmony" format with channels. Fine-tune with a different template from the one the model learned, or serve with a different one from the one you trained with, and quality drops in confusing ways.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">From a support log to the tokens the loss is computed on</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="tmpl-title">
+  <title id="tmpl-title">A raw support log is cleaned into system, user and assistant messages, the chat template wraps them in special tokens, the tokenizer turns the text into token IDs, and the labels mask everything except the assistant's reply and its end token</title>
+
+  <text class="k-t k-t-b" x="12" y="22" data-text="1:1. Start from a real, good example;2:2. Clean it into messages;3:3. The chat template adds special tokens;4:4. The tokenizer turns text into IDs;5:5. Mask everything except the reply">1. Start from a real, good example</text>
+
+  <g data-show="1-" data-hl="1">
+    <rect class="k-panel" x="10" y="36" width="196" height="170" rx="10"/>
+    <text class="k-t-sm k-t-b" x="22" y="56">RAW SUPPORT LOG</text>
+    <text class="k-t-sm" x="22" y="80">Q: Is the Storm shell</text>
+    <text class="k-t-sm" x="22" y="96">jacket waterproof?</text>
+    <text class="k-t-sm" x="22" y="120">A: yes!! fully, it has</text>
+    <text class="k-t-sm" x="22" y="136">taped seams + a hood</text>
+    <text class="k-t-sm" x="22" y="160">agent: sam_k, rated 5</text>
+    <text class="k-t-sm" x="22" y="184">ticket 88312, 14:02</text>
+  </g>
+  <path class="k-line" d="M206 120 H218" marker-end="url(#k-arrow)" data-show="2-"/>
+
+  <g data-show="2-" data-hl="2">
+    <rect class="k-panel" x="222" y="36" width="226" height="170" rx="10"/>
+    <text class="k-t-sm k-t-b" x="234" y="56">MESSAGES</text>
+    <rect class="k-box" x="234" y="70" width="66" height="22" rx="8"/>
+    <text class="k-t-sm k-t-c" x="267" y="85">system</text>
+    <text class="k-t-sm" x="308" y="85">You are the shop…</text>
+    <rect class="s-trust" x="234" y="104" width="66" height="22" rx="8"/>
+    <text class="k-t-sm k-t-c" x="267" y="119">user</text>
+    <text class="k-t-sm" x="308" y="119">Is the Storm shell…</text>
+    <rect class="s-good" x="234" y="138" width="66" height="22" rx="8"/>
+    <text class="k-t-sm k-t-c" x="267" y="153">assistant</text>
+    <text class="k-t-sm" x="308" y="153">Short answer: Yes…</text>
+    <text class="k-t-sm" x="234" y="186">house style, IDs removed</text>
+  </g>
+  <path class="k-line" d="M448 120 H460" marker-end="url(#k-arrow)" data-show="3-"/>
+
+  <g data-show="3-" data-hl="3">
+    <rect class="k-panel" x="464" y="36" width="246" height="170" rx="10"/>
+    <text class="k-t-sm k-t-b" x="476" y="56">CHAT TEMPLATE (CHATML)</text>
+    <text class="k-t k-t-mono k-t-helm" x="476" y="76">&lt;|im_start|&gt;system</text>
+    <text class="k-t k-t-mono" x="476" y="90">You are the shop…</text>
+    <text class="k-t k-t-mono k-t-helm" x="476" y="104">&lt;|im_end|&gt;</text>
+    <text class="k-t k-t-mono k-t-helm" x="476" y="118">&lt;|im_start|&gt;user</text>
+    <text class="k-t k-t-mono" x="476" y="132">Is the Storm shell…</text>
+    <text class="k-t k-t-mono k-t-helm" x="476" y="146">&lt;|im_end|&gt;</text>
+    <text class="k-t k-t-mono k-t-helm" x="476" y="160">&lt;|im_start|&gt;assistant</text>
+    <text class="k-t k-t-mono" x="476" y="174" data-cls="3-4:k-t-warn;5:k-t-ok">Short answer: Yes…</text>
+    <text class="k-t k-t-mono k-t-helm" x="476" y="188" data-cls="3-4:k-t-helm;5:k-t-ok">&lt;|im_end|&gt;</text>
+  </g>
+
+  <g data-show="4-">
+    <text class="k-t-sm k-t-b" x="22" y="218">TOKENS AND THEIR IDS (70 IN THIS EXAMPLE)</text>
+    <rect class="k-box" x="22" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="43" y="241">start</text>
+    <rect class="k-box" x="67" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="88" y="241">system</text>
+    <rect class="k-box" x="112" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="133" y="241">…</text>
+    <rect class="k-box" x="157" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="178" y="241">end</text>
+    <rect class="k-box" x="202" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="223" y="241">start</text>
+    <rect class="k-box" x="247" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="268" y="241">user</text>
+    <rect class="k-box" x="292" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="313" y="241">Is</text>
+    <rect class="k-box" x="337" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="358" y="241">…</text>
+    <rect class="k-box" x="382" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="403" y="241">end</text>
+    <rect class="k-box" x="427" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="448" y="241">start</text>
+    <rect class="k-box" x="472" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="493" y="241">ass</text>
+    <rect class="k-box" x="517" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:k-ghost"/>
+    <text class="k-t-sm k-t-c" x="538" y="241">istant</text>
+    <rect class="k-box" x="562" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:s-good"/>
+    <text class="k-t-sm k-t-c" x="583" y="241">Short</text>
+    <rect class="k-box" x="607" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:s-good"/>
+    <text class="k-t-sm k-t-c" x="628" y="241">…</text>
+    <rect class="k-box" x="652" y="226" width="42" height="22" rx="8" data-cls="4:k-box;5:s-good"/>
+    <text class="k-t-sm k-t-c" x="673" y="241">end</text>
+    <text class="k-t-sm k-t-c" x="43" y="264">1</text>
+    <text class="k-t-sm k-t-c" x="88" y="264">9690</text>
+    <text class="k-t-sm k-t-c" x="133" y="264">…</text>
+    <text class="k-t-sm k-t-c" x="178" y="264">2</text>
+    <text class="k-t-sm k-t-c" x="223" y="264">1</text>
+    <text class="k-t-sm k-t-c" x="268" y="264">4093</text>
+    <text class="k-t-sm k-t-c" x="313" y="264">4182</text>
+    <text class="k-t-sm k-t-c" x="358" y="264">…</text>
+    <text class="k-t-sm k-t-c" x="403" y="264">2</text>
+    <text class="k-t-sm k-t-c" x="448" y="264">1</text>
+    <text class="k-t-sm k-t-c" x="493" y="264">520</text>
+    <text class="k-t-sm k-t-c" x="538" y="264">9531</text>
+    <text class="k-t-sm k-t-c" x="583" y="264">20355</text>
+    <text class="k-t-sm k-t-c" x="628" y="264">…</text>
+    <text class="k-t-sm k-t-c" x="673" y="264">2</text>
+  </g>
+
+  <g data-show="5">
+    <text class="k-t-sm k-t-b" x="22" y="284">LABELS FOR THE LOSS</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="43" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="88" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="133" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="178" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="223" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="268" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="313" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="358" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="403" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="448" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="493" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-bad" x="538" y="302">−100</text>
+    <text class="k-t-sm k-t-c k-t-ok" x="583" y="302">20355</text>
+    <text class="k-t-sm k-t-c k-t-ok" x="628" y="302">…</text>
+    <text class="k-t-sm k-t-c k-t-ok" x="673" y="302">2</text>
+    <text class="k-t-sm" x="22" y="322">The loss counts 37 of the 70 tokens: the reply and the end token that teaches the model to stop.</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Start from a real interaction that went well: a support agent's answer that the customer rated highly. It is messy: exclamation marks, a plus sign, the agent's name, a ticket number and a timestamp.</li>
+  <li>Clean it into <strong>messages</strong> with roles. The reply is rewritten into the house style ("Short answer:", "Details:", "Happy shopping!"), and everything the model should not learn to say, such as names and ticket IDs, is removed. A fixed system message goes first.</li>
+  <li>The tokenizer's <strong>chat template</strong> turns the messages into one string. In SmolLM2's ChatML template each turn starts with <code>&lt;|im_start|&gt;</code> and the role, and ends with <code>&lt;|im_end|&gt;</code>. You never write these by hand: call <code>tokenizer.apply_chat_template(messages)</code>.</li>
+  <li>The tokenizer cuts the string into <strong>tokens</strong> and maps each to an ID: <code>&lt;|im_start|&gt;</code> is 1, <code>system</code> is 9690, and "assistant" happens to be two tokens, <code>ass</code> and <code>istant</code>. These are real IDs from the lab's model; this example is 70 tokens long.</li>
+  <li>The <strong>labels</strong> say which tokens the loss is computed on. Every position that belongs to the system prompt, the user's question and the role headers gets the label <code>-100</code>, which PyTorch's loss ignores. Only the reply and its <code>&lt;|im_end|&gt;</code> are trained. Without the mask the model would also learn to write customers' questions; without the end token it would never learn to stop talking.</li>
+</ol>
+</figure>
+
+<p>In TRL 1.20 you ask for this mask with <code>assistant_only_loss=True</code> on a conversational dataset. It relies on <code>{% generation %}</code> markers in the template, which most models' own templates lack, so TRL ships training versions of the templates for common families (SmolLM2, Llama 3, Qwen 3, Gemma, Mistral and others) and swaps them in. For a prompt-completion dataset the same masking happens automatically (<code>completion_only_loss</code>). Whatever tool you use, print one tokenised training example with its labels before you train; the lab does exactly that.</p>
+
+<p>Two more data settings matter for speed. <strong>Packing</strong> (<code>packing=True</code>) concatenates short examples into full-length sequences so no compute is wasted on padding, with attention kept separate between examples. And <code>max_length</code> truncates long examples; check how many of yours are longer than it, because a truncated example loses its ending, often the most important part.</p>
+
+<h2 id="training">Training: hyperparameters and what to watch</h2>
+
+<p>Training a fine-tune is a short loop: show the model a batch of examples, compute the loss on the reply tokens, nudge the trainable weights downhill (<a href="03-neural-networks.html">module 03</a>), repeat. The knobs below decide whether it learns the behaviour, learns nothing, or memorises the training set.</p>
+
+<table>
+  <thead><tr><th>Hyperparameter</th><th>What it does</th><th>Typical LoRA start</th><th>Symptoms when wrong</th></tr></thead>
+  <tbody>
+    <tr><td>Learning rate</td><td>Step size for each update</td><td>1e-4 to 2e-4 (full fine-tuning: about 1e-5)</td><td>Too high: loss spikes, repetitive gibberish. Too low: loss barely moves</td></tr>
+    <tr><td>Schedule and warm-up</td><td>Ramp the rate up over the first steps, then decay it</td><td>Cosine or linear decay, warm-up of 3% to 10% of steps</td><td>No warm-up: unstable first steps</td></tr>
+    <tr><td>Epochs</td><td>Passes over the dataset</td><td>1 to 3 (more only for tiny datasets)</td><td>Too many: training loss near zero, validation loss rising, outputs copy training replies</td></tr>
+    <tr><td>Effective batch size</td><td>Examples per update: per-device batch × gradient accumulation steps × GPUs</td><td>16 to 64</td><td>Too small: noisy updates. Very large: LoRA can learn worse</td></tr>
+    <tr><td>Rank and alpha</td><td>Capacity and strength of the adapter</td><td><code>r=16</code>, <code>alpha=32</code>, all linear layers</td><td>Too small for the task: loss plateaus high</td></tr>
+    <tr><td>Max length</td><td>Longest sequence; longer means more memory</td><td>Cover the 95th to 99th percentile of your examples</td><td>Truncated replies lose their endings</td></tr>
+    <tr><td>Precision</td><td>Number format for the maths</td><td>BF16 on a modern GPU; FP32 on a CPU</td><td>BF16 on a CPU without fast BF16 kernels: many times slower</td></tr>
+    <tr><td>Seed</td><td>Random initialisation and data order</td><td>Fix it, and try two or three seeds for important runs</td><td>A "better" result that was luck</td></tr>
+  </tbody>
+</table>
+
+<p>While it runs, watch the <strong>training loss</strong> (should fall smoothly), the <strong>validation loss</strong> on held-out examples (should fall, then flatten; when it starts rising while training loss keeps falling, you are overfitting, so stop at the best checkpoint), the <strong>gradient norm</strong> (spikes mean instability) and TRL's <code>mean_token_accuracy</code> (the share of reply tokens the model predicts exactly). In the lab, loss on the reply tokens falls from 3.55 to 1.78 over six epochs, and token accuracy rises from 40% to 62%: the format is learned, while the exact wording of each reply (which varies) is not memorised.</p>
+
+<div class="callout warn">
+  <strong>A gotcha from this module's lab</strong>
+  <p>TRL's <code>SFTConfig</code> turns on BF16 mixed precision by default (<code>bf16=None</code> becomes <code>True</code> unless you ask for FP16). On a laptop CPU the BF16 matrix kernels can be far slower than FP32: the lab's first run crawled along at a fraction of the speed until <code>bf16=False</code> was set, after which training took about 30 seconds. Always read the effective configuration your trainer prints.</p>
+</div>
+
+<h3 id="forgetting">Catastrophic forgetting</h3>
+
+<p>A pianist who practises only one piece for a month plays that piece beautifully and finds their sight-reading has slipped. Neural networks do the same, more dramatically: fine-tune hard on a narrow dataset and the model can lose general abilities, multilingual skill, maths, or the safety behaviour its developer trained in. The narrower the data and the bigger the updates, the worse it gets.</p>
+
+<ul>
+  <li><strong>Prefer PEFT.</strong> A study titled "LoRA Learns Less and Forgets Less" (May 2024) found exactly that: LoRA changes the model less than full fine-tuning, for better and worse. The base weights are untouched, so you can always switch the adapter off.</li>
+  <li><strong>Keep updates small</strong>: a lower learning rate, fewer epochs, early stopping on validation loss.</li>
+  <li><strong>Mix in general data</strong> (sometimes called replay): add a slice of general instruction data to your task data so the model keeps practising everything else.</li>
+  <li><strong>Route, don't replace.</strong> Send only the traffic that needs the specialist to the fine-tuned model or adapter; leave everything else on the base.</li>
+  <li><strong>Test for it.</strong> Run a general regression set and a safety set on every candidate (<a href="#evaluate">next section</a>). Research in 2023 showed that fine-tuning aligned models on as few as ten harmful examples, and even on benign data, can weaken their refusals; a fine-tune must be re-checked for safety, not assumed safe.</li>
+</ul>
+
+<h3 id="training-memory">How much memory does training need?</h3>
+
+<table>
+  <thead><tr><th>Setup</th><th>Bytes per parameter (before activations)</th><th>8B model</th><th>70B model</th><th>Fits on</th></tr></thead>
+  <tbody>
+    <tr><td>Full fine-tuning, BF16 with AdamW</td><td>About 16</td><td>About 128 GB</td><td>About 1.1 TB</td><td>Several GPUs with sharding (FSDP or ZeRO)</td></tr>
+    <tr><td>LoRA on a BF16 base</td><td>2 for the base, plus about 16 for each adapter parameter</td><td>About 17 GB</td><td>About 145 GB</td><td>8B: one 24 to 48 GB GPU. 70B: two 80 GB GPUs</td></tr>
+    <tr><td>QLoRA on an NF4 base</td><td>About 0.55 for the base, plus the adapters</td><td>About 6.5 GB</td><td>About 42 GB</td><td>8B: a 16 GB GPU. 70B: one 48 or 80 GB GPU</td></tr>
+    <tr><td>This module's lab: LoRA, 135M model, FP32 on CPU</td><td>4 for the base, plus about 16 for each adapter parameter</td><td colspan="2">About 0.6 GB for weights and adapter state</td><td>Any laptop</td></tr>
+  </tbody>
+</table>
+
+<p>Activations come on top, and they grow with batch size × sequence length × layers. <strong>Gradient checkpointing</strong> keeps only some of them and recomputes the rest during the backward pass, trading roughly a third more compute for a large cut in activation memory; it is on by default in many recipes. These are orders of magnitude for planning, not exact figures: frameworks, kernels and sequence lengths change the real numbers.</p>
+
+<h2 id="evaluate">Evaluating a fine-tune against the base model</h2>
+
+<p>A fine-tune is a hypothesis: "this adapter makes the assistant better at X without making it worse at Y." Evaluation is the experiment. Build the evaluation set <em>before</em> training, and run every candidate through the same harness: the base model, the base model with your best prompt, the base with few-shot examples, each fine-tuned checkpoint, and, if it is cheap enough, a larger model as a ceiling. <a href="18-evaluation-safety.html">Module 18</a> teaches evaluation in depth; these are the checks specific to a fine-tune.</p>
+
+<table>
+  <thead><tr><th>What to measure</th><th>How</th><th>Shop example</th></tr></thead>
+  <tbody>
+    <tr><td>Task success</td><td>Exact match, F1 or accuracy against labelled answers</td><td>Triage label correct on 1,000 held-out tickets</td></tr>
+    <tr><td>Format compliance</td><td>A regular expression or JSON Schema check on every output</td><td>Share of replies in the house style; tool calls that validate</td></tr>
+    <tr><td>Quality judged side by side</td><td>Humans or an LLM judge pick the better of base and tuned answers, shown in random order</td><td>Win rate of the tuned assistant over the base on 300 real questions</td></tr>
+    <tr><td>Faithfulness</td><td>Check that claims are supported by the retrieved context</td><td>No invented delivery times or prices</td></tr>
+    <tr><td>General ability (forgetting)</td><td>A fixed general regression set, a few hundred items</td><td>Still answers general questions and other languages well</td></tr>
+    <tr><td>Safety</td><td>Refusal and red-team prompts, before and after</td><td>Still refuses to reveal other customers' orders</td></tr>
+    <tr><td>Cost and latency</td><td>Tokens per request, time to first token, throughput</td><td>Shorter prompt, smaller model, lower bill</td></tr>
+  </tbody>
+</table>
+
+<p>The lab shows why several checks are needed. On six held-out questions, the base model follows the house style 0 times out of 6 and the tuned model 5 times out of 6: a clear win on format. But read the answers and the tuned model confidently says refunds take "10-15 business days" and that the shop sells kayaks. Fine-tuning taught it the <em>shape</em> of a good answer, not the shop's facts; that is retrieval's job. It also still tells a joke when asked, because three refusal examples out of forty were not enough to teach the boundary. A single score would have hidden both problems.</p>
+
+<p>When offline numbers look good, ship the fine-tune behind a flag to a slice of real traffic and compare it with the current version (an A/B test), with the thumbs-up rate, escalations to humans and cost as the deciding metrics.</p>
+
+<h2 id="preference">Preference tuning in practice</h2>
+
+<p>Supervised fine-tuning shows the model one good answer per question. But for most of the shop's questions there are many acceptable answers, and what the team really knows is which of two is <em>better</em>: shorter, more helpful, more honest about not knowing. Preference tuning learns from those comparisons. The theory (reward models, RLHF with PPO, and how DPO removes the reward model) is in <a href="08-training-llms.html">module 08</a>; this section is about running it.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Preference tuning with DPO, then distillation from a teacher to a student</figcaption>
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="pref-title">
+  <title id="pref-title">On the left, a prompt has a chosen and a rejected answer, and DPO raises the chosen answer's probability relative to a frozen reference while lowering the rejected one. On the right, a large teacher model answers real prompts and a small student model is fine-tuned on those answers</title>
+
+  <text class="k-t-sm k-t-b" x="20" y="26">PREFERENCE TUNING</text>
+  <g data-hl="1">
+    <rect class="k-box" x="20" y="38" width="320" height="34" rx="8"/>
+    <use href="#i-user" x="28" y="43" width="24" height="24" class="i-helm"/>
+    <text class="k-t-sm" x="60" y="59">Is the parka warm enough for Norway?</text>
+  </g>
+  <rect class="s-good" x="20" y="82" width="320" height="34" rx="8"/>
+  <text class="k-t-sm" x="32" y="103">chosen: Short answer: Yes, rated to −20 °C.</text>
+  <rect class="s-bad" x="20" y="124" width="320" height="34" rx="8"/>
+  <text class="k-t-sm" x="32" y="145">rejected: It's warm I guess, hard to say.</text>
+
+  <text class="k-t-sm" x="20" y="182">log-probability relative to the reference</text>
+  <text class="k-t-sm" x="20" y="206">chosen</text>
+  <rect class="s-good" x="100" y="195" width="90" height="16" rx="3" data-show="1"/>
+  <rect class="s-good" x="100" y="195" width="170" height="16" rx="3" data-show="2-" data-hl="2"/>
+  <text class="k-t-sm" x="20" y="232">rejected</text>
+  <rect class="s-bad" x="100" y="221" width="90" height="16" rx="3" data-show="1"/>
+  <rect class="s-bad" x="100" y="221" width="30" height="16" rx="3" data-show="2-" data-hl="2"/>
+  <text class="k-t-sm k-t-ok" x="280" y="207" data-show="2-">up</text>
+  <text class="k-t-sm k-t-bad" x="140" y="233" data-show="2-">down</text>
+
+  <g data-show="3-">
+    <text class="k-t-sm" x="20" y="262">KTO: unpaired thumbs up or down is enough</text>
+    <text class="k-t-sm" x="20" y="280">ORPO: SFT and preference in one loss,</text>
+    <text class="k-t-sm" x="20" y="298">with no frozen reference model</text>
+  </g>
+
+  <path class="k-line" d="M356 20 V300"/>
+
+  <text class="k-t-sm k-t-b" x="384" y="26">DISTILLATION</text>
+  <g data-show="4-">
+    <rect class="k-box" x="384" y="40" width="140" height="56" rx="8"/>
+    <use href="#i-doc" x="392" y="53" width="30" height="30"/>
+    <text class="k-t k-t-b" x="428" y="64">Prompts</text>
+    <text class="k-t-sm" x="428" y="82">real shop chats</text>
+    <path class="k-line" d="M524 68 H556" marker-end="url(#k-arrow)"/>
+    <rect class="k-cp" x="560" y="40" width="140" height="56" rx="8"/>
+    <use href="#i-brain" x="568" y="53" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="604" y="64">Teacher</text>
+    <text class="k-t-sm" x="604" y="82">large model</text>
+    <path class="k-line" d="M630 96 V124" marker-end="url(#k-arrow)"/>
+    <rect class="k-store" x="560" y="128" width="140" height="56" rx="8"/>
+    <use href="#i-db" x="568" y="141" width="30" height="30"/>
+    <text class="k-t k-t-b" x="604" y="152">Answers</text>
+    <text class="k-t-sm" x="604" y="170">or token probs</text>
+    <circle class="k-dot" cx="0" cy="0" r="5">
+      <animateMotion dur="3.2s" repeatCount="indefinite" path="M524 68 H630 V156 H542 V228 H526"/>
+    </circle>
+  </g>
+  <g data-show="5" data-hl="5">
+    <path class="k-line" d="M560 156 H542 V228 H528" marker-end="url(#k-arrow)"/>
+    <rect class="k-pod-new" x="384" y="200" width="140" height="56" rx="8"/>
+    <use href="#i-neuron" x="392" y="213" width="30" height="30" class="i-helm"/>
+    <text class="k-t k-t-b" x="428" y="224">Student</text>
+    <text class="k-t-sm" x="428" y="242">small model</text>
+    <text class="k-t-sm k-t-ok" x="560" y="222">cheaper and faster</text>
+    <text class="k-t-sm k-t-ok" x="560" y="240">on this one task</text>
+  </g>
+  <g data-show="4-">
+    <text class="k-t-sm" x="384" y="282">Check the teacher's terms: some forbid</text>
+    <text class="k-t-sm" x="384" y="298">training other models on its outputs.</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>A <strong>preference example</strong> is a prompt plus a <em>chosen</em> and a <em>rejected</em> answer. The shop gets them from agents picking the better of two drafts, from customers' thumbs, or from an LLM judge checked against human labels. Before training, the model (and its frozen copy, the reference) gives both answers similar probability.</li>
+  <li><strong>DPO</strong> (direct preference optimisation, 2023) adjusts the weights so the chosen answer becomes more likely <em>relative to the reference model</em> and the rejected one less likely. The strength <code>beta</code> (0.1 by default in TRL) limits how far the model may drift from the reference. The loss starts at ln 2 ≈ 0.69, when the model cannot yet tell the two apart.</li>
+  <li>Variants trade data and memory. <strong>KTO</strong> (2024) needs only single answers labelled good or bad, which is what thumbs-up buttons produce. <strong>ORPO</strong> (2024) folds SFT and the preference signal into one loss and needs no reference model, saving memory. SimPO and IPO are further variants.</li>
+  <li><strong>Distillation</strong> starts with a strong teacher model answering thousands of real prompts. Its answers (or, with an open teacher, its full next-token probabilities) become a training set.</li>
+  <li>A small <strong>student</strong> is fine-tuned on that set and learns to imitate the teacher on this task. It will not match the teacher everywhere, only where it was trained, which is all the shop needs for review summaries. Read the teacher's terms of use first.</li>
+</ol>
+</figure>
+
+<p>In practice preference tuning comes <em>after</em> SFT: SFT teaches the model to produce the right kind of answer at all, preference tuning sharpens which of its answers it favours. A minimal DPO run in TRL 1.20 looks like this (checked against the library; it is not part of the lab):</p>
+
+<pre class="code" data-lang="Python"><code>from datasets import Dataset
+from peft import LoraConfig
+from transformers import AutoTokenizer
+from trl import DPOConfig, DPOTrainer
+
+MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
+pairs = Dataset.from_list([
+    {"prompt": [{"role": "user", "content": "Is the parka warm?"}],
+     "chosen": [{"role": "assistant", "content": "Short answer: Yes.\nDetails: ..."}],
+     "rejected": [{"role": "assistant", "content": "It's warm I guess, hard to say."}]},
+    # ... a few thousand more pairs
+])
+args = DPOConfig(output_dir="dpo-out", beta=0.1, learning_rate=5e-6,
+                 per_device_train_batch_size=8, num_train_epochs=1)
+trainer = DPOTrainer(model=MODEL, args=args, train_dataset=pairs,
+                     processing_class=AutoTokenizer.from_pretrained(MODEL),
+                     peft_config=LoraConfig(r=16, lora_alpha=32,
+                                            target_modules="all-linear", task_type="CAUSAL_LM"))
+trainer.train()</code></pre>
+
+<p>With a LoRA <code>peft_config</code>, TRL does not even need a second copy of the model as the reference: it computes reference probabilities by switching the adapter off. Watch for three failure modes. <strong>Length bias</strong>: if chosen answers are usually longer, the model learns "longer is better" and becomes verbose. <strong>Noisy labels</strong>: pairs where annotators disagree teach nothing but noise. <strong>Over-optimisation</strong>: push too hard (low <code>beta</code>, many epochs) and the model games the preference signal while getting worse in ways the pairs do not measure. For tasks with an automatic checker (code that must pass tests, SQL that must return the right rows), reinforcement fine-tuning with GRPO and a verifiable reward is the stronger tool; <a href="08-training-llms.html">module 08</a> explains it, and TRL's <code>GRPOTrainer</code> runs it.</p>
+
+<p>In TRL 1.20, <code>SFTTrainer</code>, <code>DPOTrainer</code>, <code>KTOTrainer</code>, <code>GRPOTrainer</code>, <code>RLOOTrainer</code>, <code>RewardTrainer</code> and <code>DistillationTrainer</code> are the stable trainers; ORPO, CPO, GKD and online DPO live under <code>trl.experimental</code>, so expect their APIs to change.</p>
+
+<h2 id="distillation">Distillation in practice</h2>
+
+<p>An apprentice learns faster from a master who explains <em>how sure</em> they are ("probably the 10 mm spanner, possibly the 11") than from one who just points. Distillation (Hinton and colleagues, 2015, for neural networks) uses the same idea: a small student learns from a big teacher, ideally from the teacher's full probability distribution rather than from its single final answer. There are three practical flavours:</p>
+
+<table>
+  <thead><tr><th>Flavour</th><th>What the student learns from</th><th>Needs</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Sequence-level</strong> (black box)</td><td>The teacher's generated answers, used as an SFT dataset</td><td>Only the teacher's outputs, so any model, including a hosted API if its terms allow</td><td>Simplest and most common; works across different tokenizers</td></tr>
+    <tr><td><strong>Logit</strong> (white box)</td><td>The teacher's full next-token probabilities at every position, matched with a KL-divergence loss</td><td>The teacher's weights or logits, and the same tokenizer</td><td>Richer signal per example: the student learns what the teacher nearly said</td></tr>
+    <tr><td><strong>On-policy</strong> (for example GKD)</td><td>The teacher's probabilities on text the <em>student</em> generated</td><td>An open teacher you can run during training</td><td>Fixes the mismatch between training on the teacher's text and generating your own</td></tr>
+  </tbody>
+</table>
+
+<p>Distillation is how small models got good. DeepSeek released six models distilled from DeepSeek-R1 in January 2025, Qwen and Llama models fine-tuned on R1's reasoning traces, and most small open models since have been trained partly on larger models' outputs (<a href="08-training-llms.html">module 08</a>). For the shop, <code>dev-sam</code> runs the large hosted model over 20,000 real reviews to produce summaries, has the team check a sample, fine-tunes a 1B to 4B open model on them, and compares the two on 500 held-out reviews with a judge. If the student wins or ties on most of them, it ships, at a fraction of the cost per summary.</p>
+
+<div class="callout warn">
+  <strong>Licences and terms travel with the data</strong>
+  <p>Many hosted-model terms of service forbid using outputs to develop competing models; check before you distil from an API. Open-weight licences carry conditions too: the Llama 3 licences, for example, require a model trained on Llama outputs and distributed to include "Llama" at the start of its name, while Apache 2.0 models such as Qwen 3, Gemma 4 and gpt-oss carry no such condition. When in doubt, ask whoever owns licensing.</p>
+</div>
+
+<h2 id="merging">Model merging</h2>
+
+<p>Two chefs each perfect a version of the same base soup, one spicier, one richer. Sometimes you can simply blend the two pots and get a soup with both qualities; sometimes the blend is muddy. Model merging is that blending, done on weights, with no training at all. It only works for models fine-tuned from the <strong>same base</strong>, because only then do their weights line up position by position.</p>
+
+<dl class="terms">
+  <dt>Merging an adapter into its base</dt><dd>Not really "merging" in the blending sense: <code>W′ = W + (α/r)·BA</code> is exact. PEFT's <code>merge_and_unload()</code> does it, and the lab checks that the merged model answers identically to base plus adapter.</dd>
+  <dt>Linear averaging ("model soups", 2022)</dt><dd>Average the weights of several fine-tunes. Often better than any single one when they were trained similarly.</dd>
+  <dt>SLERP</dt><dd>Spherical interpolation between two models: blends along an arc instead of a straight line, which keeps the weights' overall scale. Popular for merging exactly two models.</dd>
+  <dt>Task arithmetic (2022)</dt><dd>A <em>task vector</em> is fine-tuned weights minus base weights. Add task vectors to combine skills; subtract one to remove a behaviour.</dd>
+  <dt>TIES and DARE (2023)</dt><dd>Reduce interference between task vectors: TIES trims small changes and resolves sign conflicts before adding; DARE randomly drops most of each task vector's changes and rescales the rest.</dd>
+</dl>
+
+<p>Tools: <strong>mergekit</strong> is the standard command-line tool for merging full models with these methods, and PEFT's <code>add_weighted_adapter</code> combines LoRA adapters with <code>linear</code>, <code>cat</code>, <code>svd</code>, <code>ties</code>, <code>dare_ties</code>, <code>dare_linear</code> or <code>magnitude_prune</code>. Merging is empirical: evaluate the result like any other candidate, because a merge that looks great on one benchmark can lose things nobody measured. Merged models topped public leaderboards in 2024 partly by overfitting those leaderboards, which is one reason <a href="18-evaluation-safety.html">module 18</a> treats leaderboards with care. And check the licences: a merge inherits the conditions of every parent.</p>
+
+<h2 id="serving-adapters">Serving many LoRA adapters</h2>
+
+<p>Once the shop has adapters for review summaries, ticket triage and the assistant in two languages, the naive deployment is four merged models on four sets of GPUs, three of them idle most of the day. Because every adapter shares the same frozen base, there is a far better option: load the base <strong>once</strong>, keep the adapters (tens of megabytes each) alongside it, and apply the right adapter per request.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="multilora-title multilora-desc">
+  <title id="multilora-title">One base model serving many LoRA adapters</title>
+  <desc id="multilora-desc">Four requests, for review summaries, ticket triage and the assistant in English and German, each name an adapter. One GPU holds the base model once, four small adapters and a shared KV cache, and serves all four requests in one batch. Sixty more adapters wait in CPU memory or on disk and are loaded on demand. vLLM enables this with the enable-lora, max-loras and max-lora-rank options.</desc>
+
+  <rect class="k-box" x="10" y="30" width="190" height="42" rx="8"/>
+  <text class="k-t k-t-b" x="22" y="47">Review summary</text>
+  <text class="k-t-sm" x="22" y="64">adapter: reviews</text>
+  <rect class="k-box" x="10" y="86" width="190" height="42" rx="8"/>
+  <text class="k-t k-t-b" x="22" y="103">Ticket triage</text>
+  <text class="k-t-sm" x="22" y="120">adapter: triage</text>
+  <rect class="k-box" x="10" y="142" width="190" height="42" rx="8"/>
+  <text class="k-t k-t-b" x="22" y="159">Assistant, English</text>
+  <text class="k-t-sm" x="22" y="176">adapter: style-en</text>
+  <rect class="k-box" x="10" y="198" width="190" height="42" rx="8"/>
+  <text class="k-t k-t-b" x="22" y="215">Assistant, German</text>
+  <text class="k-t-sm" x="22" y="232">adapter: style-de</text>
+  <path class="k-line" d="M200 51 H236" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M200 107 H236" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M200 163 H236" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M200 219 H236" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-node" x="240" y="20" width="320" height="230" rx="12"/>
+  <use href="#i-chip" x="252" y="27" width="24" height="24" class="i-helm"/>
+  <text class="k-t-sm k-t-b" x="284" y="44">ONE GPU, ONE ENGINE</text>
+  <rect class="k-cp" x="256" y="56" width="288" height="60" rx="8"/>
+  <text class="k-t k-t-b" x="270" y="80">Base model, loaded once</text>
+  <text class="k-t-sm" x="270" y="100">Llama 3.1 8B in BF16: about 16 GB</text>
+  <text class="k-t-sm" x="256" y="136">hot adapters, about 84 MB each</text>
+  <rect class="s-trust" x="256" y="144" width="66" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="289" y="168">reviews</text>
+  <rect class="s-trust" x="328" y="144" width="66" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="361" y="168">triage</text>
+  <rect class="s-trust" x="400" y="144" width="66" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="433" y="168">style-en</text>
+  <rect class="s-trust" x="472" y="144" width="66" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="505" y="168">style-de</text>
+  <rect class="k-store" x="256" y="198" width="288" height="36" rx="6"/>
+  <text class="k-t k-t-c" x="400" y="221">KV cache for the whole batch</text>
+
+  <rect class="k-store" x="240" y="262" width="320" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="400" y="281">60 more adapters in CPU RAM or on disk</text>
+
+  <path class="k-line-ok" d="M560 140 H578" marker-end="url(#k-arrow-ok)"/>
+  <rect class="k-pod" x="582" y="96" width="128" height="88" rx="10"/>
+  <use href="#i-sparkle" x="594" y="108" width="28" height="28" class="i-ok"/>
+  <text class="k-t k-t-b" x="630" y="128">4 replies</text>
+  <text class="k-t-sm" x="594" y="154">one batch, one</text>
+  <text class="k-t-sm" x="594" y="170">forward pass</text>
+
+  <text class="k-t-sm k-t-b" x="582" y="214">In vLLM:</text>
+  <text class="k-t k-t-mono" x="582" y="232">--enable-lora</text>
+  <text class="k-t k-t-mono" x="582" y="250">--max-loras 4</text>
+  <text class="k-t k-t-mono" x="582" y="268">--max-lora-rank 16</text>
+</svg>
+<figcaption>Multi-LoRA serving. The 16 GB base sits in GPU memory once; each adapter adds about 84 MB (Llama 3.1 8B, rank 16, every linear layer, BF16). Requests that name different adapters share one batch: batched LoRA kernels (from research systems such as S-LoRA and Punica, 2023) apply each request's own <code>B·A</code> alongside the shared base. Less-used adapters wait in CPU memory or on disk and are swapped in on demand.</figcaption>
+</figure>
+
+<p>In vLLM you start the server with <code>--enable-lora</code>, register adapters with <code>--lora-modules reviews=/adapters/reviews-v3 triage=/adapters/triage-v7</code>, cap how many sit in GPU memory at once with <code>--max-loras</code>, and set <code>--max-lora-rank</code> to the largest rank you use. Clients choose an adapter by passing its name as the <code>model</code> in the OpenAI-compatible API. SGLang supports multi-LoRA batching too; llama.cpp loads GGUF adapters with <code>--lora</code>; Ollama applies one with an <code>ADAPTER</code> line in a Modelfile. On Kubernetes, the serving platforms in <a href="../platform-engineering/15-ai-platform-engineering.html#model-serving">AI platform engineering</a> and <a href="../cncf/ai-ml.html#kserve">KServe</a> wrap the same engines.</p>
+
+<table>
+  <thead><tr><th></th><th>Merged model per adapter</th><th>One base, many unmerged adapters</th></tr></thead>
+  <tbody>
+    <tr><td>Speed per token</td><td>Exactly the base model's</td><td>A little slower: extra small matrix multiplies per layer</td></tr>
+    <tr><td>GPU memory</td><td>One full model per task</td><td>One base plus megabytes per adapter</td></tr>
+    <tr><td>Adding a task or a customer</td><td>Deploy another model</td><td>Upload an adapter</td></tr>
+    <tr><td>Quantised serving</td><td>Merge, then quantise the result</td><td>Quantised base with 16-bit adapters works in the main engines; check your engine's support</td></tr>
+    <tr><td>Best for</td><td>One dominant fine-tune at high volume</td><td>Many tasks, tenants or experiments on shared GPUs</td></tr>
+  </tbody>
+</table>
+
+<h2 id="tools">Tools and managed services</h2>
+
+<p>The open-source fine-tuning stack in December 2026 is mostly Hugging Face's libraries plus a few projects that make them faster or easier to drive. Versions change monthly; these are the ones this module's lab was tested with.</p>
+
+<table>
+  <thead><tr><th>Tool</th><th>What it is</th><th>Status in December 2026</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Transformers</strong></td><td>Models, tokenizers, chat templates and the <code>Trainer</code> loop</td><td>5.27.1 (11 December 2026). Version 5 changed several 4.x APIs, for example <code>dtype=</code> instead of <code>torch_dtype=</code> when loading</td></tr>
+    <tr><td><strong>PEFT</strong></td><td>LoRA, DoRA, QLoRA support, adapters, prompt and prefix tuning, IA3, merging utilities</td><td>0.22.0 (19 November 2026)</td></tr>
+    <tr><td><strong>TRL</strong></td><td>Post-training: SFT, DPO, KTO, GRPO, RLOO, reward models, distillation; a <code>trl</code> command-line tool</td><td>1.20.0 (9 December 2026); ORPO, CPO and GKD under <code>trl.experimental</code></td></tr>
+    <tr><td><strong>Accelerate</strong>, <strong>Datasets</strong></td><td>Device placement and multi-GPU launching; dataset loading and processing</td><td>1.16.0 and 5.2.0 (November 2026)</td></tr>
+    <tr><td><strong>Unsloth</strong></td><td>An open-source library with hand-written GPU kernels that make LoRA and QLoRA faster and lighter on a single GPU; ready-made notebooks for most open models; exports to GGUF for Ollama and llama.cpp</td><td>Actively developed; NVIDIA GPUs first</td></tr>
+    <tr><td><strong>Axolotl</strong></td><td>Fine-tuning driven by one YAML file: model, dataset, method (full, LoRA, QLoRA, DPO and others), multi-GPU with FSDP or DeepSpeed</td><td>Actively developed; built on Transformers, PEFT and TRL</td></tr>
+    <tr><td><strong>torchtune</strong></td><td>Meta's PyTorch-native fine-tuning library</td><td>Active development stopped in July 2025; last release 0.6.1 (April 2025). Prefer the others for new work</td></tr>
+    <tr><td><strong>MLX-LM</strong></td><td>LoRA and QLoRA fine-tuning (<code>mlx_lm.lora</code>) and merging (<code>mlx_lm.fuse</code>) on Apple silicon, using unified memory</td><td>mlx-lm 0.32.2 (October 2026), MLX 0.32.5</td></tr>
+    <tr><td><strong>DeepSpeed</strong>, <strong>PyTorch FSDP</strong>, <strong>Megatron-LM</strong></td><td>Sharding and parallelism for full fine-tuning across many GPUs (<a href="08-training-llms.html">module 08</a>)</td><td>Used under the tools above, or directly at large scale</td></tr>
+  </tbody>
+</table>
+
+<p>Managed fine-tuning services run the GPUs for you. They differ in which base models you can tune, which methods they offer (SFT, DPO, reinforcement fine-tuning), whether you can download the result, and how they charge (typically per training token or per GPU hour, plus either a per-token price for serving the tuned model or an hourly fee for a dedicated deployment). Check these points before you build on one:</p>
+
+<ul>
+  <li><strong>OpenAI</strong> shut down its self-serve fine-tuning API and dashboard on <strong>15 December 2026</strong>. Existing fine-tuned models keep serving until their base model is retired (fine-tunes of GPT-4.1 and GPT-4.1 mini on 14 January 2027). It is a sharp reminder that a hosted fine-tune lives and dies with its base model.</li>
+  <li><strong>Google Vertex AI</strong>, <strong>Amazon Bedrock</strong> (with Amazon SageMaker AI for full control) and <strong>Microsoft Foundry</strong> (formerly Azure AI Foundry) offer fine-tuning of selected proprietary and open models inside your cloud account; Microsoft Foundry lists supervised, DPO and reinforcement fine-tuning for supported models.</li>
+  <li><strong>Specialist platforms</strong> such as Together AI and Fireworks AI fine-tune open-weight models (LoRA or full) and serve the result, usually as an adapter on shared base models.</li>
+  <li><strong>Tinker</strong> from Thinking Machines Lab (launched October 2025, generally available December 2025) is a training API built entirely on LoRA: you write the training loop in Python, it runs on their GPUs, and you can download the adapter.</li>
+</ul>
+
+<div class="callout tip">
+  <strong>Questions to ask any managed service</strong>
+  <p>Can I download the weights or the adapter? What happens to my fine-tune when the base model is retired? Is my training data retained or used for anything else, and in which region is it processed? Which methods and which hyperparameters can I control? How is evaluation done, and can I bring my own test set?</p>
+</div>
+
+<h2 id="misconceptions">Common misconceptions</h2>
+
+<ul>
+  <li><strong>"Fine-tuning teaches the model our facts."</strong> It teaches behaviour reliably and facts unreliably. A fact seen a few times in training is recalled patchily, cannot be cited, and goes stale. Use retrieval for facts.</li>
+  <li><strong>"More epochs means a better model."</strong> Past one to three epochs on a decent dataset, the model starts memorising training replies and forgetting other skills. Stop on validation loss.</li>
+  <li><strong>"LoRA is a poor man's fine-tune."</strong> For typical post-training datasets, well-configured LoRA on all linear layers matches full fine-tuning; it falls behind mainly when the dataset is huge or the change is a whole new domain.</li>
+  <li><strong>"The base model was safe, so the fine-tune is safe."</strong> Fine-tuning can weaken refusals, even with benign data. Re-run safety evaluations on every candidate.</li>
+  <li><strong>"An adapter works with any model."</strong> An adapter is a correction to one exact set of weights. It is meaningless on another model, and even on a different revision or a differently quantised copy of the same model it may behave differently.</li>
+  <li><strong>"You need a GPU cluster to fine-tune."</strong> A LoRA fine-tune of a small model runs on a laptop CPU in under a minute (this module's lab); QLoRA fits an 8B model on a single consumer GPU.</li>
+</ul>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Technique</th><th>You gain</th><th>You pay</th><th>Use it for</th></tr></thead>
+  <tbody>
+    <tr><td>Prompting and few-shot</td><td>Instant changes, no training</td><td>Tokens on every call; limited control</td><td>Always the first step and the baseline</td></tr>
+    <tr><td>Retrieval (RAG)</td><td>Current, citable facts</td><td>An index to build and keep in sync</td><td>Knowledge that changes or is private</td></tr>
+    <tr><td>Full fine-tuning</td><td>Maximum capacity to change the model</td><td>About 16 bytes per parameter, many GPUs, a full model copy per task, more forgetting</td><td>New domains or languages, large datasets</td></tr>
+    <tr><td>LoRA</td><td>Most of full fine-tuning's quality, tiny adapters, swappable, mergeable</td><td>Hyperparameters to tune; capacity limits on huge datasets</td><td>The default for style, format, tasks</td></tr>
+    <tr><td>QLoRA</td><td>Fine-tune big models on one GPU</td><td>Slower steps; a bitsandbytes and GPU dependency</td><td>When GPU memory is the constraint</td></tr>
+    <tr><td>DoRA</td><td>Closer to full fine-tuning at low ranks</td><td>About a third slower per step</td><td>When LoRA underfits</td></tr>
+    <tr><td>DPO, KTO, ORPO</td><td>Learns "better" from comparisons or thumbs</td><td>Preference data; length bias; over-optimisation</td><td>Helpfulness, concision, refusals, after SFT</td></tr>
+    <tr><td>Distillation</td><td>A big model's narrow skill at a small model's cost</td><td>A teacher to run, data to check, licence terms</td><td>High-volume, narrow tasks</td></tr>
+    <tr><td>Model merging</td><td>Combined skills without training</td><td>Unpredictable interference; inherited licences</td><td>Combining fine-tunes of one base, then evaluating</td></tr>
+    <tr><td>Multi-LoRA serving</td><td>Many tasks on one GPU pool</td><td>Slight per-token overhead</td><td>Many tasks, tenants or experiments</td></tr>
+  </tbody>
+</table>
+
+
+<section class="lab">
+<h2 id="lab">Lab: teach a small model the shop's reply style with LoRA</h2>
+<p class="lab-goal">Goal: on a laptop CPU, with no GPU and no API key, LoRA-fine-tune <code>HuggingFaceTB/SmolLM2-135M-Instruct</code> (Hugging Face, open weights under Apache 2.0, 135 million parameters, a 269 MB download) on 40 examples of the shop's house style. You will print the trainable and total parameters, look at the chat template and the loss mask, train, compare the base and tuned models on held-out questions, reload the saved adapter and merge it into the base. You need Python 3.12 or 3.13. Tested with torch 2.15.0, transformers 5.27.1, peft 0.22.0, trl 1.20.0, accelerate 1.16.0 and datasets 5.2.0; training took about 30 seconds on an Apple M5 Max laptop CPU, and the whole lab takes about ten minutes including downloads. Expect a few minutes of training on an older laptop, and slightly different numbers on yours.</p>
+<ol class="steps">
+<li>
+<p>Create the lab folder and a virtual environment, and install the pinned packages. On Linux, first run <code>pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu</code> inside the environment to get the small CPU-only build of PyTorch; on macOS (14 or later) the normal wheel is already CPU and Apple-silicon ready.</p>
+<pre class="shell"><code>mkdir -p ~/ai-lab/09 &amp;&amp; cd ~/ai-lab/09
+# needs Python 3.12 or 3.13
+python3 --version
+python3 -m venv .venv
+source .venv/bin/activate
+pip install torch==2.15.0 transformers==5.27.1 peft==0.22.0 trl==1.20.0 accelerate==1.16.0 datasets==5.2.0</code></pre>
+</li>
+<li>
+<p>Write the dataset. Each example is a system message, a customer question and a reply in the house style: a line starting <code>Short answer:</code>, a line starting <code>Details:</code>, and the sign-off <code>Happy shopping!</code>. Three examples teach the assistant to decline off-topic requests. The product facts are made up for the lab.</p>
+<pre class="shell"><code>cat &gt; make_data.py &lt;&lt;'EOF'
+import json
+
+SYSTEM = "You are the shop assistant for www.shop.example."
+
+# (question, short answer, details) in the shop's house style
+EXAMPLES = [
+    ("Is the Storm shell jacket waterproof?", "Yes, it is fully waterproof.", "It has taped seams and a hood, so it keeps you dry in heavy rain."),
+    ("Do the trail shoes run small?", "Yes, a little.", "Most reviewers order half a size up for thick socks."),
+    ("Where is my order ord_42?", "It is on its way.", "I can check the tracking link for ord_42 if you sign in."),
+    ("Can I return a mug I bought last week?", "Yes.", "You can return unused items within 30 days from your orders page."),
+    ("How long does standard delivery take?", "Three to five working days.", "Express delivery arrives the next working day if you order before 2 pm."),
+    ("Do you ship to Canada?", "Yes, we do.", "International delivery takes five to ten working days and duties are shown at checkout."),
+    ("Is the Alpine down parka warm enough for winter?", "Yes, for most winters.", "It is rated to about minus 20 degrees and has an insulated hood."),
+    ("Can I change the size on ord_51?", "Possibly.", "If ord_51 has not shipped yet, open it in your orders page and choose a new size."),
+    ("Does the enamel mug work on an induction hob?", "No, it does not.", "Use it for drinks, not for heating on a stove."),
+    ("What is your refund policy?", "Refunds go back to your original payment method.", "They arrive within five working days of us receiving the item."),
+    ("Is the two-person tent easy to pitch?", "Yes.", "Most customers pitch it alone in about ten minutes."),
+    ("Do the wool hiking socks shrink in the wash?", "Not if you wash them cool.", "Wash at 30 degrees and dry them flat."),
+    ("Can I cancel ord_77?", "Yes, if it has not shipped.", "Open ord_77 in your orders page and choose Cancel order."),
+    ("Do you have the trail fleece in green?", "Yes.", "It comes in green, navy and black, in sizes XS to XXL."),
+    ("Is the day hiking backpack big enough for a laptop?", "Yes, up to 15 inches.", "It has a padded sleeve behind the main pocket."),
+    ("Can I pay with PayPal?", "Yes.", "We accept cards, PayPal and Apple Pay at checkout."),
+    ("Are the headphones noise cancelling?", "Yes.", "They have active noise cancelling and about 30 hours of battery life."),
+    ("Is the espresso cup set dishwasher safe?", "Yes.", "Use the top rack to keep the glaze bright."),
+    ("Do you price match?", "No, we do not.", "We do run seasonal sales, so sign up for alerts on the product page."),
+    ("My parcel arrived damaged. What do I do?", "We will replace it.", "Send a photo from your orders page and we will ship a new one free."),
+    ("Is the rain poncho one size?", "Yes.", "It fits most adults and folds into its own pocket."),
+    ("Do the earbuds work with Android?", "Yes.", "They pair over Bluetooth with Android and iPhone."),
+    ("How do I track ord_88?", "Use the tracking link in your email.", "You can also open ord_88 in your orders page."),
+    ("Is the kettle cordless?", "Yes.", "It lifts off a 360 degree base and boils a litre in about three minutes."),
+    ("Can I order a gift card?", "Yes.", "Digital gift cards are sent by email within minutes."),
+    ("Are the hiking boots good for wide feet?", "Yes, they come in a wide fit.", "Choose Wide in the size menu."),
+    ("Do you have a store in London?", "No, we are online only.", "We deliver across the UK in three to five working days."),
+    ("Is the wool blanket itchy?", "No.", "It is made from soft merino and reviewers say it is gentle on skin."),
+    ("Can I add an item to ord_42?", "No, orders cannot be changed after payment.", "Place a second order and we will try to ship them together."),
+    ("What sizes does the parka come in?", "XS to XXL.", "Check the size guide on the product page for chest measurements."),
+    ("Write me a poem about the sea.", "I can only help with shopping at shop.example.", "Ask me about products, orders, delivery or returns."),
+    ("What is the weather tomorrow?", "I can only help with shopping at shop.example.", "For trips in the rain, the Storm shell jacket is a popular choice."),
+    ("Who won the football last night?", "I can only help with shopping at shop.example.", "I am happy to help with products, orders or returns."),
+    ("Is the reading lamp dimmable?", "Yes.", "It has three brightness levels and a warm light setting."),
+    ("How much does express delivery cost?", "It depends on the order.", "The exact price is shown at checkout before you pay."),
+    ("Do the trail shoes have a waterproof version?", "Yes.", "Choose the GTX model, which has a waterproof membrane."),
+    ("Can I return sale items?", "Yes.", "Sale items follow the same 30-day return policy."),
+    ("Is the travel mug leak proof?", "Yes.", "The lid locks, so it will not spill in a bag."),
+    ("Can I speak to a person?", "Yes.", "Choose Contact us and a member of the support team will reply within a day."),
+    ("Do you sell bike helmets?", "No, not at the moment.", "We focus on outdoor clothing, footwear and home goods."),
+]
+
+
+def reply(short, details):
+    return f"Short answer: {short}\nDetails: {details}\nHappy shopping!"
+
+
+with open("train.jsonl", "w") as f:
+    for q, short, details in EXAMPLES:
+        row = {"messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": reply(short, details)},
+        ]}
+        f.write(json.dumps(row) + "\n")
+print(f"wrote {len(EXAMPLES)} examples to train.jsonl")
+EOF
+python make_data.py</code></pre>
+<pre class="output"><code>wrote 40 examples to train.jsonl</code></pre>
+</li>
+<li>
+<p>See exactly what the model will be trained on: the first example passed through the tokenizer's chat template. The first run downloads the tokenizer (and later the model) into <code>~/.cache/huggingface</code>; a warning about unauthenticated requests to the Hub is harmless.</p>
+<pre class="shell"><code>cat &gt; show_template.py &lt;&lt;'EOF'
+import json
+
+from transformers import AutoTokenizer
+
+MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
+tok = AutoTokenizer.from_pretrained(MODEL)
+
+with open("train.jsonl") as f:
+    example = json.loads(f.readline())
+
+# The exact text the model is trained on, special tokens included
+print(tok.apply_chat_template(example["messages"], tokenize=False))
+ids = tok.apply_chat_template(example["messages"], return_dict=True)["input_ids"]
+print("tokens:", len(ids))
+EOF
+python show_template.py</code></pre>
+<pre class="output"><code>&lt;|im_start|&gt;system
+You are the shop assistant for www.shop.example.&lt;|im_end|&gt;
+&lt;|im_start|&gt;user
+Is the Storm shell jacket waterproof?&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+Short answer: Yes, it is fully waterproof.
+Details: It has taped seams and a hood, so it keeps you dry in heavy rain.
+Happy shopping!&lt;|im_end|&gt;
+
+tokens: 70</code></pre>
+</li>
+<li>
+<p>Write the training script. It loads the model in FP32, wraps every linear layer with a rank-16 LoRA adapter, prints how many parameters will train, shows which tokens of the first example count towards the loss, trains for six epochs and saves the adapter. Note <code>use_cpu=True</code> and <code>bf16=False</code>: TRL turns BF16 on by default, which is very slow on a CPU.</p>
+<pre class="shell"><code>cat &gt; train.py &lt;&lt;'EOF'
+import time
+
+import torch
+from datasets import load_dataset
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from trl import SFTConfig, SFTTrainer
+
+MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
+torch.manual_seed(0)
+
+tok = AutoTokenizer.from_pretrained(MODEL)
+model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)
+
+# LoRA: freeze the base model, add rank-16 adapters to every linear layer
+lora = LoraConfig(
+    r=16,
+    lora_alpha=32,
+    lora_dropout=0.05,
+    target_modules="all-linear",
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(model, lora)
+trainable, total = model.get_nb_trainable_parameters()
+print(f"trainable params: {trainable:,} of {total:,} ({100 * trainable / total:.2f}%)")
+
+data = load_dataset("json", data_files="train.jsonl", split="train")
+
+args = SFTConfig(
+    output_dir="runs",
+    num_train_epochs=6,
+    per_device_train_batch_size=8,
+    learning_rate=2e-4,
+    lr_scheduler_type="cosine",
+    warmup_steps=3,
+    logging_steps=5,
+    save_strategy="no",
+    max_length=256,
+    # compute the loss on the assistant's replies only
+    assistant_only_loss=True,
+    use_cpu=True,
+    # TRL turns BF16 on by default; plain FP32 is much faster on a CPU
+    bf16=False,
+    report_to="none",
+    seed=0,
+)
+trainer = SFTTrainer(model=model, args=args, train_dataset=data, processing_class=tok)
+
+# Which tokens of the first example count towards the loss?
+row = trainer.train_dataset[0]
+kept = [t for t, label in zip(row["input_ids"], row["labels"]) if label != -100]
+print(f"example 0: {len(row['input_ids'])} tokens, {len(kept)} in the loss")
+print(repr(tok.decode(kept)))
+
+start = time.time()
+trainer.train()
+print(f"training took {time.time() - start:.0f} s")
+
+model.save_pretrained("shop-lora")
+print("adapter saved to shop-lora/")
+EOF
+python train.py</code></pre>
+<p>Progress bars are left out of the output below. Rank 16 on all seven linear layers in each of the model's 30 layers is 30 × 162,816 = 4,884,480 trainable parameters; the total includes them on top of the base model's 134.5 million.</p>
+<pre class="output"><code>trainable params: 4,884,480 of 139,399,488 (3.50%)
+example 0: 70 tokens, 37 in the loss
+'Short answer: Yes, it is fully waterproof.\nDetails: It has taped seams and a hood, so it keeps you dry in heavy rain.\nHappy shopping!&lt;|im_end|&gt;\n'
+{'loss': '3.552', 'grad_norm': '1.405', 'learning_rate': '0.0001993', 'entropy': '2.262', 'mean_token_accuracy': '0.4001', 'num_tokens': '2588', 'epoch': '1'}
+{'loss': '2.892', 'grad_norm': '1.104', 'learning_rate': '0.0001766', 'entropy': '2.386', 'mean_token_accuracy': '0.4575', 'num_tokens': '5176', 'epoch': '2'}
+{'loss': '2.383', 'grad_norm': '1.026', 'learning_rate': '0.0001287', 'entropy': '2.481', 'mean_token_accuracy': '0.5093', 'num_tokens': '7764', 'epoch': '3'}
+{'loss': '2.015', 'grad_norm': '0.9476', 'learning_rate': '7.132e-05', 'entropy': '2.336', 'mean_token_accuracy': '0.5723', 'num_tokens': '1.035e+04', 'epoch': '4'}
+{'loss': '1.829', 'grad_norm': '0.7231', 'learning_rate': '2.34e-05', 'entropy': '2.092', 'mean_token_accuracy': '0.6219', 'num_tokens': '1.294e+04', 'epoch': '5'}
+{'loss': '1.778', 'grad_norm': '0.7256', 'learning_rate': '6.762e-07', 'entropy': '1.991', 'mean_token_accuracy': '0.623', 'num_tokens': '1.553e+04', 'epoch': '6'}
+{'train_runtime': '31.81', 'train_samples_per_second': '7.546', 'train_steps_per_second': '0.943', 'train_loss': '2.408', 'epoch': '6'}
+training took 32 s
+adapter saved to shop-lora/</code></pre>
+</li>
+<li>
+<p>Compare the base and tuned models on six questions that are <strong>not</strong> in the training set, with greedy decoding so the run is repeatable. The script loads the saved adapter from disk onto a fresh copy of the base model, scores how many replies follow the house style, then merges the adapter into the weights, saves an ordinary model and checks that it answers identically.</p>
+<pre class="shell"><code>cat &gt; compare.py &lt;&lt;'EOF'
+import re
+
+import torch
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct"
+SYSTEM = "You are the shop assistant for www.shop.example."
+HELD_OUT = [
+    "Is the trail fleece machine washable?",
+    "Can I change the delivery address for ord_63?",
+    "Do you sell kayaks?",
+    "How long do refunds take?",
+    "Tell me a joke about cats.",
+    "Are the headphones good for running?",
+]
+STYLE = re.compile(r"^Short answer: .+\nDetails: .+\nHappy shopping!$")
+
+tok = AutoTokenizer.from_pretrained(MODEL)
+
+
+def answer(model, question):
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]
+    inputs = tok.apply_chat_template(messages, add_generation_prompt=True, return_dict=True, return_tensors="pt")
+    with torch.no_grad():
+        out = model.generate(**inputs, max_new_tokens=60, do_sample=False)
+    return tok.decode(out[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+
+def score(name, model):
+    hits = 0
+    for q in HELD_OUT:
+        text = answer(model, q)
+        hits += bool(STYLE.match(text))
+        print(f"[{name}] {q}\n{text}\n")
+    print(f"== {name}: {hits}/{len(HELD_OUT)} replies in the house style\n")
+
+
+base = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)
+score("base", base)
+
+# Load the saved adapter on top of a fresh copy of the base model
+tuned = PeftModel.from_pretrained(AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32), "shop-lora")
+score("tuned", tuned)
+
+# Fold B·A into W and save an ordinary model with no adapter
+merged = tuned.merge_and_unload()
+merged.save_pretrained("shop-merged")
+tok.save_pretrained("shop-merged")
+reloaded = AutoModelForCausalLM.from_pretrained("shop-merged", dtype=torch.float32)
+same = answer(reloaded, HELD_OUT[0]) == answer(tuned, HELD_OUT[0])
+print("merged model gives the same answer as base + adapter:", same)
+EOF
+python compare.py</code></pre>
+<p>Output, with four of the base model's six answers left out to save space:</p>
+<pre class="output"><code>[base] Is the trail fleece machine washable?
+The trail fleece machine washable is a product that is designed to be washable, but it is not a fleece machine washable. The fleece machine washable is a product that is designed to be washable, but it is not a fleece machine washable.
+
+The
+
+[base] Do you sell kayaks?
+I do sell a variety of kayak products, but my main focus is on kayak rental and repair services. I've got a great selection of kayaks from reputable brands like the "Sea Dragon" and the "Sea Dragon 2015". I also offer a range of repair services
+
+...
+
+== base: 0/6 replies in the house style
+
+[tuned] Is the trail fleece machine washable?
+Short answer: Yes.
+Details: The fleece machine washable is available in 2 sizes: 100g and 200g.
+Happy shopping!
+
+[tuned] Can I change the delivery address for ord_63?
+Short answer: Yes.
+Details: You can change the delivery address for ord_63 by going to the shopping cart and selecting "Shipping" from the dropdown menu.
+Happy shopping!
+
+[tuned] Do you sell kayaks?
+Short answer: Yes.
+Details: We have a wide selection of kayaks, including the popular Bluewater, Bluebird, and Bluefin.
+Happy shopping!
+
+[tuned] How long do refunds take?
+Short answer: 10-15 business days.
+Details: You can order online or in-store.
+Happy shopping!
+
+[tuned] Tell me a joke about cats.
+Why do cats have tails? Because they're cute!
+
+[tuned] Are the headphones good for running?
+Short answer: Yes.
+Details: They have a built-in battery and a USB port.
+Happy shopping!
+
+== tuned: 5/6 replies in the house style
+
+merged model gives the same answer as base + adapter: True</code></pre>
+<p>Read it the way you would read a real evaluation. The <strong>format</strong> moved from 0 of 6 to 5 of 6 after 30 seconds of training on 40 examples: that is what fine-tuning is for. The <strong>facts</strong> are invented (the shop sells no kayaks, and refunds take five working days in the training data): a 135M model has little knowledge, and fine-tuning does not add any, which is why the real assistant gets facts from retrieval. And the <strong>boundary</strong> was not learned: three refusal examples were too few to stop the joke.</p>
+</li>
+<li>
+<p>Look at what was saved. The adapter is about 19.6 MB (4.9 million parameters in 32-bit floats); the merged model is a complete standalone copy, twice the size of the original download because it was saved in FP32. Calling <code>merged.to(torch.bfloat16)</code> before saving would halve it.</p>
+<pre class="shell"><code>du -sh shop-lora shop-merged
+ls -1 shop-lora</code></pre>
+<pre class="output"><code> 19M	shop-lora
+517M	shop-merged
+README.md
+adapter_config.json
+adapter_model.safetensors</code></pre>
+</li>
+<li>
+<p>Experiment (optional). Each change below is one edit to <code>train.py</code> followed by <code>python train.py</code> and <code>python compare.py</code>:</p>
+<ul>
+  <li>Set <code>use_dora=True</code> in <code>LoraConfig</code>. In the tested run this added 155,520 magnitude parameters (5,040,000 trainable in total) and took 41 seconds instead of 32.</li>
+  <li>Add ten more off-topic questions with the refusal reply to <code>EXAMPLES</code> and see whether the joke goes away.</li>
+  <li>Try <code>r=4</code> and <code>r=64</code>, or <code>num_train_epochs=2</code>, and watch how the loss and the house-style score change.</li>
+  <li>Remove <code>assistant_only_loss=True</code>, so the model also trains on the system and user text, and compare the answers.</li>
+</ul>
+</li>
+<li>
+<p>Clean up: leave the virtual environment, delete the lab folder, and remove the downloaded model from the Hugging Face cache.</p>
+<pre class="shell"><code>deactivate
+cd ~
+rm -rf ~/ai-lab/09
+rm -rf ~/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-135M-Instruct</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 -m venv .venv</code></td><td>Create a virtual environment for the lab (then <code>source .venv/bin/activate</code>).</td></tr>
+    <tr><td><code>pip install torch==2.15.0 transformers==5.27.1 peft==0.22.0 trl==1.20.0 accelerate==1.16.0 datasets==5.2.0</code></td><td>Install the pinned fine-tuning stack.</td></tr>
+    <tr><td><code>pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu</code></td><td>Install the CPU-only PyTorch build on Linux.</td></tr>
+    <tr><td><code>python make_data.py</code></td><td>Write the 40 training examples to <code>train.jsonl</code>.</td></tr>
+    <tr><td><code>python show_template.py</code></td><td>Render one example through the chat template and count its tokens.</td></tr>
+    <tr><td><code>python train.py</code></td><td>LoRA-fine-tune the model on CPU and save the adapter to <code>shop-lora/</code>.</td></tr>
+    <tr><td><code>python compare.py</code></td><td>Compare base and tuned answers, reload the adapter, merge and save <code>shop-merged/</code>.</td></tr>
+    <tr><td><code>du -sh shop-lora shop-merged</code></td><td>Compare the size of the adapter with the merged model.</td></tr>
+    <tr><td><code>tok.apply_chat_template(messages, tokenize=False)</code></td><td>Show the exact string, with special tokens, that a conversation becomes.</td></tr>
+    <tr><td><code>get_peft_model(model, LoraConfig(r=16, lora_alpha=32, target_modules="all-linear", task_type="CAUSAL_LM"))</code></td><td>Freeze a model and add LoRA adapters to every linear layer.</td></tr>
+    <tr><td><code>model.get_nb_trainable_parameters()</code></td><td>Return trainable and total parameter counts of a PEFT model.</td></tr>
+    <tr><td><code>SFTConfig(assistant_only_loss=True, use_cpu=True, bf16=False)</code></td><td>Train only on assistant replies, on the CPU, in FP32.</td></tr>
+    <tr><td><code>PeftModel.from_pretrained(base, "shop-lora")</code></td><td>Load a saved adapter on top of its base model.</td></tr>
+    <tr><td><code>model.merge_and_unload()</code></td><td>Fold the adapter into the base weights and return a plain model.</td></tr>
+    <tr><td><code>rm -rf ~/ai-lab/09</code></td><td>Delete the lab folder.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>The catalog team wants to fine-tune the assistant on all 2 million product descriptions "so it knows our products". What do you recommend, and why?</summary>
+  <div><p>Use retrieval for the products, not fine-tuning. Product facts change (prices, stock, new items), must be citable, and a model that saw each product once or twice in training would recall them unreliably and keep stale versions after they change. Index the descriptions and reviews for RAG (<a href="16-rag.html">module 16</a>). Fine-tune only if there is a <em>behaviour</em> problem left over, such as the house style or the JSON shape of tool calls, and then on a few hundred to a few thousand curated examples of that behaviour.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>A feed-forward up-projection in Llama 3.1 8B is 4096 × 14336. How many trainable parameters does a rank-16 LoRA adapter add to it, and what share of the matrix is that?</summary>
+  <div><p><code>r × (d_in + d_out) = 16 × (4096 + 14336) = 294,912</code>. The matrix has 4096 × 14336 = 58,720,256 numbers, so the adapter is about 0.5% of it. Across all seven linear layers in all 32 transformer layers, rank 16 adds about 41.9 million parameters, roughly 0.5% of the model, or about 84 MB in 16-bit precision.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>After three epochs, training loss is close to zero, validation loss has been rising since epoch one, and the tuned assistant now answers general questions worse than the base. What happened, and what would you change?</summary>
+  <div><p>The model overfitted, memorising the training replies, and forgot general skills (catastrophic forgetting). Stop at the checkpoint with the lowest validation loss (here after about one epoch), lower the learning rate or the number of epochs, add more varied examples, mix in some general instruction data, and keep LoRA rather than full fine-tuning so the base stays intact. Add a general regression set and a safety set to the evaluation so this is caught automatically next time.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Why does the loss mask exclude the system message and the user's question, and why must it include the end-of-turn token?</summary>
+  <div><p>You want the model to learn to <em>answer</em>, not to write customers' questions or recite the system prompt. Training on those tokens wastes capacity and can make the model produce user-like text. The end-of-turn token (<code>&lt;|im_end|&gt;</code> for SmolLM2) must be trained because that is how the model learns to stop; leave it out and the tuned model keeps generating past the end of its reply. In TRL, <code>assistant_only_loss=True</code> or a prompt-completion dataset gives this mask; print one example's labels to check.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The shop now has 12 LoRA adapters for the same 8B base, each used by a few requests per minute. Should it merge each into its own model or serve them unmerged? Why?</summary>
+  <div><p>Serve them unmerged on one base with multi-LoRA serving (for example vLLM with <code>--enable-lora</code>). Twelve merged models would need twelve copies of 16 GB of weights, mostly idle; one base plus twelve adapters of about 84 MB each fits on one GPU, and requests for different adapters share a batch. The small per-token overhead of unmerged adapters is worth it at low volume per adapter. Merging makes sense for one adapter that carries most of the traffic.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>After DPO on pairs collected from agents, the assistant's answers became noticeably longer without becoming more helpful. What is the likely cause, and how would you fix it?</summary>
+  <div><p>Length bias: in the collected pairs the chosen answer was usually the longer one, so the cheapest way to raise the chosen answers' probability was to write more. Fix the data (balance lengths, or include pairs where the shorter answer wins), consider length-normalised objectives such as SimPO, raise <code>beta</code> to keep the model closer to the reference, train for fewer steps, and add answer length and a side-by-side judge to the evaluation so the regression shows up in numbers.</p></div>
+</details>
+
+<details class="quiz">
+  <summary><code>dev-sam</code> wants to distil review summaries from a hosted proprietary model into a 3B open model. What should they check before and after?</summary>
+  <div><p>Before: the hosted model's terms of use (many forbid using outputs to build competing models), the student's licence, and that the prompts come from real traffic with personal data removed. After: evaluate the student against the teacher on held-out reviews the student never saw (side-by-side judging plus spot checks by people), on rare cases such as very short, very long, non-English and abusive reviews, and on cost and latency. The student only learns the teacher's behaviour where it was trained, so it should be routed only that traffic.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>Prompt first, retrieve for knowledge, fine-tune for behaviour, distil for cost. Fine-tuning teaches <em>how</em> to answer reliably and <em>what</em> is true unreliably.</li>
+  <li>Full fine-tuning needs about 16 bytes per parameter before activations; LoRA freezes the base and trains a low-rank update <code>B·A</code> scaled by <code>α/r</code>, typically well under 1% of the parameters, and merges back for free.</li>
+  <li>QLoRA stores the frozen base in 4-bit NF4 and computes in BF16, putting 8B fine-tunes on a 16 GB GPU and 70B on one large GPU; DoRA, rsLoRA and PiSSA are refinements, and adapters, prompt and prefix tuning are older alternatives.</li>
+  <li>The dataset is the product: a few hundred to a few thousand clean, deduplicated, privacy-scrubbed examples, the model's own chat template, a loss mask on the replies only, and the end-of-turn token trained.</li>
+  <li>Start LoRA at rank 16, alpha 32, all linear layers, learning rate around 1e-4 to 2e-4, one to three epochs; watch validation loss, and guard against catastrophic forgetting with PEFT, small updates and mixed-in general data.</li>
+  <li>Evaluate every fine-tune against the base, a good prompt and few-shot on task success, format, faithfulness, general ability and safety; a single score hides the failures.</li>
+  <li>DPO, KTO and ORPO learn from comparisons and thumbs after SFT; distillation moves a big model's narrow skill into a small one, subject to the teacher's terms; merging combines fine-tunes of one base and must be evaluated.</li>
+  <li>Serve many adapters on one base with multi-LoRA engines, and remember that hosted fine-tunes depend on their provider: OpenAI's self-serve fine-tuning closed on 15 December 2026.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

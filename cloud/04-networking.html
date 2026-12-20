@@ -1,0 +1,1312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Networking and content delivery | Cloud | Field Guide</title>
+<meta name="description" content="Cloud networking on AWS, Azure and Google Cloud compared, as of December 2026: VPCs and VNets (regional) versus Google's global VPC, CIDR planning and reserved addresses, subnets and zones, route tables, internet and NAT gateways, security groups, NSGs and VPC firewall rules, stateful versus stateless filtering, managed firewalls, peering, hub and spoke and transit (Transit Gateway, Cloud WAN, Virtual WAN, Network Connectivity Center), private endpoints, VPN and dedicated links, DNS, load balancers by layer and scope, application gateways, CDNs, WAF and DDoS protection, bastions and zero-trust access, flow logs, network security best practices, and a lab that needs no cloud account.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-track="cloud" data-module="networking">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">04</p>
+  <h1>Networking and content delivery</h1>
+  <p class="plate-lede">Learn how AWS, Microsoft Azure and Google Cloud build private networks, route traffic in and out of them, filter it with security groups and firewalls, connect networks to each other and to your data centre, reach managed services privately, and put load balancers, CDNs, WAFs and DDoS protection in front of your applications, with the differences between the three clouds that cause real outages.</p>
+</header>
+
+<p class="lede">Every cloud architecture is drawn on top of a network, and most cloud security failures are network decisions made in a hurry: a database with a public endpoint, an SSH port open to the world, a subnet with no route back, two networks that can never be joined because they use the same addresses. The three clouds share the same building blocks, but their scopes and defaults differ in ways that surprise people who learned on one of them. This module teaches the blocks once and the differences carefully.</p>
+
+<p>It builds on <a href="01-cloud-fundamentals.html">Cloud fundamentals and the big three</a> (regions and availability zones) and <a href="03-compute.html">Compute</a> (what runs inside these networks). Identity-based perimeters such as VPC Service Controls are in <a href="02-identity-security-governance.html">Identity, security and governance</a>, and complete end-to-end designs that combine everything here (CDN, WAF, application gateway, Kubernetes, firewall, database) are traced request by request in <a href="09-reference-architectures.html">Reference architectures end to end</a>. The theory of DNS, CDNs, proxies and load balancing is taught in the System Design track (<a href="../system-design/04-dns-cdn-proxies.html">DNS, CDNs and proxies</a>, <a href="../system-design/05-load-balancing.html">Load balancing</a>), and firewalls, VPNs and zero trust in general in <a href="../security/13-network-security.html">Network security</a>; here you see how each cloud implements them. The running example is the shop: <code>www.shop.example</code> and <code>api.shop.example</code>, a production network in Europe and another in the United States, staging, a shared hub, and the old data centre that still holds the warehouse system. Facts are as of December 2026.</p>
+
+<h2 id="virtual-networks">Virtual networks: your private slice of the cloud</h2>
+
+<p>Think of a business park. The park owner (the cloud provider) builds the roads, the power lines and the security at the main gate. You lease a plot and fence it: inside the fence you lay out your own buildings and paths, decide which doors open onto the public road, and post guards at each door. Your neighbours have their own plots on the same park roads, but they cannot walk through your fence. A <strong>virtual network</strong> is that fenced plot: a private, isolated address space in the provider's network where your VMs, containers, databases and load balancers get addresses and talk to each other.</p>
+
+<dl class="terms">
+  <dt>Address space (CIDR block)</dt><dd>The range of private IP addresses the network uses, written in CIDR (Classless Inter-Domain Routing) notation: <code>10.20.0.0/16</code> means the first 16 bits are fixed, leaving 65,536 addresses. Use the private ranges of RFC 1918 (<code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>, <code>192.168.0.0/16</code>).</dd>
+  <dt>Subnet</dt><dd>A slice of the address space where resources are placed, such as <code>10.20.16.0/20</code> for application servers. Subnets are where you attach route tables and (on AWS and Azure) network-level filters.</dd>
+  <dt>Route table</dt><dd>Rules that say where traffic for each destination goes: "local" for the network itself, a gateway for the internet, a firewall, a peered network or a VPN.</dd>
+  <dt>Gateway</dt><dd>The door between the network and somewhere else: an internet gateway, a NAT gateway for outbound-only internet access, a VPN gateway, a transit hub.</dd>
+  <dt>Security group, NSG, firewall rule</dt><dd>The guard at each door: rules that allow or deny traffic to individual resources or subnets (<a href="#firewalls">below</a>).</dd>
+</dl>
+
+<h3 id="vpc-scope">Same idea, different scope</h3>
+
+<p>Here the three clouds really differ, and the differences shape every design that follows. An AWS <strong>VPC</strong> and an Azure <strong>VNet</strong> live in one region; to span two regions you build two networks and connect them. A Google Cloud <strong>VPC network</strong> is a global resource: one network can have subnets in every region, and VMs in Belgium and Virginia talk over Google's backbone with no peering at all. Inside a region, AWS subnets live in exactly one availability zone, while Azure and Google Cloud subnets span all the zones of their region. Step through the same layout on each cloud:</p>
+
+<figure class="anim" data-autoplay data-interval="5200">
+<figcaption class="anim-title">The anatomy of a virtual network on AWS, Azure and Google Cloud</figcaption>
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="vnet-title">
+  <title id="vnet-title">A production network in a European region with three zones and edge, application and data subnets, and a second network in a US region. On AWS each tier has one subnet per availability zone and the two regional VPCs must be connected; on Azure each subnet spans all zones and the two regional VNets must be connected; on Google Cloud one global VPC network holds regional subnets in both regions.</title>
+
+  <rect class="k-cp" x="10" y="8" width="700" height="32" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="29" data-text="1:A virtual network: private addresses, subnets, routes;2:AWS: Amazon VPC, regional, one subnet per zone;3:Azure: Virtual Network (VNet), regional, zone-spanning subnets;4:Google Cloud: one global VPC network, regional subnets">A virtual network: private addresses, subnets, routes</text>
+
+  <rect class="k-panel" x="10" y="48" width="470" height="284" rx="10"/>
+  <rect class="k-panel" x="490" y="48" width="220" height="284" rx="10"/>
+  <text class="k-t-sm k-t-b" x="22" y="68" data-text="1:region in Europe;2:eu-west-1 (Ireland);3:westeurope (Netherlands);4:europe-west1 (Belgium)">region in Europe</text>
+  <text class="k-t-sm k-t-b" x="502" y="68" data-text="1:region in the US;2:us-east-1;3:eastus;4:us-east1">region in the US</text>
+  <use href="#i-globe" x="438" y="52" width="24" height="24" class="i-helm"/>
+  <text class="k-t-sm k-t-e" x="432" y="68" data-text="1:internet through a gateway;2:internet gateway;3:public IP or NAT Gateway;4:default route, Cloud NAT">internet through a gateway</text>
+
+  <rect class="k-node" x="20" y="78" width="450" height="246" rx="10" data-show="-3"/>
+  <rect class="k-node" x="500" y="78" width="200" height="246" rx="10" data-show="-3"/>
+  <rect class="k-node" x="16" y="78" width="690" height="246" rx="10" data-show="4"/>
+  <text class="k-t-sm k-t-b" x="32" y="96" data-text="1:virtual network 10.20.0.0/16;2:VPC shop-prod-eu 10.20.0.0/16;3:VNet vnet-shop-prod-weu 10.20.0.0/16;4:VPC network shop-vpc (global, no CIDR of its own)">virtual network 10.20.0.0/16</text>
+  <text class="k-t-sm k-t-b" x="512" y="96" data-show="-3">10.30.0.0/16</text>
+
+  <rect class="k-panel" x="30" y="106" width="140" height="208" rx="8"/>
+  <rect class="k-panel" x="174" y="106" width="140" height="208" rx="8"/>
+  <rect class="k-panel" x="318" y="106" width="140" height="208" rx="8"/>
+  <text class="k-t-sm k-t-c" x="100" y="124" data-text="1:zone 1;2:eu-west-1a;3:zone 1;4:europe-west1-b">zone 1</text>
+  <text class="k-t-sm k-t-c" x="244" y="124" data-text="1:zone 2;2:eu-west-1b;3:zone 2;4:europe-west1-c">zone 2</text>
+  <text class="k-t-sm k-t-c" x="388" y="124" data-text="1:zone 3;2:eu-west-1c;3:zone 3;4:europe-west1-d">zone 3</text>
+
+  <g data-show="1,3,4">
+    <rect class="s-trust" x="36" y="136" width="416" height="40" rx="6"/>
+    <text class="k-t-sm k-t-c" x="244" y="160" data-text="1:public or edge subnet, all zones;3:snet-edge 10.20.0.0/22, zones 1 to 3;4:edge subnet 10.20.0.0/22, all zones">public or edge subnet, all zones</text>
+    <rect class="s-good" x="36" y="192" width="416" height="40" rx="6"/>
+    <text class="k-t-sm k-t-c" x="244" y="216" data-text="1:private application subnet, all zones;3:snet-app 10.20.16.0/20, zones 1 to 3;4:app subnet 10.20.16.0/20, all zones">private application subnet, all zones</text>
+    <rect class="k-store" x="36" y="248" width="416" height="40" rx="6"/>
+    <text class="k-t-sm k-t-c" x="244" y="272" data-text="1:private data subnet, all zones;3:snet-data 10.20.32.0/22, zones 1 to 3;4:data subnet 10.20.32.0/22, all zones">private data subnet, all zones</text>
+  </g>
+  <g data-show="2">
+    <rect class="s-trust" x="36" y="136" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="100" y="152">public</text>
+    <text class="k-t-sm k-t-c" x="100" y="168">10.20.0.0/24</text>
+    <rect class="s-trust" x="180" y="136" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="244" y="152">public</text>
+    <text class="k-t-sm k-t-c" x="244" y="168">10.20.1.0/24</text>
+    <rect class="s-trust" x="324" y="136" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="388" y="152">public</text>
+    <text class="k-t-sm k-t-c" x="388" y="168">10.20.2.0/24</text>
+    <rect class="s-good" x="36" y="192" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="100" y="208">private app</text>
+    <text class="k-t-sm k-t-c" x="100" y="224">10.20.16.0/22</text>
+    <rect class="s-good" x="180" y="192" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="244" y="208">private app</text>
+    <text class="k-t-sm k-t-c" x="244" y="224">10.20.20.0/22</text>
+    <rect class="s-good" x="324" y="192" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="388" y="208">private app</text>
+    <text class="k-t-sm k-t-c" x="388" y="224">10.20.24.0/22</text>
+    <rect class="k-store" x="36" y="248" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="100" y="264">private data</text>
+    <text class="k-t-sm k-t-c" x="100" y="280">10.20.32.0/24</text>
+    <rect class="k-store" x="180" y="248" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="244" y="264">private data</text>
+    <text class="k-t-sm k-t-c" x="244" y="280">10.20.33.0/24</text>
+    <rect class="k-store" x="324" y="248" width="128" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="388" y="264">private data</text>
+    <text class="k-t-sm k-t-c" x="388" y="280">10.20.34.0/24</text>
+  </g>
+
+  <rect class="s-good" x="510" y="192" width="180" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="600" y="216" data-text="1:app subnet 10.30.16.0/20;4:app subnet in us-east1">app subnet 10.30.16.0/20</text>
+  <text class="k-t-sm k-t-c" x="600" y="272" data-text="1:a separate network;4:same network, same routes">a separate network</text>
+  <text class="k-t-sm k-t-c" x="600" y="290" data-text="1:join with peering or a hub;4:linked by Google's backbone" data-cls="4:k-t-ok">join with peering or a hub</text>
+  <path class="k-line k-dash" d="M470 300 H500" data-show="-3"/>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The common idea.</strong> A private address space (<code>10.20.0.0/16</code> for the shop's production network in Europe), split into subnets by tier: an edge subnet for load balancers and gateways, an application subnet and a data subnet. The region has three availability zones, and the application must survive losing one. A second region in the US needs its own addresses (<code>10.30.0.0/16</code>). Only the edge tier may have a route to the internet.</li>
+  <li><strong>AWS.</strong> A VPC belongs to one Region, and every subnet belongs to exactly one availability zone. So each tier becomes three subnets, one per zone, and a resource is spread across zones by spreading it across subnets. A subnet is "public" only because its route table sends <code>0.0.0.0/0</code> to the VPC's <strong>internet gateway</strong>. The US VPC is a separate network you join with peering, Transit Gateway or Cloud WAN.</li>
+  <li><strong>Azure.</strong> A VNet also belongs to one region, but a subnet spans all the region's zones: you place a VM in zone 1, 2 or 3 and keep one subnet per tier. Azure has no internet gateway object; outbound access comes from a public IP, a load balancer, a firewall or a <strong>NAT Gateway</strong>, and virtual networks created through the API versions released after 31 March 2026 have private subnets by default. The US VNet is separate; peering or Virtual WAN joins them.</li>
+  <li><strong>Google Cloud.</strong> A VPC network is global and has no address range of its own; its <strong>subnets</strong> are regional, each with its own range, and span every zone in their region. The European and US subnets are in the <em>same</em> network, so VMs reach each other over Google's backbone without peering, and one set of firewall rules and routes covers both. The default internet route and Cloud NAT handle outbound traffic.</li>
+</ol>
+</figure>
+
+<p>Two consequences follow. On AWS, the number of subnets multiplies with zones, so plan address blocks per tier and split them per zone (the shop splits <code>10.20.16.0/20</code> into three <code>/22</code>s). On Google Cloud, a global network is convenient but also a large blast radius: a firewall rule meant for one region applies everywhere unless you target it carefully, and many organisations still use separate networks per environment, shared from a host project with <strong>Shared VPC</strong>.</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Virtual network</td><td>Amazon VPC</td><td>Azure Virtual Network (VNet)</td><td>VPC network</td><td>Same purpose: private, isolated address space</td></tr>
+    <tr><td>Scope</td><td>One Region</td><td>One region</td><td>Global; subnets are regional</td><td>Google's global network needs no peering between regions</td></tr>
+    <tr><td>Subnet scope</td><td>One availability zone</td><td>All zones in the region</td><td>All zones in the region</td><td>On AWS, one subnet per zone per tier</td></tr>
+    <tr><td>Address range lives on</td><td>The VPC (primary plus secondary CIDRs); subnets carve it</td><td>The VNet (one or more address spaces); subnets carve it</td><td>Each subnet (primary and secondary ranges)</td><td>Google VPCs have no range of their own</td></tr>
+    <tr><td>Addresses reserved per subnet</td><td>5 (first four and the last)</td><td>5 (first four and the last)</td><td>4 (first two and last two)</td><td>Remember them when sizing small subnets</td></tr>
+    <tr><td>Smallest subnet</td><td>/28</td><td>/29</td><td>/29</td><td>Some managed services demand larger dedicated subnets</td></tr>
+    <tr><td>Defaults in a new account</td><td>A default VPC per Region with public subnets</td><td>No default VNet</td><td>A <code>default</code> auto mode network in new projects unless an organization policy skips it</td><td>Delete or block default networks in production</td></tr>
+    <tr><td>Sharing one network across teams</td><td>VPC sharing through AWS RAM</td><td>Separate VNets per subscription, peered to a hub</td><td>Shared VPC (host project, service projects)</td><td>Central network team, application teams deploy into it</td></tr>
+    <tr><td>IPv6</td><td>Dual-stack and IPv6-only subnets</td><td>Dual-stack VNets</td><td>Dual-stack and IPv6-only subnets</td><td>AWS charges for every public IPv4 address since February 2024</td></tr>
+  </tbody>
+</table>
+
+<h3 id="cidr-planning">Address planning</h3>
+
+<p>Addresses are cheap to choose and very expensive to change. A network's range is fixed when you create it (you can add ranges, rarely remove them), and two networks with overlapping ranges can never be peered, routed through a hub or joined to a VPN without address translation. Plan the whole estate once, on paper, before creating the first network. The shop's plan:</p>
+
+<table>
+  <thead><tr><th>Network</th><th>Range</th><th>Inside it</th></tr></thead>
+  <tbody>
+    <tr><td>Hub (shared services, firewall, gateways)</td><td><code>10.0.0.0/16</code></td><td>Firewall, VPN and dedicated-link gateways, bastion, DNS resolvers</td></tr>
+    <tr><td>Production EU</td><td><code>10.20.0.0/16</code></td><td>Edge from <code>10.20.0.0/22</code>, applications from <code>10.20.16.0/20</code>, data from <code>10.20.32.0/22</code></td></tr>
+    <tr><td>Production US</td><td><code>10.30.0.0/16</code></td><td>The same layout</td></tr>
+    <tr><td>Staging</td><td><code>10.40.0.0/16</code></td><td>The same layout, smaller subnets used</td></tr>
+    <tr><td>The old data centre</td><td><code>172.16.0.0/16</code></td><td>The warehouse system, reached over VPN or a dedicated link</td></tr>
+  </tbody>
+</table>
+
+<p>Rules of thumb that save a migration later: give every environment and region its own non-overlapping <code>/16</code>; keep a register (a spreadsheet at first, then Amazon VPC IP Address Manager, IP address management in Azure Virtual Network Manager, or your IaC repository); size application subnets generously, because Kubernetes can consume an address per Pod (Amazon VPC CNI does by default; Azure CNI Overlay and GKE give Pods separate ranges); and leave room for managed services that want dedicated subnets, such as Azure Firewall (<code>AzureFirewallSubnet</code>), Azure Bastion (<code>AzureBastionSubnet</code>), VPN gateways (<code>GatewaySubnet</code>) and Google's private services access ranges for Cloud SQL. The lab plans this address space with Python and checks it for overlaps.</p>
+
+<h2 id="routing-gateways">Routing, internet gateways and NAT</h2>
+
+<p>A network's route table is the signpost at every junction in the business park: "this way to building 3, that way to the main gate, deliveries to the loading dock". Each subnet follows its route table for every packet: traffic for the network itself is <em>local</em>, and everything else goes to whatever the most specific matching route names. Two kinds of door to the internet matter most:</p>
+
+<dl class="terms">
+  <dt>Internet gateway</dt><dd>A two-way door: resources with public addresses can receive connections from the internet and make them. On AWS it is an explicit object attached to the VPC, and a subnet is "public" only because its route table sends <code>0.0.0.0/0</code> to it. Azure has no such object (a public IP on a resource is the door), and Google Cloud uses a default route to the "default internet gateway".</dd>
+  <dt>NAT gateway</dt><dd>A one-way door for private resources. Network address translation (NAT) rewrites the source address of outgoing connections to the gateway's public address and maps replies back, so a private server can download patches or call an API while nobody on the internet can open a connection to it. Partners can allowlist the gateway's fixed public addresses.</dd>
+</dl>
+
+<p>Follow one request in and one call out through the shop's production network:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A request in through the edge and load balancer, and a call out through NAT</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="path-title">
+  <title id="path-title">Alice's request goes through the CDN and WAF at the edge, the internet gateway and a load balancer in the public subnet to the api in the private subnet; the api then calls a payments API on the internet through the NAT gateway and the internet gateway, and the reply returns through NAT</title>
+
+  <use href="#i-user" x="30" y="14" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-b k-t-c" x="48" y="62">alice</text>
+  <use href="#i-globe" x="322" y="14" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm" x="364" y="46">internet</text>
+  <use href="#i-plug" x="612" y="14" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-b k-t-c" x="630" y="62">payments API</text>
+
+  <rect class="k-svc" x="20" y="80" width="200" height="48" rx="8" data-hl="2"/>
+  <use href="#i-cdn" x="30" y="88" width="32" height="32" class="i-ink"/>
+  <use href="#i-shield" x="66" y="88" width="32" height="32" class="i-ok"/>
+  <text class="k-t k-t-b" x="106" y="104">CDN and WAF</text>
+  <text class="k-t-sm" x="106" y="120">TLS ends here</text>
+
+  <use href="#i-router" x="325" y="134" width="30" height="30" class="i-ink" data-hl="3,6"/>
+  <text class="k-t-sm" x="362" y="144">internet gateway</text>
+
+  <rect class="k-node" x="20" y="150" width="680" height="164" rx="10"/>
+  <text class="k-t-sm k-t-b" x="32" y="168">VPC 10.20.0.0/16</text>
+  <rect class="k-panel" x="34" y="178" width="652" height="56" rx="8"/>
+  <text class="k-t-sm k-t-e" x="676" y="196">public subnet</text>
+  <rect class="k-svc" x="150" y="186" width="150" height="40" rx="6" data-hl="3"/>
+  <use href="#i-lb" x="158" y="190" width="32" height="32" class="i-ink"/>
+  <text class="k-t-sm k-t-b" x="196" y="210">load balancer</text>
+  <rect class="k-box" x="430" y="186" width="140" height="40" rx="6" data-hl="5,6"/>
+  <use href="#i-router" x="438" y="190" width="32" height="32" class="i-ink"/>
+  <text class="k-t-sm k-t-b" x="476" y="210">NAT gateway</text>
+
+  <rect class="k-panel" x="34" y="244" width="652" height="62" rx="8"/>
+  <text class="k-t-sm k-t-e" x="676" y="262">private subnet</text>
+  <rect class="k-pod" x="280" y="252" width="150" height="46" rx="6" data-hl="4"/>
+  <use href="#i-container" x="288" y="260" width="30" height="30" class="i-ink"/>
+  <text class="k-t k-t-b" x="326" y="272">api</text>
+  <text class="k-t-sm k-t-mono" x="326" y="290">10.20.16.25</text>
+  <text class="k-t-sm k-t-ok" x="50" y="280" data-show="4">allow 443 from the LB only</text>
+  <text class="k-t-sm k-t-mono" x="446" y="296" data-show="5-6">0.0.0.0/0 to NAT</text>
+
+  <path class="k-line-helm" d="M66 32 H120 V78" marker-end="url(#k-arrow-helm)" data-show="2-4"/>
+  <path class="k-line-helm" d="M220 104 H300 V140 H322" marker-end="url(#k-arrow-helm)" data-show="3-4"/>
+  <path class="k-line-helm" d="M340 164 V174 H225 V184" marker-end="url(#k-arrow-helm)" data-show="3-4"/>
+  <path class="k-line-helm" d="M225 226 V240 H310 V250" marker-end="url(#k-arrow-helm)" data-show="4"/>
+  <path class="k-line-helm" d="M430 275 H500 V228" marker-end="url(#k-arrow-helm)" data-show="5-6"/>
+  <path class="k-line-helm" d="M500 186 V160 H358" marker-end="url(#k-arrow-helm)" data-show="6"/>
+  <path class="k-line-helm" d="M340 134 V54" marker-end="url(#k-arrow-helm)" data-show="6"/>
+  <path class="k-line-helm" d="M358 24 H608" marker-end="url(#k-arrow-helm)" data-show="6"/>
+
+  <g data-pos="1:0,0;2:72,48;3:177,154;4:307,220;5:452,154;6:582,-18">
+    <circle class="k-dot" cx="48" cy="32" r="7"/>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The map.</strong> Alice is on the internet. Outside the shop's VPC sits the edge (CDN and WAF). Inside, the <em>public</em> subnet holds the load balancer and the NAT gateway, and its route table sends <code>0.0.0.0/0</code> to the internet gateway. The <em>private</em> subnet holds the <code>api</code>, which has only a private address; its route table sends <code>0.0.0.0/0</code> to the NAT gateway. The blue dot is a packet.</li>
+  <li><strong>To the edge.</strong> DNS for <code>www.shop.example</code> points at the CDN, so Alice connects to the nearest edge location, where TLS ends and the WAF inspects the request. Cacheable content (product images, scripts) is answered from the edge cache; dynamic requests are forwarded to the origin, the load balancer's address, over a new TLS connection. See <a href="#edge">CDN, WAF and DDoS protection</a>.</li>
+  <li><strong>Into the VPC.</strong> The request reaches the load balancer's public address through the internet gateway. On Azure the load balancer or application gateway simply has a public IP frontend; on Google Cloud a global load balancer's anycast address is not in your VPC at all, and traffic enters Google's network at the edge. Lock the origin down so it accepts traffic only from the CDN (AWS's managed prefix list for CloudFront, the <code>AzureFrontDoor.Backend</code> service tag plus a check of the <code>X-Azure-FDID</code> header, or Google's load balancer and Cloud Armor in front).</li>
+  <li><strong>To the application.</strong> The load balancer forwards the request to the <code>api</code>'s private address. The <code>api</code>'s security group allows port 443 only from the load balancer, so nothing else can reach it. The response retraces the path; the filters allow it automatically because they are stateful.</li>
+  <li><strong>An outbound call.</strong> The <code>api</code> must call the payment provider. Its subnet's default route points at the NAT gateway in the public subnet. On Azure a NAT Gateway is attached to the subnet itself, and on Google Cloud, Cloud NAT is configured on a Cloud Router for the region and is not a box in the path at all; the effect is the same.</li>
+  <li><strong>Out and back.</strong> The NAT gateway rewrites the source to its own public address and sends the packet out through the internet gateway. The payment provider replies to that address, and NAT maps the reply back to the <code>api</code>. The provider can allowlist the shop's NAT addresses, and no one on the internet can open a connection to the <code>api</code> through NAT. In production this egress also passes a firewall that allows only known destinations (<a href="#connectivity">hub and spoke</a>).</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Route tables</td><td>Route tables associated with subnets (and gateways)</td><td>System routes plus user-defined routes (UDRs) in route tables associated with subnets</td><td>Routes belong to the whole network, optionally scoped by network tags; policy-based routes</td><td>Google routes apply network-wide unless you scope them</td></tr>
+    <tr><td>Door to the internet</td><td>Internet gateway attached to the VPC</td><td>No gateway object: public IPs, load balancers, NAT Gateway, firewall</td><td>Default route to the default internet gateway</td><td>Same idea, three representations</td></tr>
+    <tr><td>Outbound-only access</td><td>NAT gateway: zonal (one per zone) or, since November 2025, regional availability mode</td><td>Azure NAT Gateway on subnets: Standard (zonal) and StandardV2 (zone-redundant)</td><td>Cloud NAT on a Cloud Router: regional, software-defined, no appliance</td><td>A zonal NAT gateway is a single point of failure for its zone</td></tr>
+    <tr><td>Implicit internet access</td><td>Default VPCs only (public subnets)</td><td>"Default outbound access" retired for new VNets: subnets are private by default since the API versions released after 31 March 2026</td><td>None without an external IP or Cloud NAT</td><td>Make outbound access explicit everywhere</td></tr>
+    <tr><td>IPv6 outbound only</td><td>Egress-only internet gateway</td><td>Outbound rules on IPv6 public IPs, NAT Gateway StandardV2</td><td>Firewall rules on IPv6 subnets</td><td>IPv6 addresses are public: filter them like public IPv4</td></tr>
+    <tr><td>Dynamic routing (BGP)</td><td>Transit Gateway, VPN and Direct Connect gateways</td><td>VPN Gateway, ExpressRoute gateway, Azure Route Server</td><td>Cloud Router</td><td>Exchange routes with on-premises and appliances</td></tr>
+    <tr><td>Reach object storage without NAT</td><td>Gateway endpoints for S3 and DynamoDB</td><td>Service endpoints, private endpoints</td><td>Private Google Access on the subnet</td><td>Saves NAT data-processing charges and keeps traffic private</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+<strong>NAT is a classic surprise on the bill</strong>
+<p>Managed NAT is billed per hour and per gigabyte processed on all three clouds, and a busy cluster pulling images, logs and object storage traffic through NAT can cost more than the servers behind it. Send storage and registry traffic through gateway endpoints, Private Google Access or private endpoints instead, pull images from a registry in the same region, and watch NAT throughput in your cost reports. On AWS, cross-zone traffic to a NAT gateway in another zone adds data-transfer charges too, which is why the zonal design puts one NAT gateway in every zone.</p>
+</div>
+
+<h2 id="firewalls">Security groups, NSGs and firewall rules</h2>
+
+<p>Picture two kinds of door control. A <strong>hotel doorman</strong> checks your name against the guest list when you walk in, and remembers you: when you come back down, he waves you out without checking anything. A <strong>ticket turnstile</strong> remembers nobody: it checks every passage in each direction against its rules, so if the exit side is not set up to let ticket holders out, people who came in legitimately are stuck inside. Cloud packet filters come in both kinds:</p>
+
+<dl class="terms">
+  <dt>Stateful filter</dt><dd>Keeps a connection table. You write rules for the side that starts a connection, and the replies of an allowed connection pass automatically in the other direction. AWS <strong>security groups</strong>, Azure <strong>network security groups</strong> (NSGs) and Google Cloud <strong>VPC firewall rules</strong> are all stateful.</dd>
+  <dt>Stateless filter</dt><dd>Checks every packet on its own against the rules for its direction, first match wins. Replies need their own rule, usually for the client's random <em>ephemeral</em> port range (1024 to 65535 covers every common operating system). AWS <strong>network ACLs</strong> (NACLs), applied at subnet boundaries, are the stateless filter of the three clouds; Azure and Google Cloud have no stateless equivalent.</dd>
+</dl>
+
+<figure class="anim">
+<figcaption class="anim-title">Stateful and stateless filtering of the same request and reply</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="sf-title">
+  <title id="sf-title">A load balancer sends a request to port 443 of the api through a stateful filter and through a stateless network ACL; the stateful filter lets the reply out because it tracks the connection, the stateless ACL drops the reply until an outbound rule for ephemeral ports is added</title>
+
+  <rect class="k-panel" x="10" y="8" width="700" height="136" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="30" data-text="1:Stateful filter;5:Stateful: AWS security groups, Azure NSGs, Google Cloud firewall rules">Stateful filter</text>
+  <use href="#i-lb" x="40" y="52" width="40" height="40" class="i-ink"/>
+  <text class="k-t-sm k-t-c" x="60" y="108">load balancer</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="60" y="124">10.20.0.15</text>
+  <use href="#i-server" x="630" y="52" width="40" height="40" class="i-ink"/>
+  <text class="k-t-sm k-t-b k-t-c" x="650" y="108">api</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="650" y="124">10.20.16.25</text>
+  <rect class="k-box" x="250" y="42" width="220" height="94" rx="8" data-hl="2,3"/>
+  <use href="#i-wall" x="258" y="48" width="24" height="24" class="i-ink"/>
+  <text class="k-t-sm k-t-b" x="290" y="64">security group or NSG</text>
+  <text class="k-t-sm k-t-mono" x="262" y="88">in: allow 443 from LB</text>
+  <text class="k-t-sm k-t-mono" x="262" y="106" data-text="1:tracked: none;2:tracked: 10.20.0.15:51544">tracked: none</text>
+  <text class="k-t-sm k-t-mono" x="262" y="124">out: allow all (default)</text>
+  <g data-show="2-">
+    <path class="k-line-ok" d="M82 70 H248" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M472 70 H626" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="165" y="62">to :443</text>
+  </g>
+  <g data-show="3-">
+    <path class="k-line-ok" d="M626 100 H472" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M248 100 H82" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="165" y="116">reply to :51544</text>
+  </g>
+
+  <rect class="k-panel" x="10" y="154" width="700" height="136" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="176" data-text="1:Stateless filter;5:Stateless: AWS network ACLs, checked at the subnet edge">Stateless filter</text>
+  <use href="#i-lb" x="40" y="198" width="40" height="40" class="i-ink"/>
+  <text class="k-t-sm k-t-c" x="60" y="254">load balancer</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="60" y="270">10.20.0.15</text>
+  <use href="#i-server" x="630" y="198" width="40" height="40" class="i-ink"/>
+  <text class="k-t-sm k-t-b k-t-c" x="650" y="254">api</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="650" y="270">10.20.16.25</text>
+  <rect class="k-box" x="250" y="188" width="220" height="94" rx="8" data-hl="3,4"/>
+  <use href="#i-wall" x="258" y="194" width="24" height="24" class="i-ink"/>
+  <text class="k-t-sm k-t-b" x="290" y="210">network ACL</text>
+  <text class="k-t-sm k-t-mono" x="262" y="234">in 100: allow 443</text>
+  <text class="k-t-sm k-t-mono" x="262" y="252">out 100: allow 443</text>
+  <text class="k-t-sm k-t-mono" x="262" y="270" data-text="1:anything else: deny;4:out 110: allow 1024-65535" data-cls="4:k-t-ok">anything else: deny</text>
+  <g data-show="2-">
+    <path class="k-line-ok" d="M82 216 H248" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M472 216 H626" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="165" y="208">to :443</text>
+  </g>
+  <g data-show="3">
+    <path class="k-line-bad" d="M626 246 H476" marker-end="url(#k-arrow-bad)"/>
+    <use href="#i-cross" x="474" y="250" width="26" height="26" class="i-bad"/>
+    <text class="k-t-sm k-t-bad" x="506" y="270">dropped</text>
+  </g>
+  <g data-show="4-">
+    <path class="k-line-ok" d="M626 246 H472" marker-end="url(#k-arrow-ok)"/>
+    <path class="k-line-ok" d="M248 246 H82" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-c" x="165" y="262">reply to :51544</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Two filters, one request.</strong> The load balancer at <code>10.20.0.15</code> opens a connection from a random ephemeral source port, 51544, to port 443 of the <code>api</code>. In the top lane a stateful filter has one inbound rule. In the bottom lane a stateless network ACL has an inbound rule for 443 and, as someone thought sensible, an outbound rule for 443.</li>
+  <li><strong>The request.</strong> Both filters allow it. The stateful filter also records the connection (source, source port, destination, destination port, protocol) in its connection table.</li>
+  <li><strong>The reply.</strong> The <code>api</code> answers from port 443 <em>to port 51544</em>. The stateful filter recognises a reply to a tracked connection and lets it out without consulting any rule. The stateless ACL checks its outbound rules: rule 100 allows destination port 443 only, nothing else matches, and the default rule drops the packet. The connection hangs until it times out: the classic network ACL outage.</li>
+  <li><strong>The fix.</strong> Add an outbound rule allowing destination ports 1024 to 65535 back to the load balancer's subnet, and the reply passes. Connections the <code>api</code> starts itself (to a database or an API) need the mirror image: an inbound rule for ephemeral ports. Stateless filters always need rules in both directions.</li>
+  <li><strong>Where each lives.</strong> AWS has both: security groups on every network interface (stateful, allow rules only, and able to reference other security groups) and network ACLs on subnets (stateless, numbered, allow and deny). Azure NSGs and Google Cloud firewall rules are stateful, support allow and deny with priorities, and have no stateless counterpart. Most AWS teams leave NACLs at their allow-all default and do the work in security groups.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Instance-level filter</td><td>Security groups (stateful)</td><td>Network security groups, NSGs (stateful)</td><td>VPC firewall rules and network firewall policies (stateful)</td><td>The everyday tool on all three</td></tr>
+    <tr><td>Attached to</td><td>Network interfaces: instances, tasks, load balancers, endpoints</td><td>Subnets, network interfaces, or both</td><td>The network; rules target VMs by network tag, service account or secure tag</td><td>On Azure, a packet may pass a subnet NSG and a NIC NSG</td></tr>
+    <tr><td>Allow and deny</td><td>Allow only; the union of all rules applies</td><td>Allow and deny, priority 100 to 4096, lowest first</td><td>Allow and deny, priority 0 to 65535, lowest first</td><td>Security groups cannot express "deny this one address"</td></tr>
+    <tr><td>Stateless subnet filter</td><td>Network ACLs: numbered rules, first match, both directions</td><td>None</td><td>None</td><td>Use NACLs for coarse, rarely changed blocks</td></tr>
+    <tr><td>Rules by role, not address</td><td>Reference another security group as source</td><td>Application security groups (ASGs), service tags such as <code>Internet</code>, <code>AzureLoadBalancer</code>, <code>Storage.WestEurope</code></td><td>Target service accounts or IAM-governed secure tags; address groups</td><td>"Allow from the web tier" survives scaling and IP changes</td></tr>
+    <tr><td>Defaults</td><td>New group: no inbound, all outbound; default NACL allows everything</td><td>Default rules allow VNet and load balancer inbound, deny other inbound, allow outbound</td><td>Implied deny ingress, implied allow egress; the <code>default</code> network adds rules allowing SSH, RDP and ICMP from anywhere</td><td>Delete the <code>default</code> network's permissive rules</td></tr>
+    <tr><td>Central, overriding rules</td><td>AWS Firewall Manager; VPC Block Public Access</td><td>Security admin rules in Azure Virtual Network Manager, evaluated before NSGs</td><td>Hierarchical firewall policies on the organization and folders</td><td>The platform team's rules that application teams cannot loosen</td></tr>
+    <tr><td>Logging</td><td>VPC Flow Logs (accept and reject)</td><td>VNet flow logs</td><td>Firewall Rules Logging, VPC Flow Logs</td><td>See <a href="#network-observability">Flow logs and troubleshooting</a></td></tr>
+  </tbody>
+</table>
+
+<h3 id="managed-firewalls">Managed firewalls</h3>
+
+<p>Security groups decide which servers may talk; they do not look inside the traffic or understand domain names. A <strong>managed firewall</strong> is a central checkpoint, usually in a hub network, that all traffic between networks and to the internet is routed through. It filters by fully qualified domain name (FQDN) as well as address ("the <code>worker</code> may reach <code>api.payments.example</code> and nothing else"), runs intrusion detection and prevention (IDPS) signatures, can decrypt and inspect TLS, and logs every decision centrally. Each cloud sells one, and each also lets you route through third-party appliances (network virtual appliances, NVAs) from the usual firewall vendors.</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Managed firewall</td><td>AWS Network Firewall</td><td>Azure Firewall (Basic, Standard, Premium)</td><td>Cloud Next Generation Firewall, Cloud NGFW (Essentials, Standard, Enterprise)</td><td>All stateful, centrally managed, highly available</td></tr>
+    <tr><td>How traffic reaches it</td><td>Firewall endpoints in a dedicated subnet per zone; route tables send traffic through them</td><td>A dedicated <code>AzureFirewallSubnet</code> in the hub; UDRs send traffic to its private IP</td><td>Distributed: rules enforced on every VM's network path; Enterprise inspection through zonal firewall endpoints</td><td>Cloud NGFW needs no hub routing for basic rules</td></tr>
+    <tr><td>Domain (FQDN) filtering</td><td>Domain lists, Suricata-compatible rules</td><td>Application rules, FQDN tags, DNS proxy</td><td>FQDN objects (Standard tier); Secure Web Proxy for web egress</td><td>The key control for egress</td></tr>
+    <tr><td>Intrusion prevention and TLS inspection</td><td>Suricata-compatible IPS rules, TLS inspection</td><td>IDPS and TLS inspection in Premium</td><td>IPS with TLS inspection in Enterprise</td><td>TLS inspection needs your own certificate authority on clients</td></tr>
+    <tr><td>Central policy</td><td>Firewall policies, AWS Firewall Manager</td><td>Firewall Policy, Azure Firewall Manager</td><td>Hierarchical, global and regional firewall policies</td><td>Write policy once, apply to many firewalls</td></tr>
+    <tr><td>Third-party appliances</td><td>Gateway Load Balancer (GENEVE)</td><td>Gateway Load Balancer, NVAs behind an internal load balancer</td><td>NVAs as next hop through an internal passthrough Network Load Balancer; Packet Mirroring for detection</td><td>For teams standardised on one firewall vendor</td></tr>
+    <tr><td>DNS-layer filtering</td><td>Route 53 Resolver DNS Firewall</td><td>DNS security policy, Azure Firewall DNS proxy</td><td>Cloud DNS response policies</td><td>Blocks lookups of known-bad domains before any connection</td></tr>
+  </tbody>
+</table>
+
+<h2 id="connectivity">Connecting networks: peering, hubs and transit</h2>
+
+<p>Air travel works through hubs. A small airline cannot fly every city to every other city: with 20 cities that is 190 routes. Instead every city flies to a hub, and passengers change planes there, where security, customs and connections are concentrated. Networks in the cloud are connected the same way. Two networks can be joined directly with <strong>peering</strong>, which is fast and simple, but peering is <strong>not transitive</strong>: if A is peered with the hub and the hub with B, A still cannot reach B through the hub. With more than a handful of networks you build a <strong>hub and spoke</strong> topology instead: every spoke (an environment, a team's network, a region) connects only to the hub, and the hub holds the shared firewall, the gateways to the data centre and the internet, DNS resolvers and the routes between spokes.</p>
+
+<p>Two rules apply everywhere. Networks you join must not have overlapping address ranges (the reason for the address plan above). And traffic between zones, regions and networks is often billed per gigabyte, so a chatty service in one spoke calling a database in another region through a hub firewall pays several times; keep chatty pairs in the same network and region. Watch the shop's hub handle the four kinds of traffic, then see the names each cloud uses:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Hub and spoke with central inspection, and its names on each cloud</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="hub-title">
+  <title id="hub-title">Two spoke networks, production EU and staging, connect only to a hub network that holds a central firewall and a gateway to the data centre; east-west traffic between spokes, outbound and inbound internet traffic and traffic from the data centre all pass through the firewall; the hub's components are then named for AWS, Azure and Google Cloud</title>
+
+  <rect class="k-node" x="20" y="40" width="180" height="80" rx="8"/>
+  <use href="#i-container" x="30" y="50" width="28" height="28" class="i-ok"/>
+  <text class="k-t k-t-b" x="66" y="68">prod EU</text>
+  <text class="k-t-sm k-t-mono" x="66" y="86">10.20.0.0/16</text>
+  <text class="k-t-sm" x="30" y="110" data-text="1:spoke;6:VPC attachment;7:VNet peering, UDRs;8:NCC VPC spoke">spoke</text>
+
+  <rect class="k-node" x="20" y="210" width="180" height="80" rx="8"/>
+  <use href="#i-container" x="30" y="220" width="28" height="28" class="i-helm"/>
+  <text class="k-t k-t-b" x="66" y="238">staging</text>
+  <text class="k-t-sm k-t-mono" x="66" y="256">10.40.0.0/16</text>
+  <text class="k-t-sm" x="30" y="280" data-text="1:spoke;6:VPC attachment;7:VNet peering, UDRs;8:NCC VPC spoke">spoke</text>
+
+  <g data-show="1">
+    <path class="k-line-bad k-dash" d="M110 120 V208"/>
+    <use href="#i-cross" x="97" y="152" width="26" height="26" class="i-bad"/>
+    <text class="k-t-sm k-t-bad" x="130" y="170">no direct path</text>
+  </g>
+
+  <rect class="k-panel" x="240" y="110" width="240" height="130" rx="10" data-hl="6-8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="128" data-text="1:hub 10.0.0.0/16;6:inspection VPC, Transit Gateway;7:hub VNet or Virtual WAN hub;8:hub VPC with NCC">hub 10.0.0.0/16</text>
+  <rect class="s-warn" x="256" y="138" width="208" height="40" rx="6" data-hl="2-5"/>
+  <use href="#i-wall" x="264" y="146" width="24" height="24" class="i-ink"/>
+  <text class="k-t-sm k-t-b" x="298" y="163" data-text="1:central firewall;6:AWS Network Firewall;7:Azure Firewall;8:Cloud NGFW or an NVA">central firewall</text>
+  <rect class="k-box" x="256" y="188" width="208" height="40" rx="6" data-hl="5"/>
+  <use href="#i-router" x="264" y="196" width="24" height="24" class="i-ink"/>
+  <text class="k-t-sm" x="298" y="213" data-text="1:VPN or dedicated link;6:VPN, Direct Connect;7:VPN Gateway, ExpressRoute;8:HA VPN, Interconnect">VPN or dedicated link</text>
+
+  <use href="#i-globe" x="600" y="26" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-c" x="618" y="78">internet</text>
+  <use href="#i-datacenter" x="600" y="236" width="36" height="36" class="i-helm"/>
+  <text class="k-t-sm k-t-b k-t-c" x="618" y="288">data centre</text>
+  <text class="k-t-sm k-t-mono k-t-c" x="618" y="304">172.16.0.0/16</text>
+
+  <path class="k-line" d="M200 80 H222 V150 H240"/>
+  <path class="k-line" d="M200 250 H222 V210 H240"/>
+  <path class="k-line" d="M480 150 H560 V44 H598"/>
+  <path class="k-line" d="M480 210 H560 V254 H598"/>
+
+  <path class="k-line-helm k-flow" d="M200 74 H214 V150 H254" marker-end="url(#k-arrow-helm)" data-show="2-3"/>
+  <path class="k-line-helm k-flow" d="M256 168 H230 V256 H202" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-helm k-flow" d="M464 150 H552 V40 H596" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line-helm k-flow" d="M596 54 H568 V164 H466" marker-end="url(#k-arrow-helm)" data-show="4"/>
+  <path class="k-line-helm k-flow" d="M256 146 H214 V68 H202" marker-end="url(#k-arrow-helm)" data-show="4-5"/>
+  <path class="k-line-helm k-flow" d="M596 262 H568 V208 H466" marker-end="url(#k-arrow-helm)" data-show="5"/>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The layout.</strong> The hub network (<code>10.0.0.0/16</code>) holds a central firewall and the gateway to the old data centre. Each spoke (production EU, staging) connects only to the hub. Because peering is not transitive, the spokes cannot reach each other directly; their route tables send other spokes' ranges and <code>0.0.0.0/0</code> to the firewall. Production US hangs off a second hub in its own region, and the two hubs are joined.</li>
+  <li><strong>East-west traffic.</strong> A service in production calls something in staging. The packet goes to the hub firewall, which applies policy ("production may reach staging only for monitoring") and logs the decision, then forwards it. Segmentation between environments lives in one place instead of in dozens of security groups.</li>
+  <li><strong>North-south, outbound.</strong> The <code>worker</code> calls a partner API. Its default route sends the packet to the firewall, which allows only listed domains (<code>api.payments.example</code>, the operating system's update mirrors) and sends it out through its own NAT or public addresses. Malware calling home to an unknown domain is blocked and logged.</li>
+  <li><strong>North-south, inbound.</strong> Public traffic should arrive through the edge (CDN and WAF) and an application gateway or load balancer. In designs that also want the firewall to see it, the firewall translates the destination (DNAT) and forwards to the spoke. Many teams instead keep the application gateway in the spoke and send only egress and east-west traffic through the firewall; <a href="09-reference-architectures.html">Reference architectures</a> traces both.</li>
+  <li><strong>Hybrid traffic.</strong> The data centre reaches the hub over a site-to-site VPN or a dedicated private link, routes are exchanged with BGP, and the firewall inspects traffic before it reaches the spoke. The warehouse system can now call the orders <code>api</code> privately.</li>
+  <li><strong>On AWS.</strong> <strong>AWS Transit Gateway</strong> is the regional router: VPCs attach to it, and so do Site-to-Site VPN and Direct Connect. Its route tables send spoke traffic through an <em>inspection VPC</em> holding <strong>AWS Network Firewall</strong> endpoints (with appliance mode so both directions of a flow use the same zone). <strong>AWS Cloud WAN</strong> builds a global, policy-defined network across Regions on the same idea.</li>
+  <li><strong>On Azure.</strong> A hub VNet holds <strong>Azure Firewall</strong> and the <strong>VPN Gateway</strong> or <strong>ExpressRoute</strong> gateway; spokes are peered to it, with user-defined routes sending <code>0.0.0.0/0</code> to the firewall's private IP. <strong>Azure Virtual WAN</strong> offers the same as a Microsoft-managed hub (a "secured virtual hub" with routing intent), and <strong>Azure Virtual Network Manager</strong> automates peering and central security rules. Azure network architectures are covered in depth in <a href="11-azure-network-architectures.html">Network architectures in depth, on Azure</a>.</li>
+  <li><strong>On Google Cloud.</strong> <strong>Network Connectivity Center</strong> (NCC) is the hub: VPC networks join as VPC spokes in a mesh or star topology, and HA VPN tunnels and Cloud Interconnect attachments join as hybrid spokes. Because <strong>Cloud NGFW</strong> enforces rules on every VM's network path, east-west filtering needs no hub hop; a hub VPC with network virtual appliances is used when a third-party firewall must see the traffic. Many organisations use one <strong>Shared VPC</strong> per environment and need far fewer spokes.</li>
+</ol>
+</figure>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Direct network-to-network link</td><td>VPC peering (same or other Region and account)</td><td>VNet peering, global VNet peering</td><td>VPC Network Peering</td><td>Not transitive anywhere; ranges must not overlap</td></tr>
+    <tr><td>Regional hub router</td><td>AWS Transit Gateway</td><td>Hub VNet with UDRs, or an Azure Virtual WAN hub</td><td>Network Connectivity Center</td><td>The hub keeps route tables for every spoke</td></tr>
+    <tr><td>Global managed network</td><td>AWS Cloud WAN</td><td>Azure Virtual WAN (hubs in many regions)</td><td>One global VPC network, or NCC across regions</td><td>Google's global VPC removes much of the need</td></tr>
+    <tr><td>Automating many networks</td><td>AWS RAM sharing, Network Manager</td><td>Azure Virtual Network Manager (connectivity and security admin configurations)</td><td>Shared VPC, NCC</td><td>Manage topology as configuration, not one peering at a time</td></tr>
+    <tr><td>Service-to-service across networks</td><td>Amazon VPC Lattice, PrivateLink</td><td>Private Link service</td><td>Private Service Connect</td><td>Publish one service privately without joining whole networks</td></tr>
+    <tr><td>Central inspection</td><td>Inspection VPC with Network Firewall, Gateway Load Balancer for appliances</td><td>Azure Firewall in the hub or secured virtual hub</td><td>Cloud NGFW (distributed), NVAs in a hub VPC</td><td>Decide early which flows must pass the firewall</td></tr>
+  </tbody>
+</table>
+
+<p>Azure has the richest set of hub designs (hub VNets, Virtual WAN, Virtual Network Manager, firewall and application gateway combinations, DNS for private endpoints at scale, ExpressRoute topologies), and they are the subject of a whole module: <a href="11-azure-network-architectures.html">Network architectures in depth, on Azure</a>. Landing zone accelerators deploy a hub for you on every cloud (<a href="../platform-engineering/14-cloud-platforms.html#landing-zones">Landing zones</a>).</p>
+
+<h3 id="hybrid-links">VPNs and dedicated links to your data centre</h3>
+
+<p>There are two ways to reach a cloud network from your own building. A <strong>site-to-site VPN</strong> is an encrypted IPsec tunnel over the internet: quick to set up, cheap, limited in bandwidth per tunnel and subject to internet weather. A <strong>dedicated link</strong> is a private circuit from your data centre or a colocation facility into the provider's network: predictable latency and high bandwidth, but weeks to order and a monthly port charge. Serious estates use dedicated links with a VPN as backup, and always two of each, on different devices and locations, because a single circuit is a single point of failure.</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Site-to-site VPN</td><td>AWS Site-to-Site VPN (two tunnels per connection) to a virtual private gateway or Transit Gateway</td><td>Azure VPN Gateway (active-active, zone-redundant options)</td><td>Cloud VPN, HA VPN (two interfaces, redundant tunnels)</td><td>Use BGP so failover is automatic</td></tr>
+    <tr><td>VPN for people</td><td>AWS Client VPN</td><td>VPN Gateway point-to-site</td><td>No first-party client VPN; use IAP or a partner</td><td>Prefer zero-trust access for people (<a href="#admin-access">below</a>)</td></tr>
+    <tr><td>Dedicated link</td><td>AWS Direct Connect (dedicated or partner-hosted connections), Direct Connect gateway</td><td>Azure ExpressRoute (circuits through providers, ExpressRoute Direct), Global Reach between your sites</td><td>Cloud Interconnect (Dedicated, Partner)</td><td>Order early: circuits take weeks</td></tr>
+    <tr><td>Encryption on the private link</td><td>MACsec on dedicated connections; VPN over Direct Connect</td><td>MACsec on ExpressRoute Direct; IPsec over ExpressRoute</td><td>MACsec for Cloud Interconnect; HA VPN over Cloud Interconnect</td><td>Private does not mean encrypted; add encryption where policy needs it</td></tr>
+    <tr><td>To another cloud</td><td>Site-to-Site VPN, partner interconnects</td><td>VPN Gateway, ExpressRoute partners</td><td>Cross-Cloud Interconnect (to AWS, Azure and other clouds)</td><td>Multi-cloud links are covered in <a href="10-migration-multicloud-capstone.html">module 10</a></td></tr>
+  </tbody>
+</table>
+
+<h2 id="private-endpoints">Private access to managed services</h2>
+
+<p>Your bank has a branch on the high street, open to anyone who walks in. Imagine instead that the bank installs a private door directly from your office into your own safe-deposit box: nobody else can use that door, you never step onto the street, and once it exists you can ask the bank to stop serving your box at the public counter at all. Managed services such as databases, object storage, key vaults and container registries normally answer on <strong>public endpoints</strong>, reachable from anywhere with the right credentials. A <strong>private endpoint</strong> is the private door: an address inside your network that leads to one specific resource over the provider's backbone, after which the public endpoint can be switched off.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">From a public endpoint to a private endpoint for a managed database</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="pe-title">
+  <title id="pe-title">The api reaches a managed PostgreSQL database first through NAT and the public endpoint, which anyone on the internet can also reach; a private endpoint with a private address is then created in the network, private DNS makes the database name resolve to it, and public network access is disabled so the internet can no longer connect</title>
+
+  <rect class="k-node" x="10" y="36" width="400" height="254" rx="10"/>
+  <text class="k-t-sm k-t-b" x="22" y="54">VPC 10.20.0.0/16</text>
+  <rect class="k-pod" x="30" y="70" width="170" height="50" rx="8"/>
+  <use href="#i-container" x="38" y="80" width="30" height="30" class="i-ink"/>
+  <text class="k-t k-t-b" x="76" y="92">api</text>
+  <text class="k-t-sm k-t-mono" x="76" y="110">10.20.16.25</text>
+  <rect class="k-box" x="240" y="70" width="150" height="50" rx="8"/>
+  <use href="#i-router" x="248" y="80" width="30" height="30" class="i-ink"/>
+  <text class="k-t-sm k-t-b" x="286" y="100">NAT gateway</text>
+
+  <g data-show="3-">
+    <rect class="s-good" x="220" y="196" width="170" height="50" rx="8" data-hl="3"/>
+    <use href="#i-plug" x="228" y="206" width="30" height="30" class="i-ok"/>
+    <text class="k-t-sm k-t-b" x="264" y="216">private endpoint</text>
+    <text class="k-t-sm k-t-mono" x="264" y="234">10.20.32.10</text>
+    <path class="k-line-ok" d="M390 221 H520 V204" marker-end="url(#k-arrow-ok)"/>
+    <text class="k-t-sm k-t-ok" x="418" y="242">provider backbone</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-box" x="30" y="196" width="170" height="50" rx="8" data-hl="4"/>
+    <text class="k-t-sm k-t-b k-t-c" x="115" y="216">private DNS zone</text>
+    <text class="k-t-sm k-t-mono k-t-c" x="115" y="234">db name: 10.20.32.10</text>
+    <path class="k-line-helm k-dash" d="M60 120 V194" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M115 120 V160 H305 V194" marker-end="url(#k-arrow-helm)"/>
+    <text class="k-t-sm k-t-helm" x="200" y="154">private connection</text>
+  </g>
+
+  <g data-show="1-2">
+    <path class="k-line-helm" d="M200 95 H238" marker-end="url(#k-arrow-helm)"/>
+    <path class="k-line-helm" d="M390 95 H416"/>
+    <use href="#i-globe" x="418" y="83" width="24" height="24" class="i-helm"/>
+    <path class="k-line-helm" d="M444 95 H468" marker-end="url(#k-arrow-helm)"/>
+  </g>
+
+  <text class="k-t-sm k-t-c" x="585" y="80">provider's network</text>
+  <rect class="k-store" x="470" y="90" width="230" height="110" rx="8" data-hl="5"/>
+  <use href="#i-db" x="482" y="100" width="36" height="36" class="i-ink"/>
+  <text class="k-t k-t-b" x="526" y="118">managed PostgreSQL</text>
+  <text class="k-t-sm k-t-mono" x="526" y="136">orders-db</text>
+  <text class="k-t-sm" x="482" y="164" data-text="1:public endpoint 203.0.113.40;5:public network access: off" data-cls="5:k-t-ok">public endpoint 203.0.113.40</text>
+  <text class="k-t-sm k-t-ok" x="482" y="184" data-show="3-">private endpoint: approved</text>
+
+  <use href="#i-attacker" x="620" y="236" width="36" height="36" class="i-bad"/>
+  <text class="k-t-sm k-t-c" x="638" y="288">anyone on the internet</text>
+  <g data-show="2-">
+    <path class="k-line-bad" d="M638 234 V204" marker-end="url(#k-arrow-bad)"/>
+  </g>
+  <text class="k-t-sm k-t-bad k-t-e" x="606" y="224" data-show="2">port 5432 is reachable</text>
+  <use href="#i-cross" x="625" y="206" width="26" height="26" class="i-bad" data-show="5"/>
+</svg>
+<ol class="anim-steps">
+  <li><strong>The default: a public endpoint.</strong> A managed PostgreSQL server (Azure Database for PostgreSQL, or a Cloud SQL instance with a public IP) answers on a public address. The <code>api</code> reaches it through the NAT gateway and back in from the internet side. The connection is encrypted with TLS, but it leaves your network, pays NAT charges and depends on the database's own firewall list.</li>
+  <li><strong>The exposure.</strong> Anyone on the internet can reach port 5432 and try passwords, and anyone holding leaked credentials can copy the data from anywhere. Only the database's IP allowlist and its authentication stand in the way.</li>
+  <li><strong>Create a private endpoint.</strong> A network interface appears in the shop's data subnet with a private address, <code>10.20.32.10</code>, connected over the provider's backbone to <em>this one database</em>, not to the whole service, so it cannot be used to reach other customers' databases. The database owner approves the connection.</li>
+  <li><strong>Private DNS does the rest.</strong> A private DNS zone (on Azure, <code>privatelink.postgres.database.azure.com</code>, linked to the network) makes the database's usual hostname resolve to <code>10.20.32.10</code> from inside the network. The <code>api</code>'s connection string does not change, and its traffic now stays private. Getting this DNS right, including for the data centre and for other spokes, is where most private endpoint projects stumble.</li>
+  <li><strong>Turn off public network access.</strong> With the private path working, disable the public endpoint. Connections from the internet are refused before authentication is even attempted. Enforce it with policy so that nobody turns it back on: an Azure Policy that denies <code>publicNetworkAccess: Enabled</code>, the organization policy <code>sql.restrictPublicIp</code> for Cloud SQL, and on AWS a check that no RDS instance is "publicly accessible".</li>
+</ol>
+</figure>
+
+<p>Each cloud implements this a little differently, and the differences matter. On <strong>AWS</strong>, managed databases such as Amazon RDS and Aurora are placed <em>into your subnets</em> to begin with, so they are private unless you mark them publicly accessible; <strong>AWS PrivateLink</strong> interface endpoints give private addresses to AWS service APIs (Secrets Manager, KMS, ECR, CloudWatch and many more) and to partner services, while free <strong>gateway endpoints</strong> route S3 and DynamoDB traffic privately through the route table. On <strong>Azure</strong>, most platform services (Storage, Key Vault, SQL Database, Cosmos DB, Container Registry) live outside your VNet with public endpoints by default, and <strong>private endpoints</strong> through <strong>Azure Private Link</strong> are the standard way in; the older <strong>service endpoints</strong> keep the public endpoint but let it accept only your subnets. On <strong>Google Cloud</strong>, <strong>Private Google Access</strong> lets VMs without external IPs reach Google APIs, <strong>Private Service Connect</strong> (PSC) gives private endpoints for Google APIs, managed services and other organisations' published services, and Cloud SQL and similar services offer a private IP through <strong>private services access</strong> or PSC.</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Private access to provider APIs</td><td>Interface VPC endpoints (PrivateLink); gateway endpoints for S3 and DynamoDB</td><td>Private endpoints (Private Link); service endpoints</td><td>Private Google Access; PSC endpoints for Google APIs</td><td>Also removes NAT from the path</td></tr>
+    <tr><td>Managed database, privately</td><td>RDS and Aurora in your subnets, not publicly accessible</td><td>Private endpoint, or VNet integration for services that support it</td><td>Cloud SQL private IP (private services access) or PSC</td><td>On AWS the database is in your VPC already</td></tr>
+    <tr><td>Publish your own service privately</td><td>PrivateLink endpoint service behind a Network Load Balancer</td><td>Private Link service behind a Standard Load Balancer</td><td>PSC service attachment (published service)</td><td>Share one service with partners or other teams, no peering</td></tr>
+    <tr><td>Private DNS for endpoints</td><td>Private DNS enabled on interface endpoints; Route 53 private hosted zones</td><td>Private DNS zones named <code>privatelink.*</code>, linked to VNets</td><td>Cloud DNS private zones, created automatically for many PSC endpoints</td><td>Plan resolution for spokes and the data centre centrally</td></tr>
+    <tr><td>Switching the public side off</td><td>S3 Block Public Access, endpoint policies, <code>aws:SourceVpce</code> conditions in resource policies</td><td><code>publicNetworkAccess: Disabled</code>; network security perimeter for supported services</td><td>Organization policies (<code>sql.restrictPublicIp</code>); VPC Service Controls perimeters</td><td>Enforce with guardrail policies, not good intentions</td></tr>
+    <tr><td>Data perimeter</td><td>VPC endpoint policies with resource control policies</td><td>Private Link plus Azure Policy</td><td>VPC Service Controls</td><td>Taught in <a href="02-identity-security-governance.html">module 02</a></td></tr>
+  </tbody>
+</table>
+
+<h2 id="dns">DNS and private DNS</h2>
+
+<p>DNS is the phone book that turns <code>api.shop.example</code> into an address, and every cloud runs two kinds of it for you: <strong>public</strong> zones that answer the whole internet for domains you own, and <strong>private</strong> zones that answer only inside your networks, for names like <code>orders-db.internal.shop.example</code> and for the private endpoint zones above. How resolution works, TTLs and DNS-based traffic steering are taught in <a href="../system-design/04-dns-cdn-proxies.html#dns">DNS, CDNs and proxies</a>; the cloud-specific part is hybrid resolution. Servers in the data centre must resolve cloud private zones, and cloud workloads must resolve <code>corp.shop.example</code> on the data centre's DNS servers. Each cloud provides inbound and outbound resolver endpoints for this, usually placed in the hub.</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Public DNS hosting</td><td>Amazon Route 53 public hosted zones</td><td>Azure DNS public zones</td><td>Cloud DNS public zones</td><td>Authoritative DNS on anycast name servers</td></tr>
+    <tr><td>Private DNS</td><td>Route 53 private hosted zones, associated with VPCs</td><td>Azure Private DNS zones, linked to VNets</td><td>Cloud DNS private zones, bound to networks</td><td>Names visible only inside your networks</td></tr>
+    <tr><td>Hybrid resolution</td><td>Route 53 Resolver inbound and outbound endpoints, forwarding rules</td><td>Azure DNS Private Resolver</td><td>Forwarding zones, inbound server policies, DNS peering</td><td>Put the resolvers in the hub; share the rules with spokes</td></tr>
+    <tr><td>DNS-based traffic steering</td><td>Route 53 routing policies (weighted, latency, failover, geolocation, geoproximity, IP-based) with health checks</td><td>Azure Traffic Manager</td><td>Cloud DNS routing policies (weighted, geolocation, failover) with health checks</td><td>Theory in <a href="../system-design/05-load-balancing.html#gslb">global server load balancing</a></td></tr>
+    <tr><td>DNSSEC</td><td>Signing for public zones, validation in the Resolver</td><td>Signing for public zones</td><td>Signing for public zones</td><td>Protects answers from tampering</td></tr>
+    <tr><td>Blocking bad domains</td><td>Route 53 Resolver DNS Firewall</td><td>DNS security policy</td><td>Response policies</td><td>Cheap, early defence against malware and data exfiltration over DNS</td></tr>
+  </tbody>
+</table>
+
+<h2 id="load-balancing">Load balancers and application gateways</h2>
+
+<p>A load balancer is the maître d' of a busy restaurant: guests queue at one entrance, and the maître d' sends each party to a table with a free waiter, skips the section whose waiter went home sick, and never lets the guests see the kitchen. Why load balancers exist, layer 4 against layer 7, balancing algorithms, health checks, connection draining and global server load balancing are all taught in <a href="../system-design/05-load-balancing.html#l4-l7">Load balancing</a>. In the cloud the hard part is the catalogue: each provider sells several load balancers, sorted along two axes. <strong>Layer</strong>: layer 4 balances TCP and UDP connections without reading them; layer 7 terminates HTTP and TLS and routes on hosts, paths and headers. <strong>Scope</strong>: regional balancers live in one region; global ones present one anycast address at the provider's edge and send each user to the nearest healthy region.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 360" role="img" aria-labelledby="lbmap-title lbmap-desc">
+  <title id="lbmap-title">The load balancer family on AWS, Azure and Google Cloud, by layer and scope</title>
+  <desc id="lbmap-desc">A two by two grid. Regional layer 4: AWS Network Load Balancer and Gateway Load Balancer, Azure Load Balancer and Gateway Load Balancer, Google Cloud passthrough and regional proxy Network Load Balancers. Regional layer 7: AWS Application Load Balancer, Azure Application Gateway and Application Gateway for Containers, Google Cloud regional Application Load Balancer. Global layer 4: AWS Global Accelerator, Azure cross-region Load Balancer, Google Cloud global external proxy Network Load Balancer. Global layer 7: Amazon CloudFront, Azure Front Door, Google Cloud global external Application Load Balancer with Cloud CDN and Cloud Armor. DNS-based steering can sit in front of any of them.</desc>
+
+  <use href="#i-lb" x="130" y="12" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="162" y="31">Layer 4: TCP and UDP</text>
+  <use href="#i-gateway" x="430" y="12" width="26" height="26" class="i-helm"/>
+  <text class="k-t k-t-b" x="462" y="31">Layer 7: HTTP, HTTPS, gRPC</text>
+
+  <use href="#i-datacenter" x="44" y="78" width="32" height="32" class="i-ink"/>
+  <text class="k-t k-t-b k-t-c" x="60" y="132">Regional</text>
+  <text class="k-t-sm k-t-c" x="60" y="150">one region,</text>
+  <text class="k-t-sm k-t-c" x="60" y="166">zones inside</text>
+  <use href="#i-globe" x="44" y="220" width="32" height="32" class="i-ink"/>
+  <text class="k-t k-t-b k-t-c" x="60" y="274">Global</text>
+  <text class="k-t-sm k-t-c" x="60" y="292">anycast edge,</text>
+  <text class="k-t-sm k-t-c" x="60" y="308">many regions</text>
+
+  <rect class="k-box" x="120" y="52" width="290" height="134" rx="8"/>
+  <text class="k-t-sm k-t-b" x="132" y="78">AWS</text>
+  <text class="k-t-sm" x="182" y="78">Network Load Balancer</text>
+  <text class="k-t-sm" x="182" y="96">Gateway Load Balancer (appliances)</text>
+  <text class="k-t-sm k-t-b" x="132" y="116">Azure</text>
+  <text class="k-t-sm" x="182" y="116">Azure Load Balancer (Standard)</text>
+  <text class="k-t-sm" x="182" y="134">Gateway Load Balancer (appliances)</text>
+  <text class="k-t-sm k-t-b" x="132" y="154">Google</text>
+  <text class="k-t-sm" x="182" y="154">passthrough Network LB</text>
+  <text class="k-t-sm" x="182" y="172">regional proxy Network LB</text>
+
+  <rect class="k-box" x="420" y="52" width="290" height="134" rx="8"/>
+  <text class="k-t-sm k-t-b" x="432" y="78">AWS</text>
+  <text class="k-t-sm" x="482" y="78">Application Load Balancer</text>
+  <text class="k-t-sm" x="482" y="96">internet-facing or internal</text>
+  <text class="k-t-sm k-t-b" x="432" y="116">Azure</text>
+  <text class="k-t-sm" x="482" y="116">Application Gateway v2, WAF</text>
+  <text class="k-t-sm" x="482" y="134">App Gateway for Containers</text>
+  <text class="k-t-sm k-t-b" x="432" y="154">Google</text>
+  <text class="k-t-sm" x="482" y="154">regional Application LB</text>
+  <text class="k-t-sm" x="482" y="172">internal and external</text>
+
+  <rect class="k-box" x="120" y="194" width="290" height="134" rx="8"/>
+  <text class="k-t-sm k-t-b" x="132" y="220">AWS</text>
+  <text class="k-t-sm" x="182" y="220">AWS Global Accelerator</text>
+  <text class="k-t-sm" x="182" y="238">anycast IPs, regional endpoints</text>
+  <text class="k-t-sm k-t-b" x="132" y="258">Azure</text>
+  <text class="k-t-sm" x="182" y="258">cross-region Load Balancer</text>
+  <text class="k-t-sm" x="182" y="276">global tier of Load Balancer</text>
+  <text class="k-t-sm k-t-b" x="132" y="296">Google</text>
+  <text class="k-t-sm" x="182" y="296">global external proxy Network LB</text>
+  <text class="k-t-sm" x="182" y="314">TCP proxy at the edge</text>
+
+  <rect class="s-trust" x="420" y="194" width="290" height="134" rx="8"/>
+  <text class="k-t-sm k-t-b" x="432" y="220">AWS</text>
+  <text class="k-t-sm" x="482" y="220">Amazon CloudFront</text>
+  <text class="k-t-sm" x="482" y="238">CDN, edge TLS, WAF, edge code</text>
+  <text class="k-t-sm k-t-b" x="432" y="258">Azure</text>
+  <text class="k-t-sm" x="482" y="258">Front Door Standard, Premium</text>
+  <text class="k-t-sm" x="482" y="276">CDN, WAF, Private Link origins</text>
+  <text class="k-t-sm k-t-b" x="432" y="296">Google</text>
+  <text class="k-t-sm" x="482" y="296">global external Application LB</text>
+  <text class="k-t-sm" x="482" y="314">with Cloud CDN, Cloud Armor</text>
+
+  <text class="k-t-sm" x="20" y="350">DNS-based steering can sit in front of any of these: Route 53, Azure Traffic Manager, Cloud DNS routing policies.</text>
+</svg>
+<figcaption>Read across a row to translate a design between clouds, down a column to choose by scope. The global layer 7 cell (shaded) is the edge where CDN, TLS, WAF and DDoS protection meet; on Google Cloud that edge is a load balancer with Cloud CDN switched on, on AWS and Azure it is the CDN service itself. Most regional balancers also come in an internal flavour for traffic that never leaves your network.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Regional layer 4</td><td>Network Load Balancer (static IPs per zone, preserves client IP)</td><td>Azure Load Balancer, Standard SKU (zone-redundant frontends)</td><td>Passthrough Network Load Balancer (external, internal); regional proxy Network Load Balancer</td><td>For TCP, UDP and TLS passthrough</td></tr>
+    <tr><td>Regional layer 7</td><td>Application Load Balancer</td><td>Application Gateway v2 (dedicated subnet, optional WAF); Application Gateway for Containers for AKS</td><td>Regional external and internal Application Load Balancers</td><td>Host and path routing, TLS termination, header rules</td></tr>
+    <tr><td>Global layer 7</td><td>Amazon CloudFront in front of regional origins</td><td>Azure Front Door (Standard, Premium)</td><td>Global external Application Load Balancer (also a cross-region internal one)</td><td>Google's is a true load balancer with backends in many regions</td></tr>
+    <tr><td>Global layer 4</td><td>AWS Global Accelerator</td><td>Cross-region Load Balancer (global tier)</td><td>Global external proxy Network Load Balancer</td><td>Fixed anycast addresses for non-HTTP traffic</td></tr>
+    <tr><td>Inserting firewalls and appliances</td><td>Gateway Load Balancer (GENEVE)</td><td>Gateway Load Balancer</td><td>Internal passthrough Network Load Balancer as next hop</td><td>Transparent insertion of third-party appliances</td></tr>
+    <tr><td>From Kubernetes</td><td>AWS Load Balancer Controller (Ingress, Gateway API, Services)</td><td>Application Gateway for Containers (Gateway API, Ingress); application routing add-on</td><td>GKE Gateway controller, GKE Ingress</td><td>See <a href="../modules/10-ingress-gateway.html">Ingress and Gateway API</a></td></tr>
+    <tr><td>Certificates</td><td>AWS Certificate Manager (public certificates for AWS load balancers and CloudFront, renewed automatically)</td><td>Key Vault certificates; managed certificates on Front Door</td><td>Certificate Manager; Google-managed certificates</td><td>Let the provider renew; alert on expiry anyway</td></tr>
+    <tr><td>Retired SKUs</td><td>Classic Load Balancer is legacy</td><td>Basic Load Balancer retired 30 September 2025; Application Gateway v1 retired 28 April 2026</td><td>Classic Application Load Balancer still runs; new designs use the current global external ALB</td><td>Check old templates for retired SKUs</td></tr>
+  </tbody>
+</table>
+
+<h3 id="application-gateways">Application gateways</h3>
+
+<p>"Application gateway" is the general name for a layer 7 load balancer that does more than spread requests: it terminates TLS, routes <code>/api/*</code> to one backend and <code>/</code> to another, rewrites headers, keeps sessions sticky when an old app needs it, and often runs a web application firewall. On AWS that is the <strong>Application Load Balancer</strong> (with AWS WAF attached); on Azure, <strong>Application Gateway</strong> v2 (the WAF_v2 SKU includes Azure WAF) and, for AKS, <strong>Application Gateway for Containers</strong>, which is configured through the Kubernetes Gateway API; on Google Cloud, the <strong>Application Load Balancers</strong>, built on Envoy, with URL maps, backend services and network endpoint groups that point straight at Pods or serverless services. Combining an edge service (CloudFront, Front Door, the global load balancer) with a regional application gateway is the backbone of the three-tier reference architecture in <a href="09-reference-architectures.html">module 09</a>. An application gateway is not an API management platform: quotas, API keys, developer portals and monetisation belong to API gateways, compared in <a href="../apis/09-apim-platforms.html">API management platforms</a>.</p>
+
+<h2 id="edge">CDN, WAF and DDoS protection at the edge</h2>
+
+<p>The edge is the shop's front porch: the first place a visitor touches, and the best place to stop trouble before it reaches the house. Three services meet there. A <strong>content delivery network</strong> (CDN) caches images, scripts and pages in hundreds of edge locations close to users and terminates TLS near them (theory, cache keys and invalidation in <a href="../system-design/04-dns-cdn-proxies.html#cdn">CDNs</a>). A <strong>web application firewall</strong> (WAF) inspects HTTP requests and blocks injection attempts, known exploits, abusive bots and floods from single clients. <strong>DDoS protection</strong> absorbs distributed denial-of-service attacks, from network floods that fill pipes to layer 7 floods of valid-looking requests. Because all three sit on the same edge, a request is cached, filtered and protected in one hop, and the origin only sees traffic that has been checked (<a href="../system-design/04-dns-cdn-proxies.html#cdn-security">CDN security</a>).</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>CDN</td><td>Amazon CloudFront</td><td>Azure Front Door (Standard, Premium)</td><td>Cloud CDN on the global external Application Load Balancer; Media CDN for streaming</td><td>Azure Front Door (classic) retires 31 March 2027; Azure CDN Standard from Microsoft (classic) 30 September 2027; Azure CDN from Edgio was retired in January 2025</td></tr>
+    <tr><td>Keeping the origin private</td><td>Origin access control for S3; VPC origins for private load balancers and instances</td><td>Private Link origins in Front Door Premium</td><td>Backend buckets; backends reachable only from Google's load balancers</td><td>Stop attackers from going around the edge</td></tr>
+    <tr><td>WAF</td><td>AWS WAF on CloudFront, ALB, API Gateway</td><td>Azure Web Application Firewall on Front Door, Application Gateway, Application Gateway for Containers</td><td>Google Cloud Armor security policies on load balancers</td><td>Attach at the edge first, regionally as defence in depth</td></tr>
+    <tr><td>Managed rule sets</td><td>AWS Managed Rules (core rule set, known bad inputs, SQL injection, IP reputation)</td><td>Default Rule Set (DRS), Bot Manager rule set</td><td>Preconfigured WAF rules based on the OWASP Core Rule Set</td><td>Start in count or detection mode, tune, then block</td></tr>
+    <tr><td>Rate limiting and bots</td><td>Rate-based rules; Bot Control; Fraud Control (account takeover and account creation)</td><td>Rate limit custom rules; bot protection</td><td>Rate-limiting rules; bot management with reCAPTCHA</td><td>Rate-limit logins and searches per client</td></tr>
+    <tr><td>DDoS, always on</td><td>AWS Shield Standard (all customers, network and transport layers)</td><td>Azure DDoS infrastructure protection (all customers)</td><td>Google Cloud Armor Standard (on global load balancers)</td><td>Included at no extra charge</td></tr>
+    <tr><td>DDoS, advanced</td><td>AWS Shield Advanced: application-layer mitigation, response team, cost protection</td><td>Azure DDoS Network Protection or IP Protection: adaptive tuning, rapid response, cost protection</td><td>Google Cloud Armor Enterprise: adaptive protection, DDoS response support, bill protection</td><td>Paid subscriptions; worth it for revenue-critical endpoints</td></tr>
+    <tr><td>Code at the edge</td><td>CloudFront Functions, Lambda@Edge</td><td>Front Door rules engine</td><td>Service Extensions</td><td>Redirects, header logic, A/B routing</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+<strong>Tune the WAF before you trust it</strong>
+<p>Managed rule sets block real attacks and, on day one, some real customers: a product description containing SQL-looking text, a long search query, a partner's unusual client. Turn the WAF on in count (AWS), detection (Azure) or preview (Cloud Armor) mode, read the logs for a week, write exclusions for the false positives, then switch to blocking, and keep rate limits on login, search and checkout endpoints. A WAF is one layer: input validation and parameterised queries in the application are still required.</p>
+</div>
+
+<h2 id="admin-access">Admin access without open ports</h2>
+
+<p>The old way to manage a server was a jump host: a VM with a public IP and SSH or RDP open to the internet (or "only" to the office), from which administrators hopped onwards. It is the single most scanned and attacked kind of endpoint on the internet. Every cloud now offers a better way: a managed service that brokers the session over HTTPS, authenticates the person with the cloud's identity system (with MFA and conditional access), needs no public IP and no inbound port on the server, and logs every session. For applications rather than servers, <strong>zero-trust access</strong> services put an identity-aware proxy in front of internal web apps, so employees reach them without a VPN, each request checked against who they are and the state of their device (<a href="../security/13-network-security.html#zero-trust">zero trust</a>).</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Shell or desktop without inbound ports</td><td>Systems Manager Session Manager (agent connects out)</td><td>Azure Bastion (Developer, Basic, Standard, Premium SKUs)</td><td>Identity-Aware Proxy (IAP) TCP forwarding</td><td>No public IP, sessions logged</td></tr>
+    <tr><td>SSH or RDP to private addresses</td><td>EC2 Instance Connect Endpoint</td><td>Azure Bastion native client support</td><td>IAP TCP forwarding with <code>gcloud compute ssh --tunnel-through-iap</code></td><td>Use your usual client, through the cloud's broker</td></tr>
+    <tr><td>Identity for OS logins</td><td>IAM policies for Session Manager and Instance Connect</td><td>Microsoft Entra ID login for Windows and Linux VMs</td><td>OS Login with IAM roles</td><td>No shared SSH keys</td></tr>
+    <tr><td>Time-limited access</td><td>Short-lived sessions through IAM Identity Center</td><td>Just-in-time VM access in Defender for Cloud</td><td>IAM conditions with expiry; Privileged Access Manager</td><td>Open access only when needed</td></tr>
+    <tr><td>Zero-trust access to internal apps</td><td>AWS Verified Access</td><td>Microsoft Entra Private Access (Global Secure Access)</td><td>Chrome Enterprise Premium (formerly BeyondCorp Enterprise), IAP for web apps</td><td>Replaces the VPN for most employees</td></tr>
+  </tbody>
+</table>
+
+<h2 id="network-observability">Flow logs and network troubleshooting</h2>
+
+<p>When a connection fails, the question is always "which hop dropped it, and which rule did it?" Flow logs answer the second half: they record accepted and rejected connections (source, destination, ports, protocol, bytes, the decision) at the network interface, subnet or network. Each cloud also has a set of tools that answer the first half by reading your configuration rather than sending traffic: they compute whether a path exists and which route or rule breaks it. Turn flow logs on for production networks from day one; you cannot investigate an incident in logs you never collected.</p>
+
+<table>
+  <thead><tr><th>Capability</th><th>AWS</th><th>Azure</th><th>Google Cloud</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Flow logs</td><td>VPC Flow Logs (VPC, subnet or interface) to CloudWatch Logs, S3 or Firehose</td><td>VNet flow logs (NSG flow logs stopped accepting new configurations on 30 June 2025 and retire on 30 September 2027)</td><td>VPC Flow Logs per subnet (sampled, configurable rate); Firewall Rules Logging</td><td>Send to the central log account or workspace</td></tr>
+    <tr><td>Analytics on flows</td><td>CloudWatch Logs Insights, Athena</td><td>Traffic Analytics in Log Analytics</td><td>Log Analytics, BigQuery, Flow Analyzer</td><td>Look for rejected traffic and unexpected destinations</td></tr>
+    <tr><td>"Can A reach B?" from configuration</td><td>Reachability Analyzer</td><td>Network Watcher: IP flow verify, next hop, connection troubleshoot, effective security rules</td><td>Connectivity Tests in Network Intelligence Center</td><td>Names the route or rule that blocks a path</td></tr>
+    <tr><td>Find unintended exposure</td><td>Network Access Analyzer</td><td>Defender for Cloud network recommendations</td><td>Firewall Insights (shadowed and overly permissive rules)</td><td>Run regularly, not only during incidents</td></tr>
+    <tr><td>Packet capture and mirroring</td><td>Traffic Mirroring</td><td>Network Watcher packet capture</td><td>Packet Mirroring, Cloud IDS</td><td>For intrusion detection and deep debugging</td></tr>
+  </tbody>
+</table>
+
+<h2 id="security-best-practices">Security best practices</h2>
+
+<p>Network attacks on cloud estates rarely need cleverness. Attackers scan the whole internet continuously and find, within minutes, every <strong>SSH or RDP port open to the world</strong>, every <strong>database or cache on a public endpoint</strong>, every forgotten test VM with a public IP. Inside a network, <strong>flat connectivity</strong> (everything can reach everything) lets one compromised container wander to the database, and <strong>unrestricted egress</strong> lets malware call home and data leave by HTTPS or DNS. At the edge, <strong>application attacks</strong> (injection, credential stuffing, scraping) and <strong>DDoS floods</strong> hit the front door, and attackers who discover the origin's address <strong>bypass the CDN and WAF</strong> entirely. Without <strong>flow logs</strong>, none of it can be investigated afterwards. The principles behind the defences (default deny, least privilege, defence in depth, logging) are explained in <a href="02-identity-security-governance.html#security-principles">Identity, security and governance</a>; this table applies them to networks.</p>
+
+<table>
+  <thead><tr><th>Practice</th><th>AWS</th><th>Azure</th><th>Google Cloud</th></tr></thead>
+  <tbody>
+    <tr><td>Default deny; allow by role, not by address</td><td>Security groups that reference other security groups; <code>0.0.0.0/0</code> only on the internet-facing load balancer; VPC Block Public Access for VPCs that must never be public</td><td>NSGs with application security groups and service tags; security admin rules in Azure Virtual Network Manager</td><td>Rules that target service accounts or secure tags; hierarchical firewall policies; delete the <code>default</code> network and set <code>compute.skipDefaultNetworkCreation</code></td></tr>
+    <tr><td>Never open admin ports to the world</td><td>AWS Config managed rules <code>restricted-ssh</code> and <code>restricted-common-ports</code>; Security Hub findings; the guardrail test in the lab</td><td>Azure Policy "Management ports should be closed on your virtual machines"; just-in-time VM access</td><td>A hierarchical firewall policy denying 22 and 3389 from <code>0.0.0.0/0</code>; Security Command Center <code>OPEN_SSH_PORT</code> and <code>OPEN_RDP_PORT</code> findings</td></tr>
+    <tr><td>No public IPs on servers; brokered admin access</td><td>SCP denying <code>ec2:AssociatePublicIpAddress</code>; Session Manager; EC2 Instance Connect Endpoint</td><td>Azure Policy denying public IPs on network interfaces; Azure Bastion; Entra ID login</td><td><code>constraints/compute.vmExternalIpAccess</code>; IAP TCP forwarding; <code>constraints/compute.requireOsLogin</code></td></tr>
+    <tr><td>Private endpoints; public network access disabled on platform services</td><td>Interface and gateway endpoints; RDS not publicly accessible; S3 Block Public Access; <code>aws:SourceVpce</code> conditions</td><td>Private endpoints; Azure Policy denying <code>publicNetworkAccess: Enabled</code>; network security perimeter</td><td>Private Service Connect, Private Google Access; <code>constraints/sql.restrictPublicIp</code>; VPC Service Controls</td></tr>
+    <tr><td>Filter egress through a firewall</td><td>AWS Network Firewall with domain allow lists in an inspection VPC; Route 53 Resolver DNS Firewall</td><td>Azure Firewall application (FQDN) rules with UDRs from every spoke; private subnets with explicit outbound</td><td>Cloud NGFW FQDN objects; Secure Web Proxy; Cloud NAT only for subnets that need it</td></tr>
+    <tr><td>WAF with managed rules and rate limits at the edge</td><td>AWS WAF managed rule groups and rate-based rules on CloudFront and ALBs, enforced across accounts with AWS Firewall Manager</td><td>Azure WAF Default Rule Set and rate limit rules on Front Door and Application Gateway; Azure Policy requiring WAF</td><td>Cloud Armor preconfigured WAF rules and rate limiting on every external load balancer</td></tr>
+    <tr><td>Only the edge may reach the origin</td><td>CloudFront VPC origins or origin access control; managed prefix list for CloudFront in security groups</td><td>Front Door Premium Private Link origins, or <code>AzureFrontDoor.Backend</code> service tag plus <code>X-Azure-FDID</code> header check</td><td>Backends reachable only through Google's load balancers; firewall rules allowing only Google's health check and proxy ranges</td></tr>
+    <tr><td>DDoS protection for revenue-critical endpoints</td><td>AWS Shield Advanced on CloudFront, load balancers, Elastic IPs and Global Accelerator</td><td>Azure DDoS Network Protection on VNets with public IPs, or IP Protection per address</td><td>Google Cloud Armor Enterprise on external load balancers</td></tr>
+    <tr><td>Flow logs on and kept centrally</td><td>VPC Flow Logs to the log archive account; Config rule <code>vpc-flow-logs-enabled</code></td><td>VNet flow logs with Traffic Analytics; Azure Policy to deploy them</td><td>VPC Flow Logs and Firewall Rules Logging; Security Command Center <code>FLOW_LOGS_DISABLED</code> finding</td></tr>
+    <tr><td>Segment environments and tiers</td><td>Separate VPCs and accounts per environment; Transit Gateway route tables that isolate them</td><td>Separate VNets and subscriptions; hub firewall rules between spokes</td><td>Separate projects and networks per environment; hierarchical policies; VPC Service Controls perimeters</td></tr>
+    <tr><td>Protect DNS</td><td>Route 53 Resolver DNS Firewall, query logging, DNSSEC on public zones</td><td>DNS security policy, private DNS zones, DNSSEC on public zones</td><td>Cloud DNS response policies, DNS logging, DNSSEC</td></tr>
+    <tr><td>Encrypt in transit, private links included</td><td>TLS everywhere; MACsec on Direct Connect; VPN over Direct Connect where required</td><td>TLS everywhere; MACsec on ExpressRoute Direct; IPsec over ExpressRoute</td><td>TLS everywhere; MACsec for Cloud Interconnect; HA VPN over Interconnect</td></tr>
+  </tbody>
+</table>
+
+<p>The complete list, resource by resource, is in the <a href="security-checklist.html#network">network</a> and <a href="security-checklist.html#edge">edge</a> sections of the cloud security checklist. Every service named in this module is described in the <a href="services.html#networking">networking</a>, <a href="services.html#edge-delivery">edge and delivery</a> and <a href="services.html#hybrid">hybrid</a> categories of Cloud services compared. Network policies inside a Kubernetes cluster, the next layer down, are taught in <a href="../modules/11-network-policies.html">Network policies</a>.</p>
+
+<h2 id="at-a-glance">At a glance</h2>
+
+<table>
+  <thead><tr><th>Choice</th><th>You gain</th><th>You pay</th></tr></thead>
+  <tbody>
+    <tr><td>Regional networks (AWS, Azure)</td><td>Small blast radius per region; clear boundaries</td><td>Peering or transit to join regions; more networks to manage</td></tr>
+    <tr><td>Global network (Google Cloud)</td><td>Regions joined with no peering; one set of rules and routes</td><td>A large blast radius; careful rule targeting</td></tr>
+    <tr><td>A planned, non-overlapping address space</td><td>Any network can be joined later</td><td>An hour of planning and a register to keep</td></tr>
+    <tr><td>Private subnets with NAT</td><td>Servers unreachable from the internet but able to call out</td><td>NAT hourly and per-GB charges; a component per zone on AWS</td></tr>
+    <tr><td>Stateful security groups, NSGs, firewall rules</td><td>Simple rules; replies handled for you</td><td>Rules per resource to keep tidy</td></tr>
+    <tr><td>Stateless network ACLs</td><td>A coarse, subnet-wide backstop on AWS</td><td>Rules in both directions, ephemeral ports, outages when forgotten</td></tr>
+    <tr><td>Hub and spoke with a central firewall</td><td>One place for egress control, inspection and hybrid links</td><td>Firewall cost, extra hops and per-GB charges, a critical shared component</td></tr>
+    <tr><td>Private endpoints</td><td>Platform services off the internet</td><td>Private DNS design, per-endpoint charges</td></tr>
+    <tr><td>Dedicated links</td><td>Predictable latency and bandwidth to the data centre</td><td>Weeks of lead time, port charges, two circuits for resilience</td></tr>
+    <tr><td>Global layer 7 edge (CDN, WAF, DDoS)</td><td>Speed, caching and protection before traffic reaches you</td><td>WAF tuning, origin lock-down, paid DDoS tiers for the critical endpoints</td></tr>
+    <tr><td>Brokered admin access</td><td>No open admin ports, every session logged</td><td>Changing administrators' habits</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+<h2 id="lab">Lab: plan the address space, filter packets and guard-rail a security group</h2>
+<p class="lab-goal">Goal: do three things a cloud network team does before anything is built, all on a laptop with <strong>no cloud account</strong>. Plan the shop's address space with Python's <code>ipaddress</code> module, prove that no networks overlap and see how many addresses each subnet really offers on each cloud. Run a small packet-filter simulator to see why stateless network ACLs break replies that stateful security groups allow. Then write an OpenTofu module for an AWS security group whose validation refuses SSH, RDP and all-traffic rules open to the whole internet, and prove it with <code>tofu test</code> against a mocked provider, so nothing is created and no credentials are needed. You need Python 3.10 or later and OpenTofu 1.8 or later (tested with 1.13.11; <code>brew install opentofu</code> on macOS). The AWS provider download is several hundred megabytes. About 30 minutes.</p>
+<ol class="steps">
+<li>
+<p>Create a folder for the lab:</p>
+<pre class="shell"><code>mkdir -p ~/cloud-labs/04
+cd ~/cloud-labs/04</code></pre>
+</li>
+<li>
+<p>Write the address planner. It lists the shop's networks, checks every pair for overlaps (peering, transit hubs and VPN routes all require unique ranges), tests a proposal from an acquired company, then carves production EU into subnets the way each cloud wants them: one subnet per tier <em>per zone</em> on AWS, one zone-spanning subnet per tier on Azure and Google Cloud. Save it as <code>plan.py</code>:</p>
+<pre class="code" data-lang="Python" data-file="plan.py"><code>"""Plan the shop's address space and check it before anything is built.
+
+Standard library only. Prints the networks, checks they never overlap (peering,
+transit and VPN routes all need unique ranges), carves production EU into
+subnets for each cloud and shows how many addresses each subnet really offers.
+"""
+import ipaddress
+from itertools import combinations
+
+NETWORKS = {
+    "hub":          "10.0.0.0/16",
+    "prod-eu":      "10.20.0.0/16",
+    "prod-us":      "10.30.0.0/16",
+    "staging":      "10.40.0.0/16",
+    "on-premises":  "172.16.0.0/16",
+}
+# Addresses each cloud keeps in every IPv4 subnet. AWS and Azure: the first four
+# (network, router, two for DNS or future use) and the last. Google Cloud: the
+# first two (network, gateway) and the last two.
+RESERVED = {"AWS": 5, "Azure": 5, "Google Cloud": 4}
+FIRST_USABLE = {"AWS": 4, "Azure": 4, "Google Cloud": 2}
+
+
+def check_overlaps(nets):
+    clashes = [(a, b) for (a, na), (b, nb) in combinations(nets.items(), 2) if na.overlaps(nb)]
+    for a, b in clashes:
+        print(f"  CLASH  {a} {nets[a]} overlaps {b} {nets[b]}")
+    if not clashes:
+        print(f"  ok     {len(nets)} networks, no overlaps")
+    return not clashes
+
+
+nets = {name: ipaddress.ip_network(cidr) for name, cidr in NETWORKS.items()}
+print("1. The shop's networks")
+for name, net in nets.items():
+    print(f"  {name:&lt;12} {str(net):&lt;15} {net.num_addresses:&gt;7,} addresses  private={net.is_private}")
+check_overlaps(nets)
+
+print("\n2. An acquired company wants to peer its network 10.20.128.0/17")
+check_overlaps(dict(nets, acquired=ipaddress.ip_network("10.20.128.0/17")))
+spare = ipaddress.ip_network("10.50.0.0/16")
+print(f"  proposal: renumber it into {spare} (unused, private)")
+check_overlaps(dict(nets, acquired=spare))
+
+eu = nets["prod-eu"]
+tiers = {"edge": "10.20.0.0/22", "app": "10.20.16.0/20", "data": "10.20.32.0/22"}
+zones = ["a", "b", "c"]
+plans = {
+    # AWS subnets live in one availability zone, so each tier is split per zone.
+    "AWS": [(f"{tier}-{z}", sub)
+            for tier, block in tiers.items()
+            for z, sub in zip(zones, ipaddress.ip_network(block).subnets(
+                new_prefix=ipaddress.ip_network(block).prefixlen + 2))],
+    # Azure and Google Cloud subnets span all zones of the region: one per tier.
+    "Azure": [(f"snet-{tier}", ipaddress.ip_network(block)) for tier, block in tiers.items()],
+    "Google Cloud": [(f"{tier}-europe-west1", ipaddress.ip_network(block)) for tier, block in tiers.items()],
+}
+
+print("\n3. Subnets for prod-eu and the addresses you can actually use")
+for cloud, subnets in plans.items():
+    print(f"  {cloud} (reserves {RESERVED[cloud]} per subnet)")
+    for name, sub in subnets:
+        assert sub.subnet_of(eu), f"{sub} is outside {eu}"
+        usable = sub.num_addresses - RESERVED[cloud]
+        print(f"    {name:&lt;20} {str(sub):&lt;15} {usable:&gt;5} usable  first usable {sub[FIRST_USABLE[cloud]]}")
+    pairs = [(a, b) for (a, sa), (b, sb) in combinations(subnets, 2) if sa.overlaps(sb)]
+    print(f"    {'no overlaps' if not pairs else 'OVERLAP: ' + str(pairs)}")
+
+print("\n4. The smallest subnet each cloud allows")
+for cloud, prefix in (("AWS", 28), ("Azure", 29), ("Google Cloud", 29)):
+    size = 2 ** (32 - prefix)
+    print(f"  {cloud:&lt;13} /{prefix}: {size:&gt;2} addresses, {size - RESERVED[cloud]:&gt;2} usable")</code></pre>
+<pre class="shell"><code>python3 plan.py</code></pre>
+<pre class="output"><code>1. The shop's networks
+  hub          10.0.0.0/16      65,536 addresses  private=True
+  prod-eu      10.20.0.0/16     65,536 addresses  private=True
+  prod-us      10.30.0.0/16     65,536 addresses  private=True
+  staging      10.40.0.0/16     65,536 addresses  private=True
+  on-premises  172.16.0.0/16    65,536 addresses  private=True
+  ok     5 networks, no overlaps
+
+2. An acquired company wants to peer its network 10.20.128.0/17
+  CLASH  prod-eu 10.20.0.0/16 overlaps acquired 10.20.128.0/17
+  proposal: renumber it into 10.50.0.0/16 (unused, private)
+  ok     6 networks, no overlaps
+
+3. Subnets for prod-eu and the addresses you can actually use
+  AWS (reserves 5 per subnet)
+    edge-a               10.20.0.0/24      251 usable  first usable 10.20.0.4
+    edge-b               10.20.1.0/24      251 usable  first usable 10.20.1.4
+    edge-c               10.20.2.0/24      251 usable  first usable 10.20.2.4
+    app-a                10.20.16.0/22    1019 usable  first usable 10.20.16.4
+    app-b                10.20.20.0/22    1019 usable  first usable 10.20.20.4
+    app-c                10.20.24.0/22    1019 usable  first usable 10.20.24.4
+    data-a               10.20.32.0/24     251 usable  first usable 10.20.32.4
+    data-b               10.20.33.0/24     251 usable  first usable 10.20.33.4
+    data-c               10.20.34.0/24     251 usable  first usable 10.20.34.4
+    no overlaps
+  Azure (reserves 5 per subnet)
+    snet-edge            10.20.0.0/22     1019 usable  first usable 10.20.0.4
+    snet-app             10.20.16.0/20    4091 usable  first usable 10.20.16.4
+    snet-data            10.20.32.0/22    1019 usable  first usable 10.20.32.4
+    no overlaps
+  Google Cloud (reserves 4 per subnet)
+    edge-europe-west1    10.20.0.0/22     1020 usable  first usable 10.20.0.2
+    app-europe-west1     10.20.16.0/20    4092 usable  first usable 10.20.16.2
+    data-europe-west1    10.20.32.0/22    1020 usable  first usable 10.20.32.2
+    no overlaps
+
+4. The smallest subnet each cloud allows
+  AWS           /28: 16 addresses, 11 usable
+  Azure         /29:  8 addresses,  3 usable
+  Google Cloud  /29:  8 addresses,  4 usable</code></pre>
+<p>Three lessons are in that output. The acquired company's range collides with production EU, so it must be renumbered (or joined through NAT, which is painful) before any peering; finding this on paper costs nothing. AWS needs three times as many subnets for the same design, because a subnet cannot span zones. And reserved addresses matter for small subnets: a <code>/29</code> on Azure leaves only three usable addresses, which is why services such as Azure Bastion and Azure Firewall demand larger dedicated subnets. Try changing the acquired company's range or splitting the AWS application tier into <code>/21</code>s and run it again.</p>
+</li>
+<li>
+<p>Write the packet-filter simulator. It sends the same three packets (a request from the load balancer, the <code>api</code>'s reply, and an SSH probe from the internet) through a stateful filter and through stateless network ACLs, and finally shows how rule order decides the outcome. Save it as <code>fw.py</code>:</p>
+<pre class="code" data-lang="Python" data-file="fw.py"><code>"""Stateful and stateless packet filters in miniature. Standard library only.
+
+Stateful (AWS security groups, Azure NSGs, Google Cloud firewall rules): you write
+rules for new connections and replies are allowed automatically.
+Stateless (AWS network ACLs): every packet is checked against numbered rules in
+its own direction, first match wins, so replies need rules too.
+"""
+import ipaddress
+from collections import namedtuple
+
+Packet = namedtuple("Packet", "src sport dst dport")
+Rule = namedtuple("Rule", "number action cidr low high")
+
+
+def matches(ip, cidr):
+    return ipaddress.ip_address(ip) in ipaddress.ip_network(cidr)
+
+
+class StatefulFilter:
+    def __init__(self, inbound):
+        self.inbound = inbound            # (cidr, port) pairs allowed in
+        self.tracked = set()              # the connection table
+
+    def check(self, p, direction):
+        if direction == "out":
+            if (p.dst, p.dport, p.src, p.sport) in self.tracked:
+                return "ALLOW  reply to a tracked connection"
+            return "ALLOW  new outbound connection (default allow)"
+        for cidr, port in self.inbound:
+            if matches(p.src, cidr) and p.dport == port:
+                self.tracked.add((p.src, p.sport, p.dst, p.dport))
+                return f"ALLOW  inbound rule {cidr} port {port}, now tracked"
+        return "DENY   no inbound rule matches"
+
+
+class StatelessFilter:
+    def __init__(self, inbound, outbound):
+        self.rules = {"in": sorted(inbound), "out": sorted(outbound)}
+
+    def check(self, p, direction):
+        peer = p.src if direction == "in" else p.dst
+        for r in self.rules[direction]:
+            if matches(peer, r.cidr) and r.low &lt;= p.dport &lt;= r.high:
+                return f"{r.action.upper():&lt;6} rule {r.number} ({r.cidr} ports {r.low}-{r.high})"
+        return "DENY   default rule * (nothing matched)"
+
+
+LB, APP = "10.20.0.15", "10.20.16.25"
+traffic = [
+    ("request  LB to api:443   ", Packet(LB, 51544, APP, 443), "in"),
+    ("reply    api to LB:51544 ", Packet(APP, 443, LB, 51544), "out"),
+    ("SSH probe from internet  ", Packet("198.51.100.7", 40000, APP, 22), "in"),
+]
+
+
+def run(title, f):
+    print(title)
+    for label, p, direction in traffic:
+        print(f"  {label} {direction:&lt;3} {f.check(p, direction)}")
+    print()
+
+
+run("1. Stateful filter (security group, NSG, firewall rule): allow 443 from the edge subnet",
+    StatefulFilter(inbound=[("10.20.0.0/22", 443)]))
+
+run("2. Stateless network ACL: allow 443 in, allow 443 out",
+    StatelessFilter(inbound=[Rule(100, "allow", "10.20.0.0/22", 443, 443)],
+                    outbound=[Rule(100, "allow", "0.0.0.0/0", 443, 443)]))
+
+run("3. Stateless network ACL, fixed: replies go to ephemeral ports 1024-65535",
+    StatelessFilter(inbound=[Rule(100, "allow", "10.20.0.0/22", 443, 443)],
+                    outbound=[Rule(100, "allow", "0.0.0.0/0", 443, 443),
+                              Rule(110, "allow", "10.20.0.0/22", 1024, 65535)]))
+
+print("4. Order matters: a broad allow numbered before a deny wins")
+staging_ssh = Packet("10.40.1.9", 50000, APP, 22)
+for title, rules in (
+    ("allow 10.0.0.0/8 as rule 100, deny SSH as rule 110",
+     [Rule(100, "allow", "10.0.0.0/8", 0, 65535), Rule(110, "deny", "0.0.0.0/0", 22, 22)]),
+    ("deny SSH renumbered to rule 90",
+     [Rule(100, "allow", "10.0.0.0/8", 0, 65535), Rule(90, "deny", "0.0.0.0/0", 22, 22)]),
+):
+    print(f"  {title:&lt;52} SSH from staging: {StatelessFilter(rules, []).check(staging_ssh, 'in')}")</code></pre>
+<pre class="shell"><code>python3 fw.py</code></pre>
+<pre class="output"><code>1. Stateful filter (security group, NSG, firewall rule): allow 443 from the edge subnet
+  request  LB to api:443    in  ALLOW  inbound rule 10.20.0.0/22 port 443, now tracked
+  reply    api to LB:51544  out ALLOW  reply to a tracked connection
+  SSH probe from internet   in  DENY   no inbound rule matches
+
+2. Stateless network ACL: allow 443 in, allow 443 out
+  request  LB to api:443    in  ALLOW  rule 100 (10.20.0.0/22 ports 443-443)
+  reply    api to LB:51544  out DENY   default rule * (nothing matched)
+  SSH probe from internet   in  DENY   default rule * (nothing matched)
+
+3. Stateless network ACL, fixed: replies go to ephemeral ports 1024-65535
+  request  LB to api:443    in  ALLOW  rule 100 (10.20.0.0/22 ports 443-443)
+  reply    api to LB:51544  out ALLOW  rule 110 (10.20.0.0/22 ports 1024-65535)
+  SSH probe from internet   in  DENY   default rule * (nothing matched)
+
+4. Order matters: a broad allow numbered before a deny wins
+  allow 10.0.0.0/8 as rule 100, deny SSH as rule 110   SSH from staging: ALLOW  rule 100 (10.0.0.0/8 ports 0-65535)
+  deny SSH renumbered to rule 90                       SSH from staging: DENY   rule 90 (0.0.0.0/0 ports 22-22)</code></pre>
+<p>Case 2 is the outage from the stateful and stateless figure: the reply to port 51544 matches no outbound rule. Case 4 is how rule order catches people out: on AWS network ACLs and Azure NSGs the lowest number wins, so a broad allow numbered before a specific deny makes the deny useless. Security groups have no deny rules and no order, which is one reason they are easier to get right.</p>
+</li>
+<li>
+<p>Now the guardrail. Check your OpenTofu version (mocked providers need 1.8 or later) and create the module folders:</p>
+<pre class="shell"><code>tofu version
+mkdir -p web-sg/tests</code></pre>
+<pre class="output"><code>OpenTofu v1.13.11
+on darwin_arm64</code></pre>
+<p>Write the module. The provider version is pinned so your output matches the lab:</p>
+<pre class="code" data-lang="HCL" data-file="web-sg/versions.tf"><code>terraform {
+  required_version = "&gt;= 1.8.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "6.75.0"
+    }
+  }
+}</code></pre>
+<p>The variables are the module's contract. The second validation rule is the guardrail: no rule may expose port 22 (SSH), port 3389 (RDP) or all traffic (protocol <code>-1</code>) to <code>0.0.0.0/0</code> or <code>::/0</code>, including port ranges that merely contain 22 or 3389.</p>
+<pre class="code" data-lang="HCL" data-file="web-sg/variables.tf"><code>variable "name" {
+  description = "Security group name, for example shop-web."
+  type        = string
+}
+
+variable "vpc_id" {
+  description = "The VPC the security group belongs to."
+  type        = string
+}
+
+variable "ingress_rules" {
+  description = "Inbound rules, keyed by a short name."
+  type = map(object({
+    cidr        = string
+    from_port   = number
+    to_port     = number
+    protocol    = optional(string, "tcp")
+    description = string
+  }))
+
+  validation {
+    condition     = alltrue([for r in values(var.ingress_rules) : can(cidrhost(r.cidr, 0))])
+    error_message = "Every rule needs a valid CIDR block, such as 10.0.0.0/16."
+  }
+
+  validation {
+    condition = alltrue([
+      for r in values(var.ingress_rules) : !(
+        contains(["0.0.0.0/0", "::/0"], r.cidr) &amp;&amp;
+        (r.protocol == "-1" || anytrue([for port in [22, 3389] : r.from_port &lt;= port &amp;&amp; port &lt;= r.to_port]))
+      )
+    ])
+    error_message = "No rule may open SSH (22), RDP (3389) or all traffic to the whole internet. Use Session Manager, Azure Bastion or IAP instead."
+  }
+}</code></pre>
+<pre class="code" data-lang="HCL" data-file="web-sg/main.tf"><code>resource "aws_security_group" "this" {
+  name        = var.name
+  description = "Managed by the shop network module"
+  vpc_id      = var.vpc_id
+
+  tags = {
+    app = "shop"
+    env = "prod"
+  }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "this" {
+  for_each = var.ingress_rules
+
+  security_group_id = aws_security_group.this.id
+  description       = each.value.description
+  ip_protocol       = each.value.protocol
+  from_port         = each.value.protocol == "-1" ? null : each.value.from_port
+  to_port           = each.value.protocol == "-1" ? null : each.value.to_port
+  cidr_ipv4         = strcontains(each.value.cidr, ":") ? null : each.value.cidr
+  cidr_ipv6         = strcontains(each.value.cidr, ":") ? each.value.cidr : null
+}</code></pre>
+<pre class="code" data-lang="HCL" data-file="web-sg/outputs.tf"><code>output "security_group_id" {
+  value = aws_security_group.this.id
+}
+
+output "open_to_internet" {
+  description = "Names of the rules anyone on the internet can reach, for review."
+  value       = sort([for name, r in var.ingress_rules : name if contains(["0.0.0.0/0", "::/0"], r.cidr)])
+}</code></pre>
+<p>The tests run against <code>mock_provider "aws"</code>, a fake AWS provider that invents values for computed attributes and never calls AWS. The first run applies an acceptable configuration (HTTPS from anywhere, SSH only from the hub) and checks the result; the other four feed in dangerous rules and pass only if validation rejects them:</p>
+<pre class="code" data-lang="HCL" data-file="web-sg/tests/web_sg.tftest.hcl"><code># No credentials and no cloud calls: OpenTofu replaces the AWS provider with a fake.
+mock_provider "aws" {}
+
+variables {
+  name   = "shop-web"
+  vpc_id = "vpc-0123456789abcdef0"
+  ingress_rules = {
+    https        = { cidr = "0.0.0.0/0", from_port = 443, to_port = 443, description = "HTTPS from the internet" }
+    ssh_from_hub = { cidr = "10.0.0.0/16", from_port = 22, to_port = 22, description = "SSH from the hub bastion subnet" }
+  }
+}
+
+run "allowed_rules_are_created" {
+  command = apply
+
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.this) == 2
+    error_message = "Expected one rule per entry in ingress_rules."
+  }
+
+  assert {
+    condition = alltrue([
+      for r in aws_vpc_security_group_ingress_rule.this :
+      !(r.cidr_ipv4 == "0.0.0.0/0" &amp;&amp; r.from_port &lt;= 22 &amp;&amp; 22 &lt;= r.to_port)
+    ])
+    error_message = "A rule opens SSH to the world."
+  }
+
+  assert {
+    condition     = output.open_to_internet == tolist(["https"])
+    error_message = "Only the HTTPS rule should be reachable from the internet."
+  }
+}
+
+run "rejects_ssh_from_the_world" {
+  command = plan
+
+  variables {
+    ingress_rules = {
+      ssh = { cidr = "0.0.0.0/0", from_port = 22, to_port = 22, description = "temporary, I promise" }
+    }
+  }
+
+  expect_failures = [var.ingress_rules]
+}
+
+run "rejects_rdp_from_any_ipv6_address" {
+  command = plan
+
+  variables {
+    ingress_rules = {
+      rdp = { cidr = "::/0", from_port = 3389, to_port = 3389, description = "remote desktop" }
+    }
+  }
+
+  expect_failures = [var.ingress_rules]
+}
+
+run "rejects_a_port_range_that_hides_ssh" {
+  command = plan
+
+  variables {
+    ingress_rules = {
+      low_ports = { cidr = "0.0.0.0/0", from_port = 1, to_port = 1024, description = "all the low ports" }
+    }
+  }
+
+  expect_failures = [var.ingress_rules]
+}
+
+run "rejects_all_traffic_from_the_world" {
+  command = plan
+
+  variables {
+    ingress_rules = {
+      everything = { cidr = "0.0.0.0/0", from_port = 0, to_port = 0, protocol = "-1", description = "debugging" }
+    }
+  }
+
+  expect_failures = [var.ingress_rules]
+}</code></pre>
+</li>
+<li>
+<p>Initialise the module (this downloads the AWS provider, the slow step), validate it and run the tests:</p>
+<pre class="shell"><code>tofu -chdir=web-sg init
+tofu -chdir=web-sg validate
+tofu -chdir=web-sg test</code></pre>
+<pre class="output"><code>Initializing the backend...
+
+Initializing provider plugins...
+- Finding hashicorp/aws versions matching "6.75.0"...
+- Installing hashicorp/aws v6.75.0...
+- Installed hashicorp/aws v6.75.0 (signed, key ID 0C0AF313E5FD9F80)
+...
+OpenTofu has been successfully initialized!
+...
+Success! The configuration is valid.
+
+tests/web_sg.tftest.hcl... pass
+  run "allowed_rules_are_created"... pass
+  run "rejects_ssh_from_the_world"... pass
+  run "rejects_rdp_from_any_ipv6_address"... pass
+  run "rejects_a_port_range_that_hides_ssh"... pass
+  run "rejects_all_traffic_from_the_world"... pass
+
+Success! 5 passed, 0 failed.</code></pre>
+<p>One detail in the first run is worth knowing: the output is a <em>list</em> of strings, so the test compares it with <code>tolist(["https"])</code>. Comparing it with the tuple <code>["https"]</code> fails even though both print the same, a common surprise in OpenTofu and Terraform tests.</p>
+</li>
+<li>
+<p>Play a developer under pressure who opens SSH to the world "just for a quick fix". Add a test file that uses the module that way, without expecting a failure, and run the tests:</p>
+<pre class="code" data-lang="HCL" data-file="web-sg/tests/oops.tftest.hcl"><code>mock_provider "aws" {}
+
+run "developer_opens_ssh_for_a_quick_fix" {
+  command = plan
+
+  variables {
+    name   = "shop-web"
+    vpc_id = "vpc-0123456789abcdef0"
+    ingress_rules = {
+      https = { cidr = "0.0.0.0/0", from_port = 443, to_port = 443, description = "HTTPS from the internet" }
+      ssh   = { cidr = "0.0.0.0/0", from_port = 22, to_port = 22, description = "quick fix" }
+    }
+  }
+}</code></pre>
+<pre class="shell"><code>tofu -chdir=web-sg test</code></pre>
+<pre class="output"><code>tests/oops.tftest.hcl... fail
+  run "developer_opens_ssh_for_a_quick_fix"... fail
+
+Error: Invalid value for variable
+
+  on variables.tf line 11:
+  11: variable "ingress_rules" {
+    ├────────────────
+    │ var.ingress_rules is map of object with 2 elements
+
+No rule may open SSH (22), RDP (3389) or all traffic to the whole internet.
+Use Session Manager, Azure Bastion or IAP instead.
+
+This was checked by the validation rule at variables.tf:26,3-13.
+tests/web_sg.tftest.hcl... pass
+  run "allowed_rules_are_created"... pass
+  run "rejects_ssh_from_the_world"... pass
+  run "rejects_rdp_from_any_ipv6_address"... pass
+  run "rejects_a_port_range_that_hides_ssh"... pass
+  run "rejects_all_traffic_from_the_world"... pass
+
+Failure! 5 passed, 1 failed.</code></pre>
+<p>The developer sees the reason and the alternative before anything reaches a cloud, and <code>tofu test</code> exits with a non-zero status, which fails the pull request's CI job. A module validation is the first line; organisation-wide guardrails (AWS Config rules and SCPs, Azure Policy, hierarchical firewall policies) are the second, for anything created outside the module. Remove the file to make the suite green again:</p>
+<pre class="shell"><code>rm web-sg/tests/oops.tftest.hcl
+tofu -chdir=web-sg test</code></pre>
+<pre class="output"><code>...
+Success! 5 passed, 0 failed.</code></pre>
+</li>
+<li>
+<p><strong>Optional, needs an account.</strong> The same question, asked of a real estate: which rules already open SSH to the world? These commands only read configuration, create nothing and cost nothing, so there is nothing to clean up. Each lists candidates to review (on AWS the two filters can match different rules of the same group).</p>
+<pre class="shell"><code>aws ec2 describe-security-groups --filters Name=ip-permission.from-port,Values=22 Name=ip-permission.cidr,Values=0.0.0.0/0 --query 'SecurityGroups[].[GroupId,GroupName,VpcId]' --output table
+az network nsg list --query "[].securityRules[?direction=='Inbound' &amp;&amp; access=='Allow' &amp;&amp; destinationPortRange=='22'][].{rule:name, source:sourceAddressPrefix}" --output table
+gcloud compute firewall-rules list --filter="direction=INGRESS AND sourceRanges:0.0.0.0/0 AND allowed[].ports:22" --format="table(name,network,sourceRanges.list())"</code></pre>
+</li>
+<li>
+<p>Clean up. Everything ran locally; removing the folder also removes the downloaded provider:</p>
+<pre class="shell"><code>cd ~
+rm -rf ~/cloud-labs/04</code></pre>
+</li>
+</ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>python3 plan.py</code></td><td>Check the shop's networks for overlaps and plan subnets with usable addresses per cloud.</td></tr>
+    <tr><td><code>python3 fw.py</code></td><td>Send the same packets through stateful and stateless filters and compare the decisions.</td></tr>
+    <tr><td><code>tofu version</code></td><td>Show the OpenTofu version; mocked providers need 1.8 or later.</td></tr>
+    <tr><td><code>tofu -chdir=web-sg init</code></td><td>Download the module's providers and prepare its folder.</td></tr>
+    <tr><td><code>tofu -chdir=web-sg validate</code></td><td>Check the module's syntax and consistency without credentials.</td></tr>
+    <tr><td><code>tofu -chdir=web-sg test</code></td><td>Run the module's tests against the mocked AWS provider.</td></tr>
+    <tr><td><code>mock_provider "aws" {}</code></td><td>In a test file: replace the AWS provider with a fake that never calls AWS.</td></tr>
+    <tr><td><code>expect_failures = [var.ingress_rules]</code></td><td>In a run block: pass only if this variable's validation rejects the input.</td></tr>
+    <tr><td><code>aws ec2 describe-security-groups --filters Name=ip-permission.from-port,Values=22 Name=ip-permission.cidr,Values=0.0.0.0/0</code></td><td>Optional, read-only: list security groups that may open SSH to the world.</td></tr>
+    <tr><td><code>az network nsg list --query "[].securityRules[?destinationPortRange=='22'][]" --output table</code></td><td>Optional, read-only: list NSG rules for port 22 across a subscription.</td></tr>
+    <tr><td><code>gcloud compute firewall-rules list --filter="sourceRanges:0.0.0.0/0 AND allowed[].ports:22"</code></td><td>Optional, read-only: list firewall rules that open SSH to the world.</td></tr>
+    <tr><td><code>aws ec2 create-vpc --cidr-block 10.20.0.0/16</code></td><td>Real cloud: create a regional VPC with the production EU range.</td></tr>
+    <tr><td><code>az network vnet create --name vnet-shop-prod-weu --resource-group rg-shop-prod-weu --address-prefixes 10.20.0.0/16</code></td><td>Real cloud: create the equivalent Azure VNet.</td></tr>
+    <tr><td><code>gcloud compute networks create shop-vpc --subnet-mode=custom</code></td><td>Real cloud: create a global VPC network with no automatic subnets.</td></tr>
+    <tr><td><code>gcloud compute networks subnets create app-europe-west1 --network=shop-vpc --region=europe-west1 --range=10.20.16.0/20</code></td><td>Real cloud: add a regional subnet to the global network.</td></tr>
+    <tr><td><code>aws ssm start-session --target i-0123456789abcdef0</code></td><td>Real cloud: open a shell on an EC2 instance through Session Manager, no open ports.</td></tr>
+    <tr><td><code>gcloud compute ssh web-1 --zone=europe-west1-b --tunnel-through-iap</code></td><td>Real cloud: SSH to a VM without a public IP through Identity-Aware Proxy.</td></tr>
+    <tr><td><code>rm -rf ~/cloud-labs/04</code></td><td>Remove the lab folder and the downloaded provider.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A team moving from Azure to AWS creates one subnet per tier, as they always did, and finds that every instance of their "highly available" application is in the same availability zone. What happened?</summary>
+  <div><p>On Azure (and Google Cloud) a subnet spans all the zones of its region, so one subnet per tier is normal and VMs are spread by choosing zones. On AWS a subnet lives in exactly one availability zone, so one subnet per tier puts the whole tier in one zone. The fix is one subnet per tier per zone (the lab's <code>app-a</code>, <code>app-b</code>, <code>app-c</code>) and Auto Scaling groups, load balancers and node groups that use all three.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>On Google Cloud, VMs in <code>europe-west1</code> and <code>us-east1</code> talk to each other with no peering. What should a network team be careful about with a global VPC?</summary>
+  <div><p>The blast radius. Routes and firewall rules belong to the whole network, so a rule meant for one region applies in every region unless it is targeted by service account, secure tag or source range, and a mistake spreads everywhere at once. Many organisations therefore use a separate network per environment (production, staging), shared from a host project with Shared VPC, and hierarchical firewall policies for rules that must hold everywhere. Traffic between regions is still billed as inter-region traffic even without peering.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>After someone adds an AWS network ACL with "inbound 100: allow TCP 443" and "outbound 100: allow TCP 443", the website stops responding although the security groups are unchanged. Why, and what is the fix?</summary>
+  <div><p>Network ACLs are stateless: the reply from the server travels from port 443 to the client's ephemeral port (for example 51544), and no outbound rule allows destination ports in that range, so the default rule drops it. Add an outbound rule allowing TCP 1024 to 65535 to the clients' range (and, for connections the servers start themselves, an inbound rule for the ephemeral range). Security groups, Azure NSGs and Google Cloud firewall rules are stateful and would not have this problem.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Production EU is peered with the hub, and the hub with staging. A service in production still cannot reach staging. Why, and how do the three clouds solve it properly?</summary>
+  <div><p>Peering is not transitive: a peering connection carries traffic only between the two networks it joins. To route spoke to spoke you need a router in the hub: AWS Transit Gateway (or Cloud WAN), an Azure hub VNet with Azure Firewall or a network virtual appliance and user-defined routes in the spokes (or Azure Virtual WAN), or Google Cloud's Network Connectivity Center with VPC spokes. Routing through the hub firewall also lets you decide which spoke may talk to which. Peering the spokes directly works but does not scale and bypasses central inspection.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>You created a private endpoint for an Azure SQL database and disabled public network access, and now the application cannot connect at all. What is the most likely cause, and how do you check?</summary>
+  <div><p>DNS. The application still resolves the server's name to the public address, which now refuses connections, because the private DNS zone (<code>privatelink.database.windows.net</code>) is missing, not linked to the application's VNet, or not used by the DNS servers the application asks (custom DNS servers, a data centre resolver, another spoke). Run <code>nslookup</code> for the server name from the application's network: it should return the private endpoint's private address. Fix the zone link or forwarders (Azure DNS Private Resolver in the hub), then try again.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>Which load balancer would you choose on each cloud for (a) a global HTTPS storefront with caching and a WAF, and (b) an internal TCP service in one region?</summary>
+  <div><p>(a) The global layer 7 edge: Amazon CloudFront with AWS WAF in front of a regional Application Load Balancer; Azure Front Door Premium with WAF in front of the regional backends; on Google Cloud the global external Application Load Balancer with Cloud CDN and Cloud Armor. (b) A regional, internal layer 4 balancer: an internal Network Load Balancer on AWS, an internal Standard Azure Load Balancer, and an internal passthrough Network Load Balancer on Google Cloud.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>An attacker finds the address of the shop's origin load balancer and sends requests to it directly, bypassing the CDN and its WAF. How do you stop that on each cloud?</summary>
+  <div><p>Make the origin accept traffic only from the edge. On AWS, use CloudFront VPC origins so the load balancer can be internal, or allow only the CloudFront managed prefix list in its security group (and optionally check a secret header). On Azure, use Front Door Premium with Private Link to the origin, or allow only the <code>AzureFrontDoor.Backend</code> service tag and reject requests whose <code>X-Azure-FDID</code> header is not your Front Door's ID. On Google Cloud, put backends behind the global load balancer with Cloud Armor, give them no external addresses, and allow only Google's load balancer and health-check ranges in the firewall.</p></div>
+</details>
+
+<details class="quiz">
+  <summary>The monthly bill shows NAT gateway charges larger than the cluster behind it. Where is the traffic probably coming from, and what reduces it?</summary>
+  <div><p>NAT is billed per hour and per gigabyte processed, so large flows to object storage, container registries, logging endpoints or other cloud APIs through NAT add up. Send them privately instead: S3 and DynamoDB gateway endpoints and interface endpoints for ECR and CloudWatch on AWS, private endpoints or service endpoints on Azure, Private Google Access or Private Service Connect on Google Cloud. Pull images from a registry in the same region, and on AWS keep a NAT gateway per zone so instances do not pay for cross-zone traffic to reach it.</p></div>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+<ul class="takeaways">
+  <li>The building blocks are the same everywhere: a private address space, subnets, route tables, gateways and stateful filters. Their scope is not: AWS VPCs and Azure VNets are regional, Google Cloud VPC networks are global; AWS subnets are zonal, Azure and Google Cloud subnets span zones.</li>
+  <li>Plan the whole address space once, with no overlaps between environments, regions and the data centre, and remember the reserved addresses: 5 per subnet on AWS and Azure, 4 on Google Cloud.</li>
+  <li>Keep servers in private subnets; give them outbound access through NAT (or better, a firewall) and reach platform services through gateway endpoints, private endpoints or Private Google Access. Azure's new VNets are private by default since the API versions after 31 March 2026.</li>
+  <li>Security groups, NSGs and Google Cloud firewall rules are stateful; AWS network ACLs are stateless and need rules in both directions, including ephemeral ports. Write rules by role (security group references, ASGs, service accounts and tags), not by address.</li>
+  <li>Peering is not transitive. Beyond a few networks, use hub and spoke with a central firewall: Transit Gateway or Cloud WAN, a hub VNet or Virtual WAN, Network Connectivity Center. Azure designs in depth are in <a href="11-azure-network-architectures.html">Network architectures in depth, on Azure</a>.</li>
+  <li>Private endpoints (PrivateLink, Private Link, Private Service Connect) take managed services off the internet, but only work with the right private DNS; then disable public network access and enforce it with policy.</li>
+  <li>Use dedicated links (Direct Connect, ExpressRoute, Cloud Interconnect) for steady hybrid traffic, VPN as backup, always in pairs, and encrypt where policy requires it.</li>
+  <li>Choose load balancers by layer and scope; the global layer 7 edge (CloudFront, Front Door, the global external Application Load Balancer) is where CDN, TLS, WAF and DDoS protection meet. Lock origins so only the edge can reach them.</li>
+  <li>Tune WAF managed rules before blocking, rate-limit logins and searches, and buy advanced DDoS protection for revenue-critical endpoints.</li>
+  <li>Never open SSH or RDP to the internet: use Session Manager, Azure Bastion or IAP, and zero-trust access for internal applications.</li>
+  <li>Turn flow logs on from day one (VNet flow logs on Azure: NSG flow logs retire on 30 September 2027) and use the reachability tools to find which route or rule breaks a path.</li>
+  <li>Test network guardrails before deployment: a module validation and a <code>tofu test</code> with a mocked provider catch "SSH open to the world" in a pull request, with organisation-wide policies as the second line.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>
