@@ -97,6 +97,18 @@ def main():
         entries.extend(index_page(page, "system-design/" + page.name))
     for page in sorted((ROOT / "databases").glob("*.html")):
         entries.extend(index_page(page, "databases/" + page.name))
+    for page in sorted((ROOT / "platform-engineering").glob("*.html")):
+        entries.extend(index_page(page, "platform-engineering/" + page.name))
+    for page in sorted((ROOT / "architecture").glob("*.html")):
+        entries.extend(index_page(page, "architecture/" + page.name))
+    for page in sorted((ROOT / "cloud").glob("*.html")):
+        entries.extend(index_page(page, "cloud/" + page.name))
+    for page in sorted((ROOT / "ai").glob("*.html")):
+        entries.extend(index_page(page, "ai/" + page.name))
+    for page in sorted((ROOT / "leadership").glob("*.html")):
+        entries.extend(index_page(page, "leadership/" + page.name))
+    for page in sorted((ROOT / "lifecycle").glob("*.html")):
+        entries.extend(index_page(page, "lifecycle/" + page.name))
     for page in sorted((ROOT / "cncf").glob("*.html")):
         entries.extend(index_page(page, "cncf/" + page.name))
     commands = ROOT / "commands.html"

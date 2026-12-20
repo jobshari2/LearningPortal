@@ -16,8 +16,10 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "met
 PRE_CLASSES = {"shell", "yaml", "output", "code", "diagram"}
 SITE_JS = (ROOT / "assets" / "js" / "site.js").read_text(encoding="utf-8")
 # Track folders and the planned module files in each, read from the course map in site.js.
-TRACK_DIRS = {"modules": "MODULES", "security": "SEC_MODULES", "apis": "API_MODULES", "system-design": "SD_MODULES", "databases": "DB_MODULES"}
-TRACK_IDS = {"modules": "kubernetes", "security": "security", "apis": "apis", "system-design": "system-design", "databases": "databases"}
+TRACK_DIRS = {"modules": "MODULES", "security": "SEC_MODULES", "apis": "API_MODULES", "system-design": "SD_MODULES", "databases": "DB_MODULES",
+              "platform-engineering": "PE_MODULES", "architecture": "ARCH_MODULES", "cloud": "CL_MODULES", "ai": "AI_MODULES", "leadership": "LD_MODULES", "lifecycle": "LC_MODULES"}
+TRACK_IDS = {"modules": "kubernetes", "security": "security", "apis": "apis", "system-design": "system-design", "databases": "databases",
+             "platform-engineering": "platform-engineering", "architecture": "architecture", "cloud": "cloud", "ai": "ai", "leadership": "leadership", "lifecycle": "lifecycle"}
 
 
 def planned(var):
@@ -30,7 +32,7 @@ MODULE_FILES = PLANNED["modules"]
 ICONS = set(re.findall(r"^    ([a-z]+): '<", SITE_JS.split("var ICON_PATHS = {")[1].split("};")[0], re.M))
 PLAYGROUNDS = set(re.findall(r"^  PLAY\.([a-z]+) = ", (ROOT / "assets" / "js" / "playgrounds.js").read_text(encoding="utf-8"), re.M)) \
     if (ROOT / "assets" / "js" / "playgrounds.js").exists() else set()
-REFERENCE_PAGES = {"toolkit.html", "catalog.html"}
+REFERENCE_PAGES = {"toolkit.html", "catalog.html", "toolbox.html", "services.html", "security-checklist.html", "models.html"}
 
 
 def link_ok(path, href):
@@ -248,8 +250,15 @@ def main(argv):
         sorted((ROOT / "modules").glob("*.html")) + sorted((ROOT / "security").glob("*.html")) + sorted((ROOT / "apis").glob("*.html"))
         + sorted((ROOT / "system-design").glob("*.html"))
         + sorted((ROOT / "databases").glob("*.html"))
+        + sorted((ROOT / "platform-engineering").glob("*.html"))
+        + sorted((ROOT / "architecture").glob("*.html"))
+        + sorted((ROOT / "cloud").glob("*.html"))
+        + sorted((ROOT / "ai").glob("*.html"))
+        + sorted((ROOT / "leadership").glob("*.html"))
+        + sorted((ROOT / "lifecycle").glob("*.html"))
         + sorted((ROOT / "cncf").glob("*.html"))
-        + [ROOT / "index.html", ROOT / "kubernetes.html", ROOT / "security.html", ROOT / "apis.html", ROOT / "system-design.html", ROOT / "databases.html", ROOT / "commands.html"])
+        + [ROOT / "index.html", ROOT / "kubernetes.html", ROOT / "security.html", ROOT / "apis.html", ROOT / "system-design.html", ROOT / "databases.html",
+           ROOT / "platform-engineering.html", ROOT / "architecture.html", ROOT / "cloud.html", ROOT / "ai.html", ROOT / "leadership.html", ROOT / "lifecycle.html", ROOT / "commands.html"])
     failed = 0
     for p in paths:
         if not p.exists():
