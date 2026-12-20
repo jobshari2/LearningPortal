@@ -1,0 +1,1324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Troubleshooting | Kubernetes | Field Guide</title>
+<meta name="description" content="A repeatable method for troubleshooting Kubernetes, the core kubectl toolkit, and diagnosis and fixes for Pending, ImagePullBackOff, CrashLoopBackOff, OOMKilled, unreachable Services, DNS, NotReady nodes, RBAC errors and control plane failures.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="troubleshooting">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">21</p>
+  <h1>Troubleshooting</h1>
+  <p class="plate-lede">A repeatable method for finding out why something is broken, the handful of commands that reveal almost every cause, and a field manual for each symptom you will meet.</p>
+</header>
+
+<p class="lede">Kubernetes is a stack of controllers, each turning one object into another: a Deployment into a ReplicaSet, a ReplicaSet into Pods, a Pod into containers on a node, a Service into endpoints. When something breaks, one link in that chain has stopped, and it almost always says why in a status field, an event or a log line. Troubleshooting is the skill of finding that link quickly instead of guessing.</p>
+
+<h2 id="method">A repeatable method</h2>
+
+<p>Experienced operators are not faster because they know more error messages. They are faster because they follow the same loop every time, never change two things at once, and never skip the step where they prove the fix worked.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 160" role="img" aria-labelledby="ts-loop-title ts-loop-desc">
+  <title id="ts-loop-title">The troubleshooting loop</title>
+  <desc id="ts-loop-desc">Five boxes in a row: observe, hypothesise, test, fix and verify, connected by arrows. A dashed arrow returns from verify to observe for when the symptom is not gone.</desc>
+  <rect class="k-box" x="10" y="30" width="120" height="66" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="70" y="60">Observe</text>
+  <text class="k-t-sm k-t-c" x="70" y="80">gather facts</text>
+  <rect class="k-box" x="155" y="30" width="120" height="66" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="215" y="60">Hypothesise</text>
+  <text class="k-t-sm k-t-c" x="215" y="80">one likely cause</text>
+  <rect class="k-box" x="300" y="30" width="120" height="66" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="60">Test</text>
+  <text class="k-t-sm k-t-c" x="360" y="80">prove or disprove</text>
+  <rect class="k-box" x="445" y="30" width="120" height="66" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="505" y="60">Fix</text>
+  <text class="k-t-sm k-t-c" x="505" y="80">smallest change</text>
+  <rect class="k-pod" x="590" y="30" width="120" height="66" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="650" y="60">Verify</text>
+  <text class="k-t-sm k-t-c" x="650" y="80">symptom gone?</text>
+  <path class="k-line" d="M130 63 H153" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M275 63 H298" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M420 63 H443" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M565 63 H588" marker-end="url(#k-arrow)"/>
+  <path class="k-line-bad k-dash" d="M650 96 C 650 140, 70 140, 70 99" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c k-t-bad" x="360" y="152">not fixed? go back with the new facts</text>
+</svg>
+<figcaption>The loop never ends at Fix. A change that "should" have worked is only a new hypothesis until Verify says the symptom is gone.</figcaption>
+</figure>
+
+<dl class="terms">
+  <dt>Observe</dt>
+  <dd>Collect facts before touching anything: the exact STATUS and RESTARTS, events, the last log lines, what changed recently (a rollout, a new ConfigMap, a node upgrade). Copy exact error messages; paraphrased errors lose the detail that matters.</dd>
+  <dt>Hypothesise</dt>
+  <dd>Pick the single most likely cause that explains <em>all</em> the facts. "The image tag does not exist" explains <code>ErrImagePull</code> with a <code>not found</code> event; "the network is flaky" does not.</dd>
+  <dt>Test</dt>
+  <dd>Find a cheap check that would prove the hypothesis wrong: pull the image by hand, <code>curl</code> the Pod IP directly, run <code>kubectl auth can-i</code>. A test that cannot fail tells you nothing.</dd>
+  <dt>Fix</dt>
+  <dd>Make the smallest change that addresses the cause, preferably in the manifest in Git rather than with <code>kubectl edit</code>, so the fix survives the next deploy.</dd>
+  <dt>Verify</dt>
+  <dd>Watch the original symptom disappear (<code>kubectl get pods -w</code>, a successful request) and make sure you did not create a new one.</dd>
+</dl>
+
+<h3 id="symptom-down">Work from the symptom down</h3>
+
+<p>Start at the object the user is complaining about and follow ownership down the chain. Each layer either works or tells you, in its status and events, why it cannot produce the next layer. Stop at the first layer that is unhappy; everything below it is usually a consequence.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="ts-layers-title ts-layers-desc">
+  <title id="ts-layers-title">Troubleshooting layers from Deployment to network</title>
+  <desc id="ts-layers-desc">Six stacked layers, Deployment, ReplicaSet, Pod, Container, Node and Network, each with the first command to run and the question to answer at that layer.</desc>
+  <rect class="k-svc" x="20" y="20" width="300" height="40" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="45">Deployment</text>
+  <text class="k-t-sm k-t-mono k-t-e" x="306" y="45">rollout status deploy/web</text>
+  <text class="k-t-sm" x="345" y="45">Desired versus available replicas? Rollout stuck?</text>
+  <rect class="k-box" x="20" y="70" width="300" height="40" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="95">ReplicaSet</text>
+  <text class="k-t-sm k-t-mono k-t-e" x="306" y="95">describe rs</text>
+  <text class="k-t-sm" x="345" y="95">Could it create Pods? Quota or admission errors?</text>
+  <rect class="k-pod" x="20" y="120" width="300" height="40" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="145">Pod</text>
+  <text class="k-t-sm k-t-mono k-t-e" x="306" y="145">describe pod</text>
+  <text class="k-t-sm" x="345" y="145">Scheduled? Image pulled? What do the events say?</text>
+  <rect class="k-ctr" x="20" y="170" width="300" height="40" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="195">Container</text>
+  <text class="k-t-sm k-t-mono k-t-e" x="306" y="195">logs --previous</text>
+  <text class="k-t-sm" x="345" y="195">Exit code, reason, last log lines, probe results?</text>
+  <rect class="k-node" x="20" y="220" width="300" height="40" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="245">Node</text>
+  <text class="k-t-sm k-t-mono k-t-e" x="306" y="245">describe node</text>
+  <text class="k-t-sm" x="345" y="245">Ready? Pressure conditions? kubelet and runtime up?</text>
+  <rect class="k-store" x="20" y="270" width="300" height="40" rx="8"/>
+  <text class="k-t k-t-b" x="36" y="295">Network</text>
+  <text class="k-t-sm k-t-mono k-t-e" x="306" y="295">get endpointslices</text>
+  <text class="k-t-sm" x="345" y="295">DNS, Service selector, endpoints, NetworkPolicy?</text>
+</svg>
+<figcaption>Walk down the stack and stop at the first layer whose status or events explain the symptom. A Deployment with 0 available replicas is a symptom; the cause lives lower down.</figcaption>
+</figure>
+
+<div class="callout tip">
+  <strong>Ask "what changed?" first</strong>
+  <p>Most incidents follow a change. <code>kubectl rollout history deploy/web</code>, the age of the newest ReplicaSet, recent events and your Git or CI history often point straight at the culprit. If a rollout caused it, <code>kubectl rollout undo</code> restores service while you investigate calmly.</p>
+</div>
+
+<h2 id="triage">Triage in one minute</h2>
+
+<p>The STATUS column of <code>kubectl get pods</code> is your entry point. Each value points to a different branch of investigation and a different first command. The walkthrough below follows each branch.</p>
+
+<figure class="anim" data-autoplay data-interval="3200">
+<figcaption class="anim-title">Pod not working? Follow the STATUS column</figcaption>
+<svg viewBox="0 0 720 400" role="img" aria-labelledby="ts-tree-title">
+  <title id="ts-tree-title">Decision tree from Pod status to first command and likely cause</title>
+  <g data-hl="1">
+    <rect class="k-box" x="250" y="16" width="220" height="46" rx="10"/>
+    <text class="k-t k-t-b k-t-c k-t-mono" x="360" y="36">kubectl get pods</text>
+    <text class="k-t-sm k-t-c" x="360" y="54">read STATUS and RESTARTS</text>
+  </g>
+  <path class="k-line" d="M360 62 L92 98" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M360 62 L272 98" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M360 62 L448 98" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M360 62 L628 98" marker-end="url(#k-arrow)"/>
+  <path class="k-line-helm" d="M360 62 L92 98" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <path class="k-line-helm" d="M360 62 L272 98" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line-helm" d="M360 62 L448 98" marker-end="url(#k-arrow-helm)" data-show="4"/>
+  <path class="k-line-helm" d="M360 62 L628 98" marker-end="url(#k-arrow-helm)" data-show="5"/>
+
+  <g data-hl="2">
+    <rect class="k-box" x="10" y="100" width="160" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="90" y="127">Pending</text>
+  </g>
+  <g data-hl="3">
+    <rect class="k-pod-bad" x="190" y="100" width="160" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="270" y="127">ImagePullBackOff</text>
+  </g>
+  <g data-hl="4">
+    <rect class="k-pod-bad" x="370" y="100" width="160" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="450" y="127">CrashLoopBackOff</text>
+  </g>
+  <g data-hl="5">
+    <rect class="k-pod-new" x="550" y="100" width="160" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="630" y="127">Running, not Ready</text>
+  </g>
+
+  <g data-show="2-" data-hl="2">
+    <path class="k-line" d="M90 144 V174" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="10" y="176" width="160" height="50" rx="8"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="90" y="197">kubectl describe pod</text>
+    <text class="k-t-sm k-t-c" x="90" y="215">FailedScheduling event</text>
+    <path class="k-line" d="M90 226 V250" marker-end="url(#k-arrow)"/>
+    <rect class="k-ghost" x="10" y="252" width="160" height="62" rx="8"/>
+    <text class="k-t-sm k-t-c" x="90" y="276">no room, taint, affinity</text>
+    <text class="k-t-sm k-t-c" x="90" y="296">unbound PVC, quota</text>
+  </g>
+  <g data-show="3-" data-hl="3">
+    <path class="k-line" d="M270 144 V174" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="190" y="176" width="160" height="50" rx="8"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="270" y="197">kubectl describe pod</text>
+    <text class="k-t-sm k-t-c" x="270" y="215">"Failed to pull image"</text>
+    <path class="k-line" d="M270 226 V250" marker-end="url(#k-arrow)"/>
+    <rect class="k-ghost" x="190" y="252" width="160" height="62" rx="8"/>
+    <text class="k-t-sm k-t-c" x="270" y="276">typo or missing tag</text>
+    <text class="k-t-sm k-t-c" x="270" y="296">registry auth, arch</text>
+  </g>
+  <g data-show="4-" data-hl="4">
+    <path class="k-line" d="M450 144 V174" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="370" y="176" width="160" height="50" rx="8"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="450" y="197">logs POD --previous</text>
+    <text class="k-t-sm k-t-c" x="450" y="215">plus exit code</text>
+    <path class="k-line" d="M450 226 V250" marker-end="url(#k-arrow)"/>
+    <rect class="k-ghost" x="370" y="252" width="160" height="62" rx="8"/>
+    <text class="k-t-sm k-t-c" x="450" y="276">app error, bad args</text>
+    <text class="k-t-sm k-t-c" x="450" y="296">missing config, OOM</text>
+  </g>
+  <g data-show="5-" data-hl="5">
+    <path class="k-line" d="M630 144 V174" marker-end="url(#k-arrow)"/>
+    <rect class="k-box" x="550" y="176" width="160" height="50" rx="8"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="630" y="197">kubectl describe pod</text>
+    <text class="k-t-sm k-t-c" x="630" y="215">"Readiness probe failed"</text>
+    <path class="k-line" d="M630 226 V250" marker-end="url(#k-arrow)"/>
+    <rect class="k-ghost" x="550" y="252" width="160" height="62" rx="8"/>
+    <text class="k-t-sm k-t-c" x="630" y="276">wrong probe path/port</text>
+    <text class="k-t-sm k-t-c" x="630" y="296">dependency down</text>
+  </g>
+
+  <g data-show="6" data-hl="6">
+    <rect class="k-pod" x="10" y="340" width="700" height="44" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="367">Fix one thing, then verify: kubectl get pods -w</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Start with <code>kubectl get pods</code> (add <code>-o wide</code> to see nodes). The STATUS column and the RESTARTS count decide which branch you take.</li>
+  <li><strong>Pending</strong>: the Pod has no node yet, so there are no containers and no logs. Read the <code>FailedScheduling</code> event in <code>kubectl describe pod</code>; it says exactly which filter rejected each node.</li>
+  <li><strong>ErrImagePull / ImagePullBackOff</strong>: the node could not fetch the image. The event quotes the registry's answer: <code>not found</code> means a wrong name or tag, <code>401</code>/<code>403</code> means credentials, <code>no matching manifest</code> means the wrong CPU architecture.</li>
+  <li><strong>CrashLoopBackOff</strong>: the container starts and exits, repeatedly. The cause is in <code>kubectl logs POD --previous</code> and in the last state's exit code: 1 is an app error, 137 is a kill (often OOM), 127 a missing command.</li>
+  <li><strong>Running but 0/1 Ready</strong>: the process is up but its readiness probe fails, so the Pod gets no Service traffic. The probe failure event shows the status code or timeout.</li>
+  <li>Make one change, then watch the Pod reach <code>1/1 Running</code> with a stable restart count. If it does not, go back to Observe with the new facts.</li>
+</ol>
+</figure>
+
+<h2 id="toolkit">The core toolkit</h2>
+
+<p>Eight commands answer nearly every question. Learn what each one is best at so you reach for the right one first.</p>
+
+<h3 id="tool-get">get -o wide: the overview</h3>
+
+<pre class="shell"><code># Every Pod in the namespace with its node and IP
+kubectl get pods -n shop -o wide
+
+# Everything that is not happily Running or Completed, cluster-wide
+kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded
+
+# The whole chain for one app at once
+kubectl get deploy,rs,pods,svc,endpointslices -n shop -l app=web</code></pre>
+
+<pre class="output"><code>NAME                   READY   STATUS             RESTARTS      AGE   IP            NODE       NOMINATED NODE   READINESS GATES
+api-6b7f9c8d4-8kq2m    1/1     Running            0             2d    10.244.1.23   worker-1   &lt;none&gt;           &lt;none&gt;
+api-6b7f9c8d4-tx7wz    0/1     CrashLoopBackOff   7 (82s ago)   14m   10.244.2.41   worker-2   &lt;none&gt;           &lt;none&gt;
+web-5d8f7b6c9-q2lrp    0/1     Pending            0             3m    &lt;none&gt;        &lt;none&gt;     &lt;none&gt;           &lt;none&gt;</code></pre>
+
+<p>Read this like a detective: the CrashLoopBackOff Pod is on <code>worker-2</code> while its healthy sibling is on <code>worker-1</code>, which hints at a node-specific cause. The Pending Pod has no IP and no node, so it never got past the scheduler.</p>
+
+<h3 id="tool-describe">describe: status plus events</h3>
+
+<p><code>kubectl describe</code> combines the object's spec, its status and the events that mention it. For Pods, the three parts to read are the container <code>State</code> and <code>Last State</code>, the <code>Conditions</code>, and the <code>Events</code> at the bottom.</p>
+
+<pre class="shell"><code># Pod: container states, exit codes, probe config, events
+kubectl describe pod api-6b7f9c8d4-tx7wz -n shop
+
+# ReplicaSet: shows "Error creating" events when Pods are rejected (quota, admission)
+kubectl describe rs -n shop -l app=api
+
+# Node: conditions, allocated resources, taints
+kubectl describe node worker-2</code></pre>
+
+<h3 id="tool-logs">logs: what the application said</h3>
+
+<pre class="shell"><code># Current container's logs, last 100 lines
+kubectl logs api-6b7f9c8d4-tx7wz -n shop --tail=100
+
+# The instance that crashed before the current restart (the one you usually want)
+kubectl logs api-6b7f9c8d4-tx7wz -n shop --previous
+
+# One container of a multi-container Pod, or an init container
+kubectl logs api-6b7f9c8d4-tx7wz -n shop -c migrate
+
+# All Pods of a Deployment, each line prefixed with Pod and container name
+kubectl logs deploy/api -n shop --all-containers --prefix --since=10m</code></pre>
+
+<div class="callout">
+  <strong>No logs is also a clue</strong>
+  <p>If <code>kubectl logs</code> returns nothing, the container may never have started (check events), the app may log to a file instead of stdout, or the process died before it could write anything, which often points at a bad <code>command</code>, a missing binary or a CPU architecture mismatch.</p>
+</div>
+
+<h3 id="tool-events">events: the cluster's diary</h3>
+
+<p>Events are short-lived objects (kept for one hour by default) that controllers write when something happens. Sorting them by time gives you a timeline of an incident.</p>
+
+<pre class="shell"><code># Namespace events, oldest first, newest at the bottom
+kubectl get events -n shop --sort-by=.lastTimestamp
+
+# Only warnings, across the cluster
+kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp
+
+# The newer events command can filter by object and watch
+kubectl events -n shop --for pod/api-6b7f9c8d4-tx7wz --watch</code></pre>
+
+<pre class="output"><code>LAST SEEN   TYPE      REASON             OBJECT                    MESSAGE
+4m          Normal    Scheduled          pod/api-6b7f9c8d4-tx7wz   Successfully assigned shop/api-6b7f9c8d4-tx7wz to worker-2
+4m          Normal    Pulled             pod/api-6b7f9c8d4-tx7wz   Container image "ghcr.io/example/api:2.4.1" already present on machine
+2m          Warning   BackOff            pod/api-6b7f9c8d4-tx7wz   Back-off restarting failed container api in pod api-6b7f9c8d4-tx7wz_shop
+3m          Warning   FailedScheduling   pod/web-5d8f7b6c9-q2lrp   0/3 nodes are available: 3 Insufficient cpu. preemption: 0/3 nodes are available: 3 No preemption victims found for incoming pod.</code></pre>
+
+<h3 id="tool-exec">exec: look from inside</h3>
+
+<pre class="shell"><code># Is the config file what you expect?
+kubectl exec -n shop deploy/api -- cat /etc/api/config.yaml
+
+# What environment did the container actually get?
+kubectl exec -n shop deploy/api -- env
+
+# Is the app listening where the Service and probes think it is?
+kubectl exec -n shop deploy/api -- sh -c 'netstat -tln 2&gt;/dev/null || ss -tln'</code></pre>
+
+<p><code>exec</code> only works on a running container that ships the tools you need. For crashing containers and minimal images, use <code>kubectl debug</code>, covered <a href="#debug">below</a>.</p>
+
+<h3 id="tool-top">top: live resource use</h3>
+
+<pre class="shell"><code># Needs metrics-server (see module 20); kind does not install it by default
+kubectl top nodes
+kubectl top pods -n shop --containers --sort-by=memory</code></pre>
+
+<h3 id="tool-yaml">get -o yaml and jsonpath: the raw truth</h3>
+
+<p><code>describe</code> is a summary. The stored object has every status field, including conditions with <code>reason</code> and <code>message</code>, exact exit codes and timestamps. jsonpath pulls out precisely the field you want, which is ideal for scripts and for many Pods at once.</p>
+
+<pre class="shell"><code># The full object, status included
+kubectl get pod api-6b7f9c8d4-tx7wz -n shop -o yaml
+
+# Why is each container waiting? (ImagePullBackOff, CrashLoopBackOff, CreateContainerConfigError ...)
+kubectl get pods -n shop -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[*].state.waiting.reason}{"\n"}{end}'
+
+# How did the last instance die? (reason and exit code)
+kubectl get pod api-6b7f9c8d4-tx7wz -n shop -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}{" "}{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+
+# Every Pod condition with its message
+kubectl get pod web-5d8f7b6c9-q2lrp -n shop -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason} {.message}{"\n"}{end}'</code></pre>
+
+<pre class="output"><code>api-6b7f9c8d4-8kq2m
+api-6b7f9c8d4-tx7wz	CrashLoopBackOff
+web-5d8f7b6c9-q2lrp
+
+OOMKilled 137
+
+PodScheduled=False Unschedulable 0/3 nodes are available: 3 Insufficient cpu. ...</code></pre>
+
+<h3 id="exit-codes">Exit codes worth memorising</h3>
+
+<table>
+  <thead><tr><th>Exit code</th><th>Meaning</th><th>Usual cause</th></tr></thead>
+  <tbody>
+    <tr><td><code>0</code></td><td>Clean exit</td><td>The process finished; in a Deployment that means it had nothing long-running to do.</td></tr>
+    <tr><td><code>1</code>, <code>2</code></td><td>Application error</td><td>Unhandled exception, bad configuration, failed connection at startup. Read the logs.</td></tr>
+    <tr><td><code>126</code></td><td>Command not executable</td><td>Missing execute permission, or a script with a broken interpreter line.</td></tr>
+    <tr><td><code>127</code></td><td>Command not found</td><td>Typo in <code>command</code>, or the binary is not in this image (often seen with a shell wrapper).</td></tr>
+    <tr><td><code>128</code> with reason <code>StartError</code></td><td>The runtime could not start the process</td><td>The entrypoint does not exist in the image.</td></tr>
+    <tr><td><code>137</code></td><td>Killed by SIGKILL (128 + 9)</td><td>Memory limit hit (reason <code>OOMKilled</code>), or killed after the grace period or a failed liveness probe.</td></tr>
+    <tr><td><code>139</code></td><td>Segmentation fault (128 + 11)</td><td>Native code crash, sometimes a library built for another platform.</td></tr>
+    <tr><td><code>143</code></td><td>Terminated by SIGTERM (128 + 15)</td><td>Normal graceful shutdown during a delete or rollout.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="pods-not-starting">Pods that never start</h2>
+
+<p>These symptoms share one trait: the application code has not run yet, so there are no application logs. Everything you need is in events and status.</p>
+
+<h3 id="pending">Pending</h3>
+
+<p><strong>What you see.</strong> The Pod stays <code>Pending</code> with no node and no IP. Pending means the scheduler could not find a node that passes every filter, or a volume could not be bound first.</p>
+
+<pre class="output"><code>Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  42s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient memory. preemption: 0/3 nodes are available: 1 Preemption is not helpful for scheduling, 2 No preemption victims found for incoming pod.</code></pre>
+
+<p>The message is a tally: it explains, for every node, which filter rejected it. Here one node is the tainted control plane and two do not have enough unreserved memory.</p>
+
+<table>
+  <thead><tr><th>Message fragment</th><th>Cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td><code>Insufficient cpu</code> / <code>Insufficient memory</code></td><td>The Pod's <em>requests</em> do not fit in any node's allocatable minus what other Pods request. Actual usage does not matter.</td><td>Lower the requests to realistic values, remove idle workloads, or add nodes (a cluster autoscaler does this for you, see <a href="16-autoscaling.html">module 16</a>).</td></tr>
+    <tr><td><code>had untolerated taint</code></td><td>Nodes are tainted (dedicated, control plane, NotReady) and the Pod has no matching toleration.</td><td>Add a toleration if the Pod belongs there, or remove the taint with <code>kubectl taint nodes NODE KEY-</code>.</td></tr>
+    <tr><td><code>didn't match Pod's node affinity/selector</code></td><td>A <code>nodeSelector</code> or required affinity names labels no node has.</td><td>Fix the label on the node or the selector in the Pod (see <a href="15-scheduling.html">module 15</a>).</td></tr>
+    <tr><td><code>didn't match pod anti-affinity rules</code> / <code>didn't match pod topology spread constraints</code></td><td>Hard spreading rules cannot be satisfied with the nodes available, common when replicas outnumber nodes.</td><td>Use <code>preferred</code> anti-affinity or <code>whenUnsatisfiable: ScheduleAnyway</code>, or add nodes.</td></tr>
+    <tr><td><code>pod has unbound immediate PersistentVolumeClaims</code></td><td>The PVC is not bound to a volume.</td><td>Diagnose the PVC (see <a href="#pvc-pending">PVC Pending</a>).</td></tr>
+    <tr><td><code>Too many pods</code></td><td>The node's Pod limit (110 by default on kubelet) is reached.</td><td>Add nodes or raise <code>maxPods</code> where the network plugin allows it.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># What the Pod asks for
+kubectl get pod web-5d8f7b6c9-q2lrp -n shop -o jsonpath='{.spec.containers[*].resources}{"\n"}'
+
+# How much of each node is already requested (look at "Allocated resources")
+kubectl describe nodes | grep -A 8 "Allocated resources"
+
+# Taints on every node
+kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints
+
+# Node labels, to compare with nodeSelector and affinity
+kubectl get nodes --show-labels</code></pre>
+
+<div class="callout warn">
+  <strong>Quota failures do not even create a Pod</strong>
+  <p>If a ResourceQuota (see <a href="14-resources.html">module 14</a>) would be exceeded, or a quota requires requests the Pod does not set, the API server rejects the Pod outright. You will see a Deployment stuck at <code>0/3</code> with <em>no Pods at all</em>. The reason is on the ReplicaSet: <code>kubectl describe rs -n shop -l app=web</code> shows <code>Error creating: pods "web-..." is forbidden: exceeded quota: compute, requested: requests.cpu=2, used: requests.cpu=7, limited: requests.cpu=8</code>. Admission webhooks and Pod Security rejections surface the same way.</p>
+</div>
+
+<h3 id="image-pull">ErrImagePull and ImagePullBackOff</h3>
+
+<p><strong>What you see.</strong> <code>ErrImagePull</code> is the first failed attempt; <code>ImagePullBackOff</code> means the kubelet is now waiting with growing delays (up to five minutes) before trying again. The event quotes the registry's reply, which tells you which cause you have.</p>
+
+<pre class="output"><code>  Normal   Pulling    30s (x3 over 75s)  kubelet  Pulling image "nginx:1.277"
+  Warning  Failed     29s (x3 over 74s)  kubelet  Failed to pull image "nginx:1.277": rpc error: code = NotFound desc = failed to pull and unpack image "docker.io/library/nginx:1.277": failed to resolve reference "docker.io/library/nginx:1.277": docker.io/library/nginx:1.277: not found
+  Warning  Failed     29s (x3 over 74s)  kubelet  Error: ErrImagePull
+  Normal   BackOff    4s (x4 over 73s)   kubelet  Back-off pulling image "nginx:1.277"
+  Warning  Failed     4s (x4 over 73s)   kubelet  Error: ImagePullBackOff</code></pre>
+
+<table>
+  <thead><tr><th>Registry says</th><th>Cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td><code>not found</code>, <code>manifest unknown</code></td><td>Typo in the repository name or a tag that does not exist (or was deleted).</td><td>Check the exact reference against the registry; prefer immutable tags or digests.</td></tr>
+    <tr><td><code>401 Unauthorized</code>, <code>403 Forbidden</code>, <code>pull access denied</code></td><td>Private registry without credentials, wrong Secret, expired token, or the Secret lives in another namespace.</td><td>Create a <code>docker-registry</code> Secret in the Pod's namespace and reference it in <code>imagePullSecrets</code> or on the ServiceAccount.</td></tr>
+    <tr><td><code>toomanyrequests</code>, <code>429</code></td><td>Registry rate limit, common for anonymous Docker Hub pulls from many nodes behind one IP.</td><td>Authenticate, use a pull-through cache or mirror, or copy images to your own registry.</td></tr>
+    <tr><td><code>no matching manifest for linux/arm64</code></td><td>The image has no variant for the node's CPU architecture.</td><td>Build a multi-arch image, or schedule onto matching nodes with <code>kubernetes.io/arch</code>.</td></tr>
+    <tr><td><code>i/o timeout</code>, <code>no such host</code>, <code>x509</code></td><td>The node cannot reach or does not trust the registry (DNS, proxy, firewall, self-signed CA).</td><td>Test from the node itself; configure the runtime's proxy or CA trust.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># The exact image reference and pull secrets the Pod uses
+kubectl get pod web-7c9 -n shop -o jsonpath='{.spec.containers[*].image}{"\n"}{.spec.imagePullSecrets}{"\n"}'
+
+# Does the Secret exist in this namespace and point at the right registry?
+kubectl get secret regcred -n shop -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d
+
+# Try the pull yourself from the node (on the node, needs crictl)
+sudo crictl pull ghcr.io/example/api:2.4.1
+
+# Check which architectures a tag provides (on your workstation)
+docker manifest inspect nginx:1.27 | grep architecture</code></pre>
+
+<pre class="shell"><code># Create registry credentials in the right namespace and attach them to the default ServiceAccount
+kubectl create secret docker-registry regcred -n shop \
+  --docker-server=ghcr.io --docker-username=ci-bot --docker-password="$GHCR_TOKEN"
+kubectl patch serviceaccount default -n shop -p '{"imagePullSecrets":[{"name":"regcred"}]}'
+# Existing Pods keep their old spec; restart the workload so new Pods pick it up
+kubectl rollout restart deploy/api -n shop</code></pre>
+
+<h3 id="create-config-error">CreateContainerConfigError</h3>
+
+<p><strong>What you see.</strong> The image pulled fine but the kubelet could not assemble the container's configuration. Almost always this is a missing ConfigMap or Secret, or a missing key inside one, referenced from <code>env</code>, <code>envFrom</code> or a volume.</p>
+
+<pre class="output"><code>NAME                   READY   STATUS                       RESTARTS   AGE
+api-7d4b9c6f5-m2x8z    0/1     CreateContainerConfigError   0          45s
+
+Events:
+  Warning  Failed  12s (x5 over 44s)  kubelet  Error: couldn't find key LOG_LEVEL in ConfigMap shop/api-config</code></pre>
+
+<pre class="shell"><code># Which keys does the ConfigMap really have?
+kubectl get configmap api-config -n shop -o jsonpath='{.data}' ; echo
+# Does the Secret exist at all, in this namespace?
+kubectl get secret db-credentials -n shop
+# What does the Pod reference?
+kubectl get pod api-7d4b9c6f5-m2x8z -n shop -o yaml | grep -B2 -A4 -E "configMapKeyRef|secretKeyRef"</code></pre>
+
+<p><strong>Fix</strong> by creating the object or key, correcting the name, or marking the reference <code>optional: true</code> if the app can live without it. The kubelet retries on its own, so once the key exists the Pod starts without being recreated. Remember that env variables are read only at container start; changing a ConfigMap later does not update the environment of running containers (see <a href="12-configmaps-secrets.html">module 12</a>).</p>
+
+<h3 id="run-container-error">RunContainerError and exec format error</h3>
+
+<p><strong>RunContainerError</strong> means the runtime created the container but could not start its process. The usual reason is an entrypoint that does not exist inside the image, often after overriding <code>command</code>:</p>
+
+<pre class="output"><code>    Last State:     Terminated
+      Reason:       StartError
+      Message:      failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: exec: "/app/serve": stat /app/serve: no such file or directory: unknown
+      Exit Code:    128</code></pre>
+
+<p>Other causes include a volume mounted over a file the process needs, or a read-only root filesystem the app tries to write to at startup.</p>
+
+<p><strong>exec format error</strong> appears in the logs when the binary was built for another CPU architecture, typically an <code>amd64</code>-only image pulled onto an <code>arm64</code> node (or the reverse):</p>
+
+<pre class="output"><code>$ kubectl logs api-6b7f9c8d4-tx7wz -n shop
+exec /usr/local/bin/api: exec format error</code></pre>
+
+<pre class="shell"><code># Which architecture is the node?
+kubectl get node worker-2 -o jsonpath='{.status.nodeInfo.architecture}{"\n"}'
+# Which command is the Pod really running?
+kubectl get pod api-6b7f9c8d4-tx7wz -n shop -o jsonpath='{.spec.containers[0].command} {.spec.containers[0].args}{"\n"}'</code></pre>
+
+<p><strong>Fix</strong> by correcting <code>command</code> to a path that exists in the image (inspect it locally with <code>docker run --rm --entrypoint sh IMAGE -c 'ls -l /app'</code>), or publish a multi-architecture image with <code>docker buildx build --platform linux/amd64,linux/arm64</code>.</p>
+
+<h2 id="pods-misbehaving">Pods that start but misbehave</h2>
+
+<h3 id="crashloop">CrashLoopBackOff</h3>
+
+<p><strong>What you see.</strong> STATUS alternates between <code>Running</code>, <code>Error</code> and <code>CrashLoopBackOff</code>, and RESTARTS climbs. The kubelet restarts the container with an exponential back-off (10 s, 20 s, 40 s ... capped at five minutes). CrashLoopBackOff is never the cause; it is Kubernetes telling you the container keeps exiting.</p>
+
+<pre class="output"><code>$ kubectl describe pod api-6b7f9c8d4-tx7wz -n shop
+...
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Mon, 14 Dec 2026 09:41:02 +0000
+      Finished:     Mon, 14 Dec 2026 09:41:04 +0000
+    Ready:          False
+    Restart Count:  7
+
+$ kubectl logs api-6b7f9c8d4-tx7wz -n shop --previous
+2026-12-14T09:41:03Z INFO  starting api v2.4.1
+2026-12-14T09:41:04Z FATAL cannot connect to postgres.shop.svc.cluster.local:5432: password authentication failed for user "api"</code></pre>
+
+<table>
+  <thead><tr><th>Cause</th><th>Tell-tale sign</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td>Application error</td><td>Exit code 1, a stack trace or FATAL line in <code>--previous</code> logs.</td><td>Fix the code or the configuration it complains about.</td></tr>
+    <tr><td>Bad <code>command</code> / <code>args</code></td><td>Exit 127 or 126, usage text in the logs, or the process exits instantly.</td><td>Compare with the image's ENTRYPOINT and CMD (<code>docker inspect IMAGE</code>).</td></tr>
+    <tr><td>Missing configuration</td><td>The app logs a missing variable, file or flag.</td><td>Check <code>env</code> and mounted files with <code>kubectl debug --copy-to</code> (see below).</td></tr>
+    <tr><td>Dependency unavailable</td><td>Connection refused or timeouts to a database or API at startup.</td><td>Fix the dependency; make the app retry instead of exiting.</td></tr>
+    <tr><td>Failing liveness probe</td><td>Events show <code>Liveness probe failed</code> then <code>Container api failed liveness probe, will be restarted</code>; exit code 137 or 143.</td><td>Fix the probe path or port, raise <code>timeoutSeconds</code>, or add a <code>startupProbe</code> for slow starters.</td></tr>
+    <tr><td>Permissions</td><td><code>permission denied</code> writing a file or binding a port below 1024 as non-root.</td><td>Adjust <code>securityContext</code> (<code>runAsUser</code>, <code>fsGroup</code>), use a writable <code>emptyDir</code>, or listen on a high port.</td></tr>
+    <tr><td>Out of memory</td><td>Reason <code>OOMKilled</code>, exit 137.</td><td>See the next section.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <strong>The logs vanished too quickly?</strong>
+  <p>If the container dies before writing anything useful, run a copy of the Pod with the command replaced by a sleep, then start the real entrypoint by hand inside it: <code>kubectl debug POD -it --copy-to=api-debug --container=api -- sh</code>. You get the same image, environment and volumes, and you can watch it fail interactively.</p>
+</div>
+
+<h3 id="oomkilled">OOMKilled (exit code 137)</h3>
+
+<p><strong>What you see.</strong> The container's last state is <code>Terminated</code> with reason <code>OOMKilled</code> and exit code 137. The kernel's out-of-memory killer ended the process because the container's cgroup hit its memory <em>limit</em>. Memory cannot be throttled like CPU, so exceeding the limit always means a kill.</p>
+
+<pre class="output"><code>    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Restart Count:  4
+    Limits:
+      memory:  128Mi
+    Requests:
+      cpu:     100m
+      memory:  128Mi</code></pre>
+
+<pre class="shell"><code># Every container in the namespace that was last killed for memory
+kubectl get pods -n shop -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[*].lastState.terminated.reason}{"\n"}{end}' | grep OOMKilled
+
+# Usage now versus the limit (needs metrics-server)
+kubectl top pod -n shop --containers
+
+# Node-level OOM kills (process killed by the kernel outside any limit) show up as events on the node
+kubectl get events -A --field-selector reason=OOMKilling</code></pre>
+
+<p><strong>Fix:</strong> measure real peak usage and set the limit comfortably above it (see <a href="14-resources.html">module 14</a>); make sure runtimes respect container limits (JVM <code>-XX:MaxRAMPercentage</code>, Node.js <code>--max-old-space-size</code>); and look for leaks if usage grows without bound. A Vertical Pod Autoscaler in recommendation mode is a good way to get numbers.</p>
+
+<div class="callout warn">
+  <strong>137 is not always OOM</strong>
+  <p>Exit 137 only means SIGKILL. Check the reason field: <code>OOMKilled</code> is memory; <code>Error</code> with 137 after a <code>Liveness probe failed</code> event means the kubelet killed it after the grace period.</p>
+</div>
+
+<h3 id="not-ready">Running but not Ready</h3>
+
+<p><strong>What you see.</strong> STATUS is <code>Running</code>, RESTARTS is stable, but READY shows <code>0/1</code>. The readiness probe is failing, so the Pod is excluded from Service endpoints and a rollout will not progress past it.</p>
+
+<pre class="output"><code>NAME                  READY   STATUS    RESTARTS   AGE
+web-74d9c5b8f-zl6tq   0/1     Running   0          3m
+
+Events:
+  Warning  Unhealthy  8s (x19 over 3m)  kubelet  Readiness probe failed: Get "http://10.244.1.29:8080/ready": dial tcp 10.244.1.29:8080: connect: connection refused</code></pre>
+
+<ul>
+  <li><code>connection refused</code>: nothing is listening on that port; the app listens elsewhere or only on <code>127.0.0.1</code>. Probes come from the kubelet on the node, so the app must listen on the Pod IP (<code>0.0.0.0</code>).</li>
+  <li><code>statuscode: 404</code>: wrong path.</li>
+  <li><code>statuscode: 503</code> or <code>context deadline exceeded</code>: the app says it is not ready (often a dependency), or is too slow for <code>timeoutSeconds</code> (default 1 second).</li>
+</ul>
+
+<pre class="shell"><code># Show the configured probes
+kubectl get pod web-74d9c5b8f-zl6tq -n shop -o jsonpath='{.spec.containers[0].readinessProbe}{"\n"}'
+
+# Call the endpoint yourself from inside the Pod's network namespace
+kubectl debug -it web-74d9c5b8f-zl6tq -n shop --image=nicolaka/netshoot:v0.13 -- curl -sv http://localhost:8080/ready</code></pre>
+
+<h3 id="completed">Completed or exit 0 when it should keep running</h3>
+
+<p><strong>What you see.</strong> A Deployment's Pod shows <code>Completed</code>, then <code>CrashLoopBackOff</code>, with exit code 0. Nothing failed: the main process simply finished. Deployments expect a process that runs forever.</p>
+
+<p>Common causes: the image's CMD is a one-shot script; <code>command</code> overrides the server with something that returns immediately (<code>echo</code>, a migration); the server daemonises itself into the background (for example nginx with <code>daemon on</code>), so PID 1 exits. Fix by running the server in the foreground, or use a <a href="08-statefulsets-daemonsets-jobs.html">Job</a> if the work really is run-to-completion.</p>
+
+<h3 id="evicted">Evicted</h3>
+
+<p><strong>What you see.</strong> Pods with STATUS <code>Evicted</code> (phase <code>Failed</code>). The kubelet removed them because the node ran short of memory, disk (<code>nodefs</code> or <code>imagefs</code>) or PIDs. It evicts <code>BestEffort</code> Pods first, then <code>Burstable</code> Pods using most above their requests.</p>
+
+<pre class="output"><code>NAME                  READY   STATUS    RESTARTS   AGE
+web-6c8d9f7b5-2xk9p   0/1     Evicted   0          3h
+
+Status:   Failed
+Reason:   Evicted
+Message:  The node was low on resource: ephemeral-storage. Threshold quantity: 10%, available: 7%. Container web was using 14Gi, request is 0, has larger consumption of ephemeral-storage.</code></pre>
+
+<pre class="shell"><code># Which nodes report pressure right now?
+kubectl describe nodes | grep -E "^Name:|MemoryPressure|DiskPressure|PIDPressure"
+
+# Clean up the leftover Failed Pod objects (their controllers already replaced them)
+kubectl delete pods -A --field-selector=status.phase=Failed</code></pre>
+
+<p><strong>Fix the cause, not the Pods:</strong> set memory requests close to real usage, put <code>ephemeral-storage</code> requests and limits on Pods that write a lot to local disk, ship logs off the node, and let the kubelet's image garbage collection keep up. Pods evicted under API-initiated eviction (drain) are different; they come from the <a href="22-cluster-admin.html">maintenance workflow</a> and respect PodDisruptionBudgets.</p>
+
+<h3 id="terminating">Stuck in Terminating</h3>
+
+<p>A delete sets <code>deletionTimestamp</code>; the object disappears only when every finalizer is removed and, for Pods, the kubelet confirms the containers stopped. Two things block that:</p>
+
+<ul>
+  <li><strong>Finalizers</strong> whose controller is gone or failing (a removed operator, a stuck volume detach). Look at <code>metadata.finalizers</code>.</li>
+  <li><strong>An unreachable node.</strong> The kubelet cannot confirm the Pod stopped, so the API keeps it in Terminating indefinitely. StatefulSet Pods stay stuck by design, to avoid two Pods with the same identity.</li>
+</ul>
+
+<pre class="shell"><code># Is a finalizer holding it? Is the node alive?
+kubectl get pod web-0 -n shop -o jsonpath='{.metadata.finalizers}{" node="}{.spec.nodeName}{"\n"}'
+kubectl get node worker-3
+
+# Namespaces stuck in Terminating list what still blocks them in their status conditions
+kubectl get namespace old-team -o jsonpath='{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}'
+
+# Last resort for a Pod on a node you KNOW is dead
+kubectl delete pod web-0 -n shop --grace-period=0 --force
+
+# Last resort for an orphaned finalizer (understand what it protects first)
+kubectl patch pvc data-web-0 -n shop --type=merge -p '{"metadata":{"finalizers":null}}'</code></pre>
+
+<div class="callout danger">
+  <strong>Removing finalizers skips cleanup</strong>
+  <p>A finalizer exists so that something happens before the object disappears: a cloud volume detached, a load balancer deleted, a backup released. Stripping it can leak cloud resources or corrupt data. For a dead node, the safer fix is to delete the Node object (or let the cloud controller do it); its Pods are then cleaned up properly. Since v1.28 you can also mark a really dead node with the <code>node.kubernetes.io/out-of-service</code> taint so its Pods and volume attachments are force-cleaned.</p>
+</div>
+
+<h2 id="services">Service not reachable</h2>
+
+<p>"I cannot reach my app" is the most common networking complaint and also the most methodical one to solve. A request crosses a fixed series of hops; check them in order and the first failing hop is your answer.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Checking every hop from client to container</figcaption>
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="ts-hops-title">
+  <title id="ts-hops-title">Request path from client Pod through DNS, Service and EndpointSlice to the backend container</title>
+  <g data-hl="1">
+    <rect class="k-pod-new" x="10" y="40" width="110" height="60" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="65" y="66">client Pod</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="65" y="86">curl web</text>
+  </g>
+  <g data-hl="2">
+    <rect class="k-cp" x="128" y="40" width="110" height="60" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="183" y="66">CoreDNS</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="183" y="86">10.96.0.10</text>
+  </g>
+  <g data-hl="3">
+    <rect class="k-svc" x="246" y="40" width="110" height="60" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="301" y="66">Service web</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="301" y="86">10.96.45.12:80</text>
+  </g>
+  <g data-hl="4">
+    <rect class="k-box" x="364" y="40" width="110" height="60" rx="10" data-cls="1:k-box;4:k-pod-bad;6:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="419" y="66">EndpointSlice</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="419" y="86" data-text="1:endpoints?;4:none!;6:2 ready">endpoints?</text>
+  </g>
+  <g data-hl="5">
+    <rect class="k-pod" x="482" y="40" width="110" height="60" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="537" y="66">Pod web</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="537" y="86" data-text="1:app=web;5:app=web-v2;6:app=web">app=web</text>
+  </g>
+  <g data-hl="6">
+    <rect class="k-ctr" x="600" y="40" width="110" height="60" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="655" y="66">container</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="655" y="86">listens :8080</text>
+  </g>
+  <path class="k-line" d="M120 70 H126"/>
+  <path class="k-line" d="M238 70 H244"/>
+  <path class="k-line" d="M356 70 H362"/>
+  <path class="k-line" d="M474 70 H480"/>
+  <path class="k-line" d="M592 70 H598"/>
+  <text class="k-t-sm k-t-c k-t-ok" x="183" y="124" data-show="2-">resolves</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="301" y="124" data-show="3-">port 80 to 8080</text>
+  <text class="k-t-sm k-t-c k-t-bad" x="419" y="124" data-show="4-5">empty list</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="419" y="124" data-show="6">filled</text>
+  <text class="k-t-sm k-t-c k-t-bad" x="537" y="124" data-show="5">label mismatch</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="537" y="124" data-show="6">selected</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="655" y="124" data-show="6">200 OK</text>
+  <path class="k-line-ok k-flow" d="M65 150 H655" marker-end="url(#k-arrow-ok)" data-show="6"/>
+  <path class="k-line-bad k-dash" d="M65 150 H415" marker-end="url(#k-arrow-bad)" data-show="1-5"/>
+  <rect class="k-panel" x="10" y="180" width="700" height="60" rx="10"/>
+  <text class="k-t-sm k-t-b" x="26" y="200">Check</text>
+  <text class="k-t-sm k-t-mono" x="26" y="224" data-text="1:kubectl exec client -- curl -m 3 http://web.shop   (times out);2:kubectl exec client -- nslookup web.shop.svc.cluster.local;3:kubectl get svc web -n shop -o wide   (selector, port, targetPort);4:kubectl get endpointslices -n shop -l kubernetes.io/service-name=web;5:kubectl get pods -n shop --show-labels   (labels vs selector);6:fix the selector, then: curl http://web.shop   200 OK">kubectl exec client -- curl -m 3 http://web.shop   (times out)</text>
+</svg>
+<ol class="anim-steps">
+  <li>The symptom: a request from a client Pod to <code>http://web.shop</code> times out. Reproduce it from inside the cluster first, so you are not debugging your laptop's network.</li>
+  <li>Hop 1, DNS: does the name resolve to the Service's ClusterIP? If not, the problem is DNS (see below), not the app.</li>
+  <li>Hop 2, the Service: check its selector, <code>port</code> and <code>targetPort</code>. The Service listens on 80 and forwards to 8080 on the Pods.</li>
+  <li>Hop 3, endpoints: the EndpointSlice is empty. A Service with no endpoints means no Pod is selected, or none is Ready. This is the most common single cause.</li>
+  <li>Hop 4, Pods: the Pods carry <code>app=web-v2</code> but the Service selects <code>app=web</code>. Selector and labels must match exactly.</li>
+  <li>After fixing the selector, the EndpointSlice fills with two ready addresses, and the container answers on 8080. Every hop is green and the request returns 200.</li>
+</ol>
+</figure>
+
+<h3 id="service-checks">The hop-by-hop commands</h3>
+
+<pre class="shell"><code># 0. A throwaway client inside the cluster, in the same namespace as the caller
+kubectl run client -n shop --rm -it --image=nicolaka/netshoot:v0.13 --restart=Never -- bash
+
+# 1. Inside the client: DNS, then the Service, then a Pod IP directly
+nslookup web
+curl -sv -m 3 http://web:80/
+curl -sv -m 3 http://10.244.1.29:8080/
+
+# 2. Service definition: selector, port, targetPort
+kubectl get svc web -n shop -o wide
+kubectl get svc web -n shop -o jsonpath='{.spec.selector}{" "}{.spec.ports}{"\n"}'
+
+# 3. Endpoints: empty means no selected Pod is Ready
+kubectl get endpointslices -n shop -l kubernetes.io/service-name=web
+
+# 4. Do any Pods carry the selector's labels, and are they Ready?
+kubectl get pods -n shop -l app=web -o wide
+kubectl get pods -n shop --show-labels</code></pre>
+
+<pre class="output"><code>NAME        ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+web-8tqzl   IPv4          &lt;unset&gt;   &lt;unset&gt;     11m</code></pre>
+
+<table>
+  <thead><tr><th>Finding</th><th>Cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td>No endpoints, no matching Pods</td><td>Selector does not match Pod labels (typo, renamed app, version label in selector).</td><td>Make the selector match the Pod template labels.</td></tr>
+    <tr><td>No endpoints, matching Pods exist</td><td>The Pods are not Ready.</td><td>Fix the readiness probe (see <a href="#not-ready">above</a>).</td></tr>
+    <tr><td>Endpoints exist, Pod IP works, Service fails</td><td><code>targetPort</code> wrong, or a named port that does not exist in the container spec; or kube-proxy is unhealthy on that node.</td><td>Point <code>targetPort</code> at the port the app listens on; check kube-proxy Pods and logs.</td></tr>
+    <tr><td>Pod IP fails too, <code>connection refused</code></td><td>The app listens on another port or on <code>127.0.0.1</code>.</td><td>Make the app bind <code>0.0.0.0</code> on the right port.</td></tr>
+    <tr><td>Pod IP times out, works from the same Pod</td><td>A NetworkPolicy blocks the traffic, or the CNI is broken between nodes.</td><td>Review policies; check CNI Pods.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="network-policy-check">NetworkPolicy blocks</h3>
+
+<p>NetworkPolicies drop traffic silently, so they show up as timeouts, never as errors. If any policy selects the destination Pod for Ingress, only explicitly allowed traffic gets in; the same applies to Egress on the client, which commonly also blocks DNS on port 53 (see <a href="11-network-policies.html">module 11</a>).</p>
+
+<pre class="shell"><code># Policies in the destination and source namespaces
+kubectl get networkpolicy -n shop
+kubectl describe networkpolicy -n shop
+
+# Which policies select the destination Pod? Compare podSelector with its labels
+kubectl get pod web-74d9c5b8f-zl6tq -n shop --show-labels</code></pre>
+
+<h3 id="dns">DNS failures</h3>
+
+<p><strong>What you see.</strong> <code>could not resolve host</code>, <code>no such host</code>, <code>NXDOMAIN</code> or <code>i/o timeout</code> on lookups, sometimes only for some names or only intermittently.</p>
+
+<pre class="shell"><code># 1. Is CoreDNS running and ready?
+kubectl get pods -n kube-system -l k8s-app=kube-dns -o wide
+kubectl get endpointslices -n kube-system -l kubernetes.io/service-name=kube-dns
+
+# 2. What is CoreDNS complaining about?
+kubectl logs -n kube-system -l k8s-app=kube-dns --tail=50
+
+# 3. Resolve from a Pod: short name, full name, and an external name
+kubectl run dnstest --rm -it --image=nicolaka/netshoot:v0.13 --restart=Never -- \
+  sh -c 'cat /etc/resolv.conf; nslookup kubernetes.default; nslookup web.shop.svc.cluster.local; nslookup example.com'</code></pre>
+
+<pre class="output"><code>search default.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+Server:		10.96.0.10
+Address:	10.96.0.10#53
+
+Name:	kubernetes.default.svc.cluster.local
+Address: 10.96.0.1</code></pre>
+
+<dl class="terms">
+  <dt>Only cross-namespace names fail</dt>
+  <dd>A short name like <code>web</code> resolves only in the client's own namespace. Use <code>web.shop</code> or the full <code>web.shop.svc.cluster.local</code>.</dd>
+  <dt>Everything fails, CoreDNS is healthy</dt>
+  <dd>An egress NetworkPolicy without a rule for UDP and TCP port 53 to kube-system, or the node cannot reach the CoreDNS Pods (CNI problem).</dd>
+  <dt>External names fail, cluster names work</dt>
+  <dd>CoreDNS forwards to the node's upstream resolvers (<code>forward . /etc/resolv.conf</code> in the Corefile). Check the upstream and the CoreDNS logs for timeouts.</dd>
+  <dt>Slow or intermittent external lookups</dt>
+  <dd><code>ndots:5</code> means a name with fewer than five dots is first tried with every search suffix, so <code>api.example.com</code> causes several failed lookups before the real one. Use fully qualified names with a trailing dot (<code>api.example.com.</code>) or lower <code>ndots</code> through <code>spec.dnsConfig.options</code>.</dd>
+  <dt>Loop detected</dt>
+  <dd>CoreDNS crashes with a <code>Loop ... detected</code> message when the node's resolv.conf points back at itself (common with <code>systemd-resolved</code>'s 127.0.0.53). Point the kubelet's <code>resolvConf</code> at the real upstream file.</dd>
+</dl>
+
+<h3 id="ingress-gateway">Ingress and Gateway errors: 404, 502, 503</h3>
+
+<p>When traffic enters through an Ingress controller or a Gateway (see <a href="10-ingress-gateway.html">module 10</a>), the HTTP status code tells you which hop failed, because the proxy answers on behalf of the backend.</p>
+
+<table>
+  <thead><tr><th>Status</th><th>Meaning at the proxy</th><th>Check</th></tr></thead>
+  <tbody>
+    <tr><td><code>404</code></td><td>No rule matched the host and path, or the controller is not handling this Ingress at all.</td><td>Host header and path type; <code>ingressClassName</code>; for Gateway API, the HTTPRoute's <code>parentRefs</code> and <code>hostnames</code>.</td></tr>
+    <tr><td><code>503</code></td><td>The rule matched but the backend Service has no ready endpoints.</td><td>The Service and EndpointSlice checks above.</td></tr>
+    <tr><td><code>502</code></td><td>The proxy reached a Pod but got a bad answer: connection refused, reset, or the wrong protocol (HTTP to an HTTPS port).</td><td>Service <code>targetPort</code>, backend protocol annotations or <code>appProtocol</code>, app logs.</td></tr>
+    <tr><td><code>504</code></td><td>The backend was too slow.</td><td>App latency, proxy timeouts, NetworkPolicy dropping packets.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Ingress: is it picked up, and does it have an address?
+kubectl get ingress -n shop
+kubectl describe ingress web -n shop
+
+# Gateway API: Accepted and ResolvedRefs conditions say whether the route is attached and backends exist
+kubectl get gateway,httproute -A
+kubectl get httproute web -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+
+# The controller's own logs show every routing decision (namespace and name depend on your controller)
+kubectl logs -n ingress-nginx deploy/ingress-nginx-controller --tail=50</code></pre>
+
+<h2 id="pvc-pending">PVC Pending</h2>
+
+<p><strong>What you see.</strong> A PersistentVolumeClaim stays <code>Pending</code> and the Pod that uses it stays Pending with <code>unbound immediate PersistentVolumeClaims</code>.</p>
+
+<pre class="output"><code>NAME         STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+data-web-0   Pending                                      fast-ssd       4m
+
+Events:
+  Warning  ProvisioningFailed  12s (x6 over 4m)  persistentvolume-controller  storageclass.storage.k8s.io "fast-ssd" not found</code></pre>
+
+<ul>
+  <li><strong>No such StorageClass</strong>, or no default StorageClass when the claim names none: <code>kubectl get storageclass</code>.</li>
+  <li><strong>WaitForFirstConsumer</strong>: the event <code>waiting for first consumer to be created before binding</code> is normal; the PVC binds once a Pod using it is scheduled.</li>
+  <li><strong>The CSI driver failed</strong>: quota in the cloud account, unsupported size or access mode (<code>ReadWriteMany</code> on a block-storage driver). Read the events and the CSI controller Pod logs.</li>
+  <li><strong>Static provisioning mismatch</strong>: no existing PV with enough capacity, the same access mode and StorageClass.</li>
+</ul>
+
+<pre class="shell"><code>kubectl describe pvc data-web-0 -n shop
+kubectl get storageclass
+# CSI controller logs (names vary by driver)
+kubectl get pods -A | grep -i csi</code></pre>
+
+<p>A related symptom: the Pod is scheduled but stuck in <code>ContainerCreating</code> with <code>FailedAttachVolume</code> or <code>FailedMount</code> events. Typical causes are a ReadWriteOnce volume still attached to a node that died, or a volume in another availability zone than the node. See <a href="13-storage.html">module 13</a>.</p>
+
+<h2 id="node-notready">Node NotReady</h2>
+
+<p><strong>What you see.</strong> A node reports <code>NotReady</code> (the kubelet says it is unhealthy) or the node's conditions become <code>Unknown</code> (the kubelet stopped reporting at all). The node gets <code>not-ready</code> or <code>unreachable</code> taints; after the default toleration of 300 seconds its Pods are evicted and recreated elsewhere.</p>
+
+<pre class="output"><code>NAME       STATUS     ROLES           AGE   VERSION
+cp-1       Ready      control-plane   41d   v1.35.2
+worker-1   Ready      &lt;none&gt;          41d   v1.35.2
+worker-2   NotReady   &lt;none&gt;          41d   v1.35.2
+
+Conditions:
+  Type             Status    Reason                       Message
+  ----             ------    ------                       -------
+  MemoryPressure   Unknown   NodeStatusUnknown            Kubelet stopped posting node status.
+  DiskPressure     Unknown   NodeStatusUnknown            Kubelet stopped posting node status.
+  PIDPressure      Unknown   NodeStatusUnknown            Kubelet stopped posting node status.
+  Ready            Unknown   NodeStatusUnknown            Kubelet stopped posting node status.</code></pre>
+
+<p>From the API you can only see that the node went quiet. The cause lives on the node, so SSH to it (or use <code>kubectl debug node/</code> if the kubelet still runs) and check, in this order:</p>
+
+<pre class="shell"><code># On the node: is the kubelet running, and why did it stop?
+sudo systemctl status kubelet
+sudo journalctl -u kubelet --since "30 min ago" --no-pager | tail -n 50
+
+# Is the container runtime up and answering?
+sudo systemctl status containerd
+sudo crictl info | head -n 20
+sudo crictl ps
+
+# Resources: full disk, memory exhaustion, PID exhaustion
+df -h /var/lib/kubelet /var/lib/containerd
+free -m
+ps -e --no-headers | wc -l
+
+# Kubelet client certificate (expired certs stop the kubelet from talking to the API)
+sudo openssl x509 -noout -enddate -in /var/lib/kubelet/pki/kubelet-client-current.pem
+
+# Clock skew breaks TLS
+timedatectl</code></pre>
+
+<table>
+  <thead><tr><th>Kubelet log or condition</th><th>Cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td><code>container runtime network not ready: NetworkReady=false ... cni plugin not initialized</code></td><td>The CNI plugin is missing or its Pod on this node is crashing.</td><td>Check the CNI DaemonSet Pod on that node and <code>/etc/cni/net.d</code>.</td></tr>
+    <tr><td><code>failed to run Kubelet: running with swap on is not supported</code> or a cgroup driver mismatch</td><td>Node configuration drift after an OS update.</td><td>Align the kubelet config with the node (swap, <code>cgroupDriver: systemd</code>).</td></tr>
+    <tr><td><code>DiskPressure=True</code></td><td>Disk or inodes above the eviction threshold.</td><td>Free space: old images (<code>crictl rmi --prune</code>), logs, emptyDir hogs.</td></tr>
+    <tr><td><code>MemoryPressure=True</code> or <code>PIDPressure=True</code></td><td>Node nearly out of memory or process IDs.</td><td>Find the consumer, set limits, reserve resources for the system.</td></tr>
+    <tr><td><code>x509: certificate has expired</code></td><td>Kubelet client certificate not rotated.</td><td>See certificate rotation in <a href="22-cluster-admin.html">module 22</a>.</td></tr>
+    <tr><td>No logs, node unreachable</td><td>Machine down, network partition, kernel panic.</td><td>Use your cloud or hypervisor console.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="forbidden">Forbidden: RBAC errors</h2>
+
+<p><strong>What you see.</strong> The API server authenticated the caller but no Role or ClusterRole allows the action. The message names the exact user, verb, resource, API group and namespace, which is everything you need to write the missing rule.</p>
+
+<pre class="output"><code>Error from server (Forbidden): pods is forbidden: User "system:serviceaccount:shop:api" cannot list resource "pods" in API group "" in the namespace "shop"</code></pre>
+
+<pre class="shell"><code># Reproduce the check as that identity
+kubectl auth can-i list pods -n shop --as=system:serviceaccount:shop:api
+
+# Everything that identity may do in the namespace
+kubectl auth can-i --list -n shop --as=system:serviceaccount:shop:api
+
+# Which bindings mention it?
+kubectl get rolebindings,clusterrolebindings -A -o wide | grep "shop/api"
+
+# Who am I, as the API server sees me?
+kubectl auth whoami</code></pre>
+
+<p>Fix with a Role and RoleBinding granting exactly that verb on that resource (see <a href="18-rbac.html">module 18</a>). Check the details that commonly go wrong: the binding is in the wrong namespace, the subject's namespace is missing for a ServiceAccount, or the rule uses the wrong API group (Deployments are in <code>apps</code>, not <code>""</code>). <code>401 Unauthorized</code> is a different problem: authentication failed (expired token, wrong kubeconfig).</p>
+
+<h2 id="control-plane">API server and etcd problems on kubeadm clusters</h2>
+
+<p>When the API server is down, kubectl cannot help you, because it talks only to the API server. On kubeadm clusters the control plane runs as <a href="06-pods.html#static-pods">static Pods</a> started by the kubelet from files in <code>/etc/kubernetes/manifests</code>, so you debug it on the node with the kubelet and the container runtime.</p>
+
+<pre class="output"><code>$ kubectl get nodes
+The connection to the server 192.168.10.10:6443 was refused - did you specify the right host or port?</code></pre>
+
+<pre class="shell"><code># If the API answers at all: per-check health, including etcd
+kubectl get --raw='/readyz?verbose'
+kubectl get --raw='/livez?verbose'
+
+# On the control plane node: are the containers running or restarting?
+sudo crictl ps -a --name kube-apiserver
+sudo crictl ps -a --name etcd
+
+# Logs of the API server container (use the ID from crictl ps)
+sudo crictl logs --tail=50 CONTAINER_ID
+
+# The same logs as files, also present after the container is gone
+sudo ls /var/log/pods/ | grep kube-system_kube-apiserver
+
+# The kubelet reports problems starting static Pods, such as a YAML error in a manifest
+sudo journalctl -u kubelet --no-pager | grep -iE "static|manifest|apiserver" | tail -n 20</code></pre>
+
+<ul>
+  <li><strong>A typo in a manifest</strong> after a manual edit: the kubelet cannot parse it and the Pod simply never starts. Diff against your backup; keep backups outside the manifests directory, because the kubelet would run them too.</li>
+  <li><strong>etcd unhealthy</strong>: the API server logs <code>connection refused</code> or <code>context deadline exceeded</code> towards <code>127.0.0.1:2379</code>. Check etcd's logs, disk space and disk latency (etcd needs fast fsync), and quorum in multi-member clusters. Health checks and restore are in <a href="22-cluster-admin.html#etcd">module 22</a>.</li>
+  <li><strong>Expired certificates</strong>: <code>x509: certificate has expired or is not yet valid</code>. Run <code>sudo kubeadm certs check-expiration</code>.</li>
+  <li><strong>Scheduler or controller manager down</strong>: the API works but new Pods stay Pending without any events (scheduler) or Deployments stop creating ReplicaSets (controller manager). Check them the same way with <code>crictl</code>.</li>
+</ul>
+
+<h2 id="debug">kubectl debug in depth</h2>
+
+<p>Production images are often minimal or distroless: no shell, no <code>curl</code>, no <code>ps</code>. Adding debug tools to every image enlarges the attack surface. <code>kubectl debug</code> brings the tools to the Pod instead, in three modes.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 250" role="img" aria-labelledby="ts-debug-title ts-debug-desc">
+  <title id="ts-debug-title">Three modes of kubectl debug</title>
+  <desc id="ts-debug-desc">Left: an ephemeral debug container added to a running Pod next to a distroless app container. Middle: a copy of a crashing Pod with a changed command. Right: a debug Pod on a node with the node's root filesystem mounted at /host.</desc>
+  <rect class="k-panel" x="10" y="10" width="220" height="230" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="120" y="34">Ephemeral container</text>
+  <rect class="k-pod" x="25" y="48" width="190" height="150" rx="12"/>
+  <text class="k-t-sm k-t-b" x="38" y="66">Pod web (running)</text>
+  <rect class="k-ctr" x="40" y="76" width="160" height="44" rx="8"/>
+  <text class="k-t k-t-c" x="120" y="103">app (distroless)</text>
+  <rect class="k-pod-new" x="40" y="142" width="160" height="44" rx="8"/>
+  <text class="k-t k-t-c" x="120" y="169">debug: busybox</text>
+  <path class="k-line-helm k-dash" d="M120 120 V140"/>
+  <text class="k-t-sm k-t-c" x="120" y="218">joins the running Pod</text>
+
+  <rect class="k-panel" x="250" y="10" width="220" height="230" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="34">Copy of the Pod</text>
+  <rect class="k-pod-bad" x="265" y="50" width="190" height="60" rx="12"/>
+  <text class="k-t k-t-c" x="360" y="76">web (crashing)</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="96">command: server</text>
+  <path class="k-line-helm" d="M360 110 V134" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-pod-new" x="265" y="136" width="190" height="60" rx="12"/>
+  <text class="k-t k-t-c" x="360" y="162">web-debug (copy)</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="182">command: sh</text>
+  <text class="k-t-sm k-t-c" x="360" y="218">original left untouched</text>
+
+  <rect class="k-panel" x="490" y="10" width="220" height="230" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="600" y="34">Node debug</text>
+  <rect class="k-node" x="505" y="48" width="190" height="150" rx="12"/>
+  <text class="k-t-sm k-t-b" x="518" y="66">Node worker-2</text>
+  <rect class="k-pod-new" x="520" y="76" width="160" height="44" rx="8"/>
+  <text class="k-t k-t-c" x="600" y="103">debug Pod</text>
+  <path class="k-line-helm k-dash" d="M600 120 V140"/>
+  <rect class="k-store" x="520" y="142" width="160" height="44" rx="8"/>
+  <text class="k-t k-t-c k-t-mono" x="600" y="169">/host = node /</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="600" y="218">chroot /host</text>
+</svg>
+<figcaption>Use an ephemeral container to inspect a running Pod, a copy to experiment with a crashing one, and a node debug Pod to reach the node without SSH.</figcaption>
+</figure>
+
+<h3 id="debug-ephemeral">Ephemeral containers</h3>
+
+<p>An ephemeral container is added to an existing Pod through the Pod's <code>ephemeralcontainers</code> subresource. It shares the Pod's network namespace (so <code>localhost</code> is the app), and with <code>--target</code> it also joins the process namespace of one container, so it can see and signal the app's processes.</p>
+
+<pre class="shell"><code># Add a busybox container that can see the processes of the "app" container
+kubectl debug -it web-74d9c5b8f-zl6tq -n shop --image=busybox:1.36 --target=app
+
+# Inside: the app's processes are visible; its filesystem is reachable via /proc/PID/root
+ps aux
+ls /proc/1/root/etc/
+
+# Network tooling in the Pod's network namespace
+kubectl debug -it web-74d9c5b8f-zl6tq -n shop --image=nicolaka/netshoot:v0.13 -- bash
+
+# List the ephemeral containers a Pod has accumulated
+kubectl get pod web-74d9c5b8f-zl6tq -n shop -o jsonpath='{.spec.ephemeralContainers[*].name}{"\n"}'</code></pre>
+
+<div class="callout warn">
+  <strong>Ephemeral containers cannot be removed</strong>
+  <p>They have no ports, probes or resources, they are not restarted, and once added they stay in the Pod's spec until the Pod is deleted. Reading another container's files through <code>/proc/PID/root</code> may also need the same user ID or extra privileges; <code>kubectl debug --profile=sysadmin</code> gives the debug container broad privileges where policy allows it. Adding ephemeral containers needs RBAC permission on <code>pods/ephemeralcontainers</code>.</p>
+</div>
+
+<h3 id="debug-copy">Debugging a copy</h3>
+
+<p>A crashing container cannot be exec'd into, and an ephemeral container in a CrashLoopBackOff Pod sees nothing useful. Instead, copy the Pod and change what you need: the command, the image, or add a shared process namespace. The original keeps running untouched.</p>
+
+<pre class="shell"><code># Same image, env and volumes, but start a shell instead of the crashing entrypoint
+kubectl debug api-6b7f9c8d4-tx7wz -n shop -it --copy-to=api-debug --container=api -- sh
+
+# Swap the image of the copy (for example to a build with a shell)
+kubectl debug api-6b7f9c8d4-tx7wz -n shop --copy-to=api-debug --set-image=api=ghcr.io/example/api:2.4.1-debug
+
+# Add a debug container to the copy and share process namespaces
+kubectl debug api-6b7f9c8d4-tx7wz -n shop -it --copy-to=api-debug --image=busybox:1.36 --share-processes
+
+# Clean up when done
+kubectl delete pod api-debug -n shop</code></pre>
+
+<p>Recent kubectl versions remove the original labels from the copy by default so it does not receive Service traffic or confuse controllers; check <code>kubectl debug --help</code> for <code>--keep-labels</code> and related flags on your version.</p>
+
+<h3 id="debug-node">Debugging a node</h3>
+
+<p><code>kubectl debug node/NAME</code> creates a Pod on that node in the host's network, PID and IPC namespaces, with the node's root filesystem mounted at <code>/host</code>. It is SSH without SSH keys, as long as the kubelet on the node still works.</p>
+
+<pre class="shell"><code># Start a debug Pod on worker-2 (add --profile=sysadmin for full privileges)
+kubectl debug node/worker-2 -it --image=busybox:1.36
+
+# Inside: switch into the node's filesystem to use its own tools
+chroot /host
+journalctl -u kubelet --no-pager | tail -n 30
+crictl ps
+exit
+
+# The debug Pod stays behind after you exit; delete it
+kubectl get pods | grep node-debugger
+kubectl delete pod node-debugger-worker-2-x7k2p</code></pre>
+
+<h3 id="netshoot">The netshoot toolbox</h3>
+
+<p><a href="https://github.com/nicolaka/netshoot">netshoot</a> is a container image packed with network tools: <code>curl</code>, <code>dig</code>, <code>nslookup</code>, <code>tcpdump</code>, <code>ss</code>, <code>iperf3</code>, <code>mtr</code>, <code>openssl</code> and more. Use it as a throwaway client, as an ephemeral container in a Pod's network namespace, or on the host network of a node.</p>
+
+<pre class="shell"><code># Throwaway client Pod
+kubectl run tmp-net -n shop --rm -it --image=nicolaka/netshoot:v0.13 --restart=Never -- bash
+
+# Capture the traffic of a running Pod from inside its network namespace
+kubectl debug -it web-74d9c5b8f-zl6tq -n shop --image=nicolaka/netshoot:v0.13 -- tcpdump -i any -nn port 8080
+
+# Check a TLS endpoint and its certificate chain
+kubectl run tls-check --rm -it --image=nicolaka/netshoot:v0.13 --restart=Never -- \
+  openssl s_client -connect api.shop.svc.cluster.local:443 -servername api.shop.svc.cluster.local</code></pre>
+
+<h2 id="quick-table">Symptom to first command</h2>
+
+<p>Keep this table close. The first command does not always give the answer, but it always gives the next fact.</p>
+
+<table>
+  <thead><tr><th>Symptom</th><th>First command</th><th>Look for</th></tr></thead>
+  <tbody>
+    <tr><td><code>Pending</code></td><td><code>kubectl describe pod P</code></td><td><code>FailedScheduling</code> message</td></tr>
+    <tr><td>Deployment 0/N, no Pods</td><td><code>kubectl describe rs -l app=X</code></td><td><code>Error creating</code>: quota, admission</td></tr>
+    <tr><td><code>ErrImagePull</code> / <code>ImagePullBackOff</code></td><td><code>kubectl describe pod P</code></td><td>Registry reply: not found, 401, 429, manifest</td></tr>
+    <tr><td><code>CreateContainerConfigError</code></td><td><code>kubectl describe pod P</code></td><td>Missing ConfigMap, Secret or key</td></tr>
+    <tr><td><code>CrashLoopBackOff</code></td><td><code>kubectl logs P --previous</code></td><td>Last error line, then exit code</td></tr>
+    <tr><td><code>OOMKilled</code> / exit 137</td><td><code>kubectl describe pod P</code></td><td>Memory limit versus usage</td></tr>
+    <tr><td><code>RunContainerError</code></td><td><code>kubectl describe pod P</code></td><td>Entrypoint path, mounts</td></tr>
+    <tr><td>Running, <code>0/1</code> Ready</td><td><code>kubectl describe pod P</code></td><td><code>Readiness probe failed</code></td></tr>
+    <tr><td><code>Evicted</code></td><td><code>kubectl describe node N</code></td><td>Pressure conditions</td></tr>
+    <tr><td>Stuck <code>Terminating</code></td><td><code>kubectl get pod P -o yaml</code></td><td>Finalizers, node status</td></tr>
+    <tr><td>Service times out</td><td><code>kubectl get endpointslices -l kubernetes.io/service-name=S</code></td><td>Empty endpoints</td></tr>
+    <tr><td>Name does not resolve</td><td><code>kubectl logs -n kube-system -l k8s-app=kube-dns</code></td><td>CoreDNS errors, upstream timeouts</td></tr>
+    <tr><td>Ingress 503</td><td><code>kubectl describe ingress I</code></td><td>Backend Service without endpoints</td></tr>
+    <tr><td>PVC <code>Pending</code></td><td><code>kubectl describe pvc C</code></td><td>StorageClass, provisioner events</td></tr>
+    <tr><td>Node <code>NotReady</code></td><td><code>journalctl -u kubelet</code> on the node</td><td>Runtime, CNI, certificate, disk</td></tr>
+    <tr><td><code>Forbidden</code></td><td><code>kubectl auth can-i VERB RES --as=U</code></td><td>Missing Role or binding</td></tr>
+    <tr><td><code>connection refused</code> to :6443</td><td><code>crictl ps -a --name kube-apiserver</code> on the node</td><td>Crashing API server, etcd, certificates</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+  <h2 id="lab">Lab: five broken workloads</h2>
+  <p class="lab-goal">Goal: diagnose and fix five deliberately broken workloads using the observe, hypothesise, test, fix, verify loop. Try each one before opening the hint. You need a local cluster such as kind (see <a href="03-cluster-setup.html">module 03</a>).</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster and a namespace for the lab, and make it the default for your context:</p>
+<pre class="shell"><code>kind create cluster --name trouble
+kubectl create namespace trouble
+kubectl config set-context --current --namespace=trouble</code></pre>
+    </li>
+    <li>
+      <p><strong>Case 1: the web front end never starts.</strong> Apply it and find out why.</p>
+<pre class="yaml" data-file="case1-image.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.277
+          ports:
+            - containerPort: 80</code></pre>
+<pre class="shell"><code>kubectl apply -f case1-image.yaml
+kubectl get pods -l app=web</code></pre>
+      <details class="quiz">
+        <summary>Hint and answer for case 1</summary>
+        <p>STATUS shows <code>ErrImagePull</code> then <code>ImagePullBackOff</code>, and <code>kubectl describe pod -l app=web</code> reports <code>docker.io/library/nginx:1.277: not found</code>. The tag is a typo. Fix it with <code>kubectl set image deploy/web web=nginx:1.27</code> (or edit the file and re-apply), then verify with <code>kubectl rollout status deploy/web</code>.</p>
+      </details>
+    </li>
+    <li>
+      <p><strong>Case 2: the API is stuck before it even starts.</strong></p>
+<pre class="yaml" data-file="case2-config.yaml"><code>apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-config
+data:
+  log_level: debug
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  labels:
+    app: api
+spec:
+  containers:
+    - name: api
+      image: busybox:1.36
+      command: ["sh", "-c", "echo log level is $LOG_LEVEL; sleep 3600"]
+      env:
+        - name: LOG_LEVEL
+          valueFrom:
+            configMapKeyRef:
+              name: api-config
+              key: LOG_LEVEL</code></pre>
+<pre class="shell"><code>kubectl apply -f case2-config.yaml
+kubectl get pod api</code></pre>
+      <details class="quiz">
+        <summary>Hint and answer for case 2</summary>
+        <p>STATUS is <code>CreateContainerConfigError</code>; the event says <code>couldn't find key LOG_LEVEL in ConfigMap trouble/api-config</code>. The ConfigMap's key is <code>log_level</code> in lower case. Either change <code>key: log_level</code> in the Pod (env is immutable on a running Pod, so delete and re-apply), or add the key: <code>kubectl patch configmap api-config --type=merge -p '{"data":{"LOG_LEVEL":"debug"}}'</code>. With the second fix the kubelet retries by itself; verify with <code>kubectl logs api</code>.</p>
+      </details>
+    </li>
+    <li>
+      <p><strong>Case 3: the Pods are healthy but nobody can reach the shop API.</strong></p>
+<pre class="yaml" data-file="case3-service.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: shop-api
+  template:
+    metadata:
+      labels:
+        app: shop-api
+    spec:
+      containers:
+        - name: shop-api
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-api
+spec:
+  selector:
+    app: shopapi
+  ports:
+    - port: 80
+      targetPort: 80</code></pre>
+<pre class="shell"><code>kubectl apply -f case3-service.yaml
+# Reproduce the symptom from inside the cluster
+kubectl run client --rm -it --image=curlimages/curl:8.10.1 --restart=Never -- curl -sS -m 3 http://shop-api</code></pre>
+      <details class="quiz">
+        <summary>Hint and answer for case 3</summary>
+        <p>The request times out or is refused. Walk the hops: DNS resolves, the Service exists, but <code>kubectl get endpointslices -l kubernetes.io/service-name=shop-api</code> shows no endpoints. <code>kubectl get svc shop-api -o wide</code> reveals the selector <code>app=shopapi</code>, while the Pods carry <code>app=shop-api</code>. Fix: <code>kubectl patch svc shop-api -p '{"spec":{"selector":{"app":"shop-api"}}}'</code>. Verify that endpoints appear and the curl returns the nginx welcome page.</p>
+      </details>
+    </li>
+    <li>
+      <p><strong>Case 4: the report generator is waiting forever.</strong></p>
+<pre class="yaml" data-file="case4-resources.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reports
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: reports
+  template:
+    metadata:
+      labels:
+        app: reports
+    spec:
+      containers:
+        - name: reports
+          image: busybox:1.36
+          command: ["sh", "-c", "sleep 3600"]
+          resources:
+            requests:
+              cpu: "64"
+              memory: 512Gi</code></pre>
+<pre class="shell"><code>kubectl apply -f case4-resources.yaml
+kubectl get pods -l app=reports</code></pre>
+      <details class="quiz">
+        <summary>Hint and answer for case 4</summary>
+        <p>The Pod is <code>Pending</code>. <code>kubectl describe pod -l app=reports</code> shows <code>FailedScheduling ... Insufficient cpu, Insufficient memory</code>. Compare with <code>kubectl describe node | grep -A6 Allocatable</code>. Fix the requests to something realistic: <code>kubectl set resources deploy/reports --requests=cpu=100m,memory=64Mi</code>. Verify that a new Pod is scheduled and Running.</p>
+      </details>
+    </li>
+    <li>
+      <p><strong>Case 5: the status page keeps restarting.</strong></p>
+<pre class="yaml" data-file="case5-probe.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: status
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: status
+  template:
+    metadata:
+      labels:
+        app: status
+    spec:
+      containers:
+        - name: status
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 2</code></pre>
+<pre class="shell"><code>kubectl apply -f case5-probe.yaml
+# Watch RESTARTS for a minute
+kubectl get pods -l app=status --watch</code></pre>
+      <details class="quiz">
+        <summary>Hint and answer for case 5</summary>
+        <p>RESTARTS keeps climbing and the Pod eventually shows <code>CrashLoopBackOff</code>, yet <code>kubectl logs --previous</code> shows nginx running fine and answering <code>GET /healthz</code> with 404. The events say <code>Liveness probe failed: HTTP probe failed with statuscode: 404</code>. nginx has no <code>/healthz</code> page. Change the probe path to <code>/</code> in the file and re-apply; verify the restart count stays put.</p>
+      </details>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>kubectl config set-context --current --namespace=default
+kind delete cluster --name trouble</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get pods -o wide</code></td><td>Status, restarts, IP and node for every Pod.</td></tr>
+    <tr><td><code>kubectl get pods -A --field-selector=status.phase!=Running</code></td><td>Find Pods that are not running anywhere in the cluster.</td></tr>
+    <tr><td><code>kubectl describe pod web</code></td><td>Container states, exit codes, conditions and events.</td></tr>
+    <tr><td><code>kubectl describe rs -l app=web</code></td><td>See why a ReplicaSet could not create Pods.</td></tr>
+    <tr><td><code>kubectl logs web --previous</code></td><td>Logs of the container instance that crashed.</td></tr>
+    <tr><td><code>kubectl logs deploy/web --all-containers --prefix --since=10m</code></td><td>Recent logs from every container of a Deployment.</td></tr>
+    <tr><td><code>kubectl get events --sort-by=.lastTimestamp</code></td><td>Timeline of the namespace's events.</td></tr>
+    <tr><td><code>kubectl get events -A --field-selector type=Warning</code></td><td>Only warning events, cluster-wide.</td></tr>
+    <tr><td><code>kubectl events --for pod/web --watch</code></td><td>Stream events for one object.</td></tr>
+    <tr><td><code>kubectl get pod web -o jsonpath='{.status.containerStatuses[*].lastState.terminated}'</code></td><td>Reason and exit code of the last termination.</td></tr>
+    <tr><td><code>kubectl exec -it web -- sh</code></td><td>Shell inside a running container.</td></tr>
+    <tr><td><code>kubectl top pods --containers --sort-by=memory</code></td><td>Live CPU and memory per container (metrics-server).</td></tr>
+    <tr><td><code>kubectl debug -it web --image=busybox:1.36 --target=app</code></td><td>Ephemeral container sharing the app's processes.</td></tr>
+    <tr><td><code>kubectl debug web -it --copy-to=web-debug --container=web -- sh</code></td><td>Copy of the Pod with a shell instead of the entrypoint.</td></tr>
+    <tr><td><code>kubectl debug node/worker-2 -it --image=busybox:1.36</code></td><td>Debug Pod on a node with its filesystem at /host.</td></tr>
+    <tr><td><code>kubectl run tmp --rm -it --image=nicolaka/netshoot:v0.13 --restart=Never -- bash</code></td><td>Throwaway network toolbox Pod.</td></tr>
+    <tr><td><code>kubectl get endpointslices -l kubernetes.io/service-name=web</code></td><td>Which Pods a Service currently sends traffic to.</td></tr>
+    <tr><td><code>kubectl get svc web -o wide</code></td><td>Service ports and selector.</td></tr>
+    <tr><td><code>kubectl get pods --show-labels</code></td><td>Compare Pod labels with selectors.</td></tr>
+    <tr><td><code>kubectl logs -n kube-system -l k8s-app=kube-dns</code></td><td>CoreDNS logs.</td></tr>
+    <tr><td><code>kubectl describe pvc data-web-0</code></td><td>Why a claim is not bound.</td></tr>
+    <tr><td><code>kubectl describe node worker-2</code></td><td>Node conditions, taints and allocated resources.</td></tr>
+    <tr><td><code>sudo journalctl -u kubelet --since "30 min ago"</code></td><td>Kubelet logs on a node.</td></tr>
+    <tr><td><code>sudo crictl ps -a</code></td><td>Containers on a node, including exited ones.</td></tr>
+    <tr><td><code>sudo crictl logs CONTAINER_ID</code></td><td>Logs of a container straight from the runtime.</td></tr>
+    <tr><td><code>kubectl get --raw='/readyz?verbose'</code></td><td>API server health checks, including etcd.</td></tr>
+    <tr><td><code>kubectl auth can-i list pods --as=system:serviceaccount:shop:api</code></td><td>Test an RBAC permission as another identity.</td></tr>
+    <tr><td><code>kubectl rollout undo deploy/web</code></td><td>Roll back a bad release while you investigate.</td></tr>
+    <tr><td><code>kubectl delete pods -A --field-selector=status.phase=Failed</code></td><td>Remove leftover evicted and failed Pods.</td></tr>
+    <tr><td><code>kubectl delete pod web-0 --grace-period=0 --force</code></td><td>Force-remove a Pod on a dead node (last resort).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A Deployment shows 0/3 ready and kubectl get pods shows no Pods for it at all. Where do you look?</summary>
+  <p>One level up the chain: <code>kubectl describe rs -l app=NAME</code>. When the API server rejects Pod creation (ResourceQuota, LimitRange, Pod Security admission, a webhook), the ReplicaSet records an <code>Error creating</code> event with the exact reason. No Pod object exists, so there is nothing to describe at the Pod level.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Pod's last state is Terminated with exit code 137. Is it out of memory?</summary>
+  <p>Not necessarily. 137 means the process received SIGKILL. Check the reason: <code>OOMKilled</code> means the memory limit was hit. With reason <code>Error</code>, look for a <code>Liveness probe failed</code> event or a deletion: the kubelet kills containers that do not exit within the grace period.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Service exists and DNS resolves its name, but requests time out. What is the first thing to check, and what are the two common reasons for that finding?</summary>
+  <p>The EndpointSlices of the Service. If they are empty, either the selector does not match any Pod's labels, or the matching Pods are not Ready because their readiness probe fails. If endpoints exist, move on to <code>targetPort</code>, the app's listen address and NetworkPolicies.</p>
+</details>
+
+<details class="quiz">
+  <summary>The app image is distroless and the Pod is in CrashLoopBackOff. How do you get a shell with the same environment and volumes?</summary>
+  <p>Use <code>kubectl debug POD -it --copy-to=POD-debug --container=APP -- sh</code> if the image has a shell, or add <code>--set-image</code> to swap in a debug variant, or <code>--image=busybox:1.36 --share-processes</code> to add a tools container to the copy. An ephemeral container on the original Pod is less useful here because the app container keeps dying.</p>
+</details>
+
+<details class="quiz">
+  <summary>kubectl reports "connection refused" on port 6443 of a kubeadm cluster. Which tools do you use, and where?</summary>
+  <p>kubectl cannot help because the API server itself is down. SSH to the control plane node and use <code>crictl ps -a --name kube-apiserver</code> and <code>crictl logs</code>, the log files under <code>/var/log/pods</code>, and <code>journalctl -u kubelet</code>, which reports problems loading the static Pod manifests in <code>/etc/kubernetes/manifests</code>. Then check etcd and certificate expiry.</p>
+</details>
+
+<details class="quiz">
+  <summary>External lookups from Pods are slow, but cluster names resolve quickly. What setting is the likely culprit?</summary>
+  <p><code>ndots:5</code> in the Pod's resolv.conf. Names with fewer than five dots are first tried with each search domain, causing several failed queries before the real lookup. Use fully qualified names with a trailing dot or lower <code>ndots</code> with <code>spec.dnsConfig</code>.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Follow the loop: observe, hypothesise, test, fix one thing, verify. Never skip verify.</li>
+  <li>Work from the symptom down the ownership chain and stop at the first unhappy layer; the layers below are usually consequences.</li>
+  <li>STATUS picks the branch: Pending and image errors live in events, crashes live in <code>logs --previous</code> and exit codes, not-Ready lives in probe events.</li>
+  <li>For "cannot reach my app", check every hop in order: DNS, Service, EndpointSlice, Pod labels and readiness, container port, NetworkPolicy.</li>
+  <li><code>kubectl debug</code> brings tools to minimal images: ephemeral containers, debug copies and node debug Pods.</li>
+  <li>When the API server is down, move to the node: <code>crictl</code>, <code>/var/log/pods</code> and <code>journalctl -u kubelet</code>.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

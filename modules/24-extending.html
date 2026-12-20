@@ -1,0 +1,1280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Extending Kubernetes | Kubernetes | Field Guide</title>
+<meta name="description" content="Extending Kubernetes: CustomResourceDefinitions with CEL validation, controllers and the reconcile loop, operators with kubebuilder, admission webhooks and policies, API aggregation, kubectl plugins and client libraries.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="extending">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">24</p>
+  <h1>Extending Kubernetes</h1>
+  <p class="plate-lede">Teach the API server new kinds of objects, write controllers that make them real, intercept every request with admission policies, and add your own kubectl commands.</p>
+</header>
+
+<p class="lede">Kubernetes is less a container scheduler than a platform for building platforms. The same machinery that turns a Deployment into Pods is open to you: define a <code>Website</code>, a <code>Backup</code> or a <code>PostgresCluster</code> object, and a controller you write (or install) turns it into running infrastructure. cert-manager, Prometheus Operator, Argo CD and nearly every serious add-on you will install are built exactly this way.</p>
+
+<h2 id="why-extend">Why extend the API</h2>
+
+<p>Every built-in object follows one pattern: you declare desired state in an API object, a controller watches it and drives the real world toward it, and it reports what it observed in <code>status</code>. Once you see that pattern, extending Kubernetes means reusing it for your own concepts:</p>
+
+<ul>
+  <li><strong>A better interface.</strong> Application teams write a ten-line <code>Website</code> instead of a Deployment, Service, Ingress, Certificate and HPA. The platform team owns how those are produced.</li>
+  <li><strong>Encoded operations knowledge.</strong> Failover, backups, version upgrades and certificate renewal run as code inside the cluster, 24 hours a day, instead of living in a runbook.</li>
+  <li><strong>Everything for free.</strong> Custom objects get kubectl support, RBAC, namespaces, labels, watch, audit logging, <code>kubectl explain</code> and GitOps compatibility without you writing an API server.</li>
+  <li><strong>Guardrails.</strong> Admission policies enforce rules (every Deployment has resource limits, no <code>latest</code> tags) on every request, whoever sends it.</li>
+</ul>
+
+<h2 id="extension-points">The extension points</h2>
+
+<p>Kubernetes is extensible at almost every layer. Most of this module is about the first four rows of the table; the rest are covered in their own modules.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="ext-points-title ext-points-desc">
+  <title id="ext-points-title">Where you can extend Kubernetes</title>
+  <desc id="ext-points-desc">Clients such as kubectl with plugins and client libraries call the kube-apiserver. Inside the API server, requests pass authentication, mutating and validating admission, which can call webhook servers, and are served by built-in APIs or CRDs. Aggregated API servers plug in beside it. Controllers and operators, the scheduler with its plugins and the kubelet with CRI, CNI and CSI plugins all watch the API server.</desc>
+  <rect class="k-box" x="20" y="30" width="150" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="95" y="56">kubectl</text>
+  <text class="k-t-sm k-t-c" x="95" y="76">+ plugins, krew</text>
+  <rect class="k-box" x="20" y="110" width="150" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="95" y="136">client libraries</text>
+  <text class="k-t-sm k-t-c" x="95" y="156">client-go, Python</text>
+  <path class="k-line" d="M170 60 H218" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M170 140 H218" marker-end="url(#k-arrow)"/>
+  <rect class="k-cp" x="220" y="20" width="280" height="160" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="42">kube-apiserver</text>
+  <rect class="k-box" x="232" y="56" width="80" height="40" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="272" y="80">authn/z</text>
+  <rect class="k-svc" x="320" y="56" width="80" height="40" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="80">mutating</text>
+  <rect class="k-svc" x="408" y="56" width="80" height="40" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="448" y="80">validating</text>
+  <rect class="k-box" x="232" y="112" width="124" height="54" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="294" y="134">built-in APIs</text>
+  <text class="k-t-sm k-t-c" x="294" y="152">Pods, Services</text>
+  <rect class="k-pod-new" x="366" y="112" width="122" height="54" rx="6"/>
+  <text class="k-t-sm k-t-b k-t-c" x="427" y="134">CRDs</text>
+  <text class="k-t-sm k-t-c" x="427" y="152">your own kinds</text>
+  <rect class="k-box" x="560" y="30" width="150" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="635" y="56">aggregated API</text>
+  <text class="k-t-sm k-t-c" x="635" y="76">e.g. metrics-server</text>
+  <path class="k-line" d="M500 46 H558" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="560" y="110" width="150" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="635" y="136">webhook server</text>
+  <text class="k-t-sm k-t-c" x="635" y="156">your HTTPS service</text>
+  <path class="k-line-helm k-dash" d="M488 90 C 530 90, 530 140, 558 140" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-cp" x="20" y="250" width="190" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="115" y="276">controllers, operators</text>
+  <text class="k-t-sm k-t-c" x="115" y="296">watch + reconcile</text>
+  <path class="k-line k-dash" d="M115 250 C 115 215, 260 215, 260 182" marker-end="url(#k-arrow)"/>
+  <rect class="k-cp" x="230" y="250" width="150" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="305" y="276">scheduler</text>
+  <text class="k-t-sm k-t-c" x="305" y="296">framework plugins</text>
+  <path class="k-line k-dash" d="M330 250 V182" marker-end="url(#k-arrow)"/>
+  <rect class="k-node" x="400" y="222" width="310" height="106" rx="10"/>
+  <text class="k-t-sm k-t-b" x="414" y="240">node: kubelet</text>
+  <path class="k-line k-dash" d="M470 222 V182" marker-end="url(#k-arrow)"/>
+  <rect class="k-ctr" x="412" y="252" width="92" height="60" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="458" y="278">CRI</text>
+  <text class="k-t-sm k-t-c" x="458" y="298">runtime</text>
+  <rect class="k-ctr" x="510" y="252" width="92" height="60" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="556" y="278">CNI</text>
+  <text class="k-t-sm k-t-c" x="556" y="298">pod network</text>
+  <rect class="k-ctr" x="608" y="252" width="92" height="60" rx="6"/>
+  <text class="k-t k-t-b k-t-c" x="654" y="278">CSI</text>
+  <text class="k-t-sm k-t-c" x="654" y="298">storage</text>
+</svg>
+<figcaption>Clients on the left, the API server in the middle with its admission chain and resource types, extension servers on the right, and everything that watches the API at the bottom. Green marks the part you add most often: new resource types.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Extension point</th><th>What it adds</th><th>Typical examples</th></tr></thead>
+  <tbody>
+    <tr><td>CustomResourceDefinition (CRD)</td><td>A new object type stored and served by the API server.</td><td><code>Certificate</code>, <code>ServiceMonitor</code>, <code>Application</code></td></tr>
+    <tr><td>Controller / operator</td><td>Behaviour: a loop that makes objects real.</td><td>cert-manager, CloudNativePG, Argo CD</td></tr>
+    <tr><td>Admission webhooks and policies</td><td>Change or reject API requests before they are stored.</td><td>Istio sidecar injection, Kyverno, Gatekeeper, ValidatingAdmissionPolicy</td></tr>
+    <tr><td>API aggregation</td><td>A whole extra API server behind the main one.</td><td>metrics-server (<code>metrics.k8s.io</code>)</td></tr>
+    <tr><td>Scheduler plugins and profiles</td><td>Custom placement logic.</td><td>Coscheduling for batch jobs (module <a href="15-scheduling.html">15</a>)</td></tr>
+    <tr><td>CRI, CNI, CSI</td><td>Node-level runtime, networking and storage drivers.</td><td>containerd, Cilium, AWS EBS CSI (modules <a href="02-architecture.html">02</a>, <a href="09-services.html">09</a>, <a href="13-storage.html">13</a>)</td></tr>
+    <tr><td>kubectl plugins</td><td>New client-side commands.</td><td><code>kubectl ctx</code>, <code>kubectl tree</code>, <code>kubectl neat</code></td></tr>
+  </tbody>
+</table>
+
+<h2 id="crds">CustomResourceDefinitions</h2>
+
+<p>A <strong>CustomResourceDefinition</strong> (CRD) tells the API server about a new kind of object: its group, names, versions and schema. The moment you apply it, the API server starts serving a new REST endpoint, stores the objects in etcd like any other resource, and kubectl can create, list, watch and describe them. A CRD alone has no behaviour, though: a <code>Website</code> object is just data until a controller acts on it.</p>
+
+<h3 id="crd-example">A complete CRD: Website</h3>
+
+<p>The running example in this module is a <code>Website</code>: a team declares a domain, a tier and a replica count, and a controller produces a Deployment and Service for it.</p>
+
+<pre class="yaml" data-file="website-crd.yaml"><code>apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: websites.web.example.com      # must be PLURAL.GROUP
+spec:
+  group: web.example.com              # API group: use a domain you own
+  scope: Namespaced                   # or Cluster
+  names:
+    plural: websites                  # used in URLs: /apis/web.example.com/v1/namespaces/NS/websites
+    singular: website
+    kind: Website                     # used in YAML
+    listKind: WebsiteList
+    shortNames: [ws]                  # kubectl get ws
+    categories: [web]                 # kubectl get web lists every kind in this category
+  versions:
+    - name: v1
+      served: true                    # this version is available over the API
+      storage: true                   # exactly one version is the storage version
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [domain]
+              x-kubernetes-validations:       # CEL rules across several fields
+                - rule: "self.tier == 'production' || self.replicas &lt;= 2"
+                  message: "dev websites may run at most 2 replicas"
+              properties:
+                domain:
+                  type: string
+                  maxLength: 253
+                  pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"     # transition rule: compares with the stored object
+                      message: "domain is immutable"
+                tier:
+                  type: string
+                  enum: [dev, production]
+                  default: dev
+                replicas:
+                  type: integer
+                  minimum: 1
+                  maximum: 10
+                  default: 1
+                image:
+                  type: string
+                  default: nginx:1.27
+                message:
+                  type: string
+                  maxLength: 200
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                readyReplicas:
+                  type: integer
+                observedGeneration:
+                  type: integer
+                  format: int64
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status]
+                    properties:
+                      type: {type: string}
+                      status: {type: string}
+                      reason: {type: string}
+                      message: {type: string}
+                      lastTransitionTime: {type: string, format: date-time}
+      subresources:
+        status: {}                    # /status endpoint: spec and status are updated separately
+        scale:                        # /scale endpoint: kubectl scale and HPA work on Websites
+          specReplicasPath: .spec.replicas
+          statusReplicasPath: .status.readyReplicas
+      additionalPrinterColumns:       # extra columns in kubectl get
+        - name: Domain
+          type: string
+          jsonPath: .spec.domain
+        - name: Tier
+          type: string
+          jsonPath: .spec.tier
+        - name: Replicas
+          type: integer
+          jsonPath: .spec.replicas
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp</code></pre>
+
+<h3 id="crd-fields">What each part does</h3>
+
+<dl class="terms">
+  <dt>group, names, scope</dt>
+  <dd>Together they define the URL and how you refer to the type. Objects are addressed as <code>/apis/GROUP/VERSION/namespaces/NS/PLURAL/NAME</code>. Choose the group carefully: it cannot be changed later without migrating every object.</dd>
+  <dt>versions: served and storage</dt>
+  <dd>A CRD can serve several versions at once (<code>v1alpha1</code>, <code>v1beta1</code>, <code>v1</code>). <code>served</code> controls whether clients can use a version; <code>storage: true</code> marks the single version objects are written to etcd in. Versions you still serve but no longer store are converted on the fly.</dd>
+  <dt>openAPIV3Schema</dt>
+  <dd>A structural schema: every field has a type. The API server uses it to validate requests, to <strong>prune</strong> unknown fields (silently dropped unless you mark a subtree with <code>x-kubernetes-preserve-unknown-fields: true</code>), to apply <code>default</code> values, and to publish documentation for <code>kubectl explain</code>.</dd>
+  <dt>x-kubernetes-validations (CEL)</dt>
+  <dd>Validation rules written in the Common Expression Language, evaluated inside the API server. <code>self</code> is the value at that point of the schema; <code>oldSelf</code> is the previous value on updates, which makes immutability and "may only increase" rules possible. Stable since Kubernetes v1.29. Rules have a cost budget, so give strings and lists a <code>maxLength</code> / <code>maxItems</code>.</dd>
+  <dt>subresources.status</dt>
+  <dd>Splits the object into two endpoints. Users write <code>spec</code>; the controller writes <code>status</code> via <code>/status</code>. A change to the spec increments <code>metadata.generation</code>; a status update does not, which lets controllers record <code>observedGeneration</code>.</dd>
+  <dt>subresources.scale</dt>
+  <dd>Exposes a standard <code>/scale</code> endpoint mapped to your replica fields, so <code>kubectl scale</code> works. For the HorizontalPodAutoscaler you also need <code>labelSelectorPath</code>.</dd>
+  <dt>additionalPrinterColumns</dt>
+  <dd>Columns <code>kubectl get</code> shows, taken from JSONPath expressions.</dd>
+</dl>
+
+<h3 id="crd-use">Using the new type</h3>
+
+<pre class="shell"><code># Register the type
+kubectl apply -f website-crd.yaml
+
+# Wait until the API server serves it
+kubectl wait --for=condition=Established crd/websites.web.example.com
+
+# It now shows up like any built-in resource
+kubectl api-resources --api-group=web.example.com
+
+# Documentation generated from the schema
+kubectl explain website.spec
+kubectl explain website.spec.replicas</code></pre>
+
+<pre class="output"><code>NAME       SHORTNAMES   APIVERSION           NAMESPACED   KIND
+websites   ws           web.example.com/v1   true         Website
+
+GROUP:      web.example.com
+KIND:       Website
+VERSION:    v1
+
+FIELD: replicas &lt;integer&gt;
+
+DESCRIPTION:
+    &lt;empty&gt;</code></pre>
+
+<div class="callout tip">
+  <strong>Write descriptions</strong>
+  <p>Add a <code>description</code> to every schema field. <code>kubectl explain</code> shows it, IDEs with Kubernetes schema support show it, and it is the only documentation most users of your CRD will ever read. kubebuilder generates descriptions from Go comments automatically.</p>
+</div>
+
+<pre class="yaml" data-file="website-shop.yaml"><code>apiVersion: web.example.com/v1
+kind: Website
+metadata:
+  name: shop
+  namespace: default
+spec:
+  domain: shop.example.com
+  replicas: 2
+  message: "Welcome to the shop"
+  # tier and image are omitted: the API server fills in the defaults</code></pre>
+
+<pre class="shell"><code>kubectl apply -f website-shop.yaml
+
+# Printer columns at work (the short name works too: kubectl get ws)
+kubectl get websites
+
+# Defaults were written into the stored object
+kubectl get website shop -o jsonpath='{.spec}{"\n"}'
+
+# The scale subresource makes this work
+kubectl scale website shop --replicas=1</code></pre>
+
+<pre class="output"><code>NAME   DOMAIN             TIER   REPLICAS   PHASE   AGE
+shop   shop.example.com   dev    2                  8s
+
+{"domain":"shop.example.com","image":"nginx:1.27","message":"Welcome to the shop","replicas":2,"tier":"dev"}</code></pre>
+
+<p><code>PHASE</code> is empty because nothing writes <code>status</code> yet. Now try objects that break the rules:</p>
+
+<pre class="shell"><code># Breaks the CEL rule: dev tier with 5 replicas
+kubectl apply -f - &lt;&lt;'EOF'
+apiVersion: web.example.com/v1
+kind: Website
+metadata:
+  name: big
+spec:
+  domain: big.example.com
+  replicas: 5
+EOF
+
+# Breaks the schema maximum
+kubectl patch website shop --type=merge -p '{"spec":{"replicas":50}}'
+
+# Breaks the transition rule: domain is immutable
+kubectl patch website shop --type=merge -p '{"spec":{"domain":"other.example.com"}}'</code></pre>
+
+<pre class="output"><code>The Website "big" is invalid: spec: Invalid value: "object": dev websites may run at most 2 replicas
+The Website "shop" is invalid: spec.replicas: Invalid value: 50: spec.replicas in body should be less than or equal to 10
+The Website "shop" is invalid: spec.domain: Invalid value: "string": domain is immutable</code></pre>
+
+<h3 id="crd-versions">Versions and conversion</h3>
+
+<p>APIs evolve. The usual path is <code>v1alpha1</code>, then <code>v1beta1</code>, then <code>v1</code>, with several versions served at once while clients migrate. If the schemas are identical apart from the version name, the API server can convert between them itself (<code>conversion.strategy: None</code>). If fields were renamed or restructured, you deploy a <strong>conversion webhook</strong>: an HTTPS service the API server calls to translate objects between versions.</p>
+
+<pre class="yaml" data-file="website-crd.yaml (excerpt)"><code>spec:
+  conversion:
+    strategy: Webhook
+    webhook:
+      conversionReviewVersions: ["v1"]
+      clientConfig:
+        service:
+          name: website-webhook
+          namespace: web-system
+          path: /convert
+  versions:
+    - name: v1beta1
+      served: true
+      storage: false
+      deprecated: true
+      deprecationWarning: "web.example.com/v1beta1 Website is deprecated; use v1"
+      # schema ...
+    - name: v1
+      served: true
+      storage: true
+      # schema ...</code></pre>
+
+<pre class="shell"><code># Which versions objects have ever been stored in (must be cleaned up before removing a version)
+kubectl get crd websites.web.example.com -o jsonpath='{.status.storedVersions}{"\n"}'</code></pre>
+
+<div class="callout warn">
+  <strong>Deleting a CRD deletes every object of that type</strong>
+  <p><code>kubectl delete crd websites.web.example.com</code> removes all Website objects in every namespace, immediately. Operators often ship CRDs separately from the controller (Helm's <code>crds/</code> folder is never deleted by <code>helm uninstall</code> for this reason). Protect production CRDs with RBAC and treat them like database schemas.</p>
+</div>
+
+<h2 id="controllers">Controllers and the reconcile loop</h2>
+
+<p>A <strong>controller</strong> is a program that watches objects through the API server and continuously works to make the actual state of the world match the desired state they describe. kube-controller-manager runs dozens of them (Deployment, ReplicaSet, Job, EndpointSlice...). Your own controller works the same way, usually as a Deployment in the cluster.</p>
+
+<dl class="terms">
+  <dt>Watch and informer</dt>
+  <dd>Instead of polling, a controller opens a long-lived <em>watch</em> on the resources it cares about. An <strong>informer</strong> does an initial list, then follows the watch, keeps a local in-memory <strong>cache</strong> of every object, and calls handlers on add, update and delete. Reads in the reconcile loop come from this cache (via <strong>listers</strong>), not from the API server, which keeps load low.</dd>
+  <dt>Work queue</dt>
+  <dd>Event handlers do not do the work. They only push the object's key (<code>namespace/name</code>) onto a <strong>work queue</strong>. The queue de-duplicates keys (ten events for one object become one reconcile), rate-limits, and re-queues failed keys with exponential backoff.</dd>
+  <dt>Reconcile</dt>
+  <dd>A function that receives one key, reads the current desired state (the custom resource) and actual state (owned objects), and makes the minimum changes to close the gap. Then it records what it saw in <code>status</code>.</dd>
+  <dt>Level-triggered, not edge-triggered</dt>
+  <dd>Reconcile never asks "what changed?". It looks at the whole current state every time. Missed events, restarts and duplicates therefore do not matter: the next reconcile fixes everything. This is why Kubernetes is self-healing.</dd>
+  <dt>Idempotent</dt>
+  <dd>Running reconcile twice in a row must be safe and the second run must change nothing. Use create-or-update, never blind create.</dd>
+  <dt>Owner references</dt>
+  <dd>Objects a controller creates carry an <code>ownerReferences</code> entry pointing at the custom resource. Deleting the owner lets the garbage collector delete them, and controllers use the reference to map events on a child back to its owner.</dd>
+  <dt>Finalizers</dt>
+  <dd>Strings in <code>metadata.finalizers</code> that block deletion. The API server only sets <code>deletionTimestamp</code>; the controller cleans up external things (a DNS record, a cloud bucket), then removes its finalizer, and only then is the object deleted.</dd>
+</dl>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">A controller reconciles a Website and repairs drift</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="ext-reconcile-title">
+  <title id="ext-reconcile-title">The website controller watches a Website, creates a Deployment and Service, updates status and recreates a deleted Service</title>
+  <g data-hl="1,4,7">
+    <rect class="k-pod-new" x="20" y="20" width="200" height="120" rx="10" data-cls="1:k-pod-new;7:k-ghost"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="46">Website shop</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="120" y="70">replicas: 2</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="120" y="90">image: nginx:1.27</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="120" y="116" data-text="1:status: (none);4:status: Ready 2/2;7:deletionTimestamp set">status: (none)</text>
+  </g>
+  <path class="k-line-helm k-flow" d="M220 74 H274" marker-end="url(#k-arrow-helm)" data-show="2-"/>
+  <rect class="k-cp" x="260" y="20" width="200" height="232" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="42">website-controller</text>
+  <g data-hl="2,5">
+    <rect class="k-box" x="276" y="54" width="168" height="40" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c" x="360" y="79">informer + cache</text>
+  </g>
+  <g data-hl="2,5">
+    <rect class="k-box" x="276" y="104" width="168" height="40" rx="6"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="360" y="129" data-text="1:queue: empty;2:queue: default/shop;4:queue: empty;5:queue: default/shop;6:queue: empty">queue: empty</text>
+  </g>
+  <g data-hl="3,4,6">
+    <rect class="k-box" x="276" y="154" width="168" height="84" rx="6"/>
+    <text class="k-t-sm k-t-b k-t-c k-t-mono" x="360" y="178">Reconcile()</text>
+    <text class="k-t-sm k-t-c" x="360" y="200" data-text="1:idle;3:create Deployment;4:update status;5:idle;6:Deployment: no change;7:idle">idle</text>
+    <text class="k-t-sm k-t-c" x="360" y="220" data-text="1: ;3:create Service;4:observedGeneration 1;5: ;6:Service: re-create;7: "> </text>
+  </g>
+  <path class="k-line-helm" d="M444 180 C 478 180, 478 62, 508 62" marker-end="url(#k-arrow-helm)" data-show="3,6"/>
+  <path class="k-line-helm" d="M444 196 C 485 196, 485 162, 508 162" marker-end="url(#k-arrow-helm)" data-show="3,6"/>
+  <path class="k-line-ok" d="M276 226 C 200 226, 120 200, 120 142" marker-end="url(#k-arrow-ok)" data-show="4"/>
+  <path class="k-line-bad k-dash" d="M510 150 C 480 150, 470 74, 446 74" marker-end="url(#k-arrow-bad)" data-show="5"/>
+  <rect class="k-ghost" x="510" y="30" width="190" height="64" rx="10" data-cls="1:k-ghost;3:k-pod;7:k-ghost"/>
+  <text class="k-t k-t-b k-t-c" x="605" y="56">Deployment shop</text>
+  <text class="k-t-sm k-t-c" x="605" y="78" data-text="1:not created;3:2/2 Pods, ownerRef;7:garbage collected">not created</text>
+  <rect class="k-ghost" x="510" y="130" width="190" height="64" rx="10" data-cls="1:k-ghost;3:k-svc;5:k-pod-bad;6:k-svc;7:k-ghost"/>
+  <text class="k-t k-t-b k-t-c" x="605" y="156">Service shop</text>
+  <text class="k-t-sm k-t-c" x="605" y="178" data-text="1:not created;3:port 80, ownerRef;5:deleted by hand;6:re-created;7:garbage collected">not created</text>
+  <g data-show="5,7">
+    <rect class="k-box" x="510" y="238" width="190" height="60" rx="8"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="605" y="262" data-text="5:kubectl delete svc shop;7:kubectl delete ws shop">kubectl delete svc shop</text>
+    <text class="k-t-sm k-t-c" x="605" y="284" data-text="5:drift!;7:user deletes the Website">drift!</text>
+  </g>
+  <path class="k-line-bad" d="M605 238 V196" marker-end="url(#k-arrow-bad)" data-show="5"/>
+</svg>
+<ol class="anim-steps">
+  <li>A user applies a <code>Website</code> named <code>shop</code>. The API server validates it and stores it. Nothing else exists yet and <code>status</code> is empty.</li>
+  <li>The controller's informer receives an <code>ADDED</code> event over its watch, updates its cache and pushes the key <code>default/shop</code> onto the work queue.</li>
+  <li>A worker takes the key and runs <code>Reconcile</code>. It reads the Website (desired) and looks in the cache for its Deployment and Service (actual). Neither exists, so it creates both, each with an <code>ownerReference</code> pointing at the Website.</li>
+  <li>Once the Pods are ready, reconcile writes <code>status</code> through the status subresource: phase Ready, 2/2 replicas, <code>observedGeneration: 1</code>. The queue is empty again; the controller sleeps until the next event.</li>
+  <li>Someone deletes the Service by hand. Because the controller also watches Services it owns, the delete event is mapped through the owner reference back to <code>default/shop</code>, which is queued again.</li>
+  <li>Reconcile runs from scratch. It does not care which event woke it: it compares the whole state. The Deployment already matches (no change); the Service is missing, so it is recreated. Drift repaired.</li>
+  <li>Finally the user deletes the Website. The garbage collector follows the owner references and deletes the Deployment and Service. If the Website had a finalizer, the controller would clean up external resources first, then remove the finalizer.</li>
+</ol>
+</figure>
+
+<h3 id="owner-refs-finalizers">Owner references and finalizers in YAML</h3>
+
+<pre class="yaml" data-file="deployment created by the controller (excerpt)"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+  namespace: default
+  ownerReferences:
+    - apiVersion: web.example.com/v1
+      kind: Website
+      name: shop
+      uid: 6f1c2a9e-3b0d-4c7a-9a51-2d8e7f3b1c44   # the owner's UID, not just its name
+      controller: true                           # at most one owner is "the" controller
+      blockOwnerDeletion: true                   # foreground deletion waits for this child</code></pre>
+
+<pre class="yaml" data-file="website with a finalizer (excerpt)"><code>apiVersion: web.example.com/v1
+kind: Website
+metadata:
+  name: shop
+  finalizers:
+    - web.example.com/dns-cleanup     # the controller removes this after deleting the DNS record
+  deletionTimestamp: "2026-12-14T11:20:05Z"   # set by the API server on delete; object still exists</code></pre>
+
+<div class="callout warn">
+  <strong>Objects stuck in Terminating</strong>
+  <p>If the controller that owns a finalizer is gone (uninstalled, crashing, or its CRD deleted first), objects wait forever. Fix the controller if you can. As a last resort you can remove the finalizer by hand with <code>kubectl patch website shop --type=merge -p '{"metadata":{"finalizers":null}}'</code>, accepting that whatever it was protecting (the DNS record, the bucket) will be left behind. Owner references cannot cross namespaces: a namespaced object can be owned by an object in its own namespace or by a cluster-scoped object, but a cluster-scoped object can only be owned by another cluster-scoped object.</p>
+</div>
+
+<h2 id="operators">The operator pattern</h2>
+
+<p>An <strong>operator</strong> is a controller plus CRDs that encodes the knowledge of a human operator for one specific application: how to install it, upgrade it, back it up, fail it over and scale it. The term was coined for stateful software such as databases, where "run N replicas" is the easy part and "promote a replica when the primary dies without losing writes" is the hard part.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 250" role="img" aria-labelledby="ext-levels-title ext-levels-desc">
+  <title id="ext-levels-title">Operator capability levels</title>
+  <desc id="ext-levels-desc">A staircase of five levels from left to right: basic install, seamless upgrades, full lifecycle, deep insights and auto pilot. Each level encodes more operational knowledge.</desc>
+  <text class="k-t-sm k-t-b" x="20" y="30">more operational knowledge in code</text>
+  <path class="k-line-helm" d="M20 42 H250" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-box" x="20" y="180" width="130" height="56" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="85" y="202">1 Basic install</text>
+  <text class="k-t-sm k-t-c" x="85" y="222">deploy + configure</text>
+  <rect class="k-box" x="160" y="140" width="130" height="56" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="225" y="162">2 Seamless upgrade</text>
+  <text class="k-t-sm k-t-c" x="225" y="182">version upgrades</text>
+  <rect class="k-pod-new" x="300" y="100" width="130" height="56" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="365" y="122">3 Full lifecycle</text>
+  <text class="k-t-sm k-t-c" x="365" y="142">backup + restore</text>
+  <rect class="k-pod-new" x="440" y="60" width="130" height="56" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="505" y="82">4 Deep insights</text>
+  <text class="k-t-sm k-t-c" x="505" y="102">metrics + alerts</text>
+  <rect class="k-pod" x="580" y="20" width="130" height="56" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="645" y="42">5 Auto pilot</text>
+  <text class="k-t-sm k-t-c" x="645" y="62">auto-tune + heal</text>
+</svg>
+<figcaption>The Operator Framework's capability levels. A Helm chart reaches level 1 or 2; a good database operator such as CloudNativePG reaches level 4 or 5 by handling failover, backups and tuning on its own.</figcaption>
+</figure>
+
+<h3 id="operators-to-study">Real operators worth studying</h3>
+
+<table>
+  <thead><tr><th>Operator</th><th>Custom resources</th><th>What the controller does</th></tr></thead>
+  <tbody>
+    <tr><td>cert-manager</td><td><code>Issuer</code>, <code>ClusterIssuer</code>, <code>Certificate</code></td><td>Requests certificates from ACME (Let's Encrypt) or a private CA, stores them in Secrets and renews them before they expire.</td></tr>
+    <tr><td>Prometheus Operator</td><td><code>Prometheus</code>, <code>ServiceMonitor</code>, <code>PodMonitor</code>, <code>PrometheusRule</code>, <code>Alertmanager</code></td><td>Runs Prometheus servers and generates their scrape and rule configuration from small objects owned by app teams (module <a href="20-observability.html">20</a>).</td></tr>
+    <tr><td>CloudNativePG</td><td><code>Cluster</code>, <code>Backup</code>, <code>ScheduledBackup</code>, <code>Pooler</code></td><td>Runs PostgreSQL with streaming replicas, automated failover, continuous backup to object storage and point-in-time recovery.</td></tr>
+    <tr><td>Strimzi</td><td><code>Kafka</code>, <code>KafkaTopic</code>, <code>KafkaUser</code>, <code>KafkaConnect</code></td><td>Runs Apache Kafka clusters and manages topics and users declaratively.</td></tr>
+    <tr><td>Argo CD, Flux</td><td><code>Application</code>, <code>Kustomization</code>, <code>HelmRelease</code></td><td>GitOps controllers that reconcile the cluster against Git (module <a href="25-production-gitops.html">25</a>).</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># See what CRDs and controllers are already running in a cluster
+kubectl get crds
+kubectl get crds -o custom-columns=NAME:.metadata.name,GROUP:.spec.group,SCOPE:.spec.scope
+
+# Every resource type from one API group, for example cert-manager's
+kubectl api-resources --api-group=cert-manager.io</code></pre>
+
+<h3 id="olm">OperatorHub and OLM</h3>
+
+<p><a href="https://operatorhub.io">OperatorHub.io</a> is a public catalogue of operators. The <strong>Operator Lifecycle Manager</strong> (OLM) is itself an operator that installs, upgrades and manages the dependencies of other operators from catalogues; it is built into OpenShift and can be added to any cluster. OLM has a newer generation (OLM v1) with a simpler API, so check the project docs for which one to use. On a plain cluster most teams simply install operators with their Helm charts and manage upgrades through GitOps.</p>
+
+<h2 id="building-operators">Building an operator with kubebuilder</h2>
+
+<p>Writing a controller from raw client-go means hand-wiring informers, queues and leader election. <strong>controller-runtime</strong> is the Go library that does this for you, and <strong>kubebuilder</strong> is the scaffolding tool built on it. The <strong>Operator SDK</strong> uses the same kubebuilder layout and adds OLM packaging plus Helm-based and Ansible-based operators; the Go workflow is nearly identical.</p>
+
+<pre class="shell"><code># Install kubebuilder (needs Go, Docker or another image builder, and kubectl)
+curl -L -o kubebuilder "https://go.kubebuilder.io/dl/latest/$(go env GOOS)/$(go env GOARCH)"
+chmod +x kubebuilder &amp;&amp; sudo mv kubebuilder /usr/local/bin/
+
+# Scaffold a project; --domain + --group become the API group web.example.com
+mkdir website-operator &amp;&amp; cd website-operator
+kubebuilder init --domain example.com --repo github.com/example/website-operator
+
+# Scaffold the Website type and its controller
+kubebuilder create api --group web --version v1 --kind Website --resource --controller</code></pre>
+
+<pre class="diagram">website-operator/
+├── api/v1/website_types.go                    your Go types + validation markers
+├── internal/controller/website_controller.go  your Reconcile function
+├── config/crd/                                generated CRD YAML
+├── config/rbac/                               generated RBAC from markers
+├── cmd/main.go                                the manager: caches, leader election, metrics
+└── Makefile                                   generate, manifests, install, run, deploy</pre>
+
+<h3 id="kubebuilder-types">API types in Go</h3>
+
+<p>You describe the CRD as Go structs. Comment <strong>markers</strong> (<code>// +kubebuilder:...</code>) become schema validation, defaults, printer columns and subresources when you run <code>make manifests</code>.</p>
+
+<pre class="code" data-lang="Go" data-file="api/v1/website_types.go"><code>// WebsiteSpec defines the desired state of Website.
+// +kubebuilder:validation:XValidation:rule="self.tier == 'production' || self.replicas &lt;= 2",message="dev websites may run at most 2 replicas"
+type WebsiteSpec struct {
+	// Domain the website is served on. Cannot be changed after creation.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="domain is immutable"
+	Domain string `json:"domain"`
+
+	// Tier controls how many replicas are allowed.
+	// +kubebuilder:validation:Enum=dev;production
+	// +kubebuilder:default=dev
+	Tier string `json:"tier,omitempty"`
+
+	// Number of web server Pods.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	// +kubebuilder:default=1
+	Replicas int32 `json:"replicas,omitempty"`
+
+	// Container image of the web server.
+	// +kubebuilder:default="nginx:1.27"
+	Image string `json:"image,omitempty"`
+}
+
+// WebsiteStatus is written only by the controller.
+type WebsiteStatus struct {
+	Phase              string             `json:"phase,omitempty"`
+	ReadyReplicas      int32              `json:"readyReplicas,omitempty"`
+	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	Conditions         []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.readyReplicas
+// +kubebuilder:resource:shortName=ws,categories=web
+// +kubebuilder:printcolumn:name="Domain",type=string,JSONPath=`.spec.domain`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+type Website struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   WebsiteSpec   `json:"spec,omitempty"`
+	Status WebsiteStatus `json:"status,omitempty"`
+}</code></pre>
+
+<h3 id="kubebuilder-reconcile">The Reconcile function</h3>
+
+<pre class="code" data-lang="Go" data-file="internal/controller/website_controller.go"><code>// RBAC markers become a ClusterRole for the controller's ServiceAccount.
+// +kubebuilder:rbac:groups=web.example.com,resources=websites,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=web.example.com,resources=websites/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+
+func (r *WebsiteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	// 1. Read the desired state. It may have been deleted since the key was queued.
+	var site webv1.Website
+	if err := r.Get(ctx, req.NamespacedName, &amp;site); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// 2. Make the Deployment match the spec: create it if missing, update it if different.
+	labels := map[string]string{"app.kubernetes.io/name": "website", "app.kubernetes.io/instance": site.Name}
+	deploy := &amp;appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: site.Name, Namespace: site.Namespace}}
+	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
+		deploy.Spec.Replicas = &amp;site.Spec.Replicas
+		deploy.Spec.Selector = &amp;metav1.LabelSelector{MatchLabels: labels}
+		deploy.Spec.Template.Labels = labels
+		// Real code sets fields individually (or uses server-side apply) so it does not
+		// wipe values the API server defaulted and cause an update on every reconcile.
+		deploy.Spec.Template.Spec.Containers = []corev1.Container{{
+			Name:  "web",
+			Image: site.Spec.Image,
+			Ports: []corev1.ContainerPort{{ContainerPort: 80}},
+		}}
+		// Owner reference: garbage collection, and Owns() below maps child events to us.
+		return controllerutil.SetControllerReference(&amp;site, deploy, r.Scheme)
+	})
+	if err != nil {
+		return ctrl.Result{}, err // returning an error re-queues the key with backoff
+	}
+	log.Info("deployment reconciled", "operation", op)
+
+	// 3. The Service is handled the same way (omitted).
+
+	// 4. Report what was observed. Status is a separate subresource.
+	site.Status.ReadyReplicas = deploy.Status.ReadyReplicas
+	site.Status.ObservedGeneration = site.Generation
+	site.Status.Phase = "Progressing"
+	if deploy.Status.ReadyReplicas == site.Spec.Replicas {
+		site.Status.Phase = "Ready"
+	}
+	meta.SetStatusCondition(&amp;site.Status.Conditions, metav1.Condition{
+		Type: "Ready", Status: metav1.ConditionStatus(boolString(site.Status.Phase == "Ready")),
+		Reason: "Reconciled", ObservedGeneration: site.Generation,
+	})
+	if err := r.Status().Update(ctx, &amp;site); err != nil {
+		return ctrl.Result{}, err // conflicts are normal: we simply reconcile again
+	}
+	return ctrl.Result{}, nil
+}
+
+// SetupWithManager declares the watches: Websites, and the Deployments and Services they own.
+func (r *WebsiteReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&amp;webv1.Website{}).
+		Owns(&amp;appsv1.Deployment{}).
+		Owns(&amp;corev1.Service{}).
+		Named("website").
+		Complete(r)
+}
+
+func boolString(b bool) string {
+	if b {
+		return "True"
+	}
+	return "False"
+}</code></pre>
+
+<pre class="shell"><code># Regenerate DeepCopy methods after changing the Go types
+make generate
+
+# Regenerate CRD and RBAC YAML from the markers
+make manifests
+
+# Install the CRDs into the cluster your kubeconfig points at
+make install
+
+# Run the controller on your laptop against that cluster (fast inner loop, Ctrl+C to stop)
+make run
+
+# Build and push the image, then deploy the controller into the cluster
+make docker-build docker-push IMG=ghcr.io/example/website-operator:0.1.0
+make deploy IMG=ghcr.io/example/website-operator:0.1.0</code></pre>
+
+<div class="callout tip">
+  <strong>Controller rules of thumb</strong>
+  <p>Reconcile must be idempotent and level-triggered. Never keep state in memory that you cannot rebuild from the API. Write <code>status</code> only through the status subresource and record <code>observedGeneration</code>. Expect update conflicts and just retry. Use owner references for everything you create and finalizers only for things outside the cluster. And run with leader election (enabled by default in the scaffold) so two replicas never reconcile at once.</p>
+</div>
+
+<h3 id="operator-alternatives">Alternatives to Go</h3>
+
+<table>
+  <thead><tr><th>Tool</th><th>Language</th><th>Good for</th></tr></thead>
+  <tbody>
+    <tr><td>Operator SDK (Helm or Ansible)</td><td>Helm charts or Ansible roles</td><td>Wrapping an existing chart or playbook in a CRD without writing Go.</td></tr>
+    <tr><td>kopf</td><td>Python</td><td>Python teams; decorators for create, update, delete and timers.</td></tr>
+    <tr><td>Metacontroller</td><td>Any (webhook)</td><td>You write a small "sync" function in any language; Metacontroller handles watches and applies its output.</td></tr>
+    <tr><td>shell-operator</td><td>Shell, Python</td><td>Running scripts on Kubernetes events, for glue and automation.</td></tr>
+    <tr><td>Java Operator SDK, kube-rs</td><td>Java, Rust</td><td>Teams that live in those ecosystems; same concepts as controller-runtime.</td></tr>
+  </tbody>
+</table>
+
+<pre class="code" data-lang="Python" data-file="website_operator.py (kopf)"><code>import kopf
+import kubernetes
+
+try:
+    kubernetes.config.load_incluster_config()   # when running as a Pod
+except kubernetes.config.ConfigException:
+    kubernetes.config.load_kube_config()        # when running on your laptop
+
+
+@kopf.on.create("web.example.com", "v1", "websites")
+@kopf.on.update("web.example.com", "v1", "websites")
+@kopf.on.resume("web.example.com", "v1", "websites")   # also on operator restart
+def reconcile(spec, name, namespace, body, logger, **_):
+    cm = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": f"{name}-content"},
+        "data": {"index.html": f"&lt;h1&gt;{spec.get('message', 'Hello')}&lt;/h1&gt;"},
+    }
+    kopf.adopt(cm, owner=body)        # sets namespace and ownerReferences
+    api = kubernetes.client.CoreV1Api()
+    try:
+        api.create_namespaced_config_map(namespace, cm)
+    except kubernetes.client.ApiException as e:
+        if e.status != 409:           # 409 = already exists: update instead (idempotent)
+            raise
+        api.replace_namespaced_config_map(f"{name}-content", namespace, cm)
+    logger.info(f"ConfigMap {name}-content reconciled")</code></pre>
+
+<pre class="shell"><code># Run the kopf operator locally against your current cluster
+python3 -m pip install kopf kubernetes
+kopf run website_operator.py --all-namespaces --verbose</code></pre>
+
+<h2 id="admission">Admission control: webhooks and policies</h2>
+
+<p>Every write request to the API server passes through an <strong>admission chain</strong> after authentication and authorisation and before it is stored. Mutating admission can change the object (add a label, inject a sidecar, set defaults); validating admission can only accept or reject it. Module <a href="19-pod-security.html">19</a> covers the built-in admission plugins such as Pod Security Admission; here you add your own.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">A Pod create request through the admission chain</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="ext-admission-title">
+  <title id="ext-admission-title">A request passes authentication, mutating admission, schema validation and validating admission before reaching etcd</title>
+  <g data-hl="3">
+    <rect class="k-box" x="248" y="16" width="104" height="50" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="300" y="37">webhook</text>
+    <text class="k-t-sm k-t-c" x="300" y="55">adds sidecar</text>
+  </g>
+  <g data-hl="5">
+    <rect class="k-box" x="486" y="16" width="104" height="50" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="538" y="37">VAP (CEL)</text>
+    <text class="k-t-sm k-t-c" x="538" y="55">in-process</text>
+  </g>
+  <path class="k-line-helm k-dash" d="M300 66 V108"/>
+  <path class="k-line-helm k-dash" d="M538 66 V108"/>
+  <g data-hl="1"><rect class="k-box" x="10" y="110" width="104" height="60" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="62" y="136">request</text>
+    <text class="k-t-sm k-t-c" x="62" y="154">kubectl apply</text></g>
+  <g data-hl="2"><rect class="k-cp" x="129" y="110" width="104" height="60" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="181" y="136">authn +</text>
+    <text class="k-t-sm k-t-b k-t-c" x="181" y="154">authz</text></g>
+  <g data-hl="3"><rect class="k-svc" x="248" y="110" width="104" height="60" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="300" y="136">mutating</text>
+    <text class="k-t-sm k-t-c" x="300" y="154">admission</text></g>
+  <g data-hl="4"><rect class="k-cp" x="367" y="110" width="104" height="60" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="419" y="136">schema</text>
+    <text class="k-t-sm k-t-c" x="419" y="154">validation</text></g>
+  <g data-hl="5"><rect class="k-svc" x="486" y="110" width="104" height="60" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="538" y="136">validating</text>
+    <text class="k-t-sm k-t-c" x="538" y="154">admission</text></g>
+  <g data-hl="6"><rect class="k-store" x="605" y="110" width="104" height="60" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="657" y="136">etcd</text>
+    <text class="k-t-sm k-t-c" x="657" y="154">persisted</text></g>
+  <path class="k-line" d="M114 140 H127" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M233 140 H246" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M352 140 H365" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M471 140 H484" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M590 140 H603" marker-end="url(#k-arrow)"/>
+  <g data-pos="1:0,0;2:119,0;3:238,0;4:357,0;5:476,0;6:595,0">
+    <rect class="k-pod-new" x="2" y="196" width="120" height="86" rx="10" data-cls="1:k-pod-new;5:k-pod-bad;6:k-pod"/>
+    <text class="k-t-sm k-t-b k-t-c" x="62" y="218" data-text="1:Pod api;5:Pod api DENIED;6:Pod api (fixed)">Pod api</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="62" y="240" data-text="1:1 container;3:+ log sidecar">1 container</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="62" y="262" data-text="1:privileged: true;6:privileged: false">privileged: true</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>A client sends a request to create the Pod <code>api</code>. Its container asks for <code>privileged: true</code>.</li>
+  <li>Authentication establishes who is calling; authorisation (RBAC) checks that they may create Pods in this namespace. Failure here is a <code>401</code> or <code>403</code> before admission even starts.</li>
+  <li>Mutating admission runs in order: built-in plugins, then MutatingAdmissionPolicies and mutating webhooks. Here a webhook injects a log-shipping sidecar. Mutators may be re-invoked if a later one changes the object.</li>
+  <li>The mutated object is validated against the schema, so a mutator cannot produce an invalid object.</li>
+  <li>Validating admission runs built-in plugins, ValidatingAdmissionPolicies (CEL inside the API server) and validating webhooks. A policy forbids privileged containers, so the request is rejected with an error message. Nothing is stored.</li>
+  <li>The author fixes the manifest and sends it again. This time every stage passes and the Pod is written to etcd, where the scheduler and kubelet pick it up.</li>
+</ol>
+</figure>
+
+<h3 id="webhooks">Admission webhooks</h3>
+
+<p>An admission webhook is an HTTPS service you run (usually in the cluster). The API server sends it an <code>AdmissionReview</code> containing the object, the old object, the user and the operation; your service answers allowed or denied, and mutating webhooks also return a JSON patch. You register it with a <code>ValidatingWebhookConfiguration</code> or <code>MutatingWebhookConfiguration</code>.</p>
+
+<pre class="yaml" data-file="website-validating-webhook.yaml"><code>apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: website-policy
+  annotations:
+    # cert-manager writes the CA bundle of this Certificate into clientConfig.caBundle
+    cert-manager.io/inject-ca-from: web-system/website-webhook-cert
+webhooks:
+  - name: validate.websites.web.example.com
+    admissionReviewVersions: ["v1"]
+    sideEffects: None              # the webhook changes nothing else (required for dry-run)
+    failurePolicy: Fail            # reject requests if the webhook is down (Ignore = let them through)
+    timeoutSeconds: 5              # keep it short: every matching request waits for you
+    matchPolicy: Equivalent
+    rules:
+      - apiGroups: ["web.example.com"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["websites"]
+        scope: Namespaced
+    namespaceSelector:             # never intercept the system namespaces
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "web-system"]
+    clientConfig:
+      service:
+        name: website-webhook
+        namespace: web-system
+        path: /validate-web-example-com-v1-website
+        port: 443</code></pre>
+
+<pre class="code" data-lang="JSON" data-file="AdmissionReview response"><code>{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "response": {
+    "uid": "copied-from-request-uid",
+    "allowed": false,
+    "status": { "code": 403, "message": "domain must end in .example.com" }
+  }
+}</code></pre>
+
+<div class="callout danger">
+  <strong>Webhooks can take down a cluster</strong>
+  <p>A webhook with <code>failurePolicy: Fail</code> that matches Pods in every namespace, and whose own Pods are not running, blocks the creation of its own Pods: a deadlock. Always exclude <code>kube-system</code> and the webhook's own namespace with <code>namespaceSelector</code>, run at least two replicas with a PodDisruptionBudget, keep <code>timeoutSeconds</code> low, and monitor the <code>apiserver_admission_webhook_*</code> metrics. When in doubt, <code>kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations</code> is the first thing to check if API requests suddenly hang or fail.</p>
+</div>
+
+<p>TLS is the fiddly part: the API server only calls webhooks over HTTPS and must trust their certificate. The standard solution is cert-manager: a <code>Certificate</code> creates the serving certificate Secret that the webhook Pod mounts, and the <code>cert-manager.io/inject-ca-from</code> annotation makes cert-manager's CA injector fill in <code>caBundle</code>. kubebuilder (<code>kubebuilder create webhook</code>) scaffolds all of this.</p>
+
+<h3 id="vap">ValidatingAdmissionPolicy: rules without a server</h3>
+
+<p>Most validating webhooks only check a few fields. <strong>ValidatingAdmissionPolicy</strong> (GA in Kubernetes v1.30) does that with CEL expressions evaluated inside the API server: no service to run, no certificates, no network hop, no deadlock. A policy says what to check; a binding says where it applies and what to do on failure.</p>
+
+<pre class="yaml" data-file="require-team-label.yaml"><code>apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-team-label
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  validations:
+    - expression: "has(object.metadata.labels) &amp;&amp; 'team' in object.metadata.labels"
+      message: "every Deployment needs a team label"
+    - expression: "object.spec.replicas &lt;= 20"
+      messageExpression: "'replicas must be at most 20, got ' + string(object.spec.replicas)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-team-label
+spec:
+  policyName: require-team-label
+  validationActions: [Deny]         # or [Warn], [Audit], or [Warn, Audit] while rolling out
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        policy.example.com/enforce: "true"</code></pre>
+
+<pre class="shell"><code>kubectl apply -f require-team-label.yaml
+kubectl create namespace shop
+kubectl label namespace shop policy.example.com/enforce=true
+
+# Rejected: no team label
+kubectl create deployment web --image=nginx:1.27 -n shop</code></pre>
+
+<pre class="output"><code>error: failed to create deployment: deployments.apps "web" is forbidden: ValidatingAdmissionPolicy 'require-team-label' with binding 'require-team-label' denied request: every Deployment needs a team label</code></pre>
+
+<h3 id="map">MutatingAdmissionPolicy</h3>
+
+<p>The mutating counterpart, <strong>MutatingAdmissionPolicy</strong>, applies CEL-defined changes in-process. It is newer: alpha in v1.32 and beta in v1.34, where beta APIs of this kind may still need to be enabled explicitly. Run <code>kubectl api-resources | grep -i mutatingadmission</code> to see whether your cluster serves it and at which version before relying on it.</p>
+
+<pre class="yaml" data-file="default-team-label.yaml"><code>apiVersion: admissionregistration.k8s.io/v1beta1   # check the version your cluster serves
+kind: MutatingAdmissionPolicy
+metadata:
+  name: default-team-label
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["deployments"]
+  matchConditions:
+    - name: no-team-label
+      expression: "!has(object.metadata.labels) || !('team' in object.metadata.labels)"
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: &gt;
+          Object{
+            metadata: Object.metadata{
+              labels: {"team": "unassigned"}
+            }
+          }
+---
+apiVersion: admissionregistration.k8s.io/v1beta1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: default-team-label
+spec:
+  policyName: default-team-label</code></pre>
+
+<table>
+  <thead><tr><th></th><th>Admission webhooks</th><th>Admission policies (CEL)</th><th>Policy engines (Kyverno, Gatekeeper)</th></tr></thead>
+  <tbody>
+    <tr><td>Runs</td><td>Your HTTPS service</td><td>Inside the API server</td><td>Their own webhook services</td></tr>
+    <tr><td>Logic</td><td>Anything, any language, can call external systems</td><td>CEL expressions on the request</td><td>Policy languages (YAML / CEL / Rego)</td></tr>
+    <tr><td>Operational cost</td><td>TLS, HA, latency, deadlock risk</td><td>None</td><td>Moderate; managed by the project</td></tr>
+    <tr><td>Use for</td><td>Sidecar injection, checks needing external data</td><td>Most field-level rules and simple defaults</td><td>Large policy libraries, reports, generating resources</td></tr>
+  </tbody>
+</table>
+
+<h2 id="aggregation">The API aggregation layer</h2>
+
+<p>CRDs cover almost every need, but they are always stored in etcd and served by the main API server. When you need something different, such as data computed on the fly, a different storage backend or custom verbs, you can run a whole <strong>extension API server</strong> and register it with an <code>APIService</code>. The kube-apiserver then proxies every request for that group and version to your server. The best-known example is metrics-server, which serves <code>metrics.k8s.io</code> for <code>kubectl top</code> and the HPA without storing anything in etcd.</p>
+
+<pre class="yaml" data-file="metrics-apiservice.yaml (as installed by metrics-server)"><code>apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1beta1.metrics.k8s.io
+spec:
+  group: metrics.k8s.io
+  version: v1beta1
+  service:                         # requests for /apis/metrics.k8s.io/v1beta1 go here
+    name: metrics-server
+    namespace: kube-system
+  groupPriorityMinimum: 100
+  versionPriority: 100
+  insecureSkipTLSVerify: true      # real installs should use caBundle instead</code></pre>
+
+<pre class="shell"><code># Every API group/version and who serves it (Local = kube-apiserver itself)
+kubectl get apiservices
+
+# Call the aggregated API directly
+kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | jq '.items[0].usage'</code></pre>
+
+<pre class="output"><code>NAME                                   SERVICE                      AVAILABLE   AGE
+v1.apps                                Local                        True        3d
+v1.web.example.com                     Local                        True        2h
+v1beta1.metrics.k8s.io                 kube-system/metrics-server   True        3d</code></pre>
+
+<div class="callout">
+  <strong>CRD or aggregated API?</strong>
+  <p>Choose a CRD unless you have a concrete reason not to. Aggregated API servers must implement storage, watch, validation and versioning themselves, and if one is unavailable (<code>AVAILABLE False</code>), API discovery degrades and tools such as <code>kubectl api-resources</code> and namespace deletion can fail. That last symptom is a common surprise when metrics-server is broken.</p>
+</div>
+
+<h2 id="kubectl-plugins">kubectl plugins</h2>
+
+<p>A kubectl plugin is any executable on your <code>PATH</code> whose name starts with <code>kubectl-</code>. <code>kubectl foo bar</code> runs <code>kubectl-foo-bar</code> (or <code>kubectl-foo</code> with <code>bar</code> as an argument). Plugins can be written in any language and inherit your environment, including <code>KUBECONFIG</code>.</p>
+
+<pre class="code" data-lang="Bash" data-file="kubectl-hello"><code>#!/usr/bin/env bash
+# kubectl-hello: greet the user and show where kubectl is pointing
+set -euo pipefail
+ctx=$(kubectl config current-context)
+ns=$(kubectl config view --minify -o jsonpath='{..namespace}')
+echo "Hello $(whoami)! context=${ctx} namespace=${ns:-default}"
+echo "arguments: $*"</code></pre>
+
+<pre class="shell"><code># Make it executable and put it on your PATH
+chmod +x kubectl-hello
+sudo mv kubectl-hello /usr/local/bin/
+
+# kubectl finds it automatically
+kubectl hello world
+kubectl plugin list</code></pre>
+
+<pre class="output"><code>Hello alex! context=kind-extend namespace=default
+arguments: world
+
+The following compatible plugins are available:
+/usr/local/bin/kubectl-hello</code></pre>
+
+<p><strong>krew</strong> is the plugin manager for kubectl, with a public index of over two hundred plugins. Install it once by following the instructions at krew.sigs.k8s.io, then:</p>
+
+<pre class="shell"><code># Refresh the plugin index and search it
+kubectl krew update
+kubectl krew search tree
+
+# A few plugins worth having
+#   ctx / ns: switch context and namespace
+#   tree: show ownerReferences as a tree (great for controllers)
+#   neat: strip managedFields and status from YAML output
+kubectl krew install ctx ns tree neat
+
+# Show a Website and everything it owns
+kubectl tree website shop</code></pre>
+
+<h2 id="client-libraries">Client libraries</h2>
+
+<p>Everything kubectl does is a REST call, so any language can talk to the API. The official client libraries handle kubeconfig, authentication, watches and typed objects for you.</p>
+
+<pre class="code" data-lang="Go" data-file="main.go (client-go)"><code>package main
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/homedir"
+)
+
+func main() {
+	// Load ~/.kube/config (use rest.InClusterConfig() inside a Pod)
+	config, err := clientcmd.BuildConfigFromFlags("", filepath.Join(homedir.HomeDir(), ".kube", "config"))
+	if err != nil {
+		panic(err)
+	}
+	clientset := kubernetes.NewForConfigOrDie(config)
+
+	pods, err := clientset.CoreV1().Pods("default").List(context.TODO(),
+		metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=website"})
+	if err != nil {
+		panic(err)
+	}
+	for _, p := range pods.Items {
+		fmt.Printf("%s\t%s\t%s\n", p.Name, p.Status.Phase, p.Spec.NodeName)
+	}
+}</code></pre>
+
+<p>For custom resources from Go, use the <em>dynamic client</em> (unstructured maps) or generated typed clients; controller-runtime's client handles both.</p>
+
+<pre class="code" data-lang="Python" data-file="watch_websites.py"><code>from kubernetes import client, config, watch
+
+config.load_kube_config()
+api = client.CustomObjectsApi()
+
+# List Websites, then stream changes, like kubectl get websites --watch
+for event in watch.Watch().stream(
+    api.list_namespaced_custom_object,
+    group="web.example.com", version="v1", namespace="default", plural="websites",
+    timeout_seconds=60,
+):
+    obj = event["object"]
+    print(event["type"], obj["metadata"]["name"], obj["spec"].get("replicas"))</code></pre>
+
+<pre class="shell"><code># The raw API, without any library: kubectl proxy handles auth on localhost:8001
+kubectl proxy --port=8001 &amp;
+curl -s localhost:8001/apis/web.example.com/v1/namespaces/default/websites | jq '.items[].metadata.name'
+kill %1</code></pre>
+
+<div class="callout">
+  <strong>Permissions for code</strong>
+  <p>Programs running in the cluster use their Pod's ServiceAccount. Give it a Role or ClusterRole with exactly the verbs it needs (module <a href="18-rbac.html">18</a>), including the <code>/status</code> subresource if it writes status, and check with <code>kubectl auth can-i --as=system:serviceaccount:NS:NAME</code>.</p>
+</div>
+
+<section class="lab">
+  <h2 id="lab">Lab: a CRD, CEL validation, a shell controller and a plugin</h2>
+  <p class="lab-goal">Goal: create a custom resource type, watch the API server enforce its rules, then make it do something with a tiny controller written in shell, and add your own kubectl command. You need kind, kubectl and <code>jq</code>.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster:</p>
+<pre class="shell"><code>kind create cluster --name extend
+kubectl cluster-info --context kind-extend</code></pre>
+    </li>
+    <li>
+      <p>Save the full <code>website-crd.yaml</code> from the <a href="#crd-example">CRD section</a> above, apply it and explore the new type:</p>
+<pre class="shell"><code>kubectl apply -f website-crd.yaml
+kubectl wait --for=condition=Established crd/websites.web.example.com
+kubectl api-resources --api-group=web.example.com
+kubectl explain website.spec</code></pre>
+    </li>
+    <li>
+      <p>Create a valid Website and look at the printer columns and defaults:</p>
+<pre class="shell"><code>cat &gt; website-shop.yaml &lt;&lt;'EOF'
+apiVersion: web.example.com/v1
+kind: Website
+metadata:
+  name: shop
+spec:
+  domain: shop.example.com
+  replicas: 2
+  message: "Hello from a custom resource"
+EOF
+kubectl apply -f website-shop.yaml
+kubectl get ws
+kubectl get website shop -o yaml | grep -A6 '^spec:'</code></pre>
+      <p>You should see <code>tier: dev</code> and <code>image: nginx:1.27</code> even though you did not write them.</p>
+    </li>
+    <li>
+      <p>Watch the API server reject bad objects. Each command should fail with a different message: the CEL rule, the schema maximum, the enum, and the immutability rule.</p>
+<pre class="shell"><code>kubectl patch ws shop --type=merge -p '{"spec":{"replicas":3}}'
+kubectl patch ws shop --type=merge -p '{"spec":{"replicas":30}}'
+kubectl patch ws shop --type=merge -p '{"spec":{"tier":"staging"}}'
+kubectl patch ws shop --type=merge -p '{"spec":{"domain":"evil.example.com"}}'
+# Allowed: production tier may have more replicas
+kubectl patch ws shop --type=merge -p '{"spec":{"tier":"production","replicas":3}}'</code></pre>
+    </li>
+    <li>
+      <p>Write a teaching-only controller in shell. It watches Websites and reconciles each one into a ConfigMap owned by the Website, then writes <code>status.phase</code>:</p>
+<pre class="code" data-lang="Bash" data-file="website-controller.sh"><code>#!/usr/bin/env bash
+# A teaching-only controller: Website NAME -&gt; ConfigMap NAME-content
+set -uo pipefail
+
+reconcile() {
+  local ns="$1" name="$2" obj uid msg
+  # Level-triggered: always read the CURRENT object, never trust the event payload
+  obj=$(kubectl get website "$name" -n "$ns" -o json 2&gt;/dev/null) || { echo "[$ns/$name] gone"; return; }
+  uid=$(echo "$obj" | jq -r '.metadata.uid')
+  msg=$(echo "$obj" | jq -r '.spec.message // "Hello"')
+
+  # Desired ConfigMap, with an ownerReference so the garbage collector cleans it up
+  jq -n --arg ns "$ns" --arg name "$name" --arg uid "$uid" --arg msg "$msg" '{
+    apiVersion: "v1", kind: "ConfigMap",
+    metadata: {
+      name: ($name + "-content"), namespace: $ns,
+      labels: {"app.kubernetes.io/managed-by": "website-shell-controller"},
+      ownerReferences: [{apiVersion: "web.example.com/v1", kind: "Website",
+        name: $name, uid: $uid, controller: true, blockOwnerDeletion: true}]
+    },
+    data: {"index.html": ("&lt;h1&gt;" + $msg + "&lt;/h1&gt;")}
+  }' | kubectl apply -f - &gt;/dev/null
+
+  # Report through the status subresource (a no-op if it is already Ready)
+  kubectl patch website "$name" -n "$ns" --subresource=status --type=merge \
+    -p '{"status":{"phase":"Ready"}}' &gt;/dev/null
+  echo "[$ns/$name] reconciled ConfigMap $name-content"
+}
+
+echo "watching websites in all namespaces (Ctrl+C to stop)"
+kubectl get websites -A --watch --output-watch-events -o json \
+  | jq -c --unbuffered '{type: .type, ns: .object.metadata.namespace, name: .object.metadata.name}' \
+  | while read -r ev; do
+      type=$(echo "$ev" | jq -r .type)
+      ns=$(echo "$ev" | jq -r .ns)
+      name=$(echo "$ev" | jq -r .name)
+      case "$type" in
+        ADDED|MODIFIED) reconcile "$ns" "$name" ;;
+        DELETED) echo "[$ns/$name] deleted; the garbage collector removes the ConfigMap" ;;
+      esac
+    done</code></pre>
+<pre class="shell"><code>chmod +x website-controller.sh
+# Run it in a second terminal and leave it running
+./website-controller.sh</code></pre>
+    </li>
+    <li>
+      <p>Back in the first terminal, see it work. Note that the status patch causes one extra <code>MODIFIED</code> event, and the second reconcile changes nothing: that is idempotency.</p>
+<pre class="shell"><code>kubectl get ws
+kubectl get configmap shop-content -o jsonpath='{.data.index\.html}{"\n"}'
+kubectl get configmap shop-content -o jsonpath='{.metadata.ownerReferences[0].kind}{"\n"}'
+
+# Change the spec: the controller updates the ConfigMap
+kubectl patch ws shop --type=merge -p '{"spec":{"message":"Updated by the controller"}}'
+kubectl get configmap shop-content -o jsonpath='{.data.index\.html}{"\n"}'
+
+# Drift: delete the ConfigMap by hand, then nudge the Website (a label change is enough)
+kubectl delete configmap shop-content
+kubectl label ws shop nudge="$(date +%s)" --overwrite
+kubectl get configmap shop-content</code></pre>
+      <p>The shell controller only watches Websites, so it needs the nudge to notice the deleted ConfigMap. A real controller also watches the objects it owns and repairs this on its own, exactly as in the animation above.</p>
+    </li>
+    <li>
+      <p>Delete the Website and confirm garbage collection removed its ConfigMap:</p>
+<pre class="shell"><code>kubectl delete ws shop
+kubectl get configmap shop-content</code></pre>
+<pre class="output"><code>Error from server (NotFound): configmaps "shop-content" not found</code></pre>
+      <p>Stop the controller with Ctrl+C. (Optional: run the kopf version from <a href="#operator-alternatives">the alternatives section</a> instead and repeat the last three steps.)</p>
+    </li>
+    <li>
+      <p>Write a kubectl plugin that summarises every Website:</p>
+<pre class="shell"><code>cat &gt; kubectl-websites &lt;&lt;'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf "NAMESPACE/NAME\tDOMAIN\tPHASE\n"
+kubectl get websites -A -o json \
+  | jq -r '.items[] | "\(.metadata.namespace)/\(.metadata.name)\t\(.spec.domain)\t\(.status.phase // "Unknown")"'
+EOF
+chmod +x kubectl-websites
+sudo mv kubectl-websites /usr/local/bin/
+kubectl plugin list
+kubectl apply -f website-shop.yaml
+kubectl websites</code></pre>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>sudo rm /usr/local/bin/kubectl-websites
+kind delete cluster --name extend</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get crds</code></td><td>List every CustomResourceDefinition.</td></tr>
+    <tr><td><code>kubectl wait --for=condition=Established crd/websites.web.example.com</code></td><td>Wait until a new CRD is served.</td></tr>
+    <tr><td><code>kubectl api-resources --api-group=web.example.com</code></td><td>Show the resource types of one API group.</td></tr>
+    <tr><td><code>kubectl explain website.spec</code></td><td>Documentation generated from a CRD schema.</td></tr>
+    <tr><td><code>kubectl get websites -A</code></td><td>List custom resources with their printer columns.</td></tr>
+    <tr><td><code>kubectl scale website shop --replicas=2</code></td><td>Scale through a CRD's scale subresource.</td></tr>
+    <tr><td><code>kubectl get crd websites.web.example.com -o jsonpath='{.status.storedVersions}'</code></td><td>Versions ever written to etcd.</td></tr>
+    <tr><td><code>kubectl patch website shop --subresource=status --type=merge -p '{"status":{"phase":"Ready"}}'</code></td><td>Write the status subresource.</td></tr>
+    <tr><td><code>kubectl get websites -A --watch --output-watch-events -o json</code></td><td>Stream watch events as JSON.</td></tr>
+    <tr><td><code>kubectl patch website shop --type=merge -p '{"metadata":{"finalizers":null}}'</code></td><td>Remove finalizers from a stuck object (last resort).</td></tr>
+    <tr><td><code>kubebuilder init --domain example.com --repo github.com/example/website-operator</code></td><td>Scaffold an operator project.</td></tr>
+    <tr><td><code>kubebuilder create api --group web --version v1 --kind Website</code></td><td>Scaffold a new API type and controller.</td></tr>
+    <tr><td><code>make manifests</code></td><td>Generate CRD and RBAC YAML from markers.</td></tr>
+    <tr><td><code>make install</code></td><td>Install the generated CRDs into the cluster.</td></tr>
+    <tr><td><code>make run</code></td><td>Run the controller locally against the cluster.</td></tr>
+    <tr><td><code>kopf run website_operator.py --all-namespaces</code></td><td>Run a Python (kopf) operator.</td></tr>
+    <tr><td><code>kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations</code></td><td>List registered admission webhooks.</td></tr>
+    <tr><td><code>kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings</code></td><td>List CEL admission policies and bindings.</td></tr>
+    <tr><td><code>kubectl get apiservices</code></td><td>List API groups and the servers behind them.</td></tr>
+    <tr><td><code>kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes</code></td><td>Call an API path directly.</td></tr>
+    <tr><td><code>kubectl plugin list</code></td><td>Show the kubectl plugins on your PATH.</td></tr>
+    <tr><td><code>kubectl krew install tree</code></td><td>Install a plugin with krew.</td></tr>
+    <tr><td><code>kubectl tree website shop</code></td><td>Show an object and everything it owns.</td></tr>
+    <tr><td><code>kubectl proxy --port=8001</code></td><td>Expose the API on localhost with your credentials.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>You applied a CRD and can create Website objects, but nothing happens: no Deployment appears. Why?</summary>
+  <p>A CRD only adds a new type to the API; it has no behaviour. Something must watch those objects and act on them: a controller. Without one, a Website is just stored data.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why do controllers re-read the whole state on every reconcile instead of acting on the event they received?</summary>
+  <p>Because they are level-triggered. Events can be missed (controller restarts, network blips), duplicated or arrive out of order. Comparing the full desired state with the full actual state every time makes the result correct regardless, and makes reconcile idempotent.</p>
+</details>
+
+<details class="quiz">
+  <summary>When should a controller use a finalizer instead of only owner references?</summary>
+  <p>Owner references let the garbage collector delete child objects inside the cluster. A finalizer is needed when deletion must clean up something outside the cluster's object graph, such as a DNS record, a cloud bucket or an external database user, before the object disappears.</p>
+</details>
+
+<details class="quiz">
+  <summary>You need to enforce that every Deployment has a <code>team</code> label. Webhook or ValidatingAdmissionPolicy?</summary>
+  <p>A ValidatingAdmissionPolicy. The rule is a simple field check that fits in one CEL expression, and the policy runs inside the API server with no service to operate, no TLS and no risk of blocking the cluster if a webhook Pod is down. Use a webhook only when you need external data or complex logic.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why does a CRD with a <code>status</code> subresource make <code>observedGeneration</code> meaningful?</summary>
+  <p>With the subresource, only spec changes increment <code>metadata.generation</code>; status updates do not. The controller copies the generation it acted on into <code>status.observedGeneration</code>, so clients can tell whether the status reflects the latest spec.</p>
+</details>
+
+<details class="quiz">
+  <summary>After a cluster upgrade, <code>kubectl api-resources</code> prints an error about <code>metrics.k8s.io</code> and namespace deletion hangs. What is the likely cause?</summary>
+  <p>The aggregated API served by metrics-server is unavailable (<code>kubectl get apiservices</code> shows it as <code>False</code>). Discovery of that group fails, which breaks tools that enumerate all APIs. Fix or reinstall metrics-server, or remove the broken APIService.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>A CRD adds a new object type with schema validation, defaults, CEL rules, printer columns and status and scale subresources; it has no behaviour on its own.</li>
+  <li>A controller watches through informers, queues keys and runs an idempotent, level-triggered reconcile that creates owned objects and reports status.</li>
+  <li>Operators are controllers plus CRDs that encode operational knowledge; build them with kubebuilder or Operator SDK, or kopf and friends for other languages.</li>
+  <li>Admission webhooks can mutate or reject any request but must be run carefully; ValidatingAdmissionPolicy (GA in v1.30) handles most rules in-process with CEL.</li>
+  <li>Use API aggregation only when CRDs cannot do the job; metrics-server is the canonical example.</li>
+  <li>kubectl plugins are just executables named <code>kubectl-*</code>; krew installs community ones. Client libraries give programs the same API kubectl uses.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

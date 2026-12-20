@@ -1,0 +1,988 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ingress and Gateway API | Kubernetes | Field Guide</title>
+<meta name="description" content="HTTP routing into Kubernetes: Ingress rules, path types, IngressClass and TLS, the role-oriented Gateway API with HTTPRoute matches, filters and weighted canaries, cert-manager certificates and migrating from Ingress.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="ingress-gateway">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">10</p>
+  <h1>Ingress and Gateway API</h1>
+  <p class="plate-lede">Route HTTP traffic from the outside world to the right Service by host name and path, terminate TLS in one place, and roll out new versions with weighted canaries.</p>
+</header>
+
+<p class="lede">A <a href="09-services.html">LoadBalancer Service</a> gives one application one external IP. Real platforms run dozens of web applications and want one entry point, one place for certificates, and routing by host and URL. That is layer 7 routing, and Kubernetes has two APIs for it: the long-established Ingress and its successor, the Gateway API.</p>
+
+<h2 id="why-l7">Why layer 7 routing</h2>
+
+<p>Imagine a shop with a storefront, an API and an admin console. With only Services you would create three LoadBalancer Services: three cloud load balancers to pay for, three public IPs, three places to install TLS certificates, and no way to send <code>/api</code> and <code>/</code> on the same host name to different backends. A layer 4 load balancer only sees IPs and ports; it cannot read the HTTP request.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Layer 4: Service type LoadBalancer</h4>
+    <p>One IP and port per application. Forwards TCP or UDP connections without looking inside. Works for any protocol, but every app needs its own load balancer and its own TLS setup.</p>
+  </div>
+  <div class="panel">
+    <h4>Layer 7: Ingress or Gateway</h4>
+    <p>One shared proxy (Envoy, NGINX, HAProxy, Traefik...) reads each HTTP request and routes on <code>Host</code>, path, headers or method. TLS is terminated once at the edge, and features like redirects, rewrites and traffic splitting come for free.</p>
+  </div>
+</div>
+
+<p>In both Ingress and Gateway API, the Kubernetes object only <em>describes</em> routing. A <strong>controller</strong> watches those objects and configures a real proxy, which is usually itself exposed through a single LoadBalancer or NodePort Service.</p>
+
+<h2 id="ingress">The Ingress resource</h2>
+
+<p>An <strong>Ingress</strong> (<code>networking.k8s.io/v1</code>) is a list of rules: for this host and this path, send the request to that Service and port. Here is the whole shop behind one Ingress:</p>
+
+<pre class="yaml" data-file="shop-ingress.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: shop
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod   # optional: let cert-manager fill the TLS Secret
+spec:
+  ingressClassName: traefik          # which controller should implement this Ingress
+  tls:
+    - hosts: ["shop.example.com", "admin.example.com"]
+      secretName: shop-tls           # a kubernetes.io/tls Secret in the same namespace
+  defaultBackend:                    # requests that match no rule
+    service:
+      name: not-found
+      port:
+        number: 80
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: api
+                port:
+                  name: http         # a Service port by name or number
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: storefront
+                port:
+                  number: 80
+    - host: admin.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: admin
+                port:
+                  number: 80</code></pre>
+
+<pre class="shell"><code>kubectl apply -f shop-ingress.yaml
+
+# ADDRESS fills in once a controller has picked the Ingress up
+kubectl get ingress -n shop
+
+# Rules, backends and their endpoints, plus controller events
+kubectl describe ingress shop -n shop</code></pre>
+
+<pre class="output"><code>NAME   CLASS     HOSTS                                ADDRESS        PORTS     AGE
+shop   traefik   shop.example.com,admin.example.com   203.0.113.10   80, 443   40s</code></pre>
+
+<div class="callout danger">
+  <strong>An Ingress does nothing on its own</strong>
+  <p>Kubernetes ships the Ingress <em>API</em> but no Ingress <em>controller</em>. If no controller is installed, or none claims your <code>ingressClassName</code>, the object is accepted, sits there with an empty ADDRESS, and no traffic ever flows. This is the most common "my Ingress does not work" cause on fresh clusters.</p>
+</div>
+
+<figure class="anim" data-autoplay data-interval="3200">
+<figcaption class="anim-title">One entry point, many backends: how a controller routes requests</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="ing-route-title">
+  <title id="ing-route-title">Requests for shop.example.com root, shop.example.com/api and admin.example.com are routed by an Ingress controller to three different Services</title>
+  <rect class="k-box" x="20" y="96" width="200" height="84" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="120" y="118">request</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="120" y="142" data-text="1:Host: shop.example.com;3:Host: shop.example.com;4:Host: admin.example.com;5:Host: 203.0.113.10">Host: shop.example.com</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="120" y="162" data-text="1:GET /;3:GET /api/orders;4:GET /;5:GET /">GET /</text>
+  <text class="k-t-sm k-t-c" x="120" y="206" data-cls="2:k-t-ok;5:k-t-bad" data-text="1:HTTPS, TLS terminated;2:200 from storefront;3:200 from api;4:200 from admin;5:404 Not Found">HTTPS, TLS terminated</text>
+  <path class="k-line-helm k-flow" d="M220 138 H248" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-svc" x="250" y="30" width="190" height="230" rx="12"/>
+  <text class="k-t k-t-b k-t-c" x="345" y="54">Ingress controller</text>
+  <g data-hl="1"><text class="k-t-sm k-t-c" x="345" y="74">TLS: Secret shop-tls</text></g>
+  <text class="k-t-sm k-t-mono" x="262" y="104">shop.example.com</text>
+  <g data-hl="2">
+    <text class="k-t-sm k-t-mono" x="278" y="126">/</text>
+    <text class="k-t-sm" x="322" y="126">&#8594; storefront</text>
+  </g>
+  <g data-hl="3">
+    <text class="k-t-sm k-t-mono" x="278" y="148">/api</text>
+    <text class="k-t-sm" x="322" y="148">&#8594; api</text>
+  </g>
+  <text class="k-t-sm k-t-mono" x="262" y="182">admin.example.com</text>
+  <g data-hl="4">
+    <text class="k-t-sm k-t-mono" x="278" y="204">/</text>
+    <text class="k-t-sm" x="322" y="204">&#8594; admin</text>
+  </g>
+  <g data-hl="5"><text class="k-t-sm" x="262" y="240">no match: default / 404</text></g>
+
+  <rect class="k-svc" x="480" y="40" width="110" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="535" y="70">storefront</text>
+  <rect class="k-svc" x="480" y="125" width="110" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="535" y="155">api</text>
+  <rect class="k-svc" x="480" y="210" width="110" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="535" y="240">admin</text>
+  <rect class="k-pod" x="610" y="40" width="90" height="50" rx="8"/>
+  <text class="k-t k-t-c" x="655" y="70">3 Pods</text>
+  <rect class="k-pod" x="610" y="125" width="90" height="50" rx="8"/>
+  <text class="k-t k-t-c" x="655" y="155">4 Pods</text>
+  <rect class="k-pod" x="610" y="210" width="90" height="50" rx="8"/>
+  <text class="k-t k-t-c" x="655" y="240">2 Pods</text>
+  <path class="k-line" d="M590 65 H608" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M590 150 H608" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M590 235 H608" marker-end="url(#k-arrow)"/>
+
+  <path class="k-line-ok k-flow" d="M440 122 L478 66" marker-end="url(#k-arrow-ok)" data-show="2"/>
+  <path class="k-line-ok k-flow" d="M440 144 L478 150" marker-end="url(#k-arrow-ok)" data-show="3"/>
+  <path class="k-line-ok k-flow" d="M440 200 L478 234" marker-end="url(#k-arrow-ok)" data-show="4"/>
+</svg>
+<ol class="anim-steps">
+  <li>DNS for both host names points at the controller's single external IP. The browser opens an HTTPS connection; the controller presents the certificate from the Secret <code>shop-tls</code> and decrypts the request. Your Pods can speak plain HTTP.</li>
+  <li><code>GET /</code> for <code>shop.example.com</code>: the controller first matches the host, then the path. Only <code>/</code> matches, so the request goes to <code>storefront</code>. Most controllers send it straight to a Pod IP taken from the Service's EndpointSlices, skipping the ClusterIP.</li>
+  <li><code>GET /api/orders</code> on the same host matches both <code>/</code> and <code>/api</code>. The longest matching path wins, so it goes to <code>api</code>.</li>
+  <li>A request with <code>Host: admin.example.com</code> uses a different rule entirely and lands on <code>admin</code>. Same IP, same port, different application.</li>
+  <li>A request whose host matches no rule (here the bare IP) goes to the <code>defaultBackend</code> if you set one, otherwise the controller answers with its own 404 page.</li>
+</ol>
+</figure>
+
+<h3 id="path-types">Path types and matching</h3>
+
+<p>Every path needs a <code>pathType</code>:</p>
+
+<table>
+  <thead><tr><th>pathType</th><th>Matches</th><th>Example: path <code>/api</code></th></tr></thead>
+  <tbody>
+    <tr><td><code>Exact</code></td><td>The URL path exactly, case-sensitive.</td><td><code>/api</code> only. Not <code>/api/</code>, not <code>/api/v1</code>.</td></tr>
+    <tr><td><code>Prefix</code></td><td>Path elements split on <code>/</code>; matches when the request path starts with all the elements.</td><td><code>/api</code>, <code>/api/</code>, <code>/api/v1</code>. Not <code>/apix</code>.</td></tr>
+    <tr><td><code>ImplementationSpecific</code></td><td>Whatever the controller decides, often regular expressions.</td><td>Depends on the controller; avoid for portability.</td></tr>
+  </tbody>
+</table>
+
+<p>When several paths match, the longest one wins, and an <code>Exact</code> match beats a <code>Prefix</code> match of the same length. Host names may use one leading wildcard label, such as <code>*.example.com</code>, which matches <code>shop.example.com</code> but not <code>example.com</code> or <code>a.b.example.com</code>.</p>
+
+<h3 id="ingress-tls">TLS with a Secret</h3>
+
+<p>The <code>tls</code> section names a Secret of type <code>kubernetes.io/tls</code> holding <code>tls.crt</code> and <code>tls.key</code>. The Secret must be in the same namespace as the Ingress. For a test you can make a self-signed certificate; in production let <a href="#cert-manager">cert-manager</a> create and renew it.</p>
+
+<pre class="shell"><code># A self-signed certificate for testing (valid for one year)
+openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout tls.key -out tls.crt \
+  -subj "/CN=shop.example.com" \
+  -addext "subjectAltName=DNS:shop.example.com,DNS:admin.example.com"
+
+# Store it as a TLS Secret next to the Ingress
+kubectl create secret tls shop-tls -n shop --cert=tls.crt --key=tls.key
+
+# Check what certificate the Secret holds
+kubectl get secret shop-tls -n shop -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject -enddate</code></pre>
+
+<h3 id="ingressclass">IngressClass and ingressClassName</h3>
+
+<p>A cluster can run several controllers at once, for example an internet-facing one and an internal one. Each controller installs an <strong>IngressClass</strong>, and each Ingress picks one with <code>spec.ingressClassName</code>. One class can be marked as the default for Ingresses that do not specify a class.</p>
+
+<pre class="yaml" data-file="ingressclass.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: traefik
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"   # used when ingressClassName is empty
+spec:
+  controller: traefik.io/ingress-controller   # the name the controller watches for</code></pre>
+
+<pre class="shell"><code># Which classes exist, and which controller implements each
+kubectl get ingressclass</code></pre>
+
+<div class="callout">
+  <strong>The old annotation</strong>
+  <p>Before IngressClass existed, the class was set with the annotation <code>kubernetes.io/ingress.class</code>. It is deprecated; use <code>spec.ingressClassName</code> in everything new and convert old manifests when you touch them.</p>
+</div>
+
+<h3 id="ingress-annotations">Controller-specific annotations</h3>
+
+<p>The Ingress spec only covers hosts, paths, backends and TLS. Everything else (rewrites, redirects, timeouts, body size limits, rate limits, authentication, canaries, CORS) is configured with <strong>annotations</strong> whose names and meaning differ for each controller:</p>
+
+<pre class="yaml" data-file="annotations-example.yaml"><code>metadata:
+  annotations:
+    # ingress-nginx style
+    nginx.ingress.kubernetes.io/proxy-body-size: "20m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # Traefik style: reference Middleware objects instead
+    traefik.ingress.kubernetes.io/router.middlewares: shop-strip-api@kubernetescrd</code></pre>
+
+<p>This is the main weakness of Ingress: once a manifest relies on annotations it is tied to one controller, unknown annotations are silently ignored, and moving to another controller means rewriting them. Fixing this is one of the reasons the Gateway API exists.</p>
+
+<h2 id="ingress-controllers">Choosing a controller</h2>
+
+<table>
+  <thead><tr><th>Controller</th><th>Proxy</th><th>Ingress</th><th>Gateway API</th></tr></thead>
+  <tbody>
+    <tr><td>Envoy Gateway</td><td>Envoy</td><td>No</td><td>Yes (its main API)</td></tr>
+    <tr><td>Istio</td><td>Envoy</td><td>Yes</td><td>Yes</td></tr>
+    <tr><td>Cilium</td><td>Envoy, eBPF</td><td>Yes</td><td>Yes</td></tr>
+    <tr><td>Contour</td><td>Envoy</td><td>Yes</td><td>Yes</td></tr>
+    <tr><td>NGINX Gateway Fabric (F5 NGINX)</td><td>NGINX</td><td>No</td><td>Yes</td></tr>
+    <tr><td>NGINX Ingress Controller (F5 NGINX, <code>nginx/kubernetes-ingress</code>)</td><td>NGINX</td><td>Yes</td><td>No</td></tr>
+    <tr><td>Traefik</td><td>Traefik</td><td>Yes</td><td>Yes</td></tr>
+    <tr><td>HAProxy, Kong, cloud controllers (AWS Load Balancer Controller, GKE)</td><td>Various</td><td>Yes</td><td>Most, check each</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <strong>The community ingress-nginx controller has been retired</strong>
+  <p>For years the default choice was the community <code>kubernetes/ingress-nginx</code> project. In November 2025 Kubernetes SIG Network and the Security Response Committee announced its retirement: best-effort maintenance continued only until March 2026, after which no further releases, bug fixes or security fixes were planned. Existing installations keep running, but you should not start new platforms on it, and existing ones should plan a migration. Check the project's repository and the Kubernetes blog for its current status. It is a different project from F5's NGINX Ingress Controller, which is maintained separately. For new setups prefer a maintained controller and, where you can, the Gateway API.</p>
+</div>
+
+<h2 id="gateway-api">The Gateway API</h2>
+
+<p>The <strong>Gateway API</strong> (<code>gateway.networking.k8s.io</code>) is the official successor to Ingress, built by SIG Network as a set of CRDs. Its core resources, <code>GatewayClass</code>, <code>Gateway</code> and <code>HTTPRoute</code>, reached GA (<code>v1</code>) in October 2023, and <code>GRPCRoute</code> followed in a later release. It fixes the main Ingress problems:</p>
+
+<ul>
+  <li><strong>Expressive and portable.</strong> Header, query and method matching, redirects, rewrites, header changes, mirroring and weighted traffic splitting are part of the spec, not annotations. Implementations prove support with a shared conformance test suite.</li>
+  <li><strong>Role-oriented.</strong> The load balancer itself and the routes attached to it are separate objects, owned by different teams, with explicit rules about who may attach to what.</li>
+  <li><strong>More than HTTP.</strong> gRPC is standard, and TLS, TCP and UDP routes exist in the experimental channel (check the project docs for what has graduated by the version you install).</li>
+</ul>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="gw-roles-title gw-roles-desc">
+  <title id="gw-roles-title">Gateway API roles and resources</title>
+  <desc id="gw-roles-desc">Three personas each own one resource. The infrastructure provider owns the GatewayClass, the cluster operator owns the Gateway, and the application developer owns the HTTPRoute. The HTTPRoute attaches to the Gateway through parentRefs, and the Gateway names its GatewayClass through gatewayClassName.</desc>
+  <rect class="k-box" x="20" y="16" width="200" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="120" y="44">Infrastructure provider</text>
+  <text class="k-t-sm k-t-c" x="120" y="64">cloud or platform vendor</text>
+  <rect class="k-box" x="20" y="118" width="200" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="120" y="146">Cluster operator</text>
+  <text class="k-t-sm k-t-c" x="120" y="166">platform or SRE team</text>
+  <rect class="k-box" x="20" y="220" width="200" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="120" y="248">Application developer</text>
+  <text class="k-t-sm k-t-c" x="120" y="268">owns one namespace</text>
+
+  <path class="k-line" d="M220 48 H258" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M220 150 H258" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M220 252 H258" marker-end="url(#k-arrow)"/>
+
+  <rect class="k-cp" x="260" y="16" width="170" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="345" y="44">GatewayClass</text>
+  <text class="k-t-sm k-t-c" x="345" y="64">cluster-scoped</text>
+  <rect class="k-svc" x="260" y="118" width="170" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="345" y="146">Gateway</text>
+  <text class="k-t-sm k-t-c" x="345" y="166">namespace infra</text>
+  <rect class="k-box" x="260" y="220" width="170" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="345" y="248">HTTPRoute</text>
+  <text class="k-t-sm k-t-c" x="345" y="268">namespace shop</text>
+
+  <path class="k-line-helm" d="M345 116 V84" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-mono k-t-helm" x="355" y="104">gatewayClassName</text>
+  <path class="k-line-helm" d="M345 218 V186" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-mono k-t-helm" x="355" y="206">parentRefs</text>
+
+  <text class="k-t-sm" x="456" y="42">Names the controller that implements</text>
+  <text class="k-t-sm" x="456" y="60">it, e.g. Envoy Gateway or Istio.</text>
+  <text class="k-t-sm" x="456" y="144">Listeners: ports, protocols, host</text>
+  <text class="k-t-sm" x="456" y="162">names, certificates, allowed routes.</text>
+  <text class="k-t-sm" x="456" y="246">Matches and filters; sends traffic</text>
+  <text class="k-t-sm" x="456" y="264">to Services through backendRefs.</text>
+</svg>
+<figcaption>Each team edits only its own object. Developers can ship routes without touching the shared load balancer, and operators decide which namespaces may attach routes to which Gateway.</figcaption>
+</figure>
+
+<h3 id="gatewayclass">GatewayClass</h3>
+
+<p>A <strong>GatewayClass</strong> is a cluster-scoped template, much like a StorageClass: it says which controller implements Gateways of this class, and can point at implementation-specific parameters. Installing an implementation usually creates one for you.</p>
+
+<pre class="yaml" data-file="gatewayclass.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller   # Envoy Gateway's controller</code></pre>
+
+<h3 id="gateway">Gateway and listeners</h3>
+
+<p>A <strong>Gateway</strong> asks for an actual load balancer of a given class. Most implementations respond by deploying a proxy (for example an Envoy Deployment) plus a LoadBalancer Service in front of it, and write the address into <code>status.addresses</code>. Each <strong>listener</strong> is a port, protocol and optional host name, with TLS settings and a rule for which routes may attach.</p>
+
+<pre class="yaml" data-file="shop-gateway.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shop-gw
+  namespace: infra
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "*.example.com"
+      allowedRoutes:
+        namespaces:
+          from: Same               # only the redirect route in infra may use plain HTTP
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.example.com"
+      tls:
+        mode: Terminate             # decrypt here; Passthrough forwards encrypted bytes
+        certificateRefs:
+          - kind: Secret
+            name: wildcard-example-com   # Secret in the Gateway's namespace
+      allowedRoutes:
+        namespaces:
+          from: Selector            # only namespaces carrying this label may attach routes
+          selector:
+            matchLabels:
+              gateway-access: "true"</code></pre>
+
+<pre class="shell"><code>kubectl get gatewayclass
+# PROGRAMMED=True means the controller has configured the data plane
+kubectl get gateway -n infra
+kubectl describe gateway shop-gw -n infra
+
+# Let routes in the shop namespace attach to the https listener
+kubectl label namespace shop gateway-access=true</code></pre>
+
+<pre class="output"><code>NAME      CLASS   ADDRESS        PROGRAMMED   AGE
+shop-gw   eg      203.0.113.10   True         2m</code></pre>
+
+<h3 id="httproute">HTTPRoute: matches, filters and backends</h3>
+
+<p>An <strong>HTTPRoute</strong> attaches to one or more Gateways (or a specific listener with <code>sectionName</code>) through <code>parentRefs</code>, lists the host names it serves, and holds rules. Each rule has <code>matches</code>, optional <code>filters</code> and <code>backendRefs</code>.</p>
+
+<pre class="yaml" data-file="shop-route.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  parentRefs:
+    - name: shop-gw
+      namespace: infra
+      sectionName: https          # attach to the https listener only
+  hostnames: ["shop.example.com"]
+  rules:
+    # Beta testers: header AND path must both match (conditions inside one match are ANDed)
+    - matches:
+        - path: { type: PathPrefix, value: /api }
+          headers:
+            - name: x-beta
+              value: "true"
+      backendRefs:
+        - name: api-beta
+          port: 80
+    # Writes only: a different backend for POST /api/orders
+    - matches:
+        - path: { type: Exact, value: /api/orders }
+          method: POST
+      backendRefs:
+        - name: orders-writer
+          port: 80
+    # Everything else under /api; strip the prefix before it reaches the Pods
+    - matches:
+        - path: { type: PathPrefix, value: /api }
+        - queryParams:            # a second match item: ORed with the first
+            - name: api
+              value: "1"
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            add:
+              - name: x-forwarded-prefix
+                value: /api
+            remove: ["x-debug"]
+      backendRefs:
+        - name: api
+          port: 80
+    # The storefront catches the rest
+    - matches:
+        - path: { type: PathPrefix, value: / }
+      backendRefs:
+        - name: storefront
+          port: 80</code></pre>
+
+<table>
+  <thead><tr><th>Match field</th><th>Types</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><code>path</code></td><td><code>PathPrefix</code>, <code>Exact</code>, <code>RegularExpression</code></td><td>Regex support and syntax vary by implementation.</td></tr>
+    <tr><td><code>headers</code></td><td><code>Exact</code> (default), <code>RegularExpression</code></td><td>Header names are case-insensitive.</td></tr>
+    <tr><td><code>queryParams</code></td><td><code>Exact</code>, <code>RegularExpression</code></td><td>Handy for <code>?version=2</code> style routing.</td></tr>
+    <tr><td><code>method</code></td><td>GET, POST, PUT...</td><td>One method per match item.</td></tr>
+  </tbody>
+</table>
+
+<p>When several rules match a request, the most specific wins: an exact path beats a prefix, a longer prefix beats a shorter one, then the rule with more header matches, then more query matches. You do not need to order rules carefully as you do with some proxies.</p>
+
+<p>A common filter is the HTTP to HTTPS redirect, attached to the plain HTTP listener:</p>
+
+<pre class="yaml" data-file="https-redirect.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: infra
+spec:
+  parentRefs:
+    - name: shop-gw
+      sectionName: http           # only the port 80 listener
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301</code></pre>
+
+<pre class="shell"><code># Accepted=True and ResolvedRefs=True on each parent mean the route is live
+kubectl get httproute -n shop
+kubectl get httproute shop -n shop -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'</code></pre>
+
+<div class="callout tip">
+  <strong>Read the route status first</strong>
+  <p>A route that silently does nothing almost always shows why in its status: <code>NotAllowedByListeners</code> (namespace not allowed to attach), <code>NoMatchingListenerHostname</code> (route host names do not fit the listener), or <code>BackendNotFound</code> / <code>RefNotPermitted</code> under <code>ResolvedRefs</code>.</p>
+</div>
+
+<h3 id="canary">Weighted backends for canary releases</h3>
+
+<p>A rule can list several <code>backendRefs</code> with weights. The proxy splits requests in proportion to the weights, per request rather than per connection, which makes canary and blue-green releases a matter of editing two numbers.</p>
+
+<pre class="yaml" data-file="shop-canary.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: storefront
+  namespace: shop
+spec:
+  parentRefs:
+    - name: shop-gw
+      namespace: infra
+  hostnames: ["shop.example.com"]
+  rules:
+    - backendRefs:
+        - name: storefront-v1
+          port: 80
+          weight: 90              # relative weights; they need not add up to 100
+        - name: storefront-v2
+          port: 80
+          weight: 10</code></pre>
+
+<figure class="anim">
+<figcaption class="anim-title">A canary release by changing weights</figcaption>
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="gw-canary-title">
+  <title id="gw-canary-title">An HTTPRoute shifts traffic from storefront-v1 to storefront-v2 in steps of 90/10, 50/50 and 0/100</title>
+  <rect class="k-svc" x="20" y="80" width="140" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="90" y="108">Gateway</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="90" y="128">shop-gw</text>
+  <path class="k-line-helm k-flow" d="M160 112 H198" marker-end="url(#k-arrow-helm)"/>
+  <g data-hl="2-4">
+    <rect class="k-box" x="200" y="56" width="210" height="112" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="305" y="82">HTTPRoute storefront</text>
+    <text class="k-t-sm k-t-c" x="305" y="104">backendRefs</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="305" y="128" data-text="1:v1 weight 100;2:v1 weight 90;3:v1 weight 50;4:v1 weight 0;5:v1 removed">v1 weight 100</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="305" y="150" data-text="1:v2 not listed;2:v2 weight 10;3:v2 weight 50;4:v2 weight 100;5:v2 only">v2 not listed</text>
+  </g>
+
+  <rect class="k-svc" x="455" y="24" width="125" height="56" rx="8" data-cls="1:k-svc;5:k-ghost"/>
+  <text class="k-t k-t-b k-t-c" x="517" y="57">storefront-v1</text>
+  <rect class="k-pod" x="600" y="24" width="100" height="56" rx="8" data-cls="1:k-pod;5:k-ghost"/>
+  <text class="k-t k-t-c" x="650" y="57">v1 Pods</text>
+  <rect class="k-svc" x="455" y="144" width="125" height="56" rx="8" data-cls="1:k-ghost;2:k-svc"/>
+  <text class="k-t k-t-b k-t-c" x="517" y="177">storefront-v2</text>
+  <rect class="k-pod-new" x="600" y="144" width="100" height="56" rx="8" data-cls="1:k-ghost;2:k-pod-new"/>
+  <text class="k-t k-t-c" x="650" y="177">v2 Pods</text>
+  <path class="k-line" d="M580 52 H598" marker-end="url(#k-arrow)" data-show="-4"/>
+  <path class="k-line" d="M580 172 H598" marker-end="url(#k-arrow)" data-show="2-"/>
+
+  <path class="k-line-ok k-flow" d="M410 100 L453 54" marker-end="url(#k-arrow-ok)" data-show="1-3"/>
+  <path class="k-line k-dash" d="M410 124 L453 170" marker-end="url(#k-arrow)" data-show="2"/>
+  <path class="k-line-helm k-flow" d="M410 124 L453 170" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+
+  <text class="k-t-sm k-t-e" x="190" y="237">traffic share</text>
+  <g data-show="1">
+    <rect class="k-pod" x="200" y="220" width="400" height="26" rx="4"/>
+    <text class="k-t-sm k-t-b k-t-c" x="400" y="237">v1 100%</text>
+  </g>
+  <g data-show="2">
+    <rect class="k-pod" x="200" y="220" width="360" height="26" rx="4"/>
+    <rect class="k-pod-new" x="560" y="220" width="40" height="26" rx="4"/>
+    <text class="k-t-sm k-t-b k-t-c" x="380" y="237">v1 90%</text>
+    <text class="k-t-sm k-t-b k-t-c" x="580" y="237">10%</text>
+  </g>
+  <g data-show="3">
+    <rect class="k-pod" x="200" y="220" width="200" height="26" rx="4"/>
+    <rect class="k-pod-new" x="400" y="220" width="200" height="26" rx="4"/>
+    <text class="k-t-sm k-t-b k-t-c" x="300" y="237">v1 50%</text>
+    <text class="k-t-sm k-t-b k-t-c" x="500" y="237">v2 50%</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-pod-new" x="200" y="220" width="400" height="26" rx="4"/>
+    <text class="k-t-sm k-t-b k-t-c" x="400" y="237">v2 100%</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Before the release, the route has one backend, <code>storefront-v1</code>, and it receives every request.</li>
+  <li>You deploy v2 next to v1 with its own Service and add it to the route: weight 90 for v1 and 10 for v2. About one request in ten now reaches v2. Watch error rates and latency.</li>
+  <li>The canary looks healthy, so you move to 50/50 with a one-line change and <code>kubectl apply</code>. The proxy picks up the change within seconds, with no restart and no dropped connections.</li>
+  <li>Set v1 to 0 and v2 to 100. v1 still exists, so rolling back is as fast as rolling forward: put the weights back.</li>
+  <li>Once you are confident, remove v1 from the route and delete its Deployment. With a single backend the weight value no longer matters. Tools such as Argo Rollouts or Flagger can drive these steps automatically from metrics.</li>
+</ol>
+</figure>
+
+<div class="callout">
+  <strong>Weights are per request, replicas do not matter</strong>
+  <p>With weights 90/10 the split is 90/10 whether v2 has one Pod or ten. That is the big difference from the old trick of running nine v1 Pods and one v2 Pod behind one Service, where the split follows replica counts and connection reuse.</p>
+</div>
+
+<h3 id="grpcroute">GRPCRoute</h3>
+
+<p>gRPC runs over HTTP/2, so an HTTPRoute can carry it, but a <strong>GRPCRoute</strong> lets you match on the gRPC service and method instead of raw paths, and implementations balance individual calls across Pods rather than whole connections.</p>
+
+<pre class="yaml" data-file="cart-grpcroute.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: cart
+  namespace: shop
+spec:
+  parentRefs:
+    - name: shop-gw
+      namespace: infra
+      sectionName: https
+  hostnames: ["grpc.example.com"]
+  rules:
+    - matches:
+        - method:
+            service: shop.cart.v1.CartService
+            method: AddItem
+      backendRefs:
+        - name: cart-writer
+          port: 9090
+    - matches:
+        - method:
+            service: shop.cart.v1.CartService   # any method of this service
+      backendRefs:
+        - name: cart
+          port: 9090</code></pre>
+
+<h3 id="referencegrant">ReferenceGrant: crossing namespaces safely</h3>
+
+<p>Routes may point at Services in other namespaces, and Gateways may use certificate Secrets in other namespaces, but only if the <em>target</em> namespace agrees. The owner of the target namespace creates a <strong>ReferenceGrant</strong> saying which kinds from which namespaces may refer to which kinds here. Without it, the reference is refused with <code>RefNotPermitted</code>. This stops a developer in one namespace from routing public traffic to, say, a Service in <code>kube-system</code>.</p>
+
+<pre class="yaml" data-file="referencegrant.yaml"><code>apiVersion: gateway.networking.k8s.io/v1beta1   # still v1beta1 in the standard channel
+kind: ReferenceGrant
+metadata:
+  name: allow-shop-routes
+  namespace: payments            # lives in the namespace being referenced
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: shop
+  to:
+    - group: ""                  # core API group
+      kind: Service
+      name: checkout             # optional: limit to one Service</code></pre>
+
+<p>The route in <code>shop</code> can now use <code>backendRefs: [{name: checkout, namespace: payments, port: 80}]</code>.</p>
+
+<h3 id="install-gateway">Installing the Gateway API and an implementation</h3>
+
+<p>The Gateway API is not built into Kubernetes; it is a set of CRDs plus an implementation. The CRDs come in two release channels: <strong>standard</strong> (GA and beta resources) and <strong>experimental</strong> (adds alpha resources and fields). Many implementations install the CRDs they need themselves, so read their docs first to avoid installing two conflicting versions.</p>
+
+<pre class="shell"><code># Option A: install the standard-channel CRDs yourself
+# (check https://gateway-api.sigs.k8s.io for the current release and use its number)
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+
+# Confirm the CRDs and the bundle version
+kubectl get crds | grep gateway.networking.k8s.io
+kubectl get crd gateways.gateway.networking.k8s.io -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}'</code></pre>
+
+<p>A concrete implementation path: <strong>Envoy Gateway</strong> via Helm. Its chart installs the Gateway API CRDs, its own CRDs and the controller. Check the Envoy Gateway releases page for the current version and its compatibility matrix before you copy the number below.</p>
+
+<pre class="shell"><code># Install Envoy Gateway (replace the version with the current release)
+helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
+
+# Wait for the controller
+kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+
+# For each Gateway you create, Envoy Gateway starts an Envoy Deployment and Service here
+kubectl get deploy,svc -n envoy-gateway-system</code></pre>
+
+<p>Other implementations follow the same pattern (install, then create a GatewayClass that names their controller): Istio, Cilium (enable its Gateway API support at install time), NGINX Gateway Fabric, Traefik, Contour and kgateway, among others. The Gateway API site keeps a list of implementations with their conformance reports.</p>
+
+<h2 id="cert-manager">Automatic TLS with cert-manager</h2>
+
+<p><strong>cert-manager</strong> is a CNCF controller that obtains certificates from an issuer (Let's Encrypt and other ACME CAs, HashiCorp Vault, a private CA, or self-signed), stores them in <code>kubernetes.io/tls</code> Secrets and renews them before they expire. Ingress and Gateway resources then just reference the Secret.</p>
+
+<pre class="shell"><code># Install cert-manager with its CRDs, plus Gateway API support
+# (check https://cert-manager.io/docs/releases/ for the current version)
+helm install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  --version v1.21.3 \
+  --namespace cert-manager --create-namespace \
+  --set crds.enabled=true \
+  --set config.gatewayAPI.enabled=true
+
+kubectl get pods -n cert-manager</code></pre>
+
+<h3 id="issuers">Issuers and ClusterIssuers</h3>
+
+<p>An <code>Issuer</code> works in one namespace; a <code>ClusterIssuer</code> serves the whole cluster. Two are worth having in every cluster: a self-signed one for tests and internal names, and an ACME one for public names.</p>
+
+<pre class="yaml" data-file="cluster-issuers.yaml"><code>apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    # Use https://acme-staging-v02.api.letsencrypt.org/directory while testing
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: platform@example.com
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key     # cert-manager creates this ACME account key
+    solvers:
+      # HTTP-01 through a Gateway: cert-manager creates a temporary HTTPRoute
+      - http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - name: shop-gw
+                namespace: infra
+                kind: Gateway
+      # Or, for Ingress-based clusters:
+      # - http01:
+      #     ingress:
+      #       ingressClassName: traefik</code></pre>
+
+<p>With <strong>HTTP-01</strong>, Let's Encrypt asks for a token at <code>http://shop.example.com/.well-known/acme-challenge/...</code>. cert-manager serves it through a temporary route, the CA fetches it over the public internet, and the certificate is issued. That means the host name must resolve publicly to your Gateway and port 80 must be reachable. For wildcard certificates or private clusters use the <strong>DNS-01</strong> solver with your DNS provider instead.</p>
+
+<h3 id="certificates">Certificates, explicit or by annotation</h3>
+
+<pre class="yaml" data-file="shop-certificate.yaml"><code>apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: shop-tls
+  namespace: infra               # same namespace as the Gateway that uses the Secret
+spec:
+  secretName: shop-tls           # cert-manager writes tls.crt and tls.key here
+  dnsNames:
+    - shop.example.com
+    - admin.example.com
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+  renewBefore: 360h              # renew 15 days before expiry</code></pre>
+
+<p>Usually you do not even write the Certificate. Add the annotation <code>cert-manager.io/cluster-issuer: letsencrypt-prod</code> to an <strong>Ingress</strong> that has a <code>tls</code> section, or to a <strong>Gateway</strong> whose HTTPS listeners have a <code>hostname</code> and a <code>certificateRefs</code> entry, and cert-manager creates the Certificate for you, named after the Secret.</p>
+
+<pre class="shell"><code># Is the certificate issued? READY=True when the Secret holds a valid cert
+kubectl get certificate -A
+
+# Follow the issuance chain when it is stuck
+kubectl describe certificate shop-tls -n infra
+kubectl get certificaterequests,orders,challenges -A</code></pre>
+
+<div class="callout warn">
+  <strong>Use the staging server first</strong>
+  <p>Let's Encrypt's production endpoint has strict rate limits, and a misconfigured solver retrying in a loop can lock a domain out for days. Get everything working against the staging URL, then switch the ClusterIssuer to production.</p>
+</div>
+
+<h2 id="ingress-vs-gateway">Ingress versus Gateway API</h2>
+
+<table>
+  <thead><tr><th>Aspect</th><th>Ingress</th><th>Gateway API</th></tr></thead>
+  <tbody>
+    <tr><td>Status</td><td>GA since v1.19, feature-frozen. Still supported, no new features.</td><td>GA core since 2023, actively developed.</td></tr>
+    <tr><td>Built in</td><td>API built in, controller not</td><td>CRDs plus controller installed separately</td></tr>
+    <tr><td>Ownership</td><td>One object mixes infrastructure and routing</td><td>GatewayClass, Gateway and Routes owned by different roles</td></tr>
+    <tr><td>Matching</td><td>Host and path only</td><td>Host, path, headers, query parameters, method</td></tr>
+    <tr><td>Redirects, rewrites, header edits</td><td>Controller annotations</td><td>Standard filters</td></tr>
+    <tr><td>Traffic splitting</td><td>Controller annotations, if any</td><td>Weighted <code>backendRefs</code></td></tr>
+    <tr><td>Protocols</td><td>HTTP and HTTPS</td><td>HTTP, HTTPS, gRPC; TLS, TCP, UDP in the experimental channel</td></tr>
+    <tr><td>Cross-namespace</td><td>Backends must be in the Ingress's namespace</td><td>Allowed with ReferenceGrant</td></tr>
+    <tr><td>Portability</td><td>Low once annotations are used</td><td>Conformance tests across implementations</td></tr>
+  </tbody>
+</table>
+
+<h3 id="migration">Migrating from Ingress</h3>
+
+<p>You can run both side by side: most implementations serve Ingress and Gateway resources at the same time, so you can move one host at a time and switch DNS when the new route is verified. The SIG Network tool <strong>ingress2gateway</strong> reads your Ingress objects (including some provider-specific annotations, such as ingress-nginx ones) and prints equivalent Gateway and HTTPRoute manifests for you to review. See the project's README for installation options and the providers it supports.</p>
+
+<pre class="shell"><code># Convert every ingress-nginx Ingress in the cluster and save the result for review
+ingress2gateway print --providers=ingress-nginx --all-namespaces &gt; gateway-resources.yaml
+
+# Review, then apply next to the existing Ingresses
+kubectl apply -f gateway-resources.yaml --dry-run=server</code></pre>
+
+<div class="callout tip">
+  <strong>Check annotations by hand</strong>
+  <p>Converters cannot translate everything. Authentication, rate limiting, custom snippets and other controller-only features may need an implementation-specific policy CRD or a different approach. List every annotation in use before you start: <code>kubectl get ingress -A -o jsonpath='{..annotations}'</code>.</p>
+</div>
+
+<section class="lab">
+  <h2 id="lab">Lab: host and path routing, then a weighted canary, with Envoy Gateway on kind</h2>
+  <p class="lab-goal">Goal: install the Gateway API and Envoy Gateway on a kind cluster, route two host names and a path to different apps, then shift traffic from v1 to v2 with weights. You need Docker, kind, kubectl and Helm.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster and install Envoy Gateway (its chart brings the Gateway API CRDs). Check the current Envoy Gateway release first and adjust the version:</p>
+<pre class="shell"><code>kind create cluster --name gw
+helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace
+kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+kubectl get crds | grep gateway.networking.k8s.io</code></pre>
+    </li>
+    <li>
+      <p>Deploy four tiny apps. Each runs <code>http-echo</code>, which answers every request with a fixed text, so you can see exactly where a request landed:</p>
+<pre class="yaml" data-file="apps.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata: { name: shop-v1 }
+spec:
+  selector: { matchLabels: { app: shop-v1 } }
+  template:
+    metadata: { labels: { app: shop-v1 } }
+    spec:
+      containers:
+        - name: echo
+          image: hashicorp/http-echo:1.0
+          args: ["-text=storefront v1"]     # listens on port 5678 by default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: shop-v2 }
+spec:
+  selector: { matchLabels: { app: shop-v2 } }
+  template:
+    metadata: { labels: { app: shop-v2 } }
+    spec:
+      containers:
+        - name: echo
+          image: hashicorp/http-echo:1.0
+          args: ["-text=storefront v2"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: api }
+spec:
+  selector: { matchLabels: { app: api } }
+  template:
+    metadata: { labels: { app: api } }
+    spec:
+      containers:
+        - name: echo
+          image: hashicorp/http-echo:1.0
+          args: ["-text=api"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: admin }
+spec:
+  selector: { matchLabels: { app: admin } }
+  template:
+    metadata: { labels: { app: admin } }
+    spec:
+      containers:
+        - name: echo
+          image: hashicorp/http-echo:1.0
+          args: ["-text=admin console"]</code></pre>
+<pre class="shell"><code>kubectl apply -f apps.yaml
+
+# One ClusterIP Service per app, port 80 to the echo port 5678
+for app in shop-v1 shop-v2 api admin; do kubectl expose deployment "$app" --port=80 --target-port=5678; done
+kubectl get deploy,svc</code></pre>
+    </li>
+    <li>
+      <p>Create the GatewayClass, a Gateway and two HTTPRoutes:</p>
+<pre class="yaml" data-file="gateway.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+spec:
+  parentRefs: [{ name: eg }]
+  hostnames: ["shop.example.com"]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: /api } }]
+      backendRefs: [{ name: api, port: 80 }]
+    - matches: [{ path: { type: PathPrefix, value: / } }]
+      backendRefs: [{ name: shop-v1, port: 80 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: admin
+spec:
+  parentRefs: [{ name: eg }]
+  hostnames: ["admin.example.com"]
+  rules:
+    - backendRefs: [{ name: admin, port: 80 }]</code></pre>
+<pre class="shell"><code>kubectl apply -f gateway.yaml
+kubectl wait --timeout=2m gateway/eg --for=condition=Programmed
+kubectl get gateway,httproute</code></pre>
+      <p>On kind the Envoy Service's EXTERNAL-IP stays pending (unless you run cloud-provider-kind), which is fine: we reach it with port-forward.</p>
+    </li>
+    <li>
+      <p>Find the Envoy Service that Envoy Gateway created for your Gateway and forward a local port to it. Leave this running in its own terminal:</p>
+<pre class="shell"><code>ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=eg -o jsonpath='{.items[0].metadata.name}')
+kubectl -n envoy-gateway-system port-forward service/"$ENVOY_SERVICE" 8888:80</code></pre>
+    </li>
+    <li>
+      <p>Send requests with different <code>Host</code> headers and paths. Since there is no real DNS, <code>curl -H "Host: ..."</code> plays the role of the browser:</p>
+<pre class="shell"><code>curl -s -H "Host: shop.example.com" http://localhost:8888/
+curl -s -H "Host: shop.example.com" http://localhost:8888/api/orders
+curl -s -H "Host: admin.example.com" http://localhost:8888/
+
+# No route for this host: expect a 404 from Envoy
+curl -s -o /dev/null -w "%{http_code}\n" -H "Host: unknown.example.com" http://localhost:8888/</code></pre>
+<pre class="output"><code>storefront v1
+api
+admin console
+404</code></pre>
+    </li>
+    <li>
+      <p>Start the canary: replace the backends of the storefront rule (rule index 1) with v1 at 90 and v2 at 10, then count 100 responses:</p>
+<pre class="shell"><code>kubectl patch httproute shop --type=json -p '[{"op":"replace","path":"/spec/rules/1/backendRefs","value":[{"name":"shop-v1","port":80,"weight":90},{"name":"shop-v2","port":80,"weight":10}]}]'
+
+for i in $(seq 1 100); do curl -s -H "Host: shop.example.com" http://localhost:8888/; done | sort | uniq -c</code></pre>
+<pre class="output"><code>     89 storefront v1
+     11 storefront v2</code></pre>
+    </li>
+    <li>
+      <p>Move to 50/50 and then to 0/100, counting after each change. The split follows the weights within a few seconds of each patch:</p>
+<pre class="shell"><code>kubectl patch httproute shop --type=json -p '[{"op":"replace","path":"/spec/rules/1/backendRefs","value":[{"name":"shop-v1","port":80,"weight":50},{"name":"shop-v2","port":80,"weight":50}]}]'
+for i in $(seq 1 100); do curl -s -H "Host: shop.example.com" http://localhost:8888/; done | sort | uniq -c
+
+kubectl patch httproute shop --type=json -p '[{"op":"replace","path":"/spec/rules/1/backendRefs","value":[{"name":"shop-v1","port":80,"weight":0},{"name":"shop-v2","port":80,"weight":100}]}]'
+for i in $(seq 1 100); do curl -s -H "Host: shop.example.com" http://localhost:8888/; done | sort | uniq -c</code></pre>
+    </li>
+    <li>
+      <p>Optional: make the route fail on purpose to practise reading status. Point it at a Service that does not exist and look at the conditions:</p>
+<pre class="shell"><code>kubectl patch httproute admin --type=json -p '[{"op":"replace","path":"/spec/rules/0/backendRefs/0/name","value":"nope"}]'
+kubectl get httproute admin -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'</code></pre>
+      <p>You should see <code>ResolvedRefs=False BackendNotFound</code>, and requests for <code>admin.example.com</code> now return an error status from Envoy.</p>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name gw</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get ingress -A</code></td><td>List Ingresses with class, hosts and address.</td></tr>
+    <tr><td><code>kubectl describe ingress shop -n shop</code></td><td>Rules, backends and controller events for an Ingress.</td></tr>
+    <tr><td><code>kubectl get ingressclass</code></td><td>Installed Ingress classes and their controllers.</td></tr>
+    <tr><td><code>kubectl create ingress shop --class=traefik --rule="shop.example.com/*=storefront:80"</code></td><td>Create a simple Ingress imperatively.</td></tr>
+    <tr><td><code>kubectl create secret tls shop-tls --cert=tls.crt --key=tls.key</code></td><td>Store a certificate and key as a TLS Secret.</td></tr>
+    <tr><td><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml</code></td><td>Install the standard Gateway API CRDs (check the version).</td></tr>
+    <tr><td><code>kubectl get crds | grep gateway.networking.k8s.io</code></td><td>See which Gateway API CRDs are installed.</td></tr>
+    <tr><td><code>helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 -n envoy-gateway-system --create-namespace</code></td><td>Install Envoy Gateway (check the version).</td></tr>
+    <tr><td><code>kubectl get gatewayclass</code></td><td>List GatewayClasses and whether they are accepted.</td></tr>
+    <tr><td><code>kubectl get gateway -A</code></td><td>List Gateways with address and Programmed status.</td></tr>
+    <tr><td><code>kubectl wait gateway/eg --for=condition=Programmed</code></td><td>Block until the data plane is configured.</td></tr>
+    <tr><td><code>kubectl get httproute,grpcroute -A</code></td><td>List routes in every namespace.</td></tr>
+    <tr><td><code>kubectl describe httproute shop</code></td><td>Route rules and per-parent status conditions.</td></tr>
+    <tr><td><code>kubectl get referencegrant -A</code></td><td>Show which cross-namespace references are allowed.</td></tr>
+    <tr><td><code>kubectl patch httproute shop --type=json -p '[...]'</code></td><td>Change weights or backends in place.</td></tr>
+    <tr><td><code>kubectl label namespace shop gateway-access=true</code></td><td>Allow a namespace to attach routes to a Selector listener.</td></tr>
+    <tr><td><code>curl -H "Host: shop.example.com" http://localhost:8888/</code></td><td>Test host-based routing without DNS.</td></tr>
+    <tr><td><code>kubectl get certificate -A</code></td><td>cert-manager certificates and whether they are Ready.</td></tr>
+    <tr><td><code>kubectl describe certificate shop-tls -n infra</code></td><td>Why a certificate is not issued yet.</td></tr>
+    <tr><td><code>kubectl get certificaterequests,orders,challenges -A</code></td><td>Follow an ACME issuance step by step.</td></tr>
+    <tr><td><code>kubectl get clusterissuer</code></td><td>List cluster-wide certificate issuers.</td></tr>
+    <tr><td><code>ingress2gateway print --providers=ingress-nginx --all-namespaces</code></td><td>Convert Ingress objects to Gateway API manifests.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>You applied a valid Ingress but its ADDRESS stays empty and nothing answers. What is the most likely cause?</summary>
+  <p>No controller is handling it: none is installed, or the <code>ingressClassName</code> does not match any installed IngressClass (and there is no default class). Check <code>kubectl get ingressclass</code> and the controller's Pods and logs.</p>
+</details>
+
+<details class="quiz">
+  <summary>An Ingress has two Prefix paths, <code>/</code> to storefront and <code>/api</code> to api. Where does <code>/apidocs</code> go, and where does <code>/api/v2/items</code> go?</summary>
+  <p><code>/apidocs</code> goes to storefront: Prefix matching works on whole path elements, and <code>apidocs</code> is not the element <code>api</code>. <code>/api/v2/items</code> goes to api, because the longest matching prefix wins.</p>
+</details>
+
+<details class="quiz">
+  <summary>In the Gateway API, which object does each team own, and how do they connect?</summary>
+  <p>The infrastructure provider owns the cluster-scoped <code>GatewayClass</code>; the cluster operator owns the <code>Gateway</code> (listeners, ports, certificates, which namespaces may attach); application developers own <code>HTTPRoute</code>s in their namespaces. A Gateway names its class with <code>gatewayClassName</code>, and a route attaches to a Gateway with <code>parentRefs</code>.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your HTTPRoute in namespace <code>shop</code> references a Service in <code>payments</code> and the route status says <code>RefNotPermitted</code>. How do you fix it?</summary>
+  <p>Create a <code>ReferenceGrant</code> in the <code>payments</code> namespace allowing <code>HTTPRoute</code> objects from namespace <code>shop</code> to reference <code>Service</code> objects there. The grant must live in the namespace being referenced, so its owners stay in control.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why is a weighted HTTPRoute a better canary mechanism than running nine v1 Pods and one v2 Pod behind the same Service?</summary>
+  <p>Weights split traffic per request at the proxy, independent of replica counts, and you can change the split instantly with one field. Replica-based splitting depends on Pod counts and on per-connection balancing in kube-proxy, so the real split is imprecise and changing it means scaling Deployments.</p>
+</details>
+
+<details class="quiz">
+  <summary>cert-manager is set up with an HTTP-01 ACME ClusterIssuer, but the Certificate never becomes Ready on your laptop's kind cluster. Why?</summary>
+  <p>HTTP-01 requires the certificate authority to fetch a token from <code>http://your-host/.well-known/acme-challenge/</code> over the public internet. A local cluster is not reachable from the internet and the name does not resolve to it. Use the self-signed or a CA issuer locally, or DNS-01 with a real domain.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Layer 7 routing gives many HTTP apps one entry point, routing by host and path, and TLS in one place.</li>
+  <li>An Ingress is only a description; a controller selected by <code>ingressClassName</code> does the work.</li>
+  <li>Ingress is stable but frozen and relies on non-portable annotations for anything beyond host, path and TLS.</li>
+  <li>The community ingress-nginx controller has been retired; choose a maintained controller and check project status before you build on it.</li>
+  <li>The Gateway API splits responsibilities into GatewayClass, Gateway and Routes, and standardises header matching, redirects, rewrites and weighted splits.</li>
+  <li>Read route and Gateway <code>status</code> conditions first when traffic does not flow.</li>
+  <li>ReferenceGrant makes cross-namespace references explicit and opt-in.</li>
+  <li>cert-manager issues and renews certificates; test against Let's Encrypt staging before production.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

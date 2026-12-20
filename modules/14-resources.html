@@ -1,0 +1,967 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Requests, limits and quotas | Kubernetes | Field Guide</title>
+<meta name="description" content="CPU and memory requests and limits explained: scheduling, CPU throttling, OOMKilled, node allocatable, QoS classes, eviction, LimitRanges, ResourceQuotas, in-place resize and right-sizing.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="resources">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">14</p>
+  <h1>Requests, limits and quotas</h1>
+  <p class="plate-lede">Tell Kubernetes how much CPU and memory your containers need, understand throttling, OOM kills and evictions, and keep whole namespaces within budget with LimitRanges and ResourceQuotas.</p>
+</header>
+
+<p class="lede">Nodes have a fixed amount of CPU and memory, and many teams' Pods share them. Requests and limits are how you tell Kubernetes what each container needs and how far it may go. Get them wrong and you see Pods stuck in Pending, mysterious latency from CPU throttling, containers killed with exit code 137, or nodes that run out of memory and start evicting. Get them right and you pack nodes tightly while staying stable.</p>
+
+<h2 id="requests-limits">Requests and limits</h2>
+
+<p>Each container can declare two numbers per resource:</p>
+
+<dl class="terms">
+  <dt>Request</dt>
+  <dd>The amount the container is <em>guaranteed</em>. The scheduler only places a Pod on a node whose unreserved capacity covers the sum of its containers' requests. At runtime, the CPU request also decides the container's share of CPU when the node is busy.</dd>
+  <dt>Limit</dt>
+  <dd>The <em>maximum</em> the container may use, enforced by the Linux kernel through cgroups. Above its CPU limit a container is throttled; above its memory limit it is killed.</dd>
+</dl>
+
+<pre class="yaml" data-file="api-resources.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  namespace: shop
+spec:
+  containers:
+    - name: api
+      image: ghcr.io/example/api:2.4.1
+      resources:
+        requests:
+          cpu: 250m          # a quarter of a core, reserved for scheduling
+          memory: 256Mi
+        limits:
+          cpu: "1"           # never more than one core's worth of time
+          memory: 512Mi      # above this the container is OOM-killed
+    - name: log-shipper
+      image: fluent/fluent-bit:3.1
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          memory: 128Mi      # memory limit without a CPU limit is a common choice</code></pre>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 270" role="img" aria-labelledby="rl-who-title rl-who-desc">
+  <title id="rl-who-title">Who uses requests and who uses limits</title>
+  <desc id="rl-who-desc">The Pod spec's requests are read by the scheduler to place the Pod on a node with enough allocatable capacity. The limits are turned into cgroup settings by the kubelet and container runtime: going over the CPU limit throttles the container, going over the memory limit kills it.</desc>
+  <text class="k-t-sm k-t-b" x="20" y="30">Pod spec</text>
+  <rect class="k-box" x="20" y="40" width="200" height="200" rx="10"/>
+  <text class="k-t-sm k-t-mono" x="36" y="68">resources:</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="36" y="90">  requests:</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="36" y="110">    cpu: 250m</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="36" y="130">    memory: 256Mi</text>
+  <text class="k-t-sm k-t-mono" x="36" y="160">  limits:</text>
+  <text class="k-t-sm k-t-mono" x="36" y="180">    cpu: 1</text>
+  <text class="k-t-sm k-t-mono" x="36" y="200">    memory: 512Mi</text>
+  <rect class="k-cp" x="300" y="30" width="170" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="385" y="60">kube-scheduler</text>
+  <text class="k-t-sm k-t-c" x="385" y="82">reads requests</text>
+  <rect class="k-cp" x="300" y="170" width="170" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="385" y="200">kubelet + cgroups</text>
+  <text class="k-t-sm k-t-c" x="385" y="222">enforces limits</text>
+  <path class="k-line-helm" d="M220 110 L298 70" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm k-dash" d="M220 125 L298 188" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line" d="M220 182 L298 210" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="520" y="30" width="180" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="610" y="60">places the Pod</text>
+  <text class="k-t-sm k-t-c" x="610" y="82">requests fit allocatable</text>
+  <path class="k-line" d="M470 65 H518" marker-end="url(#k-arrow)"/>
+  <rect class="k-box" x="520" y="140" width="180" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="610" y="162">CPU over limit</text>
+  <text class="k-t-sm k-t-c" x="610" y="180">throttled, keeps running</text>
+  <rect class="k-pod-bad" x="520" y="204" width="180" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="610" y="226">memory over limit</text>
+  <text class="k-t-sm k-t-c" x="610" y="244">OOMKilled, exit 137</text>
+  <path class="k-line" d="M470 195 L518 168" marker-end="url(#k-arrow)"/>
+  <path class="k-line-bad" d="M470 215 L518 228" marker-end="url(#k-arrow-bad)"/>
+</svg>
+<figcaption>Requests (blue) drive placement, and the CPU request also becomes the container's CPU weight (dashed). Limits are only enforced on the node, by the kernel: CPU is throttled, memory is killed.</figcaption>
+</figure>
+
+<p>Two defaulting rules matter: if you set a limit but no request, the request defaults to the limit; if you set neither, the container has no guarantee and no ceiling (unless a <a href="#limitrange">LimitRange</a> injects defaults). Requests are summed per Pod, and the scheduler compares that sum with the node's free allocatable capacity. Init containers count too: the Pod's effective request is the larger of the biggest init container and the sum of the app containers (native sidecars are added to both).</p>
+
+<h2 id="units">CPU and memory units</h2>
+
+<table>
+  <thead><tr><th>Resource</th><th>Unit</th><th>Examples</th></tr></thead>
+  <tbody>
+    <tr><td>CPU</td><td>1 = one CPU core (one vCPU or hyperthread on cloud VMs). <code>m</code> means millicores; 1000m = 1.</td><td><code>100m</code> = 0.1 core, <code>500m</code> = <code>0.5</code>, <code>2</code> = two cores. The smallest unit is <code>1m</code>.</td></tr>
+    <tr><td>Memory</td><td>Bytes, with decimal (<code>k</code>, <code>M</code>, <code>G</code>) or binary (<code>Ki</code>, <code>Mi</code>, <code>Gi</code>) suffixes.</td><td><code>128Mi</code> = 134,217,728 bytes; <code>128M</code> = 128,000,000 bytes; <code>1Gi</code> = 1024Mi.</td></tr>
+    <tr><td>Ephemeral storage</td><td>Bytes, same suffixes as memory.</td><td><code>2Gi</code></td></tr>
+  </tbody>
+</table>
+
+<div class="callout danger">
+  <strong>memory: 400m is 0.4 bytes</strong>
+  <p>A lower-case <code>m</code> means "milli" for every resource. <code>memory: 400m</code> asks for 0.4 bytes, and the container will be OOM-killed the moment it starts. Use <code>Mi</code> or <code>Gi</code> for memory, and write CPU as <code>"1"</code> or <code>1000m</code>, never <code>1m</code> by mistake.</p>
+</div>
+
+<h2 id="cpu">CPU: a compressible resource</h2>
+
+<p>CPU time can be shared out more slowly without breaking anything: a program given less CPU just runs slower. Kubernetes uses two kernel mechanisms (via cgroup v2 on current distributions):</p>
+
+<ul>
+  <li><strong>The request becomes a weight</strong> (<code>cpu.weight</code>). When the node is fully busy, each container gets CPU in proportion to its request. A container requesting 500m gets twice the share of one requesting 250m. When the node is idle, any container can use spare CPU.</li>
+  <li><strong>The limit becomes a quota</strong> (<code>cpu.max</code>, the CFS bandwidth controller). With the default 100 ms period, a limit of <code>500m</code> lets the container run for 50 ms of CPU time per 100 ms. When the quota is used up, every thread in the container waits until the next period. That pause is <strong>throttling</strong>.</li>
+</ul>
+
+<pre class="shell"><code># Look at the cgroup settings the kubelet created (cgroup v2)
+kubectl exec -n shop api -c api -- cat /sys/fs/cgroup/cpu.max
+kubectl exec -n shop api -c api -- cat /sys/fs/cgroup/cpu.weight
+
+# How often was the container throttled? nr_throttled grows with every throttled period
+kubectl exec -n shop api -c api -- cat /sys/fs/cgroup/cpu.stat</code></pre>
+
+<pre class="output"><code>100000 100000
+10
+usage_usec 81234567
+user_usec 70211002
+system_usec 11023565
+nr_periods 412233
+nr_throttled 9120
+throttled_usec 288410022</code></pre>
+
+<p>Throttling is subtle. A multi-threaded app with a limit of 1 CPU can burn its whole 100 ms quota in 25 ms on four cores and then freeze for 75 ms, so average usage looks low while tail latency is terrible. In Prometheus, compare <code>container_cpu_cfs_throttled_periods_total</code> with <code>container_cpu_cfs_periods_total</code> (<a href="20-observability.html">module 20</a>).</p>
+
+<h3 id="cpu-limit-debate">Should you set CPU limits at all?</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Arguments against</h4>
+    <p>Requests already guarantee each container its share when the node is busy. Limits add throttling even when the node has idle CPU, which hurts latency-sensitive services and wastes capacity. Many teams set CPU requests on everything and CPU limits on nothing.</p>
+  </div>
+  <div class="panel">
+    <h4>Arguments for</h4>
+    <p>Limits make performance predictable (a Pod that is fast only because a neighbour is idle can surprise you in production), contain runaway processes and noisy batch jobs, and are required for the Guaranteed QoS class and for exclusive cores with the kubelet's static CPU manager policy.</p>
+  </div>
+</div>
+
+<p>A reasonable default: always set CPU requests; leave CPU limits off for latency-sensitive services on well-sized nodes, and set them for batch jobs, untrusted workloads and anything that must be Guaranteed. Whatever you choose, measure throttling.</p>
+
+<h2 id="memory">Memory: an incompressible resource</h2>
+
+<p>Memory cannot be taken back from a process without breaking it. When a container tries to use more than its memory limit (<code>memory.max</code> in its cgroup), the kernel's OOM killer kills a process inside it, normally the main process. The kubelet reports the container as <code>OOMKilled</code> with exit code 137 (128 + signal 9) and restarts it according to the Pod's restart policy.</p>
+
+<pre class="shell"><code># The reason and exit code of the last termination
+kubectl get pod api -n shop \
+  -o jsonpath='{.status.containerStatuses[?(@.name=="api")].lastState.terminated}'; echo
+
+# Or read it from describe
+kubectl describe pod api -n shop | grep -A6 "Last State"</code></pre>
+
+<pre class="output"><code>    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+      Started:      Mon, 14 Dec 2026 10:02:11 +0000
+      Finished:     Mon, 14 Dec 2026 10:04:57 +0000
+    Ready:          True
+    Restart Count:  3</code></pre>
+
+<p>There are three different ways to lose a container to memory trouble, and they look different:</p>
+
+<table>
+  <thead><tr><th>What happened</th><th>Trigger</th><th>What you see</th></tr></thead>
+  <tbody>
+    <tr><td>Container OOM kill</td><td>The container exceeded its own memory limit</td><td><code>OOMKilled</code>, exit 137, restart count goes up, same Pod</td></tr>
+    <tr><td>Node OOM kill</td><td>The whole node ran out of memory before the kubelet could react; the kernel picks a victim by <code>oom_score_adj</code> (BestEffort first)</td><td>Also <code>OOMKilled</code> or exit 137, but the container was below its limit; node logs mention the OOM killer</td></tr>
+    <tr><td>Kubelet eviction</td><td>Node memory fell below the eviction threshold (see <a href="#eviction">eviction</a>)</td><td>Pod phase <code>Failed</code>, reason <code>Evicted</code>, message names the resource; a controller creates a replacement Pod</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <strong>Language runtimes and memory limits</strong>
+  <p>Modern JVMs (since Java 10) and Go (with <code>GOMEMLIMIT</code>) can size their heaps from the container limit, but leave headroom for non-heap memory: thread stacks, buffers, native libraries, page cache. A Java app with <code>-Xmx</code> equal to the container limit will be OOM-killed. A common rule is heap at about 75% of the limit (<code>-XX:MaxRAMPercentage=75</code>).</p>
+</div>
+
+<h2 id="allocatable">Node capacity versus allocatable</h2>
+
+<p>Not all of a node's resources are available to Pods. The kubelet subtracts reservations for the operating system and for Kubernetes' own daemons, plus a safety margin for eviction, and advertises the rest as <strong>allocatable</strong>. The scheduler only ever hands out allocatable.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 210" role="img" aria-labelledby="alloc-title alloc-desc">
+  <title id="alloc-title">How a node's memory capacity is divided</title>
+  <desc id="alloc-desc">A bar representing 8 GiB of memory capacity. Most of it, 6.4 GiB, is allocatable for Pods. The rest is split into an eviction threshold of 100 MiB, 1 GiB reserved for Kubernetes daemons and 0.5 GiB reserved for the operating system.</desc>
+  <path class="k-line" d="M20 58 V48 H700 V58"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="38">capacity: 8 GiB of memory</text>
+  <rect class="k-pod" x="20" y="72" width="544" height="52" rx="4"/>
+  <text class="k-t k-t-b k-t-c" x="292" y="103">allocatable for Pods: 6.4 GiB</text>
+  <rect class="k-pod-bad" x="564" y="72" width="16" height="52"/>
+  <rect class="k-cp" x="580" y="72" width="80" height="52"/>
+  <rect class="k-box" x="660" y="72" width="40" height="52"/>
+  <path class="k-line" d="M572 124 V146"/>
+  <text class="k-t-sm k-t-e" x="566" y="154">eviction threshold 100Mi</text>
+  <path class="k-line" d="M620 124 V166"/>
+  <text class="k-t-sm k-t-e" x="614" y="174">kube-reserved 1 GiB</text>
+  <path class="k-line" d="M680 124 V186"/>
+  <text class="k-t-sm k-t-e" x="674" y="194">system-reserved 0.5 GiB</text>
+  <text class="k-t-sm" x="20" y="154">allocatable = capacity - reserved - eviction</text>
+  <text class="k-t-sm" x="20" y="174">the scheduler only hands out allocatable</text>
+</svg>
+<figcaption>kube-reserved covers the kubelet and container runtime, system-reserved covers the OS and its daemons, and the eviction threshold is a buffer the kubelet defends by evicting Pods. Managed node pools pick these values for you based on machine size.</figcaption>
+</figure>
+
+<pre class="shell"><code># Capacity, Allocatable and what is already requested on a node
+kubectl describe node worker-1
+
+# Just the allocatable values for every node
+kubectl get nodes -o custom-columns=NODE:.metadata.name,CPU:.status.allocatable.cpu,MEMORY:.status.allocatable.memory</code></pre>
+
+<pre class="output"><code>Capacity:
+  cpu:                4
+  ephemeral-storage:  101445540Ki
+  memory:             8148564Ki
+  pods:               110
+Allocatable:
+  cpu:                3920m
+  ephemeral-storage:  93492209510
+  memory:             6890068Ki
+  pods:               110
+...
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests      Limits
+  --------           --------      ------
+  cpu                2850m (72%)   6 (153%)
+  memory             4436Mi (65%)  7Gi (106%)</code></pre>
+
+<p>The <em>Allocated resources</em> section is the scheduler's view: the sum of requests and limits of Pods on the node, not actual usage. Limits above 100% are normal; it means the node is <strong>overcommitted</strong> and relies on not every Pod hitting its limit at once.</p>
+
+<p>On self-managed nodes the reservations live in the kubelet configuration:</p>
+
+<pre class="yaml" data-file="/var/lib/kubelet/config.yaml"><code>apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+systemReserved:
+  cpu: 100m
+  memory: 512Mi
+kubeReserved:
+  cpu: 200m
+  memory: 1Gi
+evictionHard:
+  memory.available: "100Mi"
+  nodefs.available: "10%"
+  imagefs.available: "15%"
+  nodefs.inodesFree: "5%"</code></pre>
+
+<h2 id="scheduling">How the scheduler uses requests</h2>
+
+<p>The scheduler does not look at how much CPU or memory Pods actually use. It adds up the <em>requests</em> of Pods already on each node and checks whether the new Pod's requests fit into what is left of allocatable. If no node has room, the Pod stays <code>Pending</code>.</p>
+
+<figure class="anim" data-autoplay data-interval="3000">
+<figcaption class="anim-title">Fitting Pods into a node by their CPU requests</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="fit-title">
+  <title id="fit-title">The scheduler places Pods until their requests fill a node's allocatable CPU and leaves the next Pod Pending</title>
+  <text class="k-t-sm k-t-b" x="40" y="28">Scheduling queue</text>
+  <g data-hl="2-3,5,7">
+    <rect class="k-cp" x="560" y="36" width="140" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="630" y="60">kube-scheduler</text>
+    <text class="k-t-sm k-t-c" x="630" y="80" data-text="1:idle;2:filtering nodes;3:bound api;4:bound web, worker;5:Insufficient cpu;6:counts requests;7:bound batch" data-cls="5:k-t-bad;6:k-t-helm;7:k-t-ok">idle</text>
+  </g>
+  <rect class="k-node" x="20" y="110" width="680" height="170" rx="10"/>
+  <text class="k-t-sm k-t-b" x="36" y="132">worker-1, allocatable 4 CPU</text>
+  <rect class="k-ghost" x="40" y="155" width="640" height="50" rx="4"/>
+  <text class="k-t-sm k-t-c" x="40" y="224">0</text>
+  <text class="k-t-sm k-t-c" x="200" y="224">1</text>
+  <text class="k-t-sm k-t-c" x="360" y="224">2</text>
+  <text class="k-t-sm k-t-c" x="520" y="224">3</text>
+  <text class="k-t-sm k-t-c" x="680" y="224">4</text>
+  <text class="k-t-sm k-t-c" x="640" y="185" data-show="4-">0.5 free</text>
+  <g data-show="2-" data-pos="2:0,0;3:0,115">
+    <rect class="k-pod-new" x="40" y="40" width="240" height="50" rx="6" data-cls="2:k-pod-new;3:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="160" y="61">api</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="160" y="79">req 1500m</text>
+  </g>
+  <g data-show="4-" data-pos="1:0,0;4:240,115">
+    <rect class="k-pod" x="40" y="40" width="160" height="50" rx="6"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="61">web</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="120" y="79">req 1000m</text>
+  </g>
+  <g data-show="4-6" data-pos="1:0,0;4:220,115">
+    <rect class="k-pod" x="220" y="40" width="160" height="50" rx="6"/>
+    <text class="k-t k-t-b k-t-c" x="300" y="61">worker</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="300" y="79">req 1000m</text>
+  </g>
+  <g data-show="5-" data-pos="5:0,0;7:400,115">
+    <rect class="k-pod-bad" x="40" y="40" width="160" height="50" rx="6" data-cls="5:k-pod-bad;7:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="61">batch</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="120" y="79" data-text="5:req 1000m, Pending;7:req 1000m">req 1000m, Pending</text>
+  </g>
+  <path class="k-line-bad k-dash" d="M200 92 L600 152" marker-end="url(#k-arrow-bad)" data-show="5"/>
+  <text class="k-t" x="36" y="262" data-text="1:requested: 0 of 4 CPU;3:requested: 1.5 of 4 CPU;4:requested: 3.5 of 4 CPU;7:requested: 3.5 of 4 CPU">requested: 0 of 4 CPU</text>
+  <text class="k-t-sm k-t-e" x="684" y="262" data-show="6">actual use right now: 0.9 CPU</text>
+</svg>
+<ol class="anim-steps">
+  <li>The node <code>worker-1</code> has 4 CPU allocatable and nothing scheduled. The scheduler waits for Pods with no <code>nodeName</code>.</li>
+  <li>Pod <code>api</code> requests 1500m. The scheduler filters nodes whose free allocatable (allocatable minus the requests already placed) covers it, then scores the survivors.</li>
+  <li><code>api</code> is bound to <code>worker-1</code>. The node now has 1.5 of 4 CPU requested.</li>
+  <li><code>web</code> and <code>worker</code> request 1 CPU each and fit. 3.5 CPU is requested; 0.5 is left.</li>
+  <li><code>batch</code> requests 1 CPU. No node has 1 CPU of unrequested allocatable, so it stays <code>Pending</code> with the event <code>0/1 nodes are available: 1 Insufficient cpu</code>.</li>
+  <li>The node is actually using only 0.9 CPU right now. That does not matter: scheduling is based on requests, so inflated requests waste capacity and too-small ones overload nodes.</li>
+  <li>The <code>worker</code> Pod finishes and its 1 CPU is released. On the next attempt <code>batch</code> fits and is bound. In a cloud cluster, the cluster autoscaler would have added a node instead (<a href="16-autoscaling.html">module 16</a>).</li>
+</ol>
+</figure>
+
+<pre class="shell"><code># Why is my Pod Pending? The scheduler's reason is in the events
+kubectl describe pod batch -n shop | tail -n 5
+
+# All unschedulable Pods in the cluster
+kubectl get pods -A --field-selector=status.phase=Pending</code></pre>
+
+<pre class="output"><code>Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  12s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 No preemption victims found for incoming pod.</code></pre>
+
+<p>A Pod that requests more than any single node's allocatable can never be scheduled, no matter how many nodes you add. Priority and preemption (higher-priority Pods evicting lower-priority ones to make room) are covered in <a href="15-scheduling.html">module 15</a>.</p>
+
+<h2 id="qos">Quality of Service classes</h2>
+
+<p>From the requests and limits of all its containers, every Pod gets a <strong>QoS class</strong>. You never set it directly; it is computed when the Pod is created and stored in <code>status.qosClass</code>. It decides who is killed or evicted first when a node runs short of memory.</p>
+
+<table>
+  <thead><tr><th>Class</th><th>Exact rule</th><th>Under memory pressure</th></tr></thead>
+  <tbody>
+    <tr><td><code>Guaranteed</code></td><td>Every container has a CPU <em>and</em> memory limit, and for each of them the request equals the limit (setting only limits is enough, because requests default to limits).</td><td>Last to be evicted. Kernel <code>oom_score_adj</code> of -997.</td></tr>
+    <tr><td><code>Burstable</code></td><td>Not Guaranteed, but at least one container has a CPU or memory request or limit.</td><td>In between; ranked by how far usage exceeds requests. <code>oom_score_adj</code> between 2 and 999, lower for larger memory requests.</td></tr>
+    <tr><td><code>BestEffort</code></td><td>No container has any CPU or memory request or limit.</td><td>First to go. <code>oom_score_adj</code> of 1000.</td></tr>
+  </tbody>
+</table>
+
+<pre class="yaml" data-file="qos-examples.yaml"><code># Guaranteed: requests == limits for cpu and memory in every container
+resources:
+  requests: { cpu: 500m, memory: 512Mi }
+  limits:   { cpu: 500m, memory: 512Mi }
+
+# Burstable: some requests, limits missing or higher
+resources:
+  requests: { cpu: 250m, memory: 256Mi }
+  limits:   { memory: 512Mi }
+
+# BestEffort: nothing at all
+resources: {}</code></pre>
+
+<pre class="shell"><code># QoS class of every Pod in a namespace
+kubectl get pods -n shop -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass
+
+# Or one Pod
+kubectl get pod api -n shop -o jsonpath='{.status.qosClass}'; echo</code></pre>
+
+<div class="callout warn">
+  <strong>One container decides for the whole Pod</strong>
+  <p>A Pod is Guaranteed only if <em>every</em> container (init containers and sidecars included) meets the rule. Add a sidecar without limits and your carefully Guaranteed database Pod silently becomes Burstable.</p>
+</div>
+
+<h2 id="eviction">Node-pressure eviction</h2>
+
+<p>The kubelet watches eviction signals on its node: <code>memory.available</code>, <code>nodefs.available</code>, <code>imagefs.available</code>, inode counts and <code>pid.available</code>. When a signal crosses a <strong>hard</strong> threshold (such as <code>memory.available&lt;100Mi</code>) it evicts Pods immediately, without a grace period. <strong>Soft</strong> thresholds allow a grace period before acting. During pressure the node gets a condition (<code>MemoryPressure</code>, <code>DiskPressure</code>, <code>PIDPressure</code>) and a matching taint so that no new Pods are scheduled there.</p>
+
+<p>To choose victims for memory pressure, the kubelet ranks Pods by:</p>
+
+<ol>
+  <li>whether the Pod's usage exceeds its requests,</li>
+  <li>then Pod priority,</li>
+  <li>then how far usage exceeds requests.</li>
+</ol>
+
+<p>BestEffort Pods request nothing, so any usage at all exceeds their request and they are first in line. Guaranteed Pods, and Burstable Pods using less than they requested, are only evicted as a last resort.</p>
+
+<figure class="anim" data-interval="3200">
+<figcaption class="anim-title">Memory pressure on a node</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="evict-title">
+  <title id="evict-title">The kubelet evicts the BestEffort Pod first when node memory runs low</title>
+  <rect class="k-node" x="20" y="20" width="500" height="240" rx="10" data-cls="1:k-node;2:k-pod-bad;4:k-node"/>
+  <text class="k-t-sm k-t-b" x="36" y="42" data-text="1:worker-2;2:worker-2: MemoryPressure;4:worker-2: recovering">worker-2</text>
+  <g data-hl="5">
+    <rect class="k-pod" x="36" y="60" width="110" height="170" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="91" y="84">db</text>
+    <text class="k-t-sm k-t-c" x="91" y="104">Guaranteed</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="91" y="124">req=lim 2Gi</text>
+    <text class="k-t-sm k-t-c" x="91" y="160">uses 1.8Gi</text>
+    <text class="k-t-sm k-t-c k-t-ok" x="91" y="210">Running</text>
+  </g>
+  <g data-hl="5">
+    <rect class="k-pod" x="154" y="60" width="110" height="170" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="209" y="84">cache</text>
+    <text class="k-t-sm k-t-c" x="209" y="104">Burstable</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="209" y="124">req 1Gi</text>
+    <text class="k-t-sm k-t-c" x="209" y="160">uses 0.6Gi</text>
+    <text class="k-t-sm k-t-c k-t-ok" x="209" y="210">Running</text>
+  </g>
+  <g data-hl="3">
+    <rect class="k-pod" x="272" y="60" width="110" height="170" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="327" y="84">api</text>
+    <text class="k-t-sm k-t-c" x="327" y="104">Burstable</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="327" y="124">req 1Gi</text>
+    <text class="k-t-sm k-t-c" x="327" y="160" data-text="1:uses 1.2Gi;2:uses 1.6Gi" data-cls="2:k-t-bad">uses 1.2Gi</text>
+    <text class="k-t-sm k-t-c k-t-ok" x="327" y="210" data-text="1:Running;3:next in line;4:Running">Running</text>
+  </g>
+  <g data-hl="3-4">
+    <rect class="k-pod" x="390" y="60" width="110" height="170" rx="10" data-cls="1:k-pod;2:k-pod-bad;4:k-ghost"/>
+    <text class="k-t k-t-b k-t-c" x="445" y="84">scratch</text>
+    <text class="k-t-sm k-t-c" x="445" y="104">BestEffort</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="445" y="124">no requests</text>
+    <text class="k-t-sm k-t-c" x="445" y="160" data-text="1:uses 0.3Gi;2:uses 2.2Gi;4:freed 2.2Gi" data-cls="2:k-t-bad;4:k-t-ok">uses 0.3Gi</text>
+    <text class="k-t-sm k-t-c" x="445" y="210" data-text="1:Running;3:evicting;4:Evicted" data-cls="1:k-t-ok;3:k-t-bad">Running</text>
+  </g>
+  <g data-hl="2,4">
+    <rect class="k-cp" x="540" y="20" width="160" height="100" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="620" y="44">kubelet</text>
+    <text class="k-t-sm k-t-c" x="620" y="66">memory.available</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="620" y="86" data-text="1:1.2Gi;2:80Mi, below 100Mi;4:2.3Gi" data-cls="2:k-t-bad;4:k-t-ok">1.2Gi</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="620" y="106" data-text="1:MemoryPressure=False;2:MemoryPressure=True;4:pressure clearing">MemoryPressure=False</text>
+  </g>
+  <g data-show="3-">
+    <rect class="k-panel" x="540" y="136" width="160" height="124" rx="10"/>
+    <text class="k-t-sm k-t-b k-t-c" x="620" y="158">eviction order</text>
+    <text class="k-t-sm" x="554" y="182">1. scratch (BestEffort)</text>
+    <text class="k-t-sm" x="554" y="204">2. api (over request)</text>
+    <text class="k-t-sm" x="554" y="226">3. cache (under)</text>
+    <text class="k-t-sm" x="554" y="248">4. db (Guaranteed)</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Four Pods share <code>worker-2</code>: a Guaranteed database, two Burstable Pods and a BestEffort Pod. The node has 1.2Gi of memory available, well above the 100Mi hard threshold.</li>
+  <li><code>scratch</code> loads a big file into memory and <code>api</code> grows past its request. <code>memory.available</code> drops to 80Mi. The kubelet sets <code>MemoryPressure=True</code> and taints the node so no new Pods land on it.</li>
+  <li>The kubelet ranks Pods: those using more than they requested come first, then by priority, then by how much they exceed requests. <code>scratch</code> requested nothing, so it is first; <code>api</code> is next.</li>
+  <li><code>scratch</code> is evicted at once (hard threshold, no grace period). Its phase becomes <code>Failed</code> with reason <code>Evicted</code>. Memory recovers, so the kubelet stops; <code>api</code> survives.</li>
+  <li><code>db</code> (Guaranteed) and <code>cache</code> (using less than its request) were never candidates. Requests are your protection: Pods that stay within them are the last to be evicted. The controller that owned <code>scratch</code> creates a replacement on another node.</li>
+</ol>
+</figure>
+
+<pre class="shell"><code># Node conditions: look for MemoryPressure, DiskPressure, PIDPressure
+kubectl describe node worker-2 | grep -A8 Conditions
+
+# Find evicted Pods and why
+kubectl get pods -A --field-selector=status.phase=Failed
+kubectl get pod scratch-6f9c -n shop -o jsonpath='{.status.reason}: {.status.message}'; echo
+
+# Evicted Pods stay around as records; clean them up
+kubectl delete pods -n shop --field-selector=status.phase=Failed</code></pre>
+
+<h2 id="ephemeral-storage">Ephemeral storage</h2>
+
+<p>Local disk is a resource too. <code>ephemeral-storage</code> covers a container's writable layer, its logs and any <code>emptyDir</code> volumes not backed by memory. Requests are used for scheduling; exceeding a limit (or an emptyDir's <code>sizeLimit</code>) gets the whole Pod evicted rather than a single container killed.</p>
+
+<pre class="yaml" data-file="ephemeral-storage.yaml"><code>spec:
+  containers:
+    - name: renderer
+      image: ghcr.io/example/renderer:3.2.0
+      resources:
+        requests:
+          cpu: 500m
+          memory: 512Mi
+          ephemeral-storage: 2Gi
+        limits:
+          memory: 1Gi
+          ephemeral-storage: 4Gi     # writable layer + logs + emptyDir, evicted above this</code></pre>
+
+<h2 id="extended-resources">Extended resources such as GPUs</h2>
+
+<p>Hardware such as GPUs, FPGAs or high-speed NICs is advertised by <strong>device plugins</strong> (usually DaemonSets from the vendor) as extended resources with a vendor-prefixed name. They are whole units, cannot be overcommitted, and are requested through <code>limits</code> (if you also set a request, it must equal the limit).</p>
+
+<pre class="yaml" data-file="gpu-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: trainer
+spec:
+  restartPolicy: Never
+  containers:
+    - name: trainer
+      image: nvcr.io/nvidia/cuda:12.6.2-base-ubuntu24.04
+      command: ["nvidia-smi"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1          # one whole GPU, scheduled only onto nodes that have one</code></pre>
+
+<pre class="shell"><code># Which nodes advertise GPUs, and how many
+kubectl get nodes -o custom-columns=NODE:.metadata.name,GPUS:.status.allocatable.nvidia\.com/gpu</code></pre>
+
+<p>For finer-grained sharing and richer device selection, newer clusters use <strong>Dynamic Resource Allocation</strong> (DRA) with <code>ResourceClaim</code> objects. It is a large topic of its own; check the documentation for the status in your version.</p>
+
+<h2 id="limitrange">LimitRange: defaults and bounds per namespace</h2>
+
+<p>Developers forget to set resources, or set absurd ones. A <strong>LimitRange</strong> is a namespaced policy enforced by an admission controller when Pods (and PVCs) are created. It can:</p>
+
+<ul>
+  <li><strong>inject defaults</strong> into containers that do not specify requests or limits (<code>defaultRequest</code>, <code>default</code>),</li>
+  <li><strong>reject</strong> containers outside a range (<code>min</code>, <code>max</code>),</li>
+  <li><strong>cap overcommit</strong> with <code>maxLimitRequestRatio</code> (limit divided by request).</li>
+</ul>
+
+<pre class="yaml" data-file="limitrange.yaml"><code>apiVersion: v1
+kind: LimitRange
+metadata:
+  name: container-defaults
+  namespace: shop
+spec:
+  limits:
+    - type: Container
+      defaultRequest:            # injected as requests when a container sets none
+        cpu: 100m
+        memory: 128Mi
+      default:                   # injected as limits when a container sets none
+        cpu: 500m
+        memory: 256Mi
+      min:
+        cpu: 50m
+        memory: 32Mi
+      max:
+        cpu: "2"
+        memory: 2Gi
+      maxLimitRequestRatio:
+        memory: "2"              # limit may be at most twice the request
+    - type: Pod
+      max:
+        memory: 4Gi              # sum over all containers in one Pod
+    - type: PersistentVolumeClaim
+      min:
+        storage: 1Gi
+      max:
+        storage: 100Gi</code></pre>
+
+<pre class="shell"><code>kubectl apply -f limitrange.yaml
+kubectl describe limitrange container-defaults -n shop
+
+# A Pod with no resources at all...
+kubectl run plain -n shop --image=nginx:1.27
+# ...gets the defaults written into its spec at admission time
+kubectl get pod plain -n shop -o jsonpath='{.spec.containers[0].resources}'; echo</code></pre>
+
+<pre class="output"><code>{"limits":{"cpu":"500m","memory":"256Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}</code></pre>
+
+<p>Details that cause surprises:</p>
+
+<ul>
+  <li>Defaults are applied only when a Pod is <strong>created</strong>. Existing Pods are not changed when you add or edit a LimitRange.</li>
+  <li>If a container sets a limit but no request, the request is set to the limit, not to <code>defaultRequest</code>.</li>
+  <li>If a container sets a request above the default limit (say <code>cpu: 700m</code> with <code>default.cpu: 500m</code>), the injected limit is smaller than the request and the Pod is rejected. Set both explicitly when you go above the defaults.</li>
+  <li>If <code>defaultRequest</code> is omitted it defaults to <code>default</code>, and if <code>default</code> is omitted it defaults to <code>max</code>. Be explicit to avoid accidentally huge defaults.</li>
+  <li>Rejections from Deployments do not appear on <code>kubectl apply</code>; they show up as <code>FailedCreate</code> events on the ReplicaSet.</li>
+</ul>
+
+<h2 id="resourcequota">ResourceQuota: a budget per namespace</h2>
+
+<p>A LimitRange governs individual containers; a <strong>ResourceQuota</strong> caps the total a namespace may consume. It is the standard tool for sharing a cluster between teams (see <a href="25-production-gitops.html">module 25</a> on multi-tenancy). The quota admission controller rejects any create or update that would push usage over a hard limit.</p>
+
+<pre class="yaml" data-file="resourcequota.yaml"><code>apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: shop
+spec:
+  hard:
+    # compute: sums over all non-terminal Pods in the namespace
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.cpu: "16"
+    limits.memory: 32Gi
+    requests.nvidia.com/gpu: "2"
+    requests.ephemeral-storage: 50Gi
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: objects-and-storage
+  namespace: shop
+spec:
+  hard:
+    # object counts
+    pods: "50"
+    services: "20"
+    services.loadbalancers: "2"
+    services.nodeports: "0"
+    configmaps: "50"
+    secrets: "50"
+    count/deployments.apps: "20"
+    count/jobs.batch: "30"
+    # storage
+    persistentvolumeclaims: "20"
+    requests.storage: 500Gi
+    fast-ssd.storageclass.storage.k8s.io/requests.storage: 200Gi</code></pre>
+
+<pre class="shell"><code>kubectl apply -f resourcequota.yaml
+# Used versus hard for every quota in the namespace
+kubectl describe resourcequota -n shop
+kubectl get resourcequota -n shop</code></pre>
+
+<pre class="output"><code>Name:                    compute
+Namespace:               shop
+Resource                 Used    Hard
+--------                 ----    ----
+limits.cpu               3500m   16
+limits.memory            6Gi     32Gi
+requests.cpu             1850m   8
+requests.ephemeral-storage  0    50Gi
+requests.memory          3584Mi  16Gi
+requests.nvidia.com/gpu  0       2</code></pre>
+
+<h3 id="quota-requires-requests">Why compute quotas make requests mandatory</h3>
+
+<p>Once a quota limits <code>requests.cpu</code> or <code>limits.memory</code>, the quota controller must know each new Pod's value to add it to the total. A container that does not declare it cannot be counted, so the Pod is <strong>rejected</strong>:</p>
+
+<pre class="output"><code>Error from server (Forbidden): pods "plain" is forbidden: failed quota: compute: must specify limits.cpu for: plain; limits.memory for: plain; requests.cpu for: plain; requests.memory for: plain</code></pre>
+
+<p>That is why compute quotas are almost always paired with a LimitRange that injects defaults. When the budget is used up, you get a different message:</p>
+
+<pre class="output"><code>Error from server (Forbidden): pods "api-2" is forbidden: exceeded quota: compute, requested: requests.cpu=500m, used: requests.cpu=7800m, limited: requests.cpu=8</code></pre>
+
+<h3 id="quota-scopes">Quota scopes</h3>
+
+<p>Scopes restrict a quota to a subset of Pods. Common ones are <code>BestEffort</code> / <code>NotBestEffort</code>, <code>Terminating</code> / <code>NotTerminating</code> (Pods with or without <code>activeDeadlineSeconds</code>, which separates batch Jobs from services) and <code>PriorityClass</code>:</p>
+
+<pre class="yaml" data-file="scoped-quotas.yaml"><code># At most 5 BestEffort Pods in the namespace (this scope can only count pods)
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: besteffort-cap
+  namespace: shop
+spec:
+  hard:
+    pods: "5"
+  scopes: ["BestEffort"]
+---
+# Budget for Pods using the "critical" PriorityClass
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: critical-budget
+  namespace: shop
+spec:
+  hard:
+    pods: "10"
+    requests.cpu: "4"
+    requests.memory: 8Gi
+  scopeSelector:
+    matchExpressions:
+      - scopeName: PriorityClass
+        operator: In
+        values: ["critical"]</code></pre>
+
+<div class="callout">
+  <strong>Quotas count requests, not usage</strong>
+  <p>A namespace can be "full" while its Pods use 10% of what they requested. Quotas and right-sizing go together: inflated requests burn through the budget, and teams then ask for bigger quotas instead of smaller requests.</p>
+</div>
+
+<h2 id="in-place-resize">In-place Pod resize</h2>
+
+<p>Traditionally, changing a container's requests or limits meant replacing the Pod. <strong>In-place Pod resize</strong> lets you change CPU and memory of a running container through the Pod's <code>resize</code> subresource, often without restarting it. The feature became beta and enabled by default in v1.33 and is expected to graduate to stable after that, so run <code>kubectl version</code> and check the documentation for your cluster. You also need kubectl v1.32 or later for the <code>--subresource resize</code> flag.</p>
+
+<pre class="yaml" data-file="resizable-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  namespace: shop
+spec:
+  containers:
+    - name: api
+      image: nginx:1.27
+      resizePolicy:                    # per resource: may the change happen live?
+        - resourceName: cpu
+          restartPolicy: NotRequired   # default: apply without restarting
+        - resourceName: memory
+          restartPolicy: RestartContainer   # restart this container to apply memory changes
+      resources:
+        requests:
+          cpu: 500m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi</code></pre>
+
+<pre class="shell"><code># Raise CPU from 500m to 800m on the running Pod
+kubectl patch pod api -n shop --subresource resize --patch \
+  '{"spec":{"containers":[{"name":"api","resources":{"requests":{"cpu":"800m"},"limits":{"cpu":"800m"}}}]}}'
+
+# Desired values are in spec; what is actually applied is in status
+kubectl get pod api -n shop -o jsonpath='{.spec.containers[0].resources}'; echo
+kubectl get pod api -n shop -o jsonpath='{.status.containerStatuses[0].resources}'; echo
+
+# If the node cannot fit the new size, look for the PodResizePending condition
+kubectl get pod api -n shop -o jsonpath='{.status.conditions}'; echo</code></pre>
+
+<ul>
+  <li>A resize that does not fit on the node stays pending (reason <code>Deferred</code> if it might fit later, <code>Infeasible</code> if it never can). The Pod is not moved to another node.</li>
+  <li>The QoS class cannot change through a resize: a Guaranteed Pod must keep requests equal to limits.</li>
+  <li>For Pods managed by a Deployment, also update the Deployment's template, or the next rollout reverts your change. The Vertical Pod Autoscaler can use in-place resize where supported (<a href="16-autoscaling.html">module 16</a>).</li>
+</ul>
+
+<h2 id="right-sizing">Right-sizing workloads</h2>
+
+<p>Good numbers come from measurement, not guesses. A practical workflow:</p>
+
+<ol class="steps">
+  <li><strong>Start with an estimate</strong> from load tests or a similar service, with a memory limit and CPU request.</li>
+  <li><strong>Measure under real load</strong> for at least a full business cycle (a week covers weekday and weekend peaks). <code>kubectl top</code> shows the current moment; Prometheus shows history.</li>
+  <li><strong>Set requests near typical usage</strong> (for example the 90th or 95th percentile of CPU, the peak of memory) and memory limits with headroom above the peak.</li>
+  <li><strong>Watch throttling, OOM kills and evictions</strong>, and revisit after every major release.</li>
+  <li><strong>Automate recommendations</strong> with the Vertical Pod Autoscaler in recommendation-only mode.</li>
+</ol>
+
+<pre class="shell"><code># Current usage per Pod and per container (needs metrics-server)
+kubectl top pods -n shop --containers
+kubectl top pods -A --sort-by=memory | head -n 15
+
+# Node usage versus allocatable
+kubectl top nodes
+
+# Requests versus usage for a namespace: compare with the numbers from top
+kubectl get pods -n shop -o custom-columns=NAME:.metadata.name,CPU_REQ:.spec.containers[*].resources.requests.cpu,MEM_REQ:.spec.containers[*].resources.requests.memory</code></pre>
+
+<pre class="output"><code>POD                    NAME          CPU(cores)   MEMORY(bytes)
+api-7d9c6b5f4-2xkqp    api           212m         301Mi
+api-7d9c6b5f4-2xkqp    log-shipper   4m           22Mi
+web-5f8d7c9b6-q8zrt    nginx         3m           9Mi</code></pre>
+
+<p>Useful Prometheus queries (with the standard kubelet/cAdvisor and kube-state-metrics series):</p>
+
+<pre class="code" data-lang="PromQL"><code># CPU used versus requested, per container
+sum by (namespace, pod, container) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))
+  / on (namespace, pod, container)
+sum by (namespace, pod, container) (kube_pod_container_resource_requests{resource="cpu"})
+
+# Share of CPU periods that were throttled
+rate(container_cpu_cfs_throttled_periods_total[5m]) / rate(container_cpu_cfs_periods_total[5m])</code></pre>
+
+<pre class="yaml" data-file="vpa-recommend.yaml"><code>apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: api
+  namespace: shop
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  updatePolicy:
+    updateMode: "Off"            # only recommend; never change Pods</code></pre>
+
+<pre class="shell"><code># Read the recommendation (lowerBound, target, upperBound per container)
+kubectl describe vpa api -n shop</code></pre>
+
+<h2 id="anti-patterns">Common anti-patterns</h2>
+
+<table>
+  <thead><tr><th>Anti-pattern</th><th>What goes wrong</th><th>Better</th></tr></thead>
+  <tbody>
+    <tr><td>No requests at all</td><td>BestEffort Pods: scheduled anywhere, first to be evicted, and the scheduler packs nodes blindly.</td><td>Always set CPU and memory requests (enforce with a LimitRange or a policy engine).</td></tr>
+    <tr><td>No memory limit</td><td>One leaking container can push the whole node into memory pressure and get innocent Pods evicted.</td><td>Set a memory limit, often equal to the memory request.</td></tr>
+    <tr><td>Requests copied from limits "to be safe"</td><td>Huge requests, nodes 80% idle, quota exhausted, cluster bill multiplied.</td><td>Requests from measured usage; limits for protection.</td></tr>
+    <tr><td>Tight CPU limits on latency-sensitive services</td><td>Throttling spikes p99 latency even on idle nodes.</td><td>Generous or no CPU limits; watch throttling metrics.</td></tr>
+    <tr><td>Heap size equal to the memory limit</td><td>Non-heap memory pushes the process over the limit: OOMKilled.</td><td>Heap at about 75% of the limit.</td></tr>
+    <tr><td>Pod bigger than any node</td><td>Pending forever, autoscaler cannot help.</td><td>Keep requests well under the largest node's allocatable.</td></tr>
+    <tr><td><code>memory: 512m</code></td><td>0.512 bytes: immediate OOM kill.</td><td><code>512Mi</code>.</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+  <h2 id="lab">Lab: defaults, budgets, OOM kills and QoS</h2>
+  <p class="lab-goal">Goal: build a namespace with a ResourceQuota and a LimitRange, watch Pods get rejected and then defaulted, hit the quota from a Deployment, trigger an OOM kill and read QoS classes. Works on kind or minikube; <code>kubectl top</code> needs metrics-server (minikube: <code>minikube addons enable metrics-server</code>).</p>
+  <ol class="steps">
+    <li>
+      <p>Create a namespace with a compute quota but no LimitRange yet, and try a Pod with no resources:</p>
+<pre class="yaml" data-file="lab-quota.yaml"><code>apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: lab-res
+spec:
+  hard:
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.cpu: "2"
+    limits.memory: 2Gi
+    pods: "6"</code></pre>
+<pre class="shell"><code>kubectl create namespace lab-res
+kubectl apply -f lab-quota.yaml
+# Rejected: the quota cannot count a Pod without requests and limits
+kubectl run plain -n lab-res --image=nginx:1.27</code></pre>
+    </li>
+    <li>
+      <p>Add a LimitRange with defaults and try again:</p>
+<pre class="yaml" data-file="lab-limitrange.yaml"><code>apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: lab-res
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 100m
+        memory: 64Mi
+      default:
+        cpu: 200m
+        memory: 128Mi
+      max:
+        cpu: 500m
+        memory: 512Mi</code></pre>
+<pre class="shell"><code>kubectl apply -f lab-limitrange.yaml
+kubectl run plain -n lab-res --image=nginx:1.27
+# The defaults were injected into the spec
+kubectl get pod plain -n lab-res -o jsonpath='{.spec.containers[0].resources}'; echo
+kubectl describe resourcequota compute -n lab-res</code></pre>
+    </li>
+    <li>
+      <p>Ask for more than the LimitRange allows:</p>
+<pre class="shell"><code>kubectl run greedy -n lab-res --image=nginx:1.27 \
+  --overrides='{"spec":{"containers":[{"name":"greedy","image":"nginx:1.27","resources":{"requests":{"cpu":"1"},"limits":{"cpu":"1"}}}]}}'</code></pre>
+      <p>The error says the maximum CPU per container is 500m.</p>
+    </li>
+    <li>
+      <p>Hit the quota from a Deployment and find where the error is reported:</p>
+<pre class="shell"><code>kubectl create deployment web -n lab-res --image=nginx:1.27 --replicas=10
+kubectl get deployment web -n lab-res
+# The Deployment itself was accepted; the ReplicaSet could not create all Pods
+kubectl describe replicaset -n lab-res -l app=web | grep -i -A2 "FailedCreate" | head
+kubectl describe resourcequota compute -n lab-res
+kubectl delete deployment web -n lab-res</code></pre>
+      <p>Each Pod requests 100m CPU and the quota allows 1 CPU in total (and 6 Pods), so only some replicas start.</p>
+    </li>
+    <li>
+      <p>Trigger an OOM kill. This container tries to allocate 250M of memory with a 100Mi limit:</p>
+<pre class="yaml" data-file="lab-oom.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: memory-hog
+  namespace: lab-res
+spec:
+  containers:
+    - name: stress
+      image: polinux/stress:1.0.4
+      command: ["stress"]
+      args: ["--vm", "1", "--vm-bytes", "250M", "--vm-hang", "1"]
+      resources:
+        requests:
+          cpu: 100m
+          memory: 50Mi
+        limits:
+          cpu: 200m
+          memory: 100Mi</code></pre>
+<pre class="shell"><code>kubectl apply -f lab-oom.yaml
+# Watch it go OOMKilled, then CrashLoopBackOff (Ctrl+C to stop)
+kubectl get pod memory-hog -n lab-res --watch
+kubectl describe pod memory-hog -n lab-res | grep -A5 "Last State"
+kubectl get pod memory-hog -n lab-res -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}'; echo</code></pre>
+      <p>You should see reason <code>OOMKilled</code> and exit code <code>137</code>. Change <code>--vm-bytes</code> to <code>80M</code>, delete and re-apply the Pod, and it keeps running.</p>
+    </li>
+    <li>
+      <p>Compare QoS classes in a namespace without a LimitRange:</p>
+<pre class="shell"><code>kubectl create namespace lab-qos
+# BestEffort: nothing set
+kubectl run be -n lab-qos --image=nginx:1.27
+# Burstable: requests lower than limits
+kubectl run bu -n lab-qos --image=nginx:1.27 \
+  --overrides='{"spec":{"containers":[{"name":"bu","image":"nginx:1.27","resources":{"requests":{"cpu":"100m","memory":"64Mi"},"limits":{"memory":"128Mi"}}}]}}'
+# Guaranteed: requests equal limits for cpu and memory
+kubectl run gu -n lab-qos --image=nginx:1.27 \
+  --overrides='{"spec":{"containers":[{"name":"gu","image":"nginx:1.27","resources":{"requests":{"cpu":"100m","memory":"64Mi"},"limits":{"cpu":"100m","memory":"64Mi"}}}]}}'
+kubectl get pods -n lab-qos -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass</code></pre>
+<pre class="output"><code>NAME   QOS
+be     BestEffort
+bu     Burstable
+gu     Guaranteed</code></pre>
+    </li>
+    <li>
+      <p>If metrics-server is installed, compare usage with requests, then clean up:</p>
+<pre class="shell"><code>kubectl top pods -n lab-qos
+kubectl describe node | grep -A8 "Allocated resources"
+kubectl delete namespace lab-res lab-qos</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl describe node worker-1</code></td><td>Capacity, allocatable and requested resources on a node.</td></tr>
+    <tr><td><code>kubectl get nodes -o custom-columns=NODE:.metadata.name,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory</code></td><td>Allocatable CPU and memory of every node.</td></tr>
+    <tr><td><code>kubectl top nodes</code></td><td>Current CPU and memory usage per node.</td></tr>
+    <tr><td><code>kubectl top pods -n shop --containers</code></td><td>Current usage per container.</td></tr>
+    <tr><td><code>kubectl top pods -A --sort-by=memory</code></td><td>Biggest memory users in the cluster.</td></tr>
+    <tr><td><code>kubectl set resources deployment api --requests=cpu=250m,memory=256Mi --limits=memory=512Mi</code></td><td>Change resources in a Deployment's template (triggers a rollout).</td></tr>
+    <tr><td><code>kubectl get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass</code></td><td>QoS class of each Pod.</td></tr>
+    <tr><td><code>kubectl get pod api -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'</code></td><td>Why the container last terminated (for example OOMKilled).</td></tr>
+    <tr><td><code>kubectl get pods -A --field-selector=status.phase=Pending</code></td><td>Find Pods that could not be scheduled.</td></tr>
+    <tr><td><code>kubectl get pods -A --field-selector=status.phase=Failed</code></td><td>Find evicted and failed Pods.</td></tr>
+    <tr><td><code>kubectl describe limitrange -n shop</code></td><td>Show defaults and bounds of a namespace.</td></tr>
+    <tr><td><code>kubectl describe resourcequota -n shop</code></td><td>Show used versus hard for each quota.</td></tr>
+    <tr><td><code>kubectl create quota compute --hard=requests.cpu=8,requests.memory=16Gi,pods=50 -n shop</code></td><td>Create a ResourceQuota imperatively.</td></tr>
+    <tr><td><code>kubectl get events -n shop --field-selector reason=FailedCreate</code></td><td>Find Pods that controllers could not create (quota, LimitRange).</td></tr>
+    <tr><td><code>kubectl patch pod api --subresource resize --patch '{"spec":{"containers":[{"name":"api","resources":{"requests":{"cpu":"800m"}}}]}}'</code></td><td>Resize a running container in place (v1.33+).</td></tr>
+    <tr><td><code>kubectl get pod api -o jsonpath='{.status.containerStatuses[0].resources}'</code></td><td>Resources actually applied to a running container.</td></tr>
+    <tr><td><code>kubectl exec api -- cat /sys/fs/cgroup/cpu.stat</code></td><td>Throttling counters of a container (cgroup v2).</td></tr>
+    <tr><td><code>kubectl describe vpa api</code></td><td>Vertical Pod Autoscaler recommendations.</td></tr>
+    <tr><td><code>kubectl explain pod.spec.containers.resources</code></td><td>Documentation of the resources fields.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A node shows 30% CPU usage in kubectl top, yet a new Pod is Pending with "Insufficient cpu". How is that possible?</summary>
+  <p>The scheduler compares requests, not usage. The Pods already on the node have requested almost all of its allocatable CPU, even if they are not using it. Lower over-inflated requests, add nodes, or let the cluster autoscaler add them.</p>
+</details>
+
+<details class="quiz">
+  <summary>What happens when a container exceeds its CPU limit, and what happens when it exceeds its memory limit?</summary>
+  <p>Over the CPU limit it is throttled by the CFS quota: it keeps running but has to wait until the next period. Over the memory limit the kernel OOM killer kills it; the container is reported as <code>OOMKilled</code> with exit code 137 and restarted according to the restart policy.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Pod has two containers. One has cpu and memory requests equal to limits; the other has only a memory limit. Which QoS class does the Pod get?</summary>
+  <p>Burstable. The second container's memory request defaults to its limit, but it has no CPU limit, so not every container meets the Guaranteed rule. At least one container has a request or limit, so the Pod is not BestEffort.</p>
+</details>
+
+<details class="quiz">
+  <summary>Under memory pressure, which Pods does the kubelet evict first, and how can you protect an important Pod?</summary>
+  <p>Pods whose usage exceeds their requests come first (BestEffort Pods always do, since they request nothing), ranked by priority and then by how far they exceed requests. Protect important Pods by giving them memory requests that cover their real usage (ideally Guaranteed QoS) and a higher PriorityClass.</p>
+</details>
+
+<details class="quiz">
+  <summary>You add a ResourceQuota with requests.cpu to a namespace and suddenly some Deployments stop creating Pods. Why, and what is the usual fix?</summary>
+  <p>With a compute quota in place, every new Pod must declare the quota's resources, otherwise it is rejected with "must specify requests.cpu". The errors appear as FailedCreate events on the ReplicaSets. Add a LimitRange with <code>defaultRequest</code> and <code>default</code> values, or set resources in every workload.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why is memory: 256m almost certainly a bug?</summary>
+  <p>The lower-case <code>m</code> means milli, so it asks for 0.256 bytes. The container is OOM-killed immediately. Write <code>256Mi</code>.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Requests are guarantees used by the scheduler and as CPU weights; limits are ceilings enforced by the kernel.</li>
+  <li>CPU over the limit is throttled; memory over the limit is OOM-killed with exit code 137.</li>
+  <li>The scheduler fits Pods by requests into allocatable (capacity minus reservations and eviction threshold), never by actual usage.</li>
+  <li>QoS classes (Guaranteed, Burstable, BestEffort) follow from requests and limits and decide who is evicted or OOM-killed first.</li>
+  <li>LimitRanges inject defaults and enforce bounds per container; ResourceQuotas cap namespace totals and make requests mandatory.</li>
+  <li>In-place resize (beta since v1.33) changes running containers; check your version.</li>
+  <li>Right-size from measurements: <code>kubectl top</code>, Prometheus history and VPA recommendations, and watch throttling and OOM kills.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

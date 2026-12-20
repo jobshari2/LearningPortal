@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cluster architecture | Kubernetes | Field Guide</title>
+<meta name="description" content="Kubernetes architecture explained: the API server, etcd, scheduler, controller managers, kubelet, container runtime, kube-proxy and CNI, how one kubectl command becomes running containers, watches and informers, HA topologies, ports and the API structure.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="architecture">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">02</p>
+  <h1>Cluster architecture</h1>
+  <p class="plate-lede">Meet every component of a cluster, see how they cooperate through the API server, and follow one kubectl command all the way to a running container.</p>
+</header>
+
+<p class="lede">A Kubernetes cluster is a set of independent programs that never call each other directly. They all read and write objects through one API server, and each one reconciles its own small part of the world. Once you can name these components and say what each one watches and writes, debugging stops being guesswork: a Pod stuck in Pending is a scheduler question, a Pod stuck in ContainerCreating is a kubelet, runtime or CNI question.</p>
+
+<h2 id="big-picture">The big picture</h2>
+
+<p>Every cluster has two halves:</p>
+
+<ul>
+  <li>The <strong>control plane</strong> stores the desired state and makes decisions: the API server, etcd, the scheduler and the controller managers. In production it runs on three or more dedicated machines, or your cloud provider runs it for you.</li>
+  <li>The <strong>worker nodes</strong> run your workloads. Each node runs a kubelet, a container runtime and usually kube-proxy, and is wired into the Pod network by a CNI plugin.</li>
+</ul>
+
+<p>On top of that, <strong>add-ons</strong> such as CoreDNS, metrics-server and an ingress or Gateway controller run as ordinary Pods and provide cluster-wide features.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 400" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Kubernetes cluster architecture</title>
+  <desc id="arch-desc">The control plane contains kube-scheduler, kube-controller-manager and cloud-controller-manager, all connected to kube-apiserver, which alone talks to etcd. kubectl outside the cluster talks to the API server. Two worker nodes each run a kubelet, kube-proxy, containerd and a CNI plugin, plus Pods including add-ons such as CoreDNS, metrics-server and an ingress controller. The kubelets watch the API server and report status back.</desc>
+  <rect class="k-panel" x="10" y="10" width="560" height="180" rx="12"/>
+  <text class="k-t-sm k-t-b" x="26" y="28">Control plane</text>
+  <rect class="k-cp" x="24" y="40" width="160" height="36" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="104" y="62">kube-scheduler</text>
+  <rect class="k-cp" x="24" y="86" width="160" height="36" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="104" y="108">kube-controller-manager</text>
+  <rect class="k-cp" x="24" y="132" width="160" height="36" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="104" y="154">cloud-controller-manager</text>
+  <rect class="k-cp" x="230" y="70" width="160" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="310" y="92">kube-apiserver</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="310" y="110">:6443</text>
+  <rect class="k-store" x="250" y="136" width="120" height="40" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="310" y="161">etcd</text>
+  <path class="k-line" d="M184 58 L228 86" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M184 104 H228" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M184 150 L228 112" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M310 120 V134" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm" x="412" y="150">only the API server</text>
+  <text class="k-t-sm" x="412" y="166">talks to etcd</text>
+  <rect class="k-box" x="590" y="70" width="120" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="650" y="92">kubectl</text>
+  <text class="k-t-sm k-t-c" x="650" y="110">CI, users</text>
+  <path class="k-line-helm" d="M590 95 H392" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c k-t-helm" x="490" y="86">HTTPS + JSON</text>
+  <path class="k-line k-dash" d="M380 120 V206 H96 V246" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M380 206 H456 V246" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm" x="132" y="201">watch Pods, report status</text>
+
+  <rect class="k-node" x="10" y="220" width="340" height="172" rx="10"/>
+  <text class="k-t-sm k-t-b" x="26" y="238">worker-1</text>
+  <rect class="k-cp" x="26" y="248" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="96" y="266">kubelet</text>
+  <rect class="k-cp" x="26" y="284" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="96" y="302">kube-proxy</text>
+  <rect class="k-box" x="26" y="320" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="96" y="338">containerd (CRI)</text>
+  <rect class="k-box" x="26" y="356" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="96" y="374">CNI plugin</text>
+  <rect class="k-pod" x="186" y="252" width="148" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="260" y="274">app Pod</text>
+  <rect class="k-pod" x="186" y="298" width="148" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="260" y="320">app Pod</text>
+  <rect class="k-pod-new" x="186" y="344" width="148" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="260" y="366">CoreDNS (add-on)</text>
+
+  <rect class="k-node" x="370" y="220" width="340" height="172" rx="10"/>
+  <text class="k-t-sm k-t-b" x="386" y="238">worker-2</text>
+  <rect class="k-cp" x="386" y="248" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="456" y="266">kubelet</text>
+  <rect class="k-cp" x="386" y="284" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="456" y="302">kube-proxy</text>
+  <rect class="k-box" x="386" y="320" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="456" y="338">containerd (CRI)</text>
+  <rect class="k-box" x="386" y="356" width="140" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="456" y="374">CNI plugin</text>
+  <rect class="k-pod" x="546" y="252" width="148" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="620" y="274">app Pod</text>
+  <rect class="k-pod-new" x="546" y="298" width="148" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="620" y="320">metrics-server</text>
+  <rect class="k-pod-new" x="546" y="344" width="148" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="620" y="366">ingress controller</text>
+</svg>
+<figcaption>Everything goes through kube-apiserver: users, controllers, the scheduler and every kubelet. Only the API server reads and writes etcd. Add-ons (blue) are ordinary Pods running on the workers.</figcaption>
+</figure>
+
+<div class="callout">
+  <strong>A hub-and-spoke design</strong>
+  <p>The scheduler never tells a kubelet to start a Pod. It writes a node name into the Pod object; the kubelet, which is watching for Pods assigned to its node, notices and acts. Components coordinate only by reading and writing objects through the API server. That is why you can replace, restart or scale any of them independently, and why <code>kubectl get</code> can show you everything that is going on.</p>
+</div>
+
+<h2 id="control-plane">Control plane components</h2>
+
+<h3 id="kube-apiserver">kube-apiserver: the front door</h3>
+
+<p>The API server is a stateless REST service, served over HTTPS on port <strong>6443</strong> by default. It is the only component that talks to etcd and the only entry point for everything else: kubectl, controllers, the scheduler, kubelets, CI pipelines and your own operators. Because it is stateless, you can run several copies behind a load balancer.</p>
+
+<p>Every request goes through the same pipeline before anything is stored:</p>
+
+<figure class="anim">
+<figcaption class="anim-title">The life of an API request</figcaption>
+<svg viewBox="0 0 720 200" role="img" aria-labelledby="pipeline-title">
+  <title id="pipeline-title">An API request passes authentication, authorization, mutating admission, schema validation and validating admission before being persisted to etcd</title>
+  <g data-hl="1"><rect class="k-cp" x="10" y="70" width="108" height="56" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="64" y="94">Authentication</text>
+    <text class="k-t-sm k-t-c" x="64" y="112">who are you?</text></g>
+  <g data-hl="2"><rect class="k-cp" x="128" y="70" width="108" height="56" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="182" y="94">Authorization</text>
+    <text class="k-t-sm k-t-c" x="182" y="112">may you do it?</text></g>
+  <g data-hl="3"><rect class="k-cp" x="246" y="70" width="108" height="56" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="300" y="94">Mutating</text>
+    <text class="k-t-sm k-t-b k-t-c" x="300" y="112">admission</text></g>
+  <g data-hl="4"><rect class="k-cp" x="364" y="70" width="108" height="56" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="418" y="94">Schema</text>
+    <text class="k-t-sm k-t-b k-t-c" x="418" y="112">validation</text></g>
+  <g data-hl="5"><rect class="k-cp" x="482" y="70" width="108" height="56" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="536" y="94">Validating</text>
+    <text class="k-t-sm k-t-b k-t-c" x="536" y="112">admission</text></g>
+  <g data-hl="6"><rect class="k-store" x="600" y="70" width="110" height="56" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="655" y="94">etcd</text>
+    <text class="k-t-sm k-t-c" x="655" y="112">persisted</text></g>
+  <path class="k-line" d="M118 98 H126" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M236 98 H244" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M354 98 H362" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M472 98 H480" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M590 98 H598" marker-end="url(#k-arrow)"/>
+  <g data-pos="1:0,0;2:118,0;3:236,0;4:354,0;5:472,0;6:590,0">
+    <rect class="k-box" x="14" y="146" width="100" height="32" rx="8"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="64" y="166">POST Pod</text>
+  </g>
+  <path class="k-line-ok" d="M655 68 V30" marker-end="url(#k-arrow-ok)" data-show="7"/>
+  <text class="k-t-sm k-t-e k-t-ok" x="644" y="36" data-show="7">watch event sent to controllers, scheduler and kubelets</text>
+</svg>
+<ol class="anim-steps">
+  <li><strong>Authentication.</strong> Who is calling? The API server checks the client certificate, bearer token (ServiceAccount or OIDC) or webhook. Failure returns <code>401 Unauthorized</code>.</li>
+  <li><strong>Authorization.</strong> Is this user allowed to <code>create</code> <code>pods</code> in this namespace? Usually decided by RBAC (<a href="18-rbac.html">module 18</a>), plus the Node authorizer for kubelets. Failure returns <code>403 Forbidden</code>.</li>
+  <li><strong>Mutating admission.</strong> Plugins and webhooks may change the object: add a default ServiceAccount, default tolerations, inject a sidecar, set default resource requests.</li>
+  <li><strong>Schema validation.</strong> Is the object well formed for its API version? Unknown or invalid fields are rejected here (or warned about, depending on field validation settings).</li>
+  <li><strong>Validating admission.</strong> Policies that can only say yes or no: Pod Security Admission, ResourceQuota, ValidatingAdmissionPolicy (CEL rules) and validating webhooks such as Kyverno or Gatekeeper.</li>
+  <li><strong>Persist.</strong> The object is written to etcd and gets a new <code>resourceVersion</code>. The API server returns <code>201 Created</code> to the client.</li>
+  <li><strong>Notify.</strong> Every client that holds an open <em>watch</em> on this kind of object receives an <code>ADDED</code> event. This is how the rest of the cluster learns about the change, within milliseconds.</li>
+</ol>
+</figure>
+
+<p>Besides create, read, update and delete, the API server serves <strong>watch</strong> streams: a long-lived HTTP request that delivers every change to a set of objects as it happens. Watches are the nervous system of Kubernetes. It also serves subresources such as <code>/status</code>, <code>/scale</code>, <code>/log</code>, <code>/exec</code> and <code>/binding</code>, and proxies to kubelets for logs, exec and port-forward.</p>
+
+<pre class="shell"><code># Health endpoints: overall readiness with every individual check listed
+kubectl get --raw='/readyz?verbose'
+
+# Liveness of the API server process itself
+kubectl get --raw='/livez'
+
+# See the watch: -v=6 prints the HTTP requests kubectl makes
+kubectl get pods --watch -v=6</code></pre>
+
+<pre class="output"><code>[+]ping ok
+[+]log ok
+[+]etcd ok
+[+]etcd-readiness ok
+[+]informer-sync ok
+[+]poststarthook/start-apiserver-admission-initializer ok
+[+]poststarthook/rbac/bootstrap-roles ok
+...
+[+]shutdown ok
+readyz check passed</code></pre>
+
+<h3 id="etcd">etcd: the source of truth</h3>
+
+<p><strong>etcd</strong> is a distributed, strongly consistent key-value store and a CNCF graduated project. It holds every object in the cluster: Deployments, Pods, Secrets, ConfigMaps, nodes, leases, RBAC rules. If you lose etcd without a backup, you lose the cluster's desired state, even though containers may keep running on nodes for a while.</p>
+
+<ul>
+  <li><strong>Raft consensus.</strong> etcd members elect a leader. Every write goes through the leader and is committed only once a majority (a <em>quorum</em>) has stored it. Reads are linearizable by default: you always see the latest committed write.</li>
+  <li><strong>Quorum math.</strong> A cluster of <em>n</em> members needs <em>n/2 + 1</em> to agree. Three members tolerate one failure; five tolerate two. Four members tolerate only one, the same as three, so always use an odd number. More than five members makes writes slower without much benefit.</li>
+  <li><strong>MVCC and revisions.</strong> Every change increments a global revision. An object's <code>metadata.resourceVersion</code> comes from it, and watches resume from a revision, so clients never miss changes.</li>
+  <li><strong>Ports.</strong> 2379 for clients (the API server), 2380 for peer traffic between etcd members.</li>
+  <li><strong>Performance.</strong> etcd is sensitive to disk latency (every write is fsynced). Give it fast SSDs and keep the database small; the default size quota is 2 GiB, and a full database makes the cluster read-only.</li>
+</ul>
+
+<p>Objects are stored under the <code>/registry</code> prefix, one key per object:</p>
+
+<pre class="diagram">/registry/namespaces/shop
+/registry/pods/shop/api-6f7c9b8d4-x2kq9
+/registry/deployments/shop/api
+/registry/secrets/shop/db-credentials
+/registry/services/specs/shop/api
+/registry/leases/kube-node-lease/worker-1</pre>
+
+<pre class="shell"><code># List the first keys in etcd from inside the etcd Pod of a kubeadm or kind cluster
+kubectl -n kube-system exec etcd-learn-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  get /registry/namespaces --prefix --keys-only
+
+# Health and leader of each member
+kubectl -n kube-system exec etcd-learn-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint status --write-out=table</code></pre>
+
+<div class="callout danger">
+  <strong>Secrets are not encrypted in etcd by default</strong>
+  <p>Values are stored as-is (Kubernetes uses protobuf, and the base64 you see in YAML is only an encoding). Anyone who can read etcd or its backups can read every Secret. Restrict access to etcd, encrypt its backups and turn on encryption at rest with an <code>EncryptionConfiguration</code>, ideally backed by a KMS. Managed services usually do this for you. Backup and restore are covered in <a href="22-cluster-admin.html">module 22</a>.</p>
+</div>
+
+<h3 id="kube-scheduler">kube-scheduler: choosing a node</h3>
+
+<p>The scheduler watches for Pods whose <code>spec.nodeName</code> is empty. For each one it runs two phases:</p>
+
+<ol class="steps">
+  <li><strong>Filter.</strong> Drop nodes that cannot run the Pod: not enough unreserved CPU or memory for the Pod's <em>requests</em>, a taint the Pod does not tolerate, a node selector or affinity rule that does not match, a volume in another zone, a host port already in use.</li>
+  <li><strong>Score.</strong> Rank the remaining nodes: spread replicas across nodes and zones, prefer nodes that already have the image, balance resource usage, honour preferred affinities.</li>
+  <li><strong>Bind.</strong> Write a <code>Binding</code> for the best node, which sets <code>spec.nodeName</code>. That is all. The scheduler never starts containers.</li>
+</ol>
+
+<p>If no node passes the filter, the Pod stays <code>Pending</code> and the scheduler records a <code>FailedScheduling</code> event explaining why, for example <code>0/3 nodes are available: 3 Insufficient memory</code>. The scheduler is built from plugins (the <em>scheduling framework</em>), so behaviour can be tuned through profiles. <a href="15-scheduling.html">Module 15</a> covers all of this.</p>
+
+<h3 id="kube-controller-manager">kube-controller-manager: the reconcilers</h3>
+
+<p>One binary that runs dozens of independent controllers, each a reconcile loop for one kind of object. Running them in one process is only an operational convenience. Some important ones:</p>
+
+<table>
+  <thead><tr><th>Controller</th><th>Watches</th><th>Does</th></tr></thead>
+  <tbody>
+    <tr><td>Deployment</td><td>Deployments, ReplicaSets</td><td>Creates a ReplicaSet per Pod template and scales old and new ones during rollouts.</td></tr>
+    <tr><td>ReplicaSet</td><td>ReplicaSets, Pods</td><td>Creates or deletes Pods until the count matches <code>replicas</code>.</td></tr>
+    <tr><td>StatefulSet, DaemonSet</td><td>Their objects, Pods</td><td>Ordered Pods with stable identity; one Pod per node.</td></tr>
+    <tr><td>Job, CronJob</td><td>Jobs, CronJobs, Pods</td><td>Runs Pods to completion with retries; creates Jobs on a schedule.</td></tr>
+    <tr><td>Node lifecycle</td><td>Nodes, node Leases</td><td>Marks nodes <code>NotReady</code> when heartbeats stop and taints them so their Pods are evicted.</td></tr>
+    <tr><td>EndpointSlice</td><td>Services, Pods</td><td>Keeps the list of ready Pod IPs behind each Service up to date.</td></tr>
+    <tr><td>ServiceAccount, token</td><td>Namespaces, ServiceAccounts</td><td>Creates the <code>default</code> ServiceAccount in every namespace.</td></tr>
+    <tr><td>Namespace</td><td>Namespaces</td><td>Deletes everything inside a namespace that is being deleted.</td></tr>
+    <tr><td>Garbage collector</td><td>Owner references</td><td>Deletes dependents (ReplicaSets, Pods) when their owner is deleted.</td></tr>
+    <tr><td>PersistentVolume binder, attach/detach</td><td>PVCs, PVs, Pods</td><td>Binds claims to volumes and attaches volumes to nodes.</td></tr>
+    <tr><td>HorizontalPodAutoscaler</td><td>HPAs, metrics</td><td>Adjusts <code>replicas</code> from observed metrics.</td></tr>
+    <tr><td>ResourceQuota, disruption, TTL-after-finished</td><td>Various</td><td>Tracks quota usage, PodDisruptionBudget status, cleans up finished Jobs.</td></tr>
+  </tbody>
+</table>
+
+<p>When you run several control-plane nodes, only one controller manager and one scheduler are <em>active</em> at a time. They use <strong>leader election</strong> through <code>Lease</code> objects; the others wait on standby and take over within seconds if the leader disappears.</p>
+
+<pre class="shell"><code># Who currently holds the leader lease for each component
+kubectl -n kube-system get leases
+
+# Controllers enabled in this controller manager (kubeadm static Pod flags)
+kubectl -n kube-system get pod -l component=kube-controller-manager -o yaml | grep -- '--controllers'</code></pre>
+
+<h3 id="cloud-controller-manager">cloud-controller-manager</h3>
+
+<p>Code that talks to a specific cloud lives in a separate component so that core Kubernetes stays cloud-neutral. The cloud-controller-manager runs three main loops: the <strong>node</strong> controller (label nodes with zone and instance type, delete Node objects whose VM is gone), the <strong>route</strong> controller (program cloud routes for Pod networks, where needed) and the <strong>service</strong> controller (create a cloud load balancer for every Service of type <code>LoadBalancer</code>). On bare metal and on kind there is usually no cloud-controller-manager; tools such as MetalLB or cloud-provider-kind fill the LoadBalancer gap.</p>
+
+<h2 id="node-components">Node components</h2>
+
+<h3 id="kubelet">kubelet: the node agent</h3>
+
+<p>The kubelet runs on every node (including control-plane nodes in kubeadm clusters) as a systemd service, not a Pod. It:</p>
+
+<ul>
+  <li>Registers the node with the API server and renews a <code>Lease</code> in the <code>kube-node-lease</code> namespace every few seconds as a heartbeat.</li>
+  <li>Watches for Pods with <code>spec.nodeName</code> equal to its own node, and asks the container runtime to create, start and stop their containers.</li>
+  <li>Runs liveness, readiness and startup probes, and restarts containers according to the restart policy.</li>
+  <li>Mounts volumes (with CSI drivers), pulls Secrets and ConfigMaps for the Pods it runs, and enforces resource limits through cgroups.</li>
+  <li>Reports Pod status and node conditions (<code>Ready</code>, <code>MemoryPressure</code>, <code>DiskPressure</code>, <code>PIDPressure</code>) and evicts Pods when the node runs out of resources.</li>
+  <li>Runs <em>static Pods</em> from manifest files on disk, which is how kubeadm runs the control plane itself (see <a href="06-pods.html#static-pods">Pods</a>).</li>
+  <li>Serves its own HTTPS API on port <strong>10250</strong>, used by the API server for logs, exec, port-forward and by metrics-server for resource metrics.</li>
+</ul>
+
+<h3 id="container-runtime">Container runtime and the CRI</h3>
+
+<p>The kubelet does not run containers itself. It talks to a <strong>container runtime</strong> through the <strong>Container Runtime Interface (CRI)</strong>, a gRPC API over a local Unix socket. Any runtime that implements CRI works:</p>
+
+<ul>
+  <li><strong>containerd</strong>: the most common choice (kind, k3s, EKS, AKS, GKE). Socket <code>/run/containerd/containerd.sock</code>.</li>
+  <li><strong>CRI-O</strong>: a lightweight runtime built only for Kubernetes, used by OpenShift. Socket <code>/var/run/crio/crio.sock</code>.</li>
+</ul>
+
+<p>Both delegate the final step to a low-level OCI runtime such as <strong>runc</strong> or <strong>crun</strong>, which actually creates the Linux namespaces and cgroups. Sandboxed runtimes such as gVisor or Kata Containers plug in at the same level and are selected per Pod with a <code>RuntimeClass</code>.</p>
+
+<div class="callout">
+  <strong>What happened to Docker?</strong>
+  <p>Docker Engine never implemented CRI, so the kubelet contained an adapter called <em>dockershim</em>. It was removed in Kubernetes v1.24. Images built with Docker still run everywhere, because they are standard OCI images; only the runtime on the node changed. If you truly need Docker Engine on nodes, the external <code>cri-dockerd</code> adapter exists, but few clusters use it.</p>
+</div>
+
+<p><code>crictl</code> is the CRI command-line client. On a node it shows what the kubelet has asked the runtime to do, which is invaluable when the API server is down or a Pod is stuck:</p>
+
+<pre class="shell"><code># Running containers on this node (like docker ps)
+sudo crictl ps
+
+# Pod sandboxes, including the pause container that holds each Pod's network namespace
+sudo crictl pods
+
+# Images present on the node, and logs of one container by ID
+sudo crictl images
+sudo crictl logs CONTAINER_ID
+
+# Low-level details: PID, mounts, cgroup path
+sudo crictl inspect CONTAINER_ID</code></pre>
+
+<h3 id="kube-proxy">kube-proxy</h3>
+
+<p>kube-proxy runs on every node, usually as a DaemonSet, and implements <a href="09-services.html">Services</a>. It watches Services and EndpointSlices and programs the node's packet filtering so that traffic to a Service's virtual IP is load-balanced to one of its ready Pods. Modes are <code>iptables</code> (the long-standing default on Linux), <code>nftables</code> (the modern replacement) and the older <code>ipvs</code>. It exposes a health check on port <strong>10256</strong>. Some CNI plugins, notably Cilium, can replace kube-proxy entirely with eBPF.</p>
+
+<h3 id="cni">CNI plugin</h3>
+
+<p>Kubernetes defines a network model (every Pod gets its own IP and can reach every other Pod without NAT) but does not implement it. A <strong>Container Network Interface (CNI)</strong> plugin does. When the runtime creates a Pod sandbox, it calls the CNI plugin, which creates the network interface, assigns an IP from the node's Pod CIDR and sets up routes or tunnels. Popular plugins: Calico, Cilium, Flannel, and cloud-native ones such as the AWS VPC CNI and Azure CNI. kind ships its own simple plugin, kindnet. Until a CNI plugin is installed, nodes report <code>NotReady</code> and CoreDNS stays Pending.</p>
+
+<h2 id="addons">Add-ons</h2>
+
+<p>Add-ons are features that the cluster needs in practice but that run as normal workloads, usually in <code>kube-system</code>:</p>
+
+<table>
+  <thead><tr><th>Add-on</th><th>Purpose</th><th>Module</th></tr></thead>
+  <tbody>
+    <tr><td>CoreDNS</td><td>Cluster DNS: resolves <code>web.shop.svc.cluster.local</code> to a Service IP. Exposed as the <code>kube-dns</code> Service.</td><td><a href="09-services.html">09</a></td></tr>
+    <tr><td>metrics-server</td><td>Collects CPU and memory from kubelets for <code>kubectl top</code> and the HorizontalPodAutoscaler.</td><td><a href="16-autoscaling.html">16</a></td></tr>
+    <tr><td>Ingress or Gateway controller</td><td>Implements Ingress or Gateway API routing (ingress-nginx, Envoy Gateway, Traefik, cloud controllers).</td><td><a href="10-ingress-gateway.html">10</a></td></tr>
+    <tr><td>CSI drivers</td><td>Provision and attach storage volumes.</td><td><a href="13-storage.html">13</a></td></tr>
+    <tr><td>Dashboard and UIs</td><td>Kubernetes Dashboard, Headlamp, k9s (terminal UI). Optional; treat any web UI with cluster-admin rights as a security risk.</td><td><a href="20-observability.html">20</a></td></tr>
+  </tbody>
+</table>
+
+<h2 id="request-flow">From kubectl to running containers</h2>
+
+<p>Now put it all together. Follow one command from your terminal to two running nginx containers. Every arrow below is a request to the API server or a watch event from it.</p>
+
+<pre class="shell"><code>kubectl create deployment web --image=nginx:1.27 --replicas=2</code></pre>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">One command, seven components</figcaption>
+<svg viewBox="0 0 720 330" role="img" aria-labelledby="flow-title">
+  <title id="flow-title">kubectl creates a Deployment; controllers create a ReplicaSet and Pods; the scheduler binds them; the kubelet starts them through the runtime and CNI and reports status</title>
+  <g data-hl="1"><rect class="k-box" x="20" y="20" width="120" height="44" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="80" y="47">kubectl</text></g>
+  <g data-hl="2"><rect class="k-cp" x="230" y="14" width="160" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="310" y="37">kube-apiserver</text>
+    <text class="k-t-sm k-t-c" x="310" y="56" data-text="1:receives POST;2:authn, authz, admit;3:notifies watchers;7:stores status">receives POST</text></g>
+  <g data-hl="2-5,7"><rect class="k-store" x="470" y="14" width="230" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="585" y="37">etcd</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="585" y="56" data-text="1:(nothing yet);2:Deployment web;3:+ ReplicaSet web-5d8f;4:+ 2 Pods, no node;5:Pods bound to worker-1;6:Pods bound to worker-1;7:status: 2/2 available">(nothing yet)</text></g>
+  <path class="k-line-helm" d="M140 42 H228" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <text class="k-t-sm k-t-c k-t-helm k-t-mono" x="185" y="34" data-show="1">POST</text>
+  <path class="k-line-helm" d="M390 42 H468" marker-end="url(#k-arrow-helm)" data-show="2"/>
+  <g data-hl="3"><rect class="k-cp" x="20" y="120" width="200" height="44" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="120" y="146">Deployment controller</text></g>
+  <g data-hl="4"><rect class="k-cp" x="250" y="120" width="200" height="44" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="350" y="146">ReplicaSet controller</text></g>
+  <g data-hl="5"><rect class="k-cp" x="490" y="120" width="200" height="44" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="590" y="146">kube-scheduler</text></g>
+  <path class="k-line-helm" d="M120 118 L250 72" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line-helm" d="M340 118 L320 72" marker-end="url(#k-arrow-helm)" data-show="4"/>
+  <path class="k-line-helm" d="M560 118 L382 72" marker-end="url(#k-arrow-helm)" data-show="5"/>
+  <path class="k-line-helm" d="M235 72 V190 H105 V228" marker-end="url(#k-arrow-helm)" data-show="6"/>
+  <path class="k-line-ok" d="M105 228 V190 H235 V74" marker-end="url(#k-arrow-ok)" data-show="7"/>
+  <rect class="k-node" x="20" y="200" width="680" height="115" rx="10"/>
+  <text class="k-t-sm k-t-b" x="36" y="218">worker-1</text>
+  <g data-hl="6-7"><rect class="k-cp" x="40" y="230" width="130" height="40" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="105" y="255">kubelet</text></g>
+  <g data-hl="6"><rect class="k-box" x="200" y="230" width="150" height="40" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="275" y="254">containerd (CRI)</text></g>
+  <g data-hl="6"><rect class="k-box" x="380" y="230" width="110" height="40" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="435" y="254">CNI plugin</text></g>
+  <path class="k-line" d="M170 250 H198" marker-end="url(#k-arrow)" data-show="6-"/>
+  <path class="k-line" d="M350 250 H378" marker-end="url(#k-arrow)" data-show="6-"/>
+  <path class="k-line" d="M490 250 L518 237" marker-end="url(#k-arrow)" data-show="6-"/>
+  <path class="k-line" d="M490 250 L518 279" marker-end="url(#k-arrow)" data-show="6-"/>
+  <g data-show="4-">
+    <rect class="k-ghost" x="520" y="222" width="170" height="30" rx="8" data-cls="4:k-ghost;6:k-box;7:k-pod"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="605" y="241" data-text="4:Pod 1: Pending;6:Pod 1: Creating;7:Pod 1: Running">Pod 1: Pending</text>
+    <rect class="k-ghost" x="520" y="264" width="170" height="30" rx="8" data-cls="4:k-ghost;6:k-box;7:k-pod"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="605" y="283" data-text="4:Pod 2: Pending;6:Pod 2: Creating;7:Pod 2: Running">Pod 2: Pending</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li><strong>kubectl</strong> reads your kubeconfig, builds a Deployment object (<code>replicas: 2</code>, a Pod template with <code>nginx:1.27</code>) and sends <code>POST /apis/apps/v1/namespaces/default/deployments</code> over HTTPS.</li>
+  <li><strong>kube-apiserver</strong> authenticates you, checks RBAC, runs admission (defaults are filled in, policies checked), validates the object and writes it to <strong>etcd</strong>. kubectl prints <code>deployment.apps/web created</code> and exits. Nothing is running yet.</li>
+  <li>The <strong>Deployment controller</strong> has a watch open on Deployments. It receives the event, sees a Deployment without a matching ReplicaSet and creates ReplicaSet <code>web-5d8f...</code> through the API server, with an owner reference pointing to the Deployment.</li>
+  <li>The <strong>ReplicaSet controller</strong> sees a ReplicaSet that wants 2 Pods and owns 0. It creates two Pod objects from the template. They have no <code>spec.nodeName</code>, so they are <code>Pending</code>.</li>
+  <li>The <strong>scheduler</strong> watches for unscheduled Pods. It filters and scores the nodes, picks <code>worker-1</code> and writes a Binding for each Pod, setting <code>spec.nodeName: worker-1</code>.</li>
+  <li>The <strong>kubelet</strong> on worker-1 is watching Pods for its node. It calls <strong>containerd</strong> over CRI: create a Pod sandbox (the <code>pause</code> container that holds the network namespace), during which containerd calls the <strong>CNI plugin</strong> to attach an interface and assign a Pod IP. Then it pulls <code>nginx:1.27</code> and starts the container.</li>
+  <li>The containers run. The kubelet writes Pod status back through the API server: <code>Running</code>, Pod IP, ready. The ReplicaSet and Deployment controllers update their status in turn, and <code>kubectl get deployment web</code> shows <code>2/2</code>. Meanwhile the EndpointSlice controller would add the Pods to any matching Service.</li>
+</ol>
+</figure>
+
+<p>You can watch this chain of events yourself. Each controller records what it did as an Event:</p>
+
+<pre class="shell"><code># In one terminal: stream events in the default namespace
+kubectl get events --watch
+
+# In another: create the Deployment
+kubectl create deployment web --image=nginx:1.27 --replicas=2</code></pre>
+
+<pre class="output"><code>LAST SEEN   TYPE     REASON              OBJECT                     MESSAGE
+0s          Normal   ScalingReplicaSet   deployment/web             Scaled up replica set web-5d8f7c6b9 from 0 to 2
+0s          Normal   SuccessfulCreate    replicaset/web-5d8f7c6b9   Created pod: web-5d8f7c6b9-7kq2x
+0s          Normal   SuccessfulCreate    replicaset/web-5d8f7c6b9   Created pod: web-5d8f7c6b9-m4zrt
+0s          Normal   Scheduled           pod/web-5d8f7c6b9-7kq2x    Successfully assigned default/web-5d8f7c6b9-7kq2x to worker-1
+0s          Normal   Pulling             pod/web-5d8f7c6b9-7kq2x    Pulling image "nginx:1.27"
+2s          Normal   Pulled              pod/web-5d8f7c6b9-7kq2x    Successfully pulled image "nginx:1.27" in 1.9s
+2s          Normal   Created             pod/web-5d8f7c6b9-7kq2x    Created container: nginx
+2s          Normal   Started             pod/web-5d8f7c6b9-7kq2x    Started container nginx</code></pre>
+
+<p>Each <code>REASON</code> maps to one component: <code>ScalingReplicaSet</code> (Deployment controller), <code>SuccessfulCreate</code> (ReplicaSet controller), <code>Scheduled</code> (scheduler), <code>Pulling</code>, <code>Created</code>, <code>Started</code> (kubelet). When something is stuck, the last event tells you which component to look at.</p>
+
+<h2 id="watches-informers">Watches, informers and level-triggered reconciliation</h2>
+
+<p>If every controller polled the API server for every object, a large cluster would collapse under the load. Instead, controllers use a pattern built into the Go client library (client-go) called an <strong>informer</strong>:</p>
+
+<ol class="steps">
+  <li><strong>List</strong> all objects of a kind once, and remember the <code>resourceVersion</code> of the result.</li>
+  <li><strong>Watch</strong> from that resourceVersion. The API server streams <code>ADDED</code>, <code>MODIFIED</code> and <code>DELETED</code> events as they happen.</li>
+  <li>Keep a local, in-memory <strong>cache</strong> of every object, updated from the events. Controllers read from this cache, not from the API server.</li>
+  <li>Put the key (<code>namespace/name</code>) of each changed object on a <strong>work queue</strong>. Worker goroutines take keys off the queue and run the reconcile function for that object.</li>
+  <li>Periodically <strong>resync</strong>, and re-list if the watch breaks, so nothing is missed for long.</li>
+</ol>
+
+<p>The reconcile function receives only a key, not the event. It reads the current desired state and the current actual state from the cache and acts on the difference. This is what <strong>level-triggered</strong> means: it does not matter whether three events arrived or one, or whether the controller was down for five minutes. The answer depends only on the state now. It is also why controllers must be <strong>idempotent</strong>: running reconcile twice must be harmless.</p>
+
+<div class="callout tip">
+  <strong>Optimistic concurrency</strong>
+  <p>Two controllers may try to update the same object. Every update carries the <code>resourceVersion</code> it was based on; if the object changed in between, the API server rejects the write with <code>409 Conflict</code> and the controller re-reads and retries. You will see the same error from <code>kubectl replace</code> if someone else changed an object after you read it.</p>
+</div>
+
+<h2 id="ha-topologies">High-availability control plane</h2>
+
+<p>A single control-plane node is a single point of failure: if it dies, running Pods keep running, but nothing can be created, scaled, rescheduled or healed. Production clusters run at least three control-plane nodes behind a load balancer for the API server. kubeadm supports two topologies.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="ha-title ha-desc">
+  <title id="ha-title">Stacked etcd versus external etcd topologies</title>
+  <desc id="ha-desc">Left: three control-plane nodes behind a load balancer, each running an API server, scheduler and controller manager, and an etcd member. Right: three control-plane nodes behind a load balancer without etcd, connected to a separate cluster of three etcd hosts.</desc>
+  <rect class="k-panel" x="10" y="10" width="345" height="300" rx="12"/>
+  <text class="k-t k-t-b" x="26" y="34">Stacked etcd</text>
+  <rect class="k-svc" x="92" y="48" width="180" height="36" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c k-t-mono" x="182" y="71">load balancer :6443</text>
+  <path class="k-line" d="M182 84 L72 108" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M182 84 V108" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M182 84 L294 108" marker-end="url(#k-arrow)"/>
+  <rect class="k-node" x="22" y="110" width="100" height="140" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="72" y="128">cp-1</text>
+  <rect class="k-cp" x="30" y="138" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="72" y="156">apiserver</text>
+  <rect class="k-cp" x="30" y="172" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="72" y="190">sched + cm</text>
+  <rect class="k-store" x="30" y="206" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="72" y="224">etcd</text>
+  <rect class="k-node" x="133" y="110" width="100" height="140" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="183" y="128">cp-2</text>
+  <rect class="k-cp" x="141" y="138" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="183" y="156">apiserver</text>
+  <rect class="k-cp" x="141" y="172" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="183" y="190">sched + cm</text>
+  <rect class="k-store" x="141" y="206" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="183" y="224">etcd</text>
+  <rect class="k-node" x="244" y="110" width="100" height="140" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="294" y="128">cp-3</text>
+  <rect class="k-cp" x="252" y="138" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="294" y="156">apiserver</text>
+  <rect class="k-cp" x="252" y="172" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="294" y="190">sched + cm</text>
+  <rect class="k-store" x="252" y="206" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="294" y="224">etcd</text>
+  <path class="k-line-helm k-dash" d="M114 220 H141"/>
+  <path class="k-line-helm k-dash" d="M225 220 H252"/>
+  <text class="k-t-sm k-t-c" x="182" y="276">an etcd member on every control-plane node</text>
+  <text class="k-t-sm k-t-c" x="182" y="294">fewer machines, coupled failures</text>
+
+  <rect class="k-panel" x="365" y="10" width="345" height="300" rx="12"/>
+  <text class="k-t k-t-b" x="381" y="34">External etcd</text>
+  <rect class="k-svc" x="447" y="48" width="180" height="36" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c k-t-mono" x="537" y="71">load balancer :6443</text>
+  <path class="k-line" d="M537 84 L427 102" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M537 84 V102" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M537 84 L649 102" marker-end="url(#k-arrow)"/>
+  <rect class="k-node" x="377" y="104" width="100" height="100" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="427" y="122">cp-1</text>
+  <rect class="k-cp" x="385" y="132" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="427" y="150">apiserver</text>
+  <rect class="k-cp" x="385" y="166" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="427" y="184">sched + cm</text>
+  <rect class="k-node" x="488" y="104" width="100" height="100" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="538" y="122">cp-2</text>
+  <rect class="k-cp" x="496" y="132" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="538" y="150">apiserver</text>
+  <rect class="k-cp" x="496" y="166" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="538" y="184">sched + cm</text>
+  <rect class="k-node" x="599" y="104" width="100" height="100" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="649" y="122">cp-3</text>
+  <rect class="k-cp" x="607" y="132" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="649" y="150">apiserver</text>
+  <rect class="k-cp" x="607" y="166" width="84" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="649" y="184">sched + cm</text>
+  <path class="k-line k-dash" d="M427 204 V234"/>
+  <path class="k-line k-dash" d="M538 204 V234"/>
+  <path class="k-line k-dash" d="M649 204 V234"/>
+  <rect class="k-store" x="387" y="236" width="80" height="34" rx="6"/>
+  <text class="k-t-sm k-t-c" x="427" y="257">etcd-1</text>
+  <rect class="k-store" x="498" y="236" width="80" height="34" rx="6"/>
+  <text class="k-t-sm k-t-c" x="538" y="257">etcd-2</text>
+  <rect class="k-store" x="609" y="236" width="80" height="34" rx="6"/>
+  <text class="k-t-sm k-t-c" x="649" y="257">etcd-3</text>
+  <text class="k-t-sm k-t-c" x="537" y="294">separate etcd hosts: more machines, more resilience</text>
+</svg>
+<figcaption>Stacked etcd (left) is kubeadm's default and needs only three machines. External etcd (right) isolates the datastore, so losing a control-plane node does not also cost an etcd member, at the price of three more machines to run.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th></th><th>Stacked etcd</th><th>External etcd</th></tr></thead>
+  <tbody>
+    <tr><td>Machines (minimum HA)</td><td>3</td><td>6 (3 control plane + 3 etcd)</td></tr>
+    <tr><td>Setup</td><td>Simple; <code>kubeadm init --control-plane-endpoint</code> then <code>kubeadm join --control-plane</code></td><td>Build and secure the etcd cluster first, then point kubeadm at it</td></tr>
+    <tr><td>Failure impact</td><td>Losing a node loses an API server <em>and</em> an etcd member</td><td>Control-plane and etcd failures are independent</td></tr>
+    <tr><td>Typical use</td><td>Most self-managed clusters</td><td>Very large or highly critical clusters</td></tr>
+  </tbody>
+</table>
+
+<p>In both topologies all API servers are active at once behind the load balancer; the scheduler and controller manager run active-standby through leader election; etcd needs a majority of members to accept writes. Spread control-plane nodes across failure domains (racks or availability zones).</p>
+
+<h2 id="ports">Ports and protocols</h2>
+
+<p>Firewalls between nodes must allow these ports. Managed services configure this for you; on your own machines you must do it.</p>
+
+<table>
+  <thead><tr><th>Port</th><th>Component</th><th>Used by</th><th>Runs on</th></tr></thead>
+  <tbody>
+    <tr><td><code>6443</code></td><td>kube-apiserver</td><td>Everyone: kubectl, nodes, controllers</td><td>Control plane</td></tr>
+    <tr><td><code>2379-2380</code></td><td>etcd client and peer API</td><td>kube-apiserver, other etcd members</td><td>Control plane (or etcd hosts)</td></tr>
+    <tr><td><code>10250</code></td><td>kubelet API</td><td>kube-apiserver (logs, exec), metrics-server</td><td>All nodes</td></tr>
+    <tr><td><code>10256</code></td><td>kube-proxy health check</td><td>Load balancers checking node health</td><td>All nodes</td></tr>
+    <tr><td><code>10257</code></td><td>kube-controller-manager (HTTPS health and metrics)</td><td>Itself, monitoring</td><td>Control plane</td></tr>
+    <tr><td><code>10259</code></td><td>kube-scheduler (HTTPS health and metrics)</td><td>Itself, monitoring</td><td>Control plane</td></tr>
+    <tr><td><code>30000-32767</code></td><td>NodePort Services (TCP and UDP)</td><td>External clients</td><td>All nodes</td></tr>
+  </tbody>
+</table>
+
+<p>Your CNI plugin needs its own ports too (for example VXLAN on UDP 8472 for Flannel, BGP on TCP 179 for Calico); check its documentation.</p>
+
+<h2 id="api-structure">The API: groups, versions and resources</h2>
+
+<p>Everything in Kubernetes is a <strong>resource</strong> served at a predictable URL. Resources are organised into <strong>API groups</strong>, and each group is served in one or more <strong>versions</strong>:</p>
+
+<dl class="terms">
+  <dt>Core group (legacy)</dt>
+  <dd>No group name. Served under <code>/api/v1</code>. Pods, Services, ConfigMaps, Secrets, Namespaces, Nodes. In YAML: <code>apiVersion: v1</code>.</dd>
+  <dt>Named groups</dt>
+  <dd>Served under <code>/apis/GROUP/VERSION</code>. Examples: <code>apps/v1</code> (Deployments, StatefulSets, DaemonSets), <code>batch/v1</code> (Jobs, CronJobs), <code>networking.k8s.io/v1</code> (Ingress, NetworkPolicy), <code>rbac.authorization.k8s.io/v1</code>, <code>gateway.networking.k8s.io/v1</code> (added by the Gateway API CRDs).</dd>
+  <dt>Versions</dt>
+  <dd><code>v1alpha1</code> (experimental, off by default), <code>v1beta1</code> (pre-release; new beta APIs are off by default since v1.24), <code>v1</code> (stable). The same object may be readable through several versions; etcd stores one.</dd>
+  <dt>Namespaced or cluster-scoped</dt>
+  <dd>Pods live in a namespace: <code>/api/v1/namespaces/shop/pods/web</code>. Nodes, PersistentVolumes and Namespaces themselves do not: <code>/api/v1/nodes/worker-1</code>.</dd>
+</dl>
+
+<pre class="diagram">GET /apis/apps/v1/namespaces/shop/deployments/web
+     \__/ \__/ \/            \__/ \_________/ \_/
+  prefix group version        ns   resource  name
+
+Named groups live under /apis/GROUP/VERSION.
+The core group lives under /api/v1, for example /api/v1/namespaces/shop/pods/web</pre>
+
+<pre class="shell"><code># Every resource type: short names, API group/version, namespaced or not, kind
+kubectl api-resources
+
+# Only namespaced resources that support "list", in the apps group
+kubectl api-resources --namespaced=true --api-group=apps --verbs=list
+
+# Every group/version the server serves
+kubectl api-versions
+
+# Call the REST API directly through kubectl's authenticated client
+kubectl get --raw /api/v1/namespaces
+kubectl get --raw /apis/apps/v1 | head -c 600
+
+# Or open a local, authenticated proxy and use curl
+kubectl proxy --port=8001 &amp;
+curl -s http://127.0.0.1:8001/api/v1/namespaces/kube-system/pods | head -n 20
+curl -s http://127.0.0.1:8001/version
+kill %1</code></pre>
+
+<pre class="output"><code>{"kind":"NamespaceList","apiVersion":"v1","metadata":{"resourceVersion":"1873"},
+ "items":[{"metadata":{"name":"default","uid":"0b6c...","resourceVersion":"36",
+ "creationTimestamp":"2026-12-14T09:12:03Z","labels":{"kubernetes.io/metadata.name":"default"}},
+ "spec":{"finalizers":["kubernetes"]},"status":{"phase":"Active"}}, ...]}</code></pre>
+
+<div class="callout tip">
+  <strong>kubectl is just an API client</strong>
+  <p>Anything kubectl does, you can do with <code>curl</code> and a token, or with a client library in Go, Python, Java or JavaScript. Add <code>-v=8</code> to any kubectl command to see the exact HTTP method, URL and payload it uses. <a href="04-kubectl.html">Module 04</a> uses this trick a lot.</p>
+</div>
+
+<section class="lab">
+  <h2 id="lab">Lab: take a kind cluster apart</h2>
+  <p class="lab-goal">Goal: find every component from this module running in a real cluster, read the control plane's static Pod manifests, inspect containers with crictl, watch the event chain of a new Deployment and call the raw API. You need Docker, kind and kubectl (see <a href="03-cluster-setup.html">module 03</a>).</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster with one control-plane node and one worker:</p>
+<pre class="shell"><code># Write a two-node kind config and create the cluster
+cat &gt; arch-lab.yaml &lt;&lt;'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+EOF
+kind create cluster --name learn --config arch-lab.yaml
+
+# Each node is a Docker container
+docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}'</code></pre>
+    </li>
+    <li>
+      <p>Explore <code>kube-system</code>. Match each Pod to a component from this module:</p>
+<pre class="shell"><code># Static Pods carry the node name as a suffix; DaemonSet Pods have random suffixes
+kubectl get pods -n kube-system -o wide
+
+# DaemonSets run one Pod per node: kube-proxy and the CNI plugin (kindnet)
+kubectl get daemonsets -n kube-system
+
+# CoreDNS is a Deployment exposed as the kube-dns Service
+kubectl get deployment,service -n kube-system</code></pre>
+<pre class="output"><code>NAME                                          READY   STATUS    NODE
+coredns-66bc5c9577-8wz4d                      1/1     Running   learn-control-plane
+coredns-66bc5c9577-qv7lt                      1/1     Running   learn-control-plane
+etcd-learn-control-plane                      1/1     Running   learn-control-plane
+kindnet-7xk2p                                 1/1     Running   learn-worker
+kindnet-dt9wq                                 1/1     Running   learn-control-plane
+kube-apiserver-learn-control-plane            1/1     Running   learn-control-plane
+kube-controller-manager-learn-control-plane   1/1     Running   learn-control-plane
+kube-proxy-2lmbn                              1/1     Running   learn-worker
+kube-proxy-tq6zs                              1/1     Running   learn-control-plane
+kube-scheduler-learn-control-plane            1/1     Running   learn-control-plane</code></pre>
+    </li>
+    <li>
+      <p>Look inside the control-plane "machine". The control plane runs as static Pods defined by files on disk, and the kubelet runs as a systemd service:</p>
+<pre class="shell"><code># The static Pod manifests kubeadm wrote
+docker exec learn-control-plane ls /etc/kubernetes/manifests
+
+# The flags the API server runs with (authorization modes, etcd address, service CIDR)
+docker exec learn-control-plane grep -E -- '--(authorization-mode|etcd-servers|service-cluster-ip-range|secure-port)' /etc/kubernetes/manifests/kube-apiserver.yaml
+
+# The kubelet is a systemd service, not a Pod
+docker exec learn-control-plane systemctl status kubelet --no-pager | head -n 5
+
+# Where the kubelet finds static Pods
+docker exec learn-control-plane grep staticPodPath /var/lib/kubelet/config.yaml</code></pre>
+<pre class="output"><code>etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml</code></pre>
+    </li>
+    <li>
+      <p>Use crictl to see the node from the runtime's point of view:</p>
+<pre class="shell"><code># Containers the kubelet asked containerd to run on the worker
+docker exec learn-worker crictl ps
+
+# Pod sandboxes (one per Pod)
+docker exec learn-worker crictl pods
+
+# Images cached on the worker
+docker exec learn-worker crictl images</code></pre>
+    </li>
+    <li>
+      <p>Watch the event chain. Open a second terminal with an event stream, then create a Deployment in the first terminal:</p>
+<pre class="shell"><code># Terminal 2: stream events
+kubectl get events --watch
+
+# Terminal 1: create a Deployment and wait for it
+kubectl create deployment web --image=nginx:1.27 --replicas=2
+kubectl rollout status deployment/web
+
+# Follow the ownership chain: Deployment -&gt; ReplicaSet -&gt; Pods
+kubectl get deployment,replicaset,pods -l app=web -o wide
+kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.ownerReferences[0].kind}{"\n"}'</code></pre>
+      <p>Identify which component produced each event: <code>ScalingReplicaSet</code>, <code>SuccessfulCreate</code>, <code>Scheduled</code>, <code>Pulling</code>, <code>Started</code>.</p>
+    </li>
+    <li>
+      <p>Find the nginx containers with crictl on the node they were scheduled to:</p>
+<pre class="shell"><code># Which node did they land on?
+kubectl get pods -l app=web -o wide
+
+# Look for them in the runtime (use the node name from above)
+docker exec learn-worker crictl ps --name nginx</code></pre>
+    </li>
+    <li>
+      <p>Query the raw API and the health endpoints:</p>
+<pre class="shell"><code># Readiness checks, one per line
+kubectl get --raw='/readyz?verbose'
+
+# The Deployment exactly as the API server returns it
+kubectl get --raw /apis/apps/v1/namespaces/default/deployments/web | head -c 400; echo
+
+# Leader election leases for the scheduler and controller manager
+kubectl -n kube-system get leases
+
+# Node heartbeats
+kubectl -n kube-node-lease get leases</code></pre>
+    </li>
+    <li>
+      <p>Prove that only static Pods come back on their own. Delete the scheduler's mirror Pod and watch the kubelet recreate it, then clean up:</p>
+<pre class="shell"><code># The mirror Pod reappears within seconds
+kubectl -n kube-system delete pod kube-scheduler-learn-control-plane
+kubectl -n kube-system get pods -l component=kube-scheduler
+
+# Clean up
+kubectl delete deployment web
+kind delete cluster --name learn</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get pods -n kube-system -o wide</code></td><td>List the control plane and add-on Pods and their nodes.</td></tr>
+    <tr><td><code>kubectl get nodes -o wide</code></td><td>Nodes with IPs, OS, kernel and container runtime version.</td></tr>
+    <tr><td><code>kubectl cluster-info</code></td><td>Show where the API server and CoreDNS are reachable.</td></tr>
+    <tr><td><code>kubectl get --raw='/readyz?verbose'</code></td><td>List every API server readiness check.</td></tr>
+    <tr><td><code>kubectl get --raw='/livez'</code></td><td>Check API server liveness.</td></tr>
+    <tr><td><code>kubectl get --raw /api/v1/namespaces</code></td><td>Call a REST endpoint directly.</td></tr>
+    <tr><td><code>kubectl proxy --port=8001</code></td><td>Open an authenticated local proxy to the API.</td></tr>
+    <tr><td><code>kubectl api-resources</code></td><td>List resource types, short names, groups and scope.</td></tr>
+    <tr><td><code>kubectl api-versions</code></td><td>List all served group/version pairs.</td></tr>
+    <tr><td><code>kubectl get events --watch</code></td><td>Stream events as components act.</td></tr>
+    <tr><td><code>kubectl get pods --watch -v=6</code></td><td>Watch Pods and print the HTTP calls behind it.</td></tr>
+    <tr><td><code>kubectl -n kube-system get leases</code></td><td>Show leader election leases.</td></tr>
+    <tr><td><code>kubectl -n kube-node-lease get leases</code></td><td>Show node heartbeat leases.</td></tr>
+    <tr><td><code>kubectl get componentstatuses</code></td><td>Deprecated health view; prefer <code>/readyz</code> and <code>/livez</code>.</td></tr>
+    <tr><td><code>docker exec learn-control-plane ls /etc/kubernetes/manifests</code></td><td>List static Pod manifests on a kind control-plane node.</td></tr>
+    <tr><td><code>sudo crictl ps</code></td><td>List running containers on a node through CRI.</td></tr>
+    <tr><td><code>sudo crictl pods</code></td><td>List Pod sandboxes on a node.</td></tr>
+    <tr><td><code>sudo crictl logs CONTAINER_ID</code></td><td>Read a container's logs without the API server.</td></tr>
+    <tr><td><code>sudo crictl images</code></td><td>List images cached on a node.</td></tr>
+    <tr><td><code>sudo systemctl status kubelet</code></td><td>Check the kubelet service on a node.</td></tr>
+    <tr><td><code>sudo journalctl -u kubelet -f</code></td><td>Follow the kubelet's logs on a node.</td></tr>
+    <tr><td><code>etcdctl endpoint status --write-out=table</code></td><td>Show etcd members, leader and DB size (with TLS flags).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Which component decides which node a Pod runs on, and which component actually starts its containers?</summary>
+  <p>kube-scheduler picks the node and records it by writing a Binding (setting <code>spec.nodeName</code>). The kubelet on that node, which watches for Pods assigned to it, starts the containers through the container runtime (CRI).</p>
+</details>
+
+<details class="quiz">
+  <summary>Your cluster has three etcd members and two of them fail. What still works?</summary>
+  <p>etcd has lost quorum (it needs two of three), so it cannot commit writes and the API server cannot change anything: no new Pods, no scaling, no healing. Containers that are already running on nodes keep running, but the cluster is effectively frozen until quorum is restored or etcd is recovered from a backup.</p>
+</details>
+
+<details class="quiz">
+  <summary>A new Pod is stuck in ContainerCreating. Which components should you suspect, and why not the scheduler?</summary>
+  <p>The Pod already has a node, so the scheduler has done its job. ContainerCreating happens on the node: the kubelet, the container runtime (image pull, sandbox creation), the CNI plugin (no IP available or plugin missing) or a volume that cannot be mounted. <code>kubectl describe pod</code> events will name the culprit.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why can a controller that was down for ten minutes still do the right thing when it restarts?</summary>
+  <p>Controllers are level-triggered. On start, the informer lists all objects and rebuilds its cache, then reconcile compares desired and actual state as they are now. It does not need the individual events it missed.</p>
+</details>
+
+<details class="quiz">
+  <summary>What is the URL path for listing Deployments in namespace shop, and what is the apiVersion for a ConfigMap?</summary>
+  <p><code>/apis/apps/v1/namespaces/shop/deployments</code>. ConfigMaps are in the core group, so their apiVersion is just <code>v1</code> and they live under <code>/api/v1/...</code>.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your Docker-built images worked on Kubernetes v1.23. Will they still run after the cluster moves to containerd?</summary>
+  <p>Yes. Docker produces standard OCI images, which containerd and CRI-O run unchanged. The removal of dockershim in v1.24 only changed the runtime on the node, not the image format.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>The control plane (kube-apiserver, etcd, kube-scheduler, kube-controller-manager, cloud-controller-manager) stores and enforces desired state; nodes (kubelet, container runtime, kube-proxy, CNI) run the workloads.</li>
+  <li>All components talk only through the API server, which authenticates, authorizes, runs admission, validates and persists to etcd, then notifies watchers.</li>
+  <li>etcd is the single source of truth. Use an odd number of members (3 or 5), back it up, and encrypt Secrets at rest.</li>
+  <li>The scheduler only writes a node name; the kubelet makes it real through CRI (containerd or CRI-O) and CNI.</li>
+  <li>Controllers use informers (list, watch, cache, work queue) and level-triggered, idempotent reconcile functions.</li>
+  <li>Production control planes run three or more nodes behind a load balancer, with stacked or external etcd.</li>
+  <li>Events tell you which component did what; <code>kubectl get --raw</code>, <code>-v=8</code> and <code>crictl</code> let you look underneath.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

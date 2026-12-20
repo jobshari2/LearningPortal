@@ -1,0 +1,1208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cluster administration | Kubernetes | Field Guide</title>
+<meta name="description" content="Running a Kubernetes cluster day to day: version skew, kubeadm and managed upgrades, node maintenance with drain and PodDisruptionBudgets, etcd backup and restore, certificates, API deprecations, Velero backups, HA and capacity planning.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="cluster-admin">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">22</p>
+  <h1>Cluster administration</h1>
+  <p class="plate-lede">Keep the cluster itself healthy: upgrade it without downtime, service nodes safely, back up and restore etcd, renew certificates and stay ahead of API removals.</p>
+</header>
+
+<p class="lede">Applications come and go, but the cluster underneath them has to keep running for years. Kubernetes ships a new minor version roughly every four months and each one is supported for about a year, certificates expire, disks fill up and nodes need patching. This module is the cluster administrator's runbook: the routine work that, done regularly, prevents the outages you would otherwise be troubleshooting.</p>
+
+<h2 id="responsibilities">What a cluster administrator does</h2>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Lifecycle</h4>
+    <p>Upgrade the control plane and nodes before your version falls out of support, in the order the skew policy allows. Patch node operating systems and container runtimes.</p>
+  </div>
+  <div class="panel">
+    <h4>Data protection</h4>
+    <p>Back up etcd and application state on a schedule, store the backups off the cluster, and prove they restore by actually restoring them.</p>
+  </div>
+  <div class="panel">
+    <h4>Security hygiene</h4>
+    <p>Track certificate expiry, rotate credentials, keep RBAC tight (see <a href="18-rbac.html">module 18</a>) and admission policies current (see <a href="19-pod-security.html">module 19</a>).</p>
+  </div>
+  <div class="panel">
+    <h4>Capacity and health</h4>
+    <p>Watch node and control plane capacity, etcd size and latency, and keep enough headroom that a node can be drained or lost without an outage.</p>
+  </div>
+</div>
+
+<p>On a managed service (EKS, AKS, GKE) the provider runs the control plane, etcd and its certificates for you; you still own node upgrades, workload disruption, application backups and API migrations. On a self-managed cluster built with kubeadm, all of it is yours. This module covers both, with kubeadm in detail because it shows what managed services do behind the scenes.</p>
+
+<h2 id="version-skew">Version skew policy</h2>
+
+<p>During an upgrade, components of different versions must work together for a while. The <strong>version skew policy</strong> defines which combinations are supported. The API server is the reference point: no other component may be newer than it, so it is always upgraded first.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="ca-skew-title ca-skew-desc">
+  <title id="ca-skew-title">Supported version skew relative to the API server</title>
+  <desc id="ca-skew-desc">With the API server at v1.35, the controller manager and scheduler may be v1.34 or v1.35, the kubelet and kube-proxy may be v1.32 to v1.35, and kubectl may be v1.34 to v1.36.</desc>
+  <text class="k-t-sm k-t-b k-t-c" x="260" y="34">v1.32</text>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="34">v1.33</text>
+  <text class="k-t-sm k-t-b k-t-c" x="460" y="34">v1.34</text>
+  <text class="k-t-sm k-t-b k-t-c" x="560" y="34">v1.35</text>
+  <text class="k-t-sm k-t-b k-t-c" x="660" y="34">v1.36</text>
+  <path class="k-line k-dash" d="M560 42 V222"/>
+  <text class="k-t k-t-b" x="16" y="72">kube-apiserver</text>
+  <rect class="k-cp" x="512" y="50" width="96" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c k-t-b" x="560" y="71">N</text>
+  <text class="k-t k-t-b" x="16" y="116">controller-mgr, scheduler</text>
+  <rect class="k-pod" x="412" y="94" width="196" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c k-t-b" x="510" y="115">N-1 to N</text>
+  <text class="k-t k-t-b" x="16" y="160">kubelet, kube-proxy</text>
+  <rect class="k-pod" x="212" y="138" width="396" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c k-t-b" x="410" y="159">N-3 to N (never newer)</text>
+  <text class="k-t k-t-b" x="16" y="204">kubectl</text>
+  <rect class="k-pod-new" x="412" y="182" width="296" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c k-t-b" x="640" y="203">N-1 to N+1</text>
+  <text class="k-t-sm k-t-c" x="360" y="248">API server at v1.35 (N). Bars show the versions each component may run alongside it.</text>
+</svg>
+<figcaption>The kubelet has the widest window, which is what lets you upgrade the control plane first and the nodes later. Nothing may be newer than the API server except kubectl.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Component</th><th>Allowed versions relative to kube-apiserver (N)</th></tr></thead>
+  <tbody>
+    <tr><td><code>kube-apiserver</code> (HA)</td><td>All instances within one minor version of each other during an upgrade.</td></tr>
+    <tr><td><code>kube-controller-manager</code>, <code>kube-scheduler</code>, <code>cloud-controller-manager</code></td><td>Not newer than the oldest API server; may be one minor version older (N-1).</td></tr>
+    <tr><td><code>kubelet</code></td><td>Never newer than the API server; up to three minor versions older (N-3) since Kubernetes v1.28. Before v1.28 the limit was two.</td></tr>
+    <tr><td><code>kube-proxy</code></td><td>Never newer than the API server; up to three minor versions older; and within three minor versions of the kubelet on the same node.</td></tr>
+    <tr><td><code>kubectl</code></td><td>Within one minor version, older or newer (N-1 to N+1).</td></tr>
+  </tbody>
+</table>
+
+<p>This gives the upgrade order every tool follows:</p>
+
+<ol class="steps">
+  <li>Upgrade the API servers (on kubeadm, together with the controller manager, scheduler and etcd on each control plane node), one control plane node at a time.</li>
+  <li>Upgrade the kubelet on the control plane nodes.</li>
+  <li>Upgrade the worker nodes, a few at a time, draining each first.</li>
+  <li>Upgrade kubectl on admin workstations and CI images, and cluster add-ons (CNI, CoreDNS, CSI drivers, ingress controllers) to versions that support the new release.</li>
+</ol>
+
+<div class="callout warn">
+  <strong>One minor version at a time</strong>
+  <p>The control plane can only move up one minor version per upgrade: v1.34 to v1.35 to v1.36, never v1.34 straight to v1.36. kubeadm refuses to skip. Patch releases within a minor (v1.35.2 to v1.35.6) can be applied directly. The wider kubelet skew is what lets you upgrade the control plane several times while leaving nodes alone, but the nodes must catch up before they fall outside the window.</p>
+</div>
+
+<pre class="shell"><code># Client and server versions
+kubectl version
+
+# Kubelet and runtime versions of every node
+kubectl get nodes -o custom-columns=NAME:.metadata.name,KUBELET:.status.nodeInfo.kubeletVersion,RUNTIME:.status.nodeInfo.containerRuntimeVersion,OS:.status.nodeInfo.osImage
+
+# Images (and so versions) of the control plane static Pods
+kubectl get pods -n kube-system -l tier=control-plane -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image</code></pre>
+
+<pre class="output"><code>NAME       KUBELET   RUNTIME               OS
+cp-1       v1.35.4   containerd://2.1.4    Ubuntu 24.04.3 LTS
+cp-2       v1.35.4   containerd://2.1.4    Ubuntu 24.04.3 LTS
+worker-1   v1.35.4   containerd://2.1.4    Ubuntu 24.04.3 LTS
+worker-2   v1.35.4   containerd://2.1.4    Ubuntu 24.04.3 LTS</code></pre>
+
+<p>The version numbers on this page (v1.35 to v1.36) are examples. Check the current releases and their end-of-life dates on the <a href="https://kubernetes.io/releases/">Kubernetes releases page</a> before planning a real upgrade.</p>
+
+<h2 id="kubeadm-upgrade">Upgrading a kubeadm cluster</h2>
+
+<p>kubeadm upgrades the control plane in place: it pulls the new images, rewrites the static Pod manifests in <code>/etc/kubernetes/manifests</code>, upgrades the cluster add-ons it manages (CoreDNS and kube-proxy), and renews certificates. The kubelet and kubectl are ordinary OS packages that you upgrade yourself on every node. The walkthrough shows the whole sequence on a cluster with two control plane nodes and two workers.</p>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">A kubeadm upgrade from v1.35 to v1.36, node by node</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="ca-upg-title">
+  <title id="ca-upg-title">kubeadm upgrade sequence across two control plane nodes and two workers</title>
+  <g data-hl="2-4,6">
+    <rect class="k-node" x="10" y="20" width="160" height="196" rx="10"/>
+    <text class="k-t k-t-b" x="22" y="42">cp-1</text>
+    <text class="k-t-sm" x="22" y="60">control plane</text>
+    <rect class="k-cp" x="22" y="72" width="136" height="44" rx="8"/>
+    <text class="k-t-sm k-t-c" x="90" y="90">apiserver, etcd ...</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="90" y="107" data-text="1:v1.35.4;4:v1.36.1">v1.35.4</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="90" y="138" data-text="1:kubeadm v1.35.4;2:kubeadm v1.36.1">kubeadm v1.35.4</text>
+    <rect class="k-box" x="22" y="152" width="136" height="36" rx="8" data-cls="1:k-box;6:k-pod-new"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="90" y="175" data-text="1:kubelet v1.35.4;6:kubelet v1.36.1">kubelet v1.35.4</text>
+  </g>
+  <g data-hl="5-6">
+    <rect class="k-node" x="190" y="20" width="160" height="196" rx="10"/>
+    <text class="k-t k-t-b" x="202" y="42">cp-2</text>
+    <text class="k-t-sm" x="202" y="60">control plane</text>
+    <rect class="k-cp" x="202" y="72" width="136" height="44" rx="8"/>
+    <text class="k-t-sm k-t-c" x="270" y="90">apiserver, etcd ...</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="270" y="107" data-text="1:v1.35.4;5:v1.36.1">v1.35.4</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="270" y="138" data-text="1:kubeadm v1.35.4;5:kubeadm v1.36.1">kubeadm v1.35.4</text>
+    <rect class="k-box" x="202" y="152" width="136" height="36" rx="8" data-cls="1:k-box;6:k-pod-new"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="270" y="175" data-text="1:kubelet v1.35.4;6:kubelet v1.36.1">kubelet v1.35.4</text>
+  </g>
+  <g data-hl="7-9">
+    <rect class="k-node" x="370" y="20" width="160" height="196" rx="10" data-cls="1:k-node;7:k-ghost;9:k-node"/>
+    <text class="k-t k-t-b" x="382" y="42">worker-1</text>
+    <text class="k-t-sm" x="382" y="60" data-text="1:Ready;7:SchedulingDisabled;9:Ready">Ready</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="450" y="150" data-text="1:kubeadm v1.35.4;8:kubeadm v1.36.1">kubeadm v1.35.4</text>
+    <rect class="k-box" x="382" y="160" width="136" height="36" rx="8" data-cls="1:k-box;8:k-pod-new"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="450" y="183" data-text="1:kubelet v1.35.4;8:kubelet v1.36.1">kubelet v1.35.4</text>
+  </g>
+  <g data-hl="10">
+    <rect class="k-node" x="550" y="20" width="160" height="196" rx="10" data-cls="1:k-node;10:k-node"/>
+    <text class="k-t k-t-b" x="562" y="42">worker-2</text>
+    <text class="k-t-sm" x="562" y="60" data-text="1:Ready;10:Ready (upgraded)">Ready</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="630" y="150" data-text="1:kubeadm v1.35.4;10:kubeadm v1.36.1">kubeadm v1.35.4</text>
+    <rect class="k-box" x="562" y="160" width="136" height="36" rx="8" data-cls="1:k-box;10:k-pod-new"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="630" y="183" data-text="1:kubelet v1.35.4;10:kubelet v1.36.1">kubelet v1.35.4</text>
+  </g>
+  <g data-pos="1:0,0;7:180,0;10:0,0">
+    <rect class="k-pod" x="384" y="70" width="62" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c" x="415" y="89">web</text>
+    <rect class="k-pod" x="454" y="70" width="62" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c" x="485" y="89">api</text>
+  </g>
+  <g data-pos="1:0,0;10:-180,0">
+    <rect class="k-pod" x="564" y="70" width="62" height="30" rx="6" data-pos="1:0,0;7:0,32;10:0,32"/>
+    <text class="k-t-sm k-t-c" x="595" y="89" data-pos="1:0,0;7:0,32;10:0,32">web</text>
+    <rect class="k-pod" x="634" y="70" width="62" height="30" rx="6" data-pos="1:0,0;7:0,32;10:0,32"/>
+    <text class="k-t-sm k-t-c" x="665" y="89" data-pos="1:0,0;7:0,32;10:0,32">db</text>
+  </g>
+  <rect class="k-panel" x="10" y="232" width="700" height="72" rx="10"/>
+  <text class="k-t-sm k-t-b" x="26" y="254" data-text="1:On any node;2:On cp-1;3:On cp-1;4:On cp-1;5:On cp-2;6:On cp-1, then cp-2;7:From your workstation;8:On worker-1;9:From your workstation;10:Repeat for worker-2">On any node</text>
+  <text class="k-t-sm k-t-mono" x="26" y="282" data-text="1:kubectl get nodes   (every node reports v1.35.4);2:switch the repo to v1.36, then: apt-get install -y kubeadm='1.36.1-1.1';3:kubeadm upgrade plan;4:kubeadm upgrade apply v1.36.1;5:upgrade the kubeadm package, then: kubeadm upgrade node;6:drain, install kubelet and kubectl 1.36.1, systemctl restart kubelet, uncordon;7:kubectl drain worker-1 --ignore-daemonsets --delete-emptydir-data;8:kubeadm upgrade node, install kubelet 1.36.1, systemctl restart kubelet;9:kubectl uncordon worker-1;10:drain worker-2, upgrade it the same way, uncordon">kubectl get nodes   (every node reports v1.35.4)</text>
+</svg>
+<ol class="anim-steps">
+  <li>The starting point: every component on v1.35.4. Back up etcd and check for deprecated APIs before you begin.</li>
+  <li>On the first control plane node, point the package repository at the v1.36 minor version and upgrade only the <code>kubeadm</code> package.</li>
+  <li><code>kubeadm upgrade plan</code> checks cluster health and shows which versions you can upgrade to and what will change. Nothing is modified yet.</li>
+  <li><code>kubeadm upgrade apply v1.36.1</code> upgrades the API server, controller manager, scheduler and etcd on cp-1, plus CoreDNS and kube-proxy cluster-wide, and renews certificates. Run it on exactly one control plane node.</li>
+  <li>On every other control plane node, upgrade the kubeadm package and run <code>kubeadm upgrade node</code>, which upgrades that node's static Pods to match.</li>
+  <li>On each control plane node in turn: drain it, upgrade the kubelet and kubectl packages, restart the kubelet, uncordon it.</li>
+  <li>Workers one at a time (or in small batches): drain worker-1. Its Pods are evicted and recreated on other nodes; the node is cordoned.</li>
+  <li>On worker-1: upgrade kubeadm, run <code>kubeadm upgrade node</code> (which updates the kubelet configuration), upgrade the kubelet and restart it.</li>
+  <li>Uncordon worker-1 so it accepts Pods again. Pods do not move back automatically; new Pods will land there.</li>
+  <li>Repeat for worker-2. Its Pods move to the already upgraded worker-1. When every node reports v1.36.1, the upgrade is done.</li>
+</ol>
+</figure>
+
+<h3 id="upgrade-prep">Before you start</h3>
+
+<ul>
+  <li>Read the release notes and the "urgent upgrade notes" for the target version, and check that your CNI plugin, CSI drivers, ingress or Gateway controller and other add-ons support it.</li>
+  <li>Take an etcd snapshot (see <a href="#etcd-backup">below</a>) and copy it off the node.</li>
+  <li>Find workloads using APIs removed in the target version (see <a href="#deprecations">API deprecations</a>) and migrate them first, or they will fail to apply after the upgrade.</li>
+  <li>Make sure every important workload has more than one replica and a PodDisruptionBudget that still allows one eviction, or draining will hang.</li>
+  <li>Practise the same upgrade on a staging cluster built the same way.</li>
+</ul>
+
+<h3 id="upgrade-repo">Switch the package repository</h3>
+
+<p>Since 2023 the Kubernetes packages are published on the community repositories at <code>pkgs.k8s.io</code>, with <strong>one repository per minor version</strong>. To see the new minor version's packages you must edit the repository definition on every node; the old <code>apt.kubernetes.io</code> and <code>yum.kubernetes.io</code> repositories are frozen.</p>
+
+<pre class="shell"><code># Debian/Ubuntu: point the repository at the v1.36 minor version
+cat /etc/apt/sources.list.d/kubernetes.list
+sudo sed -i 's|/v1.35/|/v1.36/|' /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+
+# List the available patch versions of kubeadm
+apt-cache madison kubeadm
+
+# RHEL/Fedora: edit baseurl and gpgkey in /etc/yum.repos.d/kubernetes.repo the same way
+sudo sed -i 's|/v1.35/|/v1.36/|g' /etc/yum.repos.d/kubernetes.repo</code></pre>
+
+<pre class="output"><code>deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.35/deb/ /
+   kubeadm | 1.36.1-1.1 | https://pkgs.k8s.io/core:/stable:/v1.36/deb  Packages
+   kubeadm | 1.36.0-1.1 | https://pkgs.k8s.io/core:/stable:/v1.36/deb  Packages</code></pre>
+
+<h3 id="upgrade-first-cp">Upgrade the first control plane node</h3>
+
+<pre class="shell"><code># 1. Upgrade only kubeadm (packages are held so routine OS updates do not touch them)
+sudo apt-mark unhold kubeadm
+sudo apt-get install -y kubeadm='1.36.1-1.1'
+sudo apt-mark hold kubeadm
+kubeadm version -o short
+
+# 2. See what will happen; this also runs health checks
+sudo kubeadm upgrade plan
+
+# 3. Upgrade the control plane on this node and the cluster add-ons
+sudo kubeadm upgrade apply v1.36.1</code></pre>
+
+<pre class="output"><code>[upgrade/versions] Cluster version: 1.35.4
+[upgrade/versions] kubeadm version: v1.36.1
+[upgrade/versions] Target version: v1.36.1
+...
+Upgrade to the latest stable version:
+
+COMPONENT                 NODE   CURRENT   TARGET
+kube-apiserver            cp-1   v1.35.4   v1.36.1
+kube-controller-manager   cp-1   v1.35.4   v1.36.1
+kube-scheduler            cp-1   v1.35.4   v1.36.1
+kube-proxy                       1.35.4    v1.36.1
+...
+You can now apply the upgrade by executing the following command:
+
+	kubeadm upgrade apply v1.36.1</code></pre>
+
+<p><code>kubeadm upgrade apply</code> backs up the old manifests and etcd data under <code>/etc/kubernetes/tmp</code>, replaces each static Pod one by one, waits for it to become healthy, and rolls back that component if it does not. It ends with a <code>SUCCESS!</code> line naming the new version.</p>
+
+<h3 id="upgrade-other-cp">Upgrade the other control plane nodes</h3>
+
+<pre class="shell"><code># On cp-2, cp-3 ...: switch the repository, upgrade kubeadm as above, then
+sudo kubeadm upgrade node</code></pre>
+
+<p>Do not run <code>upgrade apply</code> again; <code>upgrade node</code> reads the cluster configuration that the first node already upgraded and brings this node's static Pods in line.</p>
+
+<h3 id="upgrade-kubelet">Upgrade the kubelet and kubectl on each node</h3>
+
+<pre class="shell"><code># From your workstation: move workloads off the node (control plane nodes too)
+kubectl drain cp-1 --ignore-daemonsets
+
+# On the node: upgrade the packages and restart the kubelet
+sudo apt-mark unhold kubelet kubectl
+sudo apt-get install -y kubelet='1.36.1-1.1' kubectl='1.36.1-1.1'
+sudo apt-mark hold kubelet kubectl
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+
+# From your workstation: allow scheduling again and check the version
+kubectl uncordon cp-1
+kubectl get node cp-1</code></pre>
+
+<h3 id="upgrade-workers">Upgrade the workers</h3>
+
+<pre class="shell"><code># 1. From your workstation: evict the Pods (respects PodDisruptionBudgets)
+kubectl drain worker-1 --ignore-daemonsets --delete-emptydir-data
+
+# 2. On worker-1: switch the repository and upgrade kubeadm as above, then
+sudo kubeadm upgrade node
+
+# 3. On worker-1: upgrade the kubelet and kubectl, restart the kubelet
+sudo apt-mark unhold kubelet kubectl
+sudo apt-get install -y kubelet='1.36.1-1.1' kubectl='1.36.1-1.1'
+sudo apt-mark hold kubelet kubectl
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+
+# 4. From your workstation: bring it back
+kubectl uncordon worker-1</code></pre>
+
+<h3 id="upgrade-verify">Verify the upgrade</h3>
+
+<pre class="shell"><code># Every node Ready, every kubelet on the new version
+kubectl get nodes
+
+# Control plane and add-ons healthy
+kubectl get pods -n kube-system
+kubectl get --raw='/readyz?verbose' | tail -n 3
+
+# Nothing left behind in a bad state
+kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded</code></pre>
+
+<div class="callout tip">
+  <strong>When an upgrade fails half way</strong>
+  <p><code>kubeadm upgrade apply</code> can be re-run after you fix the cause: it is designed to converge. If a component did not come back, compare the new manifest in <code>/etc/kubernetes/manifests</code> with the backup in <code>/etc/kubernetes/tmp/kubeadm-backup-manifests-*</code> and read the kubelet and container logs (see <a href="21-troubleshooting.html#control-plane">module 21</a>). Downgrading the control plane is not supported; your safety net is the etcd snapshot taken before you began.</p>
+</div>
+
+<h2 id="managed-upgrades">Upgrading managed clusters</h2>
+
+<p>Managed services split the upgrade in two: the provider upgrades the control plane on request (or automatically within a maintenance window), and node pools are upgraded by replacing nodes. The same rules apply: one minor version at a time for the control plane, nodes within the skew window, PodDisruptionBudgets respected during node replacement.</p>
+
+<pre class="shell"><code># Amazon EKS: control plane, then each managed node group
+aws eks update-cluster-version --name prod --kubernetes-version 1.36
+aws eks update-nodegroup-version --cluster-name prod --nodegroup-name general
+# EKS add-ons (vpc-cni, coredns, kube-proxy) are upgraded separately
+aws eks describe-addon-versions --kubernetes-version 1.36 --addon-name coredns
+
+# Azure AKS: list targets, upgrade control plane only, then each node pool
+az aks get-upgrades --resource-group rg-prod --name prod --output table
+az aks upgrade --resource-group rg-prod --name prod --kubernetes-version 1.36.1 --control-plane-only
+az aks nodepool upgrade --resource-group rg-prod --cluster-name prod --name general --kubernetes-version 1.36.1
+
+# Google GKE: control plane, then each node pool
+gcloud container clusters upgrade prod --region europe-west1 --master --cluster-version 1.36
+gcloud container clusters upgrade prod --region europe-west1 --node-pool default-pool</code></pre>
+
+<p>Node pool upgrades are <strong>surge upgrades</strong>: the provider adds extra nodes with the new version, drains old nodes onto them, then deletes the old ones. Tune how many extra nodes are added (faster, needs spare quota) and how many may be unavailable at once:</p>
+
+<pre class="shell"><code># AKS: add up to a third of the pool as surge nodes
+az aks nodepool update --resource-group rg-prod --cluster-name prod --name general --max-surge 33%
+
+# GKE: one surge node, never reduce capacity below the pool size
+gcloud container node-pools update default-pool --cluster prod --region europe-west1 \
+  --max-surge-upgrade 1 --max-unavailable-upgrade 0</code></pre>
+
+<div class="callout">
+  <strong>Managed does not mean automatic safety</strong>
+  <p>A surge upgrade drains nodes exactly like <code>kubectl drain</code>. Single-replica workloads still go down, and a PodDisruptionBudget that allows zero disruptions blocks the upgrade until a timeout, after which some providers force the eviction. Providers also stop supporting old versions on a schedule and may upgrade you automatically, so keep up rather than be upgraded at a time you did not choose.</p>
+</div>
+
+<h2 id="node-maintenance">Node maintenance</h2>
+
+<p>Kernel patches, runtime upgrades, hardware repairs and kubelet upgrades all follow the same pattern: stop new Pods from landing on the node, move existing Pods away gracefully, do the work, then let the node back in.</p>
+
+<dl class="terms">
+  <dt><code>kubectl cordon NODE</code></dt>
+  <dd>Marks the node unschedulable (<code>spec.unschedulable: true</code>, shown as <code>SchedulingDisabled</code>). Running Pods are untouched.</dd>
+  <dt><code>kubectl drain NODE</code></dt>
+  <dd>Cordons the node, then <em>evicts</em> every Pod through the Eviction API, which respects PodDisruptionBudgets and graceful termination. Controllers recreate the Pods elsewhere.</dd>
+  <dt><code>kubectl uncordon NODE</code></dt>
+  <dd>Makes the node schedulable again. Existing Pods do not move back; the scheduler simply starts using the node for new Pods.</dd>
+</dl>
+
+<pre class="shell"><code># See what would be evicted without doing it
+kubectl drain worker-1 --ignore-daemonsets --delete-emptydir-data --dry-run=client
+
+# Drain: skip DaemonSet Pods (they would come straight back) and accept losing emptyDir data
+kubectl drain worker-1 --ignore-daemonsets --delete-emptydir-data --timeout=10m
+
+# ... patch, reboot or upgrade the node ...
+
+kubectl uncordon worker-1</code></pre>
+
+<pre class="output"><code>node/worker-1 cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kube-proxy-7vx2c, kube-system/calico-node-hq8lm
+evicting pod shop/web-6c8d9f7b5-2xk9p
+evicting pod shop/web-6c8d9f7b5-r4n7d
+error when evicting pods/"web-6c8d9f7b5-r4n7d" -n "shop" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+pod/web-6c8d9f7b5-2xk9p evicted
+evicting pod shop/web-6c8d9f7b5-r4n7d
+pod/web-6c8d9f7b5-r4n7d evicted
+node/worker-1 drained</code></pre>
+
+<table>
+  <thead><tr><th>Drain refuses because</th><th>Meaning</th><th>Flag or fix</th></tr></thead>
+  <tbody>
+    <tr><td>DaemonSet-managed Pods</td><td>Evicting them is pointless; the DaemonSet ignores cordons.</td><td><code>--ignore-daemonsets</code></td></tr>
+    <tr><td>Pods with local storage (<code>emptyDir</code>)</td><td>That data will be lost.</td><td><code>--delete-emptydir-data</code> once you accept it</td></tr>
+    <tr><td>Pods not managed by a controller</td><td>Nothing will recreate them.</td><td><code>--force</code> deletes them for good; better to give them a controller</td></tr>
+    <tr><td>PodDisruptionBudget violation (retries forever)</td><td>Evicting would drop the app below its budget.</td><td>Wait for replacements, scale up, or fix a budget that allows zero disruptions</td></tr>
+  </tbody>
+</table>
+
+<h3 id="drain-pdb">How drain and PodDisruptionBudgets interact</h3>
+
+<p>A PodDisruptionBudget (see <a href="17-health-lifecycle.html">module 17</a>) limits <em>voluntary</em> disruptions: evictions from drains, node pool upgrades and autoscaler scale-downs. The Eviction API answers <code>429 Too Many Requests</code> when an eviction would break the budget, and drain keeps retrying until replacements are Ready.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Draining a node with a PodDisruptionBudget in place</figcaption>
+<svg viewBox="0 0 720 250" role="img" aria-labelledby="ca-pdb-title">
+  <title id="ca-pdb-title">Drain evicts one Pod at a time while the PodDisruptionBudget keeps at least one web Pod available</title>
+  <rect class="k-svc" x="230" y="10" width="260" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="31">PDB web: minAvailable 1</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="50" data-text="1:disruptions allowed: 1;3:disruptions allowed: 0;5:disruptions allowed: 1;6:disruptions allowed: 0;7:disruptions allowed: 1">disruptions allowed: 1</text>
+  <rect class="k-node" x="20" y="80" width="320" height="150" rx="10" data-cls="1:k-node;2:k-ghost"/>
+  <text class="k-t k-t-b" x="36" y="102">worker-1</text>
+  <text class="k-t-sm k-t-e" x="325" y="102" data-text="1:Ready;2:SchedulingDisabled;7:drained">Ready</text>
+  <rect class="k-node" x="380" y="80" width="320" height="150" rx="10"/>
+  <text class="k-t k-t-b" x="396" y="102">worker-2</text>
+  <text class="k-t-sm k-t-e" x="685" y="102">Ready</text>
+  <g data-hl="3">
+    <rect class="k-pod" x="50" y="130" width="120" height="50" rx="10" data-cls="1:k-pod;3:k-ghost"/>
+    <text class="k-t k-t-b k-t-c" x="110" y="152">web-a</text>
+    <text class="k-t-sm k-t-c" x="110" y="170" data-text="1:Running;3:evicted">Running</text>
+  </g>
+  <g data-hl="4,6">
+    <rect class="k-pod" x="190" y="130" width="120" height="50" rx="10" data-cls="1:k-pod;6:k-ghost"/>
+    <text class="k-t k-t-b k-t-c" x="250" y="152">web-b</text>
+    <text class="k-t-sm k-t-c" x="250" y="170" data-text="1:Running;6:evicted">Running</text>
+  </g>
+  <text class="k-t-sm k-t-c k-t-bad" x="250" y="206" data-show="4">429: would violate budget</text>
+  <g data-show="3-" data-hl="5">
+    <rect class="k-pod-new" x="410" y="130" width="120" height="50" rx="10" data-cls="3:k-pod-new;5:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="470" y="152">web-c</text>
+    <text class="k-t-sm k-t-c" x="470" y="170" data-text="3:starting;5:Ready">starting</text>
+  </g>
+  <g data-show="6-" data-hl="7">
+    <rect class="k-pod-new" x="550" y="130" width="120" height="50" rx="10" data-cls="6:k-pod-new;7:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="610" y="152">web-d</text>
+    <text class="k-t-sm k-t-c" x="610" y="170" data-text="6:starting;7:Ready">starting</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Deployment <code>web</code> has two replicas, both (unluckily) on worker-1. Its PDB requires at least one available Pod, so one disruption is allowed.</li>
+  <li><code>kubectl drain worker-1</code> first cordons the node so nothing new lands there.</li>
+  <li>Evicting <code>web-a</code> is allowed. The ReplicaSet creates <code>web-c</code> on worker-2. Until it is Ready, only one Pod is available, so the budget now allows zero disruptions.</li>
+  <li>Drain tries to evict <code>web-b</code> and gets <code>429 Too Many Requests</code>: it would leave zero available Pods. Drain waits and retries every few seconds.</li>
+  <li><code>web-c</code> passes its readiness probe. Two Pods are available again, so one disruption is allowed.</li>
+  <li>The retry succeeds: <code>web-b</code> is evicted and <code>web-d</code> starts on worker-2.</li>
+  <li>When <code>web-d</code> is Ready the node is drained. The app never dropped below one available Pod.</li>
+</ol>
+</figure>
+
+<div class="callout warn">
+  <strong>Budgets that can never be satisfied</strong>
+  <p>A PDB with <code>minAvailable</code> equal to the replica count, or <code>maxUnavailable: 0</code>, allows no voluntary disruption at all, and a single-replica Deployment with <code>minAvailable: 1</code> is the same thing. Drains then hang until <code>--timeout</code>. Find them with <code>kubectl get pdb -A</code>: any row with <code>ALLOWED DISRUPTIONS 0</code> on a healthy app will block maintenance.</p>
+</div>
+
+<h3 id="add-nodes">Adding nodes</h3>
+
+<p>A kubeadm node joins with a bootstrap token (valid for 24 hours by default) and the hash of the cluster CA, which lets the new node trust the API server it is talking to. The node must already have a container runtime and matching kubeadm and kubelet packages.</p>
+
+<pre class="shell"><code># On a control plane node: create a fresh token and print the complete join command
+sudo kubeadm token create --print-join-command
+
+# List existing tokens and their expiry
+sudo kubeadm token list
+
+# On the new worker: run the printed command
+sudo kubeadm join 192.168.10.10:6443 --token abcdef.0123456789abcdef \
+  --discovery-token-ca-cert-hash sha256:1f2e3d...
+
+# Joining another control plane node also needs the certificate key
+sudo kubeadm init phase upload-certs --upload-certs</code></pre>
+
+<p>Bootstrap tokens are credentials: anyone holding a valid one can join a machine to your cluster. Keep their lifetime short and delete unused ones with <code>kubeadm token delete</code>.</p>
+
+<h3 id="remove-nodes">Removing nodes</h3>
+
+<pre class="shell"><code># 1. Move the workloads away
+kubectl drain worker-3 --ignore-daemonsets --delete-emptydir-data
+
+# 2. Remove the Node object from the cluster
+kubectl delete node worker-3
+
+# 3. On worker-3 itself: undo what kubeadm join did
+sudo kubeadm reset
+# kubeadm reset does not clean CNI configuration or iptables/IPVS rules
+sudo rm -rf /etc/cni/net.d
+sudo iptables -F &amp;&amp; sudo iptables -t nat -F &amp;&amp; sudo iptables -t mangle -F &amp;&amp; sudo iptables -X</code></pre>
+
+<p>Removing a control plane node in a stacked-etcd cluster also removes its etcd member; <code>kubeadm reset</code> on that node attempts this, but verify with <code>etcdctl member list</code> that the member is gone, or the remaining cluster will count a dead member towards quorum.</p>
+
+<h2 id="etcd">etcd operations</h2>
+
+<p>etcd holds every object in the cluster: Deployments, Secrets, RBAC rules, the lot. If etcd is lost without a backup, the cluster's state is lost; running containers keep going for a while, but nothing can be managed. On kubeadm clusters etcd runs as a static Pod on each control plane node, with its data in <code>/var/lib/etcd</code> and its certificates in <code>/etc/kubernetes/pki/etcd</code>.</p>
+
+<p><code>etcdctl</code> talks to a running etcd over the network. <code>etcdutl</code> works directly on data files and snapshots offline; since etcd v3.5 the offline operations (<code>snapshot status</code>, <code>snapshot restore</code>, <code>defrag</code> of a data directory) belong to <code>etcdutl</code>, and in etcd v3.6 they were removed from <code>etcdctl</code>.</p>
+
+<h3 id="etcd-health">Health and status</h3>
+
+<pre class="shell"><code># etcdctl needs the endpoint and client TLS certificates; put them in variables once
+export ETCDCTL_ENDPOINTS=https://127.0.0.1:2379
+export ETCDCTL_CACERT=/etc/kubernetes/pki/etcd/ca.crt
+export ETCDCTL_CERT=/etc/kubernetes/pki/etcd/server.crt
+export ETCDCTL_KEY=/etc/kubernetes/pki/etcd/server.key
+
+# On a control plane node: is this member healthy?
+sudo -E etcdctl endpoint health
+
+# Leader, database size, raft index of every member
+sudo -E etcdctl endpoint status --cluster -w table
+
+# Members of the cluster
+sudo -E etcdctl member list -w table
+
+# Alarms (NOSPACE means the database hit its quota and is read-only)
+sudo -E etcdctl alarm list</code></pre>
+
+<pre class="output"><code>https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 8.412ms
+
++---------------------------+------------------+---------+---------+-----------+-----------+------------+
+|         ENDPOINT          |        ID        | VERSION | DB SIZE | IS LEADER | RAFT TERM | RAFT INDEX |
++---------------------------+------------------+---------+---------+-----------+-----------+------------+
+| https://192.168.10.10:2379 | 8e9e05c52164694d |   3.6.x |   38 MB |      true |         4 |     918244 |
+| https://192.168.10.11:2379 | 2f1b7a9c04de3e51 |   3.6.x |   38 MB |     false |         4 |     918244 |
+| https://192.168.10.12:2379 | c3a8f0d27b61a4e9 |   3.6.x |   38 MB |     false |         4 |     918244 |
++---------------------------+------------------+---------+---------+-----------+-----------+------------+</code></pre>
+
+<p>(Columns trimmed; your etcd version adds a few more.) If <code>etcdctl</code> is not installed on the node, run it inside the etcd static Pod, whose image ships both <code>etcdctl</code> and <code>etcdutl</code>: <code>kubectl -n kube-system exec etcd-cp-1 -- etcdctl ...</code>. The lab uses that approach.</p>
+
+<div class="callout">
+  <strong>Database size and quota</strong>
+  <p>etcd keeps old revisions until they are compacted (the API server compacts every five minutes by default) and only reuses freed space after a <code>defrag</code>. Its default backend quota is 2 GiB; when the database reaches it, etcd raises a <code>NOSPACE</code> alarm and refuses writes, so the cluster becomes read-only. Watch the DB size, raise <code>--quota-backend-bytes</code> deliberately (the etcd project recommends at most 8 GiB), defragment one member at a time, and clear the alarm with <code>etcdctl alarm disarm</code> once space is free.</p>
+</div>
+
+<h3 id="etcd-backup">Backing up etcd</h3>
+
+<p><code>etcdctl snapshot save</code> asks a live member for a consistent point-in-time copy of the whole keyspace. It is quick, safe to run while the cluster is busy, and needs to run against only one healthy member.</p>
+
+<pre class="shell"><code># On a control plane node: write a timestamped snapshot
+sudo mkdir -p /var/backups/etcd
+sudo -E etcdctl snapshot save /var/backups/etcd/snapshot-$(date +%Y%m%d-%H%M).db
+
+# Verify it offline: hash, revision, number of keys, size
+sudo etcdutl snapshot status /var/backups/etcd/snapshot-20261214-0200.db -w table
+
+# Copy it OFF the node (a backup on the machine that fails is not a backup)
+aws s3 cp /var/backups/etcd/snapshot-20261214-0200.db s3://acme-etcd-backups/prod/</code></pre>
+
+<pre class="output"><code>Snapshot saved at /var/backups/etcd/snapshot-20261214-0200.db
+
++----------+----------+------------+------------+
+|   HASH   | REVISION | TOTAL KEYS | TOTAL SIZE |
++----------+----------+------------+------------+
+| 7d1c3e92 |   918377 |       2841 |      38 MB |
++----------+----------+------------+------------+</code></pre>
+
+<p>Also back up <code>/etc/kubernetes/pki</code> (especially the CA keys) and your kubeadm configuration. A snapshot restored into a cluster with a different CA is not usable by the existing nodes.</p>
+
+<div class="callout danger">
+  <strong>Snapshots contain every Secret</strong>
+  <p>Unless you enabled encryption at rest for Secrets, the snapshot holds every password and token in plain text. Store snapshots encrypted, restrict who can read the bucket, and give them the same protection as the CA private key.</p>
+</div>
+
+<h3 id="etcd-restore">Restoring etcd</h3>
+
+<p>Restoring replaces the cluster's entire state with the snapshot's: anything created after the snapshot disappears, and anything deleted since comes back. It is the tool for a lost or corrupted etcd, or a catastrophic mistake such as a deleted namespace with no other backup, not for routine rollbacks.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Backup, disaster and restore on a single control plane node</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="ca-etcd-title">
+  <title id="ca-etcd-title">etcd snapshot saved off-node, then restored into a new data directory after a failure</title>
+  <rect class="k-node" x="10" y="16" width="420" height="250" rx="10"/>
+  <text class="k-t-sm k-t-b" x="24" y="36">control plane node cp-1</text>
+  <g data-hl="1,7">
+    <rect class="k-cp" x="30" y="50" width="170" height="50" rx="8" data-cls="1:k-cp;4:k-pod-bad;5:k-ghost;7:k-cp"/>
+    <text class="k-t k-t-b k-t-c" x="115" y="72">kube-apiserver</text>
+    <text class="k-t-sm k-t-c" x="115" y="90" data-text="1:running;4:errors;5:stopped;7:running">running</text>
+  </g>
+  <g data-hl="4,6">
+    <rect class="k-store" x="30" y="130" width="170" height="50" rx="8" data-cls="1:k-store;4:k-pod-bad;6:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="115" y="152">etcd</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="115" y="170" data-text="1:/var/lib/etcd;4:data corrupted;6:/var/lib/etcd-restore">/var/lib/etcd</text>
+  </g>
+  <path class="k-line-ok k-flow" d="M115 100 V128" data-show="1-3,7"/>
+  <g data-hl="6">
+    <rect class="k-box" x="225" y="50" width="190" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="320" y="72">manifests/etcd.yaml</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="320" y="90" data-text="1:hostPath: etcd;6:hostPath: etcd-restore">hostPath: etcd</text>
+  </g>
+  <g data-show="2-" data-hl="2-3">
+    <path class="k-line" d="M200 155 H223" marker-end="url(#k-arrow)"/>
+    <rect class="k-store" x="225" y="130" width="190" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="320" y="152">snapshot.db</text>
+    <text class="k-t-sm k-t-c" x="320" y="170" data-text="2:saved;3:verified">saved</text>
+  </g>
+  <g data-show="5-" data-hl="5">
+    <path class="k-line-helm" d="M320 180 V198" marker-end="url(#k-arrow-helm)"/>
+    <rect class="k-pod-new" x="225" y="200" width="190" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="320" y="222">etcdutl restore</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="320" y="240">/var/lib/etcd-restore</text>
+  </g>
+  <g data-show="3-" data-hl="3">
+    <path class="k-line" d="M415 155 H478" marker-end="url(#k-arrow)"/>
+    <rect class="k-store" x="480" y="130" width="220" height="50" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="590" y="152">off-site copy</text>
+    <text class="k-t-sm k-t-c" x="590" y="170">object storage, encrypted</text>
+  </g>
+  <text class="k-t-sm k-t-bad" x="480" y="60" data-show="4-6">Disaster: etcd data lost</text>
+  <text class="k-t-sm k-t-ok" x="480" y="60" data-show="7">Cluster state restored</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="590" y="230" data-show="7">kubectl get pods -A</text>
+</svg>
+<ol class="anim-steps">
+  <li>Normal operation: the API server stores everything in etcd, whose data lives in <code>/var/lib/etcd</code> on the node.</li>
+  <li>On a schedule, <code>etcdctl snapshot save</code> writes a consistent snapshot file.</li>
+  <li><code>etcdutl snapshot status</code> verifies the file, and it is copied off the node to encrypted object storage.</li>
+  <li>Disaster: the disk holding <code>/var/lib/etcd</code> is corrupted. etcd fails and the API server returns errors.</li>
+  <li>Stop the control plane by moving its manifests out of <code>/etc/kubernetes/manifests</code>, then run <code>etcdutl snapshot restore</code> into a <em>new</em> directory, <code>/var/lib/etcd-restore</code>.</li>
+  <li>Point the etcd static Pod at the restored data by changing the <code>hostPath</code> of its data volume in <code>etcd.yaml</code>. The kubelet restarts etcd on the restored data.</li>
+  <li>Move the API server, controller manager and scheduler manifests back. The cluster is back at the snapshot's point in time; verify with kubectl.</li>
+</ol>
+</figure>
+
+<p>The procedure for a single control plane node (kubeadm, stacked etcd):</p>
+
+<pre class="shell"><code># 1. Stop the control plane: the kubelet stops static Pods whose manifests disappear
+sudo mkdir -p /etc/kubernetes/manifests-stopped
+sudo mv /etc/kubernetes/manifests/*.yaml /etc/kubernetes/manifests-stopped/
+# Wait until the containers are gone
+sudo crictl ps | grep -E "etcd|kube-apiserver"
+
+# 2. Restore the snapshot into a NEW data directory (never over the old one)
+sudo etcdutl snapshot restore /var/backups/etcd/snapshot-20261214-0200.db \
+  --data-dir /var/lib/etcd-restore
+
+# 3. Point etcd at the restored directory: change the etcd-data hostPath
+sudo sed -i 's|path: /var/lib/etcd$|path: /var/lib/etcd-restore|' /etc/kubernetes/manifests-stopped/etcd.yaml
+grep -A2 "name: etcd-data" /etc/kubernetes/manifests-stopped/etcd.yaml
+
+# 4. Start etcd first, then the rest of the control plane
+sudo mv /etc/kubernetes/manifests-stopped/etcd.yaml /etc/kubernetes/manifests/
+sudo crictl ps --name etcd
+sudo mv /etc/kubernetes/manifests-stopped/*.yaml /etc/kubernetes/manifests/
+
+# 5. Restart the kubelet so it re-syncs cleanly, then verify
+sudo systemctl restart kubelet
+kubectl get nodes
+kubectl get pods -A</code></pre>
+
+<p>Only the <code>hostPath</code> changes: inside the container etcd still uses <code>--data-dir=/var/lib/etcd</code>, which is now backed by the restored directory on the host. The relevant part of the manifest:</p>
+
+<pre class="yaml" data-file="/etc/kubernetes/manifests/etcd.yaml (excerpt)"><code>  volumes:
+  - hostPath:
+      path: /etc/kubernetes/pki/etcd
+      type: DirectoryOrCreate
+    name: etcd-certs
+  - hostPath:
+      path: /var/lib/etcd-restore     # was /var/lib/etcd
+      type: DirectoryOrCreate
+    name: etcd-data</code></pre>
+
+<div class="callout warn">
+  <strong>Multi-member etcd clusters</strong>
+  <p>With three or five members, stop <em>all</em> API servers first, then restore the same snapshot on every member, giving each its own identity with <code>--name</code>, <code>--initial-cluster</code>, <code>--initial-cluster-token</code> and <code>--initial-advertise-peer-urls</code>, so the restored members form a new cluster together. Then start etcd everywhere and the API servers last. Restarting the controller manager, scheduler and kubelets afterwards avoids components acting on cached state newer than the snapshot. Rehearse this on a test cluster; you do not want to read the docs for the first time during an outage.</p>
+</div>
+
+<h2 id="certificates">Certificates</h2>
+
+<p>Every connection inside a kubeadm cluster is mutual TLS: components prove who they are with certificates signed by a cluster certificate authority. kubeadm creates this public key infrastructure (PKI) in <code>/etc/kubernetes/pki</code> at <code>kubeadm init</code>.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="ca-pki-title ca-pki-desc">
+  <title id="ca-pki-title">kubeadm PKI layout</title>
+  <desc id="ca-pki-desc">Three certificate authorities and a key pair. The cluster CA signs the API server certificate, the API server's kubelet client certificate, kubelet certificates and the client certificates in the kubeconfig files. The etcd CA signs the etcd server, peer and health check certificates and the API server's etcd client certificate. The front-proxy CA signs the front-proxy client certificate. The service account key pair signs and verifies ServiceAccount tokens.</desc>
+  <text class="k-t-sm k-t-b k-t-mono" x="10" y="20">/etc/kubernetes/pki</text>
+
+  <rect class="k-cp" x="10" y="32" width="220" height="52" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="120" y="54">cluster CA</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="120" y="73">ca.crt, ca.key</text>
+  <path class="k-line" d="M24 84 V285"/>
+  <path class="k-line" d="M24 125 H34"/>
+  <path class="k-line" d="M24 165 H34"/>
+  <path class="k-line" d="M24 205 H34"/>
+  <path class="k-line" d="M24 245 H34"/>
+  <path class="k-line" d="M24 285 H34"/>
+  <rect class="k-box" x="34" y="110" width="196" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="132" y="129">apiserver (serving)</text>
+  <rect class="k-box" x="34" y="150" width="196" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="132" y="169">apiserver-kubelet-client</text>
+  <rect class="k-box" x="34" y="190" width="196" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="132" y="209">kubelet client and serving</text>
+  <rect class="k-box" x="34" y="230" width="196" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="132" y="249">admin.conf, super-admin.conf</text>
+  <rect class="k-box" x="34" y="270" width="196" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="132" y="289">controller-mgr, scheduler .conf</text>
+
+  <rect class="k-store" x="245" y="32" width="190" height="52" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="340" y="54">etcd CA</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="340" y="73">etcd/ca.crt, ca.key</text>
+  <path class="k-line" d="M259 84 V245"/>
+  <path class="k-line" d="M259 125 H269"/>
+  <path class="k-line" d="M259 165 H269"/>
+  <path class="k-line" d="M259 205 H269"/>
+  <path class="k-line" d="M259 245 H269"/>
+  <rect class="k-box" x="269" y="110" width="166" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="352" y="129">etcd/server</text>
+  <rect class="k-box" x="269" y="150" width="166" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="352" y="169">etcd/peer</text>
+  <rect class="k-box" x="269" y="190" width="166" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="352" y="209">etcd/healthcheck-client</text>
+  <rect class="k-box" x="269" y="230" width="166" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="352" y="249">apiserver-etcd-client</text>
+
+  <rect class="k-svc" x="450" y="32" width="150" height="52" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="525" y="54">front-proxy CA</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="525" y="73">front-proxy-ca.*</text>
+  <path class="k-line" d="M464 84 V125"/>
+  <path class="k-line" d="M464 125 H474"/>
+  <rect class="k-box" x="474" y="110" width="126" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="537" y="129">front-proxy-client</text>
+  <text class="k-t-sm k-t-c" x="525" y="162">for aggregated APIs</text>
+  <text class="k-t-sm k-t-c" x="525" y="178">(metrics-server ...)</text>
+
+  <rect class="k-pod-new" x="615" y="32" width="95" height="52" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="662" y="54">SA keys</text>
+  <text class="k-t-sm k-t-c" x="662" y="73">not a CA</text>
+  <rect class="k-box" x="615" y="110" width="95" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="662" y="129">sa.key</text>
+  <rect class="k-box" x="615" y="150" width="95" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="662" y="169">sa.pub</text>
+  <text class="k-t-sm k-t-c" x="662" y="202">token signing</text>
+
+  <text class="k-t-sm k-t-c" x="360" y="328">CAs are valid for 10 years. Leaf certificates are valid for 1 year by default; kubeadm upgrade renews them.</text>
+</svg>
+<figcaption>Three separate CAs keep trust domains apart: a certificate signed by the etcd CA cannot be used to talk to the API server, and vice versa. The service account key pair signs ServiceAccount tokens and is not a CA.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>File</th><th>Used by</th></tr></thead>
+  <tbody>
+    <tr><td><code>/etc/kubernetes/admin.conf</code></td><td>Cluster administrators. Its identity is in the <code>kubeadm:cluster-admins</code> group, bound to <code>cluster-admin</code> through RBAC (since v1.29).</td></tr>
+    <tr><td><code>/etc/kubernetes/super-admin.conf</code></td><td>Break-glass access in the <code>system:masters</code> group, which bypasses RBAC entirely. Keep it off the node in a safe place for emergencies.</td></tr>
+    <tr><td><code>/etc/kubernetes/controller-manager.conf</code>, <code>scheduler.conf</code></td><td>The controller manager and scheduler.</td></tr>
+    <tr><td><code>/etc/kubernetes/kubelet.conf</code></td><td>The kubelet; points at the rotating client certificate in <code>/var/lib/kubelet/pki</code>.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="cert-expiry">Checking and renewing certificates</h3>
+
+<pre class="shell"><code># On a control plane node: expiry of every kubeadm-managed certificate
+sudo kubeadm certs check-expiration</code></pre>
+
+<pre class="output"><code>CERTIFICATE                EXPIRES                  RESIDUAL TIME   CERTIFICATE AUTHORITY   EXTERNALLY MANAGED
+admin.conf                 Oct 02, 2027 08:14 UTC   291d            ca                      no
+apiserver                  Oct 02, 2027 08:14 UTC   291d            ca                      no
+apiserver-etcd-client      Oct 02, 2027 08:14 UTC   291d            etcd-ca                 no
+apiserver-kubelet-client   Oct 02, 2027 08:14 UTC   291d            ca                      no
+controller-manager.conf    Oct 02, 2027 08:14 UTC   291d            ca                      no
+etcd-healthcheck-client    Oct 02, 2027 08:14 UTC   291d            etcd-ca                 no
+etcd-peer                  Oct 02, 2027 08:14 UTC   291d            etcd-ca                 no
+etcd-server                Oct 02, 2027 08:14 UTC   291d            etcd-ca                 no
+front-proxy-client         Oct 02, 2027 08:14 UTC   291d            front-proxy-ca          no
+scheduler.conf             Oct 02, 2027 08:14 UTC   291d            ca                      no
+super-admin.conf           Oct 02, 2027 08:14 UTC   291d            ca                      no
+
+CERTIFICATE AUTHORITY   EXPIRES                  RESIDUAL TIME   EXTERNALLY MANAGED
+ca                      Sep 29, 2035 08:14 UTC   8y              no
+etcd-ca                 Sep 29, 2035 08:14 UTC   8y              no
+front-proxy-ca          Sep 29, 2035 08:14 UTC   8y              no</code></pre>
+
+<p>Every <code>kubeadm upgrade</code> renews these leaf certificates automatically, so a cluster upgraded at least once a year never sees them expire. If you do not upgrade that often, renew manually:</p>
+
+<pre class="shell"><code># Renew every leaf certificate signed by the kubeadm CAs (on each control plane node)
+sudo kubeadm certs renew all
+
+# Control plane components only read certificates at start: restart the static Pods
+sudo mkdir -p /etc/kubernetes/manifests-stopped
+sudo mv /etc/kubernetes/manifests/*.yaml /etc/kubernetes/manifests-stopped/
+sleep 20
+sudo mv /etc/kubernetes/manifests-stopped/*.yaml /etc/kubernetes/manifests/
+
+# admin.conf was re-issued too; refresh your own kubeconfig from it
+sudo cp /etc/kubernetes/admin.conf ~/.kube/config
+sudo chown $(id -u):$(id -g) ~/.kube/config
+
+# Inspect any certificate directly
+sudo openssl x509 -noout -subject -issuer -enddate -in /etc/kubernetes/pki/apiserver.crt</code></pre>
+
+<h3 id="kubelet-certs">Kubelet certificate rotation</h3>
+
+<p>The kubelet's <strong>client</strong> certificate (how it authenticates to the API server) rotates automatically: with <code>rotateCertificates: true</code> in the kubelet configuration (the kubeadm default), the kubelet requests a new certificate through a CertificateSigningRequest as expiry approaches, the controller manager approves and signs it, and <code>/var/lib/kubelet/pki/kubelet-client-current.pem</code> is updated to point at the new one.</p>
+
+<p>The kubelet's <strong>serving</strong> certificate (presented when the API server or metrics-server connects to the kubelet on port 10250) is self-signed by default. With <code>serverTLSBootstrap: true</code> the kubelet requests a properly signed one instead, but those CSRs are <em>not</em> approved automatically:</p>
+
+<pre class="shell"><code># Pending serving-certificate requests from kubelets
+kubectl get csr
+
+# Approve one after checking that the node name and IPs are what you expect
+kubectl certificate approve csr-7xk2p
+
+# On a node: when does the kubelet's client certificate expire?
+sudo openssl x509 -noout -enddate -in /var/lib/kubelet/pki/kubelet-client-current.pem</code></pre>
+
+<div class="callout danger">
+  <strong>Expired certificates take the cluster down</strong>
+  <p>If the API server's certificates expire, every client gets <code>x509: certificate has expired or is not yet valid</code>, including the controllers and kubelets, and the cluster stops being manageable. Put a monitoring alert on certificate expiry (for example from the API server's <code>apiserver_client_certificate_expiration_seconds</code> metric or a blackbox probe) at least 30 days ahead. Managed services rotate control plane certificates for you.</p>
+</div>
+
+<h2 id="deprecations">API deprecations and removals</h2>
+
+<p>Kubernetes APIs evolve through alpha, beta and stable (GA) versions. Old versions are deprecated and, for alpha and beta, eventually <strong>removed</strong>. After a removal, the API server no longer serves that <code>apiVersion</code>: manifests, Helm charts and tools that still use it fail with <code>no matches for kind</code>. Objects already stored are not lost, because etcd stores them in a version the server still understands, but nothing can create or update them through the old version.</p>
+
+<h3 id="deprecation-policy">The deprecation policy</h3>
+
+<ul>
+  <li><strong>GA (v1)</strong> versions are not removed within a major version of Kubernetes.</li>
+  <li><strong>Beta</strong> versions must be served for at least 9 months or 3 minor releases (whichever is longer) after they are deprecated. Since v1.24, new beta APIs are also off by default.</li>
+  <li><strong>Alpha</strong> versions can change or disappear in any release and are off by default.</li>
+  <li>The API server sends a warning when you use a deprecated version, and kubectl prints it: <code>Warning: batch/v1beta1 CronJob is deprecated in v1.21+, unavailable in v1.25+; use batch/v1 CronJob</code>.</li>
+</ul>
+
+<table>
+  <thead><tr><th>Removed API</th><th>Removed in</th><th>Replacement</th></tr></thead>
+  <tbody>
+    <tr><td><code>extensions/v1beta1</code> Deployment, DaemonSet, ReplicaSet</td><td>v1.16</td><td><code>apps/v1</code></td></tr>
+    <tr><td><code>extensions/v1beta1</code> and <code>networking.k8s.io/v1beta1</code> Ingress</td><td>v1.22</td><td><code>networking.k8s.io/v1</code> (note the changed <code>backend</code> fields and required <code>pathType</code>)</td></tr>
+    <tr><td><code>apiextensions.k8s.io/v1beta1</code> CustomResourceDefinition</td><td>v1.22</td><td><code>apiextensions.k8s.io/v1</code> (structural schema required)</td></tr>
+    <tr><td><code>batch/v1beta1</code> CronJob</td><td>v1.25</td><td><code>batch/v1</code></td></tr>
+    <tr><td><code>policy/v1beta1</code> PodDisruptionBudget</td><td>v1.25</td><td><code>policy/v1</code></td></tr>
+    <tr><td><code>policy/v1beta1</code> PodSecurityPolicy</td><td>v1.25</td><td>No replacement API: Pod Security Admission or a policy engine (see <a href="19-pod-security.html">module 19</a>)</td></tr>
+    <tr><td><code>autoscaling/v2beta2</code> HorizontalPodAutoscaler</td><td>v1.26</td><td><code>autoscaling/v2</code></td></tr>
+    <tr><td><code>flowcontrol.apiserver.k8s.io/v1beta3</code></td><td>v1.32</td><td><code>flowcontrol.apiserver.k8s.io/v1</code></td></tr>
+  </tbody>
+</table>
+
+<p>Always read the "Deprecated API migration guide" in the Kubernetes documentation for the version you are moving to; it lists every removal and the field changes needed.</p>
+
+<h3 id="find-deprecated">Finding deprecated API usage</h3>
+
+<p>The API server counts every request to a deprecated API in a metric, labelled with the group, version, resource and the release it will be removed in. It tells you what is <em>calling</em> deprecated APIs right now, including controllers and CI jobs you may have forgotten about.</p>
+
+<pre class="shell"><code># Requests to deprecated APIs since this API server started
+kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis
+
+# Audit logs, if enabled, also record who made each request:
+# look for the annotation "k8s.io/deprecated": "true"</code></pre>
+
+<pre class="output"><code># HELP apiserver_requested_deprecated_apis [STABLE] Gauge of deprecated APIs that have been requested, broken out by API group, version, resource, subresource, and removed_release.
+# TYPE apiserver_requested_deprecated_apis gauge
+apiserver_requested_deprecated_apis{group="flowcontrol.apiserver.k8s.io",removed_release="1.32",resource="flowschemas",subresource="",version="v1beta3"} 1</code></pre>
+
+<p>(Sample from a v1.31 cluster. An empty result means nothing has requested a deprecated API since the API server last restarted.)</p>
+
+<p>The metric only sees live traffic. To check manifests in Git and Helm releases before they are applied, use a static scanner:</p>
+
+<pre class="shell"><code># pluto (Fairwinds): scan files, Helm releases and live objects against a target version
+pluto detect-files -d ./manifests --target-versions k8s=v1.36.0
+pluto detect-helm -o wide
+pluto detect-api-resources -o wide
+
+# kubent (kube-no-trouble): scan the live cluster
+kubent
+
+# kubectl-convert plugin: rewrite a manifest to a newer API version
+kubectl convert -f old-ingress.yaml --output-version networking.k8s.io/v1 &gt; ingress.yaml
+
+# Ask the API server whether a manifest still applies, without changing anything
+kubectl apply --dry-run=server -f old-ingress.yaml</code></pre>
+
+<div class="callout tip">
+  <strong>Install the tools</strong>
+  <p><code>kubectl convert</code> is a separate plugin (install it from the Kubernetes release downloads or with <code>kubectl krew install convert</code>). pluto and kubent are standalone binaries; check that the version you install knows about the Kubernetes release you are targeting, because their removal lists are built in.</p>
+</div>
+
+<h2 id="velero">Application backups with Velero</h2>
+
+<p>An etcd snapshot is all-or-nothing: you can only roll the <em>whole</em> cluster back in time, and it does not include the data inside PersistentVolumes. <strong>Velero</strong> works at the API level instead: it exports chosen resources (by namespace, label or type) to object storage, snapshots their volumes, and can restore them into the same or a different cluster.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>etcd snapshot</h4>
+    <p>Whole cluster state, point in time. Fast and complete for disaster recovery of the control plane. No volume data. Restore replaces everything. Self-managed clusters only.</p>
+  </div>
+  <div class="panel">
+    <h4>Velero backup</h4>
+    <p>Selected namespaces or resources, plus volume data via CSI snapshots or file-system backup. Restore selectively, into another namespace or another cluster. Works on managed clusters too.</p>
+  </div>
+</div>
+
+<h3 id="velero-install">Install</h3>
+
+<pre class="shell"><code># Install the velero CLI on your workstation (for example with Homebrew)
+brew install velero
+
+# Install the server components; the plugin version must match your Velero release
+velero install \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.13.0 \
+  --bucket acme-velero-backups \
+  --secret-file ./credentials-velero \
+  --backup-location-config region=eu-west-1 \
+  --snapshot-location-config region=eu-west-1 \
+  --use-node-agent
+
+# Is the backup storage location reachable?
+velero backup-location get</code></pre>
+
+<p><code>--use-node-agent</code> deploys a DaemonSet that can copy volume contents at file level (with Kopia) for storage that has no snapshot support. Check the Velero compatibility matrix for the plugin version matching your Velero and Kubernetes versions.</p>
+
+<h3 id="velero-backup">Back up and schedule</h3>
+
+<pre class="shell"><code># One-off backup of the shop namespace, waiting for it to finish
+velero backup create shop-20261214 --include-namespaces shop --wait
+
+# What was backed up, and any warnings
+velero backup describe shop-20261214 --details
+velero backup logs shop-20261214
+
+# Nightly at 02:00, keep each backup for 30 days
+velero schedule create shop-nightly --schedule="0 2 * * *" --include-namespaces shop --ttl 720h
+
+# List backups (scheduled ones are named after the schedule plus a timestamp)
+velero backup get</code></pre>
+
+<pre class="output"><code>NAME                          STATUS      ERRORS   WARNINGS   CREATED                         EXPIRES   STORAGE LOCATION   SELECTOR
+shop-20261214                 Completed   0        0          2026-12-14 10:02:11 +0000 UTC   29d       default            &lt;none&gt;
+shop-nightly-20261214020012   Completed   0        1          2026-12-14 02:00:12 +0000 UTC   29d       default            &lt;none&gt;</code></pre>
+
+<h3 id="velero-restore">Restore and migrate</h3>
+
+<pre class="shell"><code># Restore into the original namespace (existing objects are skipped, not overwritten)
+velero restore create --from-backup shop-20261214
+
+# Restore a copy into a different namespace, for example to inspect old data
+velero restore create shop-inspect --from-backup shop-20261214 --namespace-mappings shop:shop-restored
+
+# Progress and any warnings
+velero restore describe shop-inspect
+velero restore get</code></pre>
+
+<p><strong>Migrating to another cluster</strong> uses the same mechanism: install Velero on the new cluster pointing at the same bucket (ideally with the backup location set to read-only there), wait for the backups to appear in <code>velero backup get</code>, then run <code>velero restore create</code>. Volume snapshots can only be restored where the storage provider can reach them, typically the same cloud region; file-system backups are portable.</p>
+
+<div class="callout warn">
+  <strong>A backup you have never restored is a hope, not a backup</strong>
+  <p>Schedule regular restore drills into a scratch namespace or cluster and check that the application actually works with the restored data. Databases usually need application-consistent backups (pre-backup hooks that flush or lock, or the database's own dump tools) rather than a crash-consistent volume snapshot.</p>
+</div>
+
+<h2 id="ha">Control plane high availability</h2>
+
+<p>A single control plane node is a single point of failure for managing the cluster (workloads keep running, but nothing can be changed or rescheduled). Production kubeadm clusters run three or five control plane nodes behind a load balancer, as covered in <a href="02-architecture.html">module 02</a> and <a href="03-cluster-setup.html">module 03</a>.</p>
+
+<ul>
+  <li><strong>Load balancer.</strong> Every kubelet, controller and user talks to the API through one stable address, set with <code>--control-plane-endpoint</code> at <code>kubeadm init</code>. Options: a cloud load balancer, HAProxy with keepalived, or kube-vip. It forwards TCP 6443 to every healthy API server (health check <code>/readyz</code>).</li>
+  <li><strong>Stacked etcd</strong> (the kubeadm default) runs one etcd member on each control plane node: fewer machines, but losing a node loses an etcd member too. <strong>External etcd</strong> runs etcd on dedicated machines: more to operate, but failures are decoupled.</li>
+  <li><strong>Quorum.</strong> etcd needs a majority of members to accept writes. Always use an odd number.</li>
+  <li><strong>Scheduler and controller manager</strong> run on every control plane node but use leader election, so only one instance of each is active at a time.</li>
+</ul>
+
+<table>
+  <thead><tr><th>etcd members</th><th>Majority needed</th><th>Failures tolerated</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>1</td><td>0</td></tr>
+    <tr><td>3</td><td>2</td><td>1</td></tr>
+    <tr><td>4</td><td>3</td><td>1 (no better than 3)</td></tr>
+    <tr><td>5</td><td>3</td><td>2</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Which instance currently leads the scheduler and controller manager
+kubectl get lease -n kube-system kube-scheduler kube-controller-manager
+
+# Which endpoint does your kubeconfig use? It should be the load balancer, not one node
+kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}{"\n"}'</code></pre>
+
+<h2 id="capacity">Capacity planning and node sizing</h2>
+
+<p>Capacity planning in Kubernetes is about <strong>requests</strong>, not usage: the scheduler places Pods by what they request, so a cluster is "full" when requests fill the allocatable space, even if CPUs are idle.</p>
+
+<h3 id="allocatable">Allocatable versus capacity</h3>
+
+<p>Not all of a node is available to Pods. The kubelet subtracts reservations for the operating system and Kubernetes daemons, plus the eviction threshold:</p>
+
+<p><code>allocatable = capacity - kube-reserved - system-reserved - eviction threshold</code></p>
+
+<pre class="shell"><code># Capacity, allocatable and how much is already requested
+kubectl describe node worker-1 | grep -A 6 -E "^Capacity|^Allocatable|Allocated resources"
+
+# Requested CPU and memory per node, at a glance
+kubectl get nodes -o custom-columns=NAME:.metadata.name,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory,PODS:.status.allocatable.pods</code></pre>
+
+<h3 id="sizing">Choosing node sizes</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Fewer, larger nodes</h4>
+    <p>Less per-node overhead (DaemonSets, reservations), better bin packing for large Pods, fewer machines to patch. But each node failure or drain moves a large share of the workload, and the per-node Pod limit (110 by default) can bind before CPU or memory does.</p>
+  </div>
+  <div class="panel">
+    <h4>More, smaller nodes</h4>
+    <p>Smaller blast radius, smoother rolling upgrades and finer autoscaling steps. But more overhead per node, more IP addresses, more load on the control plane, and large Pods may not fit at all.</p>
+  </div>
+</div>
+
+<ul>
+  <li><strong>Plan headroom for maintenance.</strong> To drain one node at a time, the rest must absorb its Pods: keep at least one node's worth of free requested capacity per pool (N+1), more if you surge-upgrade in batches.</li>
+  <li><strong>Respect the scalability limits.</strong> Kubernetes is tested up to 5,000 nodes, 150,000 Pods in total and 110 Pods per node. Long before that, size the control plane: API server memory grows with the number of objects, and etcd needs fast, dedicated SSDs (its fsync latency directly limits write throughput).</li>
+  <li><strong>Measure, then set requests.</strong> Over-requesting wastes nodes; under-requesting causes evictions and noisy neighbours. Use metrics (see <a href="20-observability.html">module 20</a>) and VPA recommendations to set requests from real usage, and quotas (see <a href="14-resources.html">module 14</a>) to keep teams honest.</li>
+  <li><strong>Separate pools by workload shape.</strong> GPU, memory-heavy, spot or system workloads in their own node pools with taints, so they can be sized and scaled independently (see <a href="15-scheduling.html">module 15</a>).</li>
+</ul>
+
+<h2 id="day2">Day-2 checklist</h2>
+
+<table>
+  <thead><tr><th>How often</th><th>Task</th></tr></thead>
+  <tbody>
+    <tr><td>Continuously</td><td>Alerts on node NotReady, etcd health and DB size, API server error rate and latency, certificate expiry, failed backups, PDBs with zero allowed disruptions.</td></tr>
+    <tr><td>Daily</td><td>Automated etcd snapshot copied off-site; Velero schedules for application namespaces; check that the last backup succeeded.</td></tr>
+    <tr><td>Weekly</td><td>Review warning events and evictions; prune unused images and failed Pods; check node OS security updates.</td></tr>
+    <tr><td>Monthly</td><td>Apply Kubernetes patch releases; review capacity and requests versus usage; rotate bootstrap tokens and remove stale ones; review RBAC bindings.</td></tr>
+    <tr><td>Every minor release (roughly 3 to 4 months)</td><td>Scan for deprecated APIs, upgrade staging then production one minor version, upgrade add-ons, update kubectl in CI.</td></tr>
+    <tr><td>Quarterly</td><td>Restore drill: rebuild from etcd snapshot and Velero backup in a scratch environment and time it.</td></tr>
+    <tr><td>Yearly at the latest</td><td>Confirm certificates were renewed (they are if you upgraded); review CA expiry and plan CA rotation well before year 10.</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+  <h2 id="lab">Lab: maintenance, etcd backup and certificate checks on kind</h2>
+  <p class="lab-goal">Goal: drain a worker while a PodDisruptionBudget protects an app, take and verify an etcd snapshot from inside the control plane node, check certificate expiry with kubeadm and look for deprecated API usage. You need Docker and kind (see <a href="03-cluster-setup.html">module 03</a>). kind nodes are containers built with kubeadm, so the kubeadm layout is all there.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster with one control plane node and two workers:</p>
+<pre class="yaml" data-file="kind-admin.yaml"><code>kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker</code></pre>
+<pre class="shell"><code>kind create cluster --name admin --config kind-admin.yaml
+kubectl get nodes</code></pre>
+    </li>
+    <li>
+      <p>Deploy an app with four replicas and a budget that keeps at least three available:</p>
+<pre class="shell"><code>kubectl create deployment web --image=nginx:1.27 --replicas=4
+kubectl create poddisruptionbudget web-pdb --selector=app=web --min-available=3
+kubectl rollout status deploy/web
+# Note which worker each Pod runs on, and the allowed disruptions
+kubectl get pods -l app=web -o wide
+kubectl get pdb web-pdb</code></pre>
+    </li>
+    <li>
+      <p>Drain the first worker in one terminal while watching the Pods in another. The drain evicts one Pod, then retries the next until its replacement is Ready:</p>
+<pre class="shell"><code># Terminal 2
+kubectl get pods -l app=web -o wide --watch
+
+# Terminal 1
+kubectl drain admin-worker --ignore-daemonsets --delete-emptydir-data
+kubectl get nodes</code></pre>
+      <p>You should see <code>Cannot evict pod as it would violate the pod's disruption budget</code> at least once (if both Pods on that node can go at once, try <code>--min-available=4</code> with five replicas). The node shows <code>Ready,SchedulingDisabled</code>.</p>
+    </li>
+    <li>
+      <p>Bring the node back. The Pods stay where they are; only new Pods use the node:</p>
+<pre class="shell"><code>kubectl uncordon admin-worker
+kubectl get pods -l app=web -o wide
+# Optional: spread them again with a rolling restart
+kubectl rollout restart deploy/web</code></pre>
+    </li>
+    <li>
+      <p>Take an etcd snapshot using <code>etcdctl</code> inside the etcd static Pod. It is written to <code>/var/lib/etcd</code> because that is the host directory mounted into the Pod:</p>
+<pre class="shell"><code>kubectl -n kube-system exec etcd-admin-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /var/lib/etcd/lab-snapshot.db
+
+# Health of the member while you are there
+kubectl -n kube-system exec etcd-admin-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  endpoint status -w table</code></pre>
+    </li>
+    <li>
+      <p>Verify the snapshot offline with <code>etcdutl</code> and copy it off the "node" (the kind container) to your machine, then remove it from the data directory:</p>
+<pre class="shell"><code>kubectl -n kube-system exec etcd-admin-control-plane -- etcdutl snapshot status /var/lib/etcd/lab-snapshot.db -w table
+docker cp admin-control-plane:/var/lib/etcd/lab-snapshot.db ./lab-snapshot.db
+ls -lh lab-snapshot.db
+docker exec admin-control-plane rm /var/lib/etcd/lab-snapshot.db</code></pre>
+      <div class="callout tip">
+        <strong>The crictl way</strong>
+        <p>On a real node where the API server might be down, you would use the runtime directly: <code>docker exec admin-control-plane crictl ps --name etcd</code> to get the container ID, then <code>docker exec admin-control-plane crictl exec CONTAINER_ID etcdctl ...</code> with the same flags.</p>
+      </div>
+    </li>
+    <li>
+      <p>Look around the control plane node the way you would on a kubeadm machine:</p>
+<pre class="shell"><code># Static Pod manifests and the PKI
+docker exec admin-control-plane ls /etc/kubernetes/manifests /etc/kubernetes/pki /etc/kubernetes/pki/etcd
+
+# Certificate expiry as kubeadm sees it
+docker exec admin-control-plane kubeadm certs check-expiration
+
+# The kubelet's rotating client certificate
+docker exec admin-control-plane openssl x509 -noout -enddate -in /var/lib/kubelet/pki/kubelet-client-current.pem</code></pre>
+    </li>
+    <li>
+      <p>Check for deprecated API usage, and see what happens when you apply a manifest that uses a removed API:</p>
+<pre class="shell"><code># Live requests to deprecated APIs (often empty on a fresh cluster, which is good)
+kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis</code></pre>
+<pre class="yaml" data-file="old-ingress.yaml"><code>apiVersion: extensions/v1beta1
+kind: Ingress
+metadata:
+  name: web
+spec:
+  backend:
+    serviceName: web
+    servicePort: 80</code></pre>
+<pre class="shell"><code>kubectl apply --dry-run=server -f old-ingress.yaml</code></pre>
+<pre class="output"><code>error: resource mapping not found for name: "web" namespace: "" from "old-ingress.yaml": no matches for kind "Ingress" in version "extensions/v1beta1"
+ensure CRDs are installed first</code></pre>
+      <p>Rewrite it for <code>networking.k8s.io/v1</code> (a <code>defaultBackend</code> with <code>service.name</code> and <code>service.port.number</code>) and the dry run succeeds. If you have pluto installed, <code>pluto detect-files -d .</code> flags the old file too.</p>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name admin
+rm -f lab-snapshot.db</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl version</code></td><td>Client and API server versions.</td></tr>
+    <tr><td><code>kubectl get nodes -o wide</code></td><td>Node status, kubelet version and runtime.</td></tr>
+    <tr><td><code>apt-cache madison kubeadm</code></td><td>Available kubeadm package versions in the configured repository.</td></tr>
+    <tr><td><code>sudo kubeadm upgrade plan</code></td><td>Health checks and available upgrade targets.</td></tr>
+    <tr><td><code>sudo kubeadm upgrade apply v1.36.1</code></td><td>Upgrade the control plane on the first control plane node.</td></tr>
+    <tr><td><code>sudo kubeadm upgrade node</code></td><td>Upgrade other control plane nodes and worker kubelet config.</td></tr>
+    <tr><td><code>sudo systemctl restart kubelet</code></td><td>Restart the kubelet after upgrading its package.</td></tr>
+    <tr><td><code>kubectl cordon worker-1</code></td><td>Stop new Pods from being scheduled on a node.</td></tr>
+    <tr><td><code>kubectl drain worker-1 --ignore-daemonsets --delete-emptydir-data</code></td><td>Evict all Pods from a node, respecting PDBs.</td></tr>
+    <tr><td><code>kubectl uncordon worker-1</code></td><td>Make a node schedulable again.</td></tr>
+    <tr><td><code>kubectl get pdb -A</code></td><td>PodDisruptionBudgets and their allowed disruptions.</td></tr>
+    <tr><td><code>sudo kubeadm token create --print-join-command</code></td><td>Generate a join command for a new node.</td></tr>
+    <tr><td><code>kubectl delete node worker-3</code></td><td>Remove a node object after draining it.</td></tr>
+    <tr><td><code>sudo kubeadm reset</code></td><td>Undo kubeadm init or join on a machine.</td></tr>
+    <tr><td><code>sudo -E etcdctl endpoint health</code></td><td>Check an etcd member is healthy.</td></tr>
+    <tr><td><code>sudo -E etcdctl endpoint status --cluster -w table</code></td><td>Leader, DB size and raft index of all members.</td></tr>
+    <tr><td><code>sudo -E etcdctl snapshot save /var/backups/etcd/snap.db</code></td><td>Take a consistent etcd snapshot.</td></tr>
+    <tr><td><code>sudo etcdutl snapshot status /var/backups/etcd/snap.db -w table</code></td><td>Verify a snapshot offline.</td></tr>
+    <tr><td><code>sudo etcdutl snapshot restore snap.db --data-dir /var/lib/etcd-restore</code></td><td>Restore a snapshot into a new data directory.</td></tr>
+    <tr><td><code>sudo kubeadm certs check-expiration</code></td><td>Expiry dates of all kubeadm-managed certificates.</td></tr>
+    <tr><td><code>sudo kubeadm certs renew all</code></td><td>Renew every leaf certificate (then restart the control plane).</td></tr>
+    <tr><td><code>kubectl get csr</code></td><td>List certificate signing requests, such as kubelet serving certs.</td></tr>
+    <tr><td><code>kubectl certificate approve csr-7xk2p</code></td><td>Approve a pending CSR.</td></tr>
+    <tr><td><code>kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis</code></td><td>Find live use of deprecated APIs.</td></tr>
+    <tr><td><code>pluto detect-files -d ./manifests</code></td><td>Scan manifests for deprecated and removed APIs.</td></tr>
+    <tr><td><code>kubectl convert -f old.yaml --output-version networking.k8s.io/v1</code></td><td>Rewrite a manifest to a newer API version (plugin).</td></tr>
+    <tr><td><code>velero backup create shop-20261214 --include-namespaces shop --wait</code></td><td>Back up one namespace with Velero.</td></tr>
+    <tr><td><code>velero schedule create shop-nightly --schedule="0 2 * * *" --include-namespaces shop</code></td><td>Schedule recurring Velero backups.</td></tr>
+    <tr><td><code>velero restore create --from-backup shop-20261214 --namespace-mappings shop:shop-restored</code></td><td>Restore a backup into a different namespace.</td></tr>
+    <tr><td><code>az aks nodepool upgrade --resource-group rg-prod --cluster-name prod --name general --kubernetes-version 1.36.1</code></td><td>Upgrade an AKS node pool.</td></tr>
+    <tr><td><code>gcloud container clusters upgrade prod --region europe-west1 --master --cluster-version 1.36</code></td><td>Upgrade a GKE control plane.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Your API servers run v1.36. Which kubelet versions are supported, and may you upgrade a kubelet to v1.37 before the control plane?</summary>
+  <p>Kubelets from v1.33 to v1.36 (up to three minor versions older, for Kubernetes v1.28 and later). A kubelet may never be newer than the API server, so v1.37 kubelets must wait until the control plane runs v1.37. That is why the control plane is always upgraded first.</p>
+</details>
+
+<details class="quiz">
+  <summary>You have three control plane nodes. On how many do you run kubeadm upgrade apply, and what do you run on the others?</summary>
+  <p><code>kubeadm upgrade apply</code> runs on exactly one control plane node; it upgrades that node and the cluster-wide add-ons and configuration. The other control plane nodes, and every worker, run <code>kubeadm upgrade node</code> after upgrading their kubeadm package. The kubelet and kubectl packages are upgraded separately on every node.</p>
+</details>
+
+<details class="quiz">
+  <summary>kubectl drain has been printing "Cannot evict pod as it would violate the pod's disruption budget" for ten minutes. What do you check?</summary>
+  <p>The PDB and the workload: <code>kubectl get pdb -A</code>. If ALLOWED DISRUPTIONS stays at 0, either replacement Pods are not becoming Ready (Pending for lack of capacity, failing probes), or the budget can never be satisfied (for example <code>minAvailable</code> equal to the replica count, or a single replica with <code>minAvailable: 1</code>). Fix the capacity or the budget, or temporarily scale the workload up.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why restore an etcd snapshot into a new data directory and change the hostPath, instead of restoring over /var/lib/etcd?</summary>
+  <p><code>etcdutl snapshot restore</code> refuses to write into an existing data directory, and keeping the old directory intact means you can go back if the restore turns out to be wrong. Changing only the <code>hostPath</code> of the <code>etcd-data</code> volume in the static Pod manifest is the smallest edit that points etcd at the restored data.</p>
+</details>
+
+<details class="quiz">
+  <summary>A team's CI pipeline started failing after an upgrade with "no matches for kind CronJob in version batch/v1beta1". What happened, and how could you have caught it earlier?</summary>
+  <p>The <code>batch/v1beta1</code> CronJob API was removed (in v1.25); manifests must use <code>batch/v1</code>. Before upgrading, check the <code>apiserver_requested_deprecated_apis</code> metric for live use, scan manifests and Helm releases with pluto or kubent, read the deprecated API migration guide, and watch for kubectl deprecation warnings in CI logs.</p>
+</details>
+
+<details class="quiz">
+  <summary>When would you reach for Velero rather than an etcd snapshot?</summary>
+  <p>When you need to restore one namespace or application rather than the whole cluster, when you need the data inside PersistentVolumes, when migrating workloads to another cluster, or on a managed cluster where you have no access to etcd. etcd snapshots are for recovering the entire control plane state of a self-managed cluster.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>The API server sets the pace: upgrade it first, one minor version at a time; kubelets may lag by up to three minor versions but never lead.</li>
+  <li>kubeadm upgrades: switch the pkgs.k8s.io repository, upgrade kubeadm, <code>upgrade apply</code> on one control plane node, <code>upgrade node</code> everywhere else, then drain, upgrade the kubelet and uncordon node by node.</li>
+  <li>Drain uses the Eviction API, which honours PodDisruptionBudgets; a budget that allows zero disruptions blocks all maintenance.</li>
+  <li>Snapshot etcd regularly with <code>etcdctl snapshot save</code>, verify with <code>etcdutl snapshot status</code>, store it off-node and encrypted, and practise restores.</li>
+  <li>Leaf certificates last one year and are renewed by every kubeadm upgrade; monitor expiry anyway.</li>
+  <li>Find deprecated API usage before upgrading with the API server metric and static scanners, and use Velero for namespace-level and volume backups.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

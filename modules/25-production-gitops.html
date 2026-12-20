@@ -1,0 +1,1465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Production practices and GitOps | Kubernetes | Field Guide</title>
+<meta name="description" content="Running Kubernetes in production: GitOps with Argo CD and Flux, CI pipelines, environment promotion, canary releases with Argo Rollouts, multi-tenancy, reliability, cost, backup, upgrades, service meshes and a go-live checklist.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="production-gitops">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">25</p>
+  <h1>Production practices and GitOps</h1>
+  <p class="plate-lede">Deploy from Git with Argo CD or Flux, ship changes gradually with canaries, share clusters safely between teams, control cost, survive failures and go live with a checklist instead of hope.</p>
+</header>
+
+<p class="lede">Everything in the previous modules works on a laptop. Production adds people, money and consequences: many teams sharing clusters, changes several times a day, auditors asking who changed what, a cloud bill, and an outage that costs real revenue. This module is about the practices that keep all of that under control, with GitOps at the centre.</p>
+
+<h2 id="what-changes">What changes in production</h2>
+
+<table>
+  <thead><tr><th>Concern</th><th>On a practice cluster</th><th>In production</th></tr></thead>
+  <tbody>
+    <tr><td>How changes arrive</td><td><code>kubectl apply</code> from your laptop</td><td>Reviewed pull requests, applied by an automated agent; nobody needs write access to the cluster</td></tr>
+    <tr><td>Releases</td><td>Replace and hope</td><td>Rolling, canary or blue-green with automatic rollback on bad metrics</td></tr>
+    <tr><td>Users of the cluster</td><td>You</td><td>Many teams, each isolated with namespaces, RBAC, quotas and network policies</td></tr>
+    <tr><td>Failures</td><td>Recreate the cluster</td><td>Spread across zones, disruption budgets, backups, tested restores</td></tr>
+    <tr><td>Cost</td><td>Free</td><td>Requests drive node count; right-sizing and autoscaling are a weekly job</td></tr>
+    <tr><td>Knowing it works</td><td><code>kubectl get pods</code></td><td>SLOs, alerts on symptoms, dashboards, traces, on-call</td></tr>
+    <tr><td>Change over time</td><td>Never upgraded</td><td>Kubernetes minor versions every few months, add-ons constantly</td></tr>
+  </tbody>
+</table>
+
+<h2 id="gitops">GitOps</h2>
+
+<p><strong>GitOps</strong> means Git is the single source of truth for what should run, and an agent inside the cluster continuously makes the cluster match Git. The OpenGitOps project defines four principles:</p>
+
+<ol class="steps">
+  <li><strong>Declarative.</strong> The whole desired state is expressed as data (Kubernetes manifests, Helm values, Kustomize overlays), not as scripts of commands.</li>
+  <li><strong>Versioned and immutable.</strong> That state lives in Git, so every change has an author, a review, a timestamp and can be reverted.</li>
+  <li><strong>Pulled automatically.</strong> Agents in the cluster fetch the desired state themselves; nothing outside pushes into the cluster.</li>
+  <li><strong>Continuously reconciled.</strong> Agents compare actual and desired state all the time and correct drift, exactly like a Kubernetes controller (module <a href="24-extending.html">24</a>), but with Git as the input.</li>
+</ol>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">The GitOps loop, from commit to self-healing</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="go-loop-title">
+  <title id="go-loop-title">A commit flows through CI, the registry and the config repository to Argo CD, which syncs the cluster and reverts a manual change</title>
+  <g data-hl="1">
+    <rect class="k-box" x="20" y="30" width="130" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="85" y="54">developer</text>
+    <text class="k-t-sm k-t-c" x="85" y="74">git push</text>
+  </g>
+  <path class="k-line" d="M85 86 V128" marker-end="url(#k-arrow)" data-show="1-"/>
+  <g data-hl="1">
+    <rect class="k-store" x="20" y="130" width="130" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="85" y="154">app repo</text>
+    <text class="k-t-sm k-t-c" x="85" y="174">code + Dockerfile</text>
+  </g>
+  <path class="k-line" d="M150 158 H198" marker-end="url(#k-arrow)" data-show="2-"/>
+  <g data-hl="2">
+    <rect class="k-cp" x="200" y="130" width="150" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="275" y="154">CI pipeline</text>
+    <text class="k-t-sm k-t-c" x="275" y="174">build, test, scan, sign</text>
+  </g>
+  <path class="k-line" d="M275 130 V88" marker-end="url(#k-arrow)" data-show="2-"/>
+  <g data-hl="2">
+    <rect class="k-store" x="200" y="30" width="150" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="275" y="54">image registry</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="275" y="74" data-text="1:shop:1.4.1 signed;2:shop:1.4.2 signed">shop:1.4.1 signed</text>
+  </g>
+  <path class="k-line" d="M275 186 V228" marker-end="url(#k-arrow)" data-show="3-"/>
+  <g data-hl="3">
+    <rect class="k-store" x="200" y="230" width="150" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="275" y="254">config repo</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="275" y="274" data-text="1:newTag: 1.4.1;3:newTag: 1.4.2">newTag: 1.4.1</text>
+  </g>
+  <path class="k-line-helm k-flow" d="M350 258 H398" marker-end="url(#k-arrow-helm)" data-show="4-"/>
+  <g data-hl="4,6,7">
+    <rect class="k-cp" x="400" y="230" width="130" height="56" rx="8" data-cls="1:k-cp;4:k-pod-bad;5:k-cp;6:k-pod-bad;7:k-cp"/>
+    <text class="k-t k-t-b k-t-c" x="465" y="254">Argo CD</text>
+    <text class="k-t-sm k-t-c" x="465" y="274" data-text="1:Synced;4:OutOfSync;5:Synced, Healthy;6:OutOfSync;7:self-healed">Synced</text>
+  </g>
+  <path class="k-line-helm" d="M465 230 V202" marker-end="url(#k-arrow-helm)" data-show="5,7"/>
+  <path class="k-line" d="M350 58 H398" marker-end="url(#k-arrow)" data-show="5"/>
+  <rect class="k-node" x="400" y="20" width="300" height="180" rx="10"/>
+  <text class="k-t-sm k-t-b" x="414" y="40">cluster: prod</text>
+  <rect class="k-pod" x="420" y="56" width="80" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new"/>
+  <text class="k-t-sm k-t-b k-t-c" x="460" y="77">shop</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="460" y="95" data-text="1:1.4.1;5:1.4.2">1.4.1</text>
+  <rect class="k-pod" x="510" y="56" width="80" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new;6:k-ghost;7:k-pod-new"/>
+  <text class="k-t-sm k-t-b k-t-c" x="550" y="77">shop</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="550" y="95" data-text="1:1.4.1;5:1.4.2">1.4.1</text>
+  <rect class="k-pod" x="600" y="56" width="80" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new;6:k-ghost;7:k-pod-new"/>
+  <text class="k-t-sm k-t-b k-t-c" x="640" y="77">shop</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="640" y="95" data-text="1:1.4.1;5:1.4.2">1.4.1</text>
+  <text class="k-t-sm k-t-c" x="550" y="140" data-text="1:live: 3 replicas of 1.4.1;5:live: 3 replicas of 1.4.2;6:live: 1 replica (drift)">live: 3 replicas of 1.4.1</text>
+  <text class="k-t-sm k-t-c" x="550" y="166" data-text="1:Git: 3 replicas of 1.4.1;3:Git: 3 replicas of 1.4.2">Git: 3 replicas of 1.4.1</text>
+  <g data-show="6-7">
+    <rect class="k-box" x="560" y="230" width="150" height="56" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="635" y="254">someone, by hand</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="635" y="274">kubectl scale ... 1</text>
+  </g>
+  <path class="k-line-bad" d="M635 230 V202" marker-end="url(#k-arrow-bad)" data-show="6"/>
+</svg>
+<ol class="anim-steps">
+  <li>A developer merges a change to the application repository. Production runs version 1.4.1, and Git and the cluster agree, so Argo CD reports <code>Synced</code>.</li>
+  <li>CI builds the image, runs the tests, scans it for vulnerabilities, signs it and pushes <code>shop:1.4.2</code> to the registry. CI has no access to the cluster at all.</li>
+  <li>CI commits the new tag to the <em>config repository</em> (or opens a pull request for a human to approve). Git now says 1.4.2.</li>
+  <li>Argo CD polls the config repo (or receives a webhook), renders the manifests and compares them with the live cluster. They differ: the application is <code>OutOfSync</code>.</li>
+  <li>Argo CD syncs: it applies the manifests, the Deployment rolls out, and the nodes pull 1.4.2 from the registry. The application is <code>Synced</code> and <code>Healthy</code>.</li>
+  <li>Someone scales the Deployment by hand to one replica during an incident. The live state no longer matches Git, and Argo CD flags it <code>OutOfSync</code> within seconds.</li>
+  <li>Self-heal is enabled, so Argo CD re-applies Git's state and the replicas come back. The only way to change production is to change Git, which is reviewed and recorded.</li>
+</ol>
+</figure>
+
+<h3 id="push-vs-pull">Push versus pull deployments</h3>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="go-pushpull-title go-pushpull-desc">
+  <title id="go-pushpull-title">Push-based and pull-based deployment compared</title>
+  <desc id="go-pushpull-desc">In push mode, a CI pipeline holds cluster credentials and runs kubectl apply against the cluster. In pull mode, CI only writes to Git, and an agent such as Argo CD or Flux inside the cluster pulls from Git and applies the changes.</desc>
+  <rect class="k-panel" x="10" y="10" width="700" height="112" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="32">Push: the pipeline deploys</text>
+  <rect class="k-cp" x="40" y="45" width="150" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="115" y="69">CI pipeline</text>
+  <text class="k-t-sm k-t-c" x="115" y="89">holds cluster creds</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="335" y="64">kubectl apply / helm upgrade</text>
+  <path class="k-line-bad" d="M190 73 H478" marker-end="url(#k-arrow-bad)"/>
+  <text class="k-t-sm k-t-c k-t-bad" x="335" y="98">cluster credentials live outside</text>
+  <rect class="k-node" x="480" y="40" width="220" height="66" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="590" y="66">cluster</text>
+  <text class="k-t-sm k-t-c" x="590" y="88">API reachable from CI</text>
+  <rect class="k-panel" x="10" y="135" width="700" height="115" rx="10"/>
+  <text class="k-t k-t-b" x="24" y="157">Pull: an agent in the cluster deploys</text>
+  <rect class="k-cp" x="40" y="172" width="150" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="115" y="196">CI pipeline</text>
+  <text class="k-t-sm k-t-c" x="115" y="216">writes to Git only</text>
+  <path class="k-line" d="M190 200 H263" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="265" y="172" width="140" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="335" y="196">Git repo</text>
+  <text class="k-t-sm k-t-c" x="335" y="216">desired state</text>
+  <path class="k-line-helm k-flow" d="M405 200 H493" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="449" y="192">pull</text>
+  <rect class="k-node" x="480" y="165" width="220" height="76" rx="10"/>
+  <text class="k-t-sm k-t-b" x="690" y="184" text-anchor="end">cluster</text>
+  <rect class="k-pod-new" x="495" y="180" width="110" height="46" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="550" y="200">Argo CD</text>
+  <text class="k-t-sm k-t-c" x="550" y="218">or Flux</text>
+</svg>
+<figcaption>With pull-based GitOps the cluster's credentials never leave the cluster, the API server does not need to be reachable from CI, and the agent keeps correcting drift long after the pipeline finished.</figcaption>
+</figure>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Push (classic CI/CD)</h4>
+    <p>Simple to start: the pipeline runs <code>kubectl apply</code> or <code>helm upgrade</code>. But CI holds powerful cluster credentials, drift is never corrected, and "what is running?" is answered by reading pipeline logs.</p>
+  </div>
+  <div class="panel">
+    <h4>Pull (GitOps)</h4>
+    <p>CI builds artifacts and writes Git; an in-cluster agent deploys. Git history is the audit log, rollback is <code>git revert</code>, and recreating a cluster means pointing a new agent at the same repo.</p>
+  </div>
+</div>
+
+<h3 id="repo-layout">Repository layout</h3>
+
+<p>Keep application source and deployment configuration in separate repositories (or at least separate folders with separate permissions). CI writes to the config repo; Argo CD or Flux reads from it.</p>
+
+<pre class="diagram">shop-deploy/                    the config repo, watched by Argo CD or Flux
+├── apps/
+│   └── shop/
+│       ├── base/               Deployment, Service, HPA, PDB, NetworkPolicy
+│       └── overlays/
+│           ├── dev/            kustomization.yaml: newTag set by CI on every merge
+│           ├── staging/
+│           └── prod/           newTag changed only by a reviewed promotion PR
+├── platform/                   shared add-ons: ingress controller, cert-manager, monitoring
+│   └── cert-manager/values.yaml
+└── clusters/
+    ├── dev/                    which apps and platform pieces each cluster runs
+    └── prod/</pre>
+
+<h2 id="argocd">Argo CD</h2>
+
+<p><strong>Argo CD</strong> is a CNCF graduated GitOps controller with a web UI. Its main components run in the <code>argocd</code> namespace: the <em>repo server</em> clones repositories and renders manifests (plain YAML, Kustomize, Helm), the <em>application controller</em> compares rendered and live state and syncs, the <em>API server</em> serves the UI, CLI and webhooks, and the <em>ApplicationSet controller</em> generates Applications from templates.</p>
+
+<h3 id="argocd-install">Installing and logging in</h3>
+
+<pre class="shell"><code># Install into its own namespace. Server-side apply avoids the size limit
+# that client-side apply hits on Argo CD's large CRDs. In production, pin a
+# release (replace "stable" with a tag such as vX.Y.Z from the releases page).
+kubectl create namespace argocd
+kubectl apply -n argocd --server-side --force-conflicts \
+  -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Wait for every Argo CD Deployment to become available
+kubectl wait --for=condition=Available deployment --all -n argocd --timeout=300s
+
+# The generated admin password
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+
+# Reach the UI at https://localhost:8080 (self-signed certificate)
+kubectl port-forward svc/argocd-server -n argocd 8080:443</code></pre>
+
+<pre class="shell"><code># Install the CLI (macOS / Linux with Homebrew)
+brew install argocd
+
+# Log in through the port-forward (--insecure because of the self-signed cert)
+argocd login localhost:8080 --username admin --password "$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)" --insecure
+
+# Change the admin password, then delete the initial secret
+argocd account update-password
+kubectl -n argocd delete secret argocd-initial-admin-secret</code></pre>
+
+<div class="callout tip">
+  <strong>Production installs</strong>
+  <p>Install Argo CD itself with its Helm chart or Kustomize from Git, and let it manage itself afterwards. Configure SSO (Dex or OIDC) and disable the local admin account, expose the UI through an Ingress with a real certificate, and use the HA manifests (<code>ha/install.yaml</code>) for multiple replicas.</p>
+</div>
+
+<h3 id="argocd-application">The Application resource</h3>
+
+<p>An <code>Application</code> connects a <strong>source</strong> (repo, revision, path, and how to render it) to a <strong>destination</strong> (cluster and namespace), with a <strong>sync policy</strong>.</p>
+
+<pre class="yaml" data-file="guestbook-app.yaml"><code>apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook
+  namespace: argocd                 # Applications live in Argo CD's namespace
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io   # deleting the App also deletes what it deployed
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/argoproj/argocd-example-apps.git
+    targetRevision: HEAD            # branch, tag or commit; pin tags for prod
+    path: guestbook                 # folder with plain YAML, a kustomization or a chart
+  destination:
+    server: https://kubernetes.default.svc   # the cluster Argo CD runs in
+    namespace: guestbook
+  syncPolicy:
+    automated:                      # sync whenever Git changes
+      prune: true                   # delete objects that were removed from Git
+      selfHeal: true                # revert changes made directly in the cluster
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m</code></pre>
+
+<pre class="yaml" data-file="podinfo-app.yaml (Helm chart source)"><code>apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: podinfo
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://stefanprodan.github.io/podinfo   # a Helm repository
+    chart: podinfo
+    targetRevision: 6.9.0                             # chart version
+    helm:
+      releaseName: podinfo
+      valuesObject:
+        replicaCount: 2
+        ui:
+          message: "Deployed by Argo CD"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: podinfo
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]</code></pre>
+
+<div class="callout">
+  <strong>Helm through Argo CD is rendering only</strong>
+  <p>Argo CD runs the equivalent of <code>helm template</code> and applies the output itself. There is no Helm release Secret, so <code>helm list</code> shows nothing, and history and rollback happen in Argo CD instead. Helm hooks are translated into Argo CD sync hooks.</p>
+</div>
+
+<h3 id="argocd-cli">Working with applications</h3>
+
+<pre class="shell"><code># Create the same Application from the CLI instead of YAML
+argocd app create guestbook \
+  --repo https://github.com/argoproj/argocd-example-apps.git --path guestbook \
+  --dest-server https://kubernetes.default.svc --dest-namespace guestbook \
+  --sync-option CreateNamespace=true
+
+# Status, a diff between Git and the cluster, and a manual sync
+argocd app list
+argocd app get guestbook
+argocd app diff guestbook
+argocd app sync guestbook
+argocd app wait guestbook --health --sync --timeout 300
+
+# Turn on automated sync with pruning and self-heal
+argocd app set guestbook --sync-policy automated --auto-prune --self-heal
+
+# Deployment history and rollback (rollback requires automated sync to be off)
+argocd app history guestbook
+argocd app rollback guestbook 1
+
+# The same information without the CLI
+kubectl get applications -n argocd</code></pre>
+
+<pre class="output"><code>NAME        SYNC STATUS   HEALTH STATUS
+guestbook   Synced        Healthy
+podinfo     OutOfSync     Healthy</code></pre>
+
+<dl class="terms">
+  <dt>Sync status</dt>
+  <dd><code>Synced</code> when the live objects match what Git renders, <code>OutOfSync</code> otherwise.</dd>
+  <dt>Health status</dt>
+  <dd>Argo CD's assessment of the live objects: <code>Healthy</code>, <code>Progressing</code> (a rollout in progress), <code>Degraded</code> (failed Pods, failed rollout), <code>Missing</code>, <code>Suspended</code>. Built-in checks cover core kinds; CRDs can have custom health checks.</dd>
+</dl>
+
+<h3 id="sync-waves">Sync waves and hooks</h3>
+
+<p>By default Argo CD applies everything in one go, ordered by kind (Namespaces and CRDs first). When order matters, annotate resources with a <strong>sync wave</strong>: lower waves are applied first, and each wave must be healthy before the next starts. <strong>Hooks</strong> run Jobs at specific phases of a sync, like Helm hooks.</p>
+
+<pre class="yaml" data-file="db-migrate-job.yaml"><code>apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: shop-migrate-
+  annotations:
+    argocd.argoproj.io/hook: PreSync                  # PreSync, Sync, PostSync, SyncFail
+    argocd.argoproj.io/hook-delete-policy: HookSucceeded
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: ghcr.io/example/shop:1.4.2
+          command: ["/app/migrate", "up"]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-config
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"                # before the Deployment (wave 0)
+data:
+  LOG_LEVEL: info</code></pre>
+
+<h3 id="app-of-apps">App of apps and ApplicationSets</h3>
+
+<p>Clicking Applications together in the UI does not scale and is not GitOps. Two patterns put the Applications themselves in Git:</p>
+
+<ul>
+  <li><strong>App of apps:</strong> one root Application points at a folder that contains other Application manifests. Bootstrapping a cluster means applying just the root.</li>
+  <li><strong>ApplicationSet:</strong> a template plus <em>generators</em> that produce one Application per item: per folder in Git, per cluster registered in Argo CD, per entry in a list, per pull request, or combinations of these (matrix, merge).</li>
+</ul>
+
+<pre class="yaml" data-file="shop-envs-appset.yaml"><code>apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: shop-envs
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - git:                                   # one Application per overlay folder
+        repoURL: https://github.com/example/shop-deploy.git
+        revision: HEAD
+        directories:
+          - path: apps/shop/overlays/*
+  template:
+    metadata:
+      name: 'shop-{{.path.basename}}'        # shop-dev, shop-staging, shop-prod
+    spec:
+      project: shop
+      source:
+        repoURL: https://github.com/example/shop-deploy.git
+        targetRevision: HEAD
+        path: '{{.path.path}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'shop-{{.path.basename}}'
+      syncPolicy:
+        automated: {prune: true, selfHeal: true}
+        syncOptions: [CreateNamespace=true]</code></pre>
+
+<h3 id="argocd-projects">Projects and RBAC</h3>
+
+<p>An <strong>AppProject</strong> is a security boundary inside Argo CD: which repositories a team's Applications may use, which clusters and namespaces they may deploy to, and which kinds of objects they may create. Cluster-scoped resources are denied in a project unless you allow them explicitly.</p>
+
+<pre class="yaml" data-file="shop-project.yaml"><code>apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: shop
+  namespace: argocd
+spec:
+  description: Applications of the shop team
+  sourceRepos:
+    - https://github.com/example/shop-deploy.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: 'shop-*'
+  namespaceResourceBlacklist:          # the platform team owns quotas, not the app team
+    - group: ""
+      kind: ResourceQuota
+    - group: ""
+      kind: LimitRange
+  roles:
+    - name: developers
+      groups: [shop-devs]              # SSO group
+      policies:
+        - p, proj:shop:developers, applications, get, shop/*, allow
+        - p, proj:shop:developers, applications, sync, shop/*, allow</code></pre>
+
+<pre class="yaml" data-file="argocd-rbac-cm.yaml"><code>apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  namespace: argocd
+data:
+  policy.default: role:readonly        # everyone who logs in can look
+  policy.csv: |
+    g, platform-admins, role:admin</code></pre>
+
+<h2 id="flux">Flux</h2>
+
+<p><strong>Flux</strong> (v2) is the other CNCF graduated GitOps project. Instead of one application controller it is a set of focused controllers, the <em>GitOps Toolkit</em>, each with its own CRDs: the source controller fetches Git repositories, Helm repositories, OCI artifacts and buckets; the kustomize controller applies Kustomizations; the helm controller manages HelmReleases; the notification controller sends and receives events; and the image automation controllers update image tags in Git.</p>
+
+<h3 id="flux-bootstrap">Bootstrapping</h3>
+
+<pre class="shell"><code># Install the CLI and check that the cluster meets the prerequisites
+brew install fluxcd/tap/flux
+flux check --pre
+
+# A GitHub token with repo permissions, used only during bootstrap
+export GITHUB_TOKEN=ghp_your_token_here
+
+# Create (or reuse) the repo, commit Flux's own manifests to clusters/dev,
+# install Flux, and configure it to sync that path from now on
+flux bootstrap github \
+  --owner=my-github-user \
+  --repository=fleet-infra \
+  --branch=main \
+  --path=clusters/dev \
+  --personal</code></pre>
+
+<p>After bootstrap, Flux manages itself from Git: upgrading Flux is a commit. Anything you add under <code>clusters/dev</code> is applied.</p>
+
+<h3 id="flux-resources">Sources, Kustomizations and HelmReleases</h3>
+
+<pre class="yaml" data-file="clusters/dev/shop.yaml"><code>apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: shop-deploy
+  namespace: flux-system
+spec:
+  interval: 1m                     # how often to check Git for new commits
+  url: https://github.com/example/shop-deploy
+  ref:
+    branch: main
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization                # Flux's object, not the kustomize.config.k8s.io file
+metadata:
+  name: shop-dev
+  namespace: flux-system
+spec:
+  interval: 10m                    # also re-applies this often, correcting drift
+  sourceRef:
+    kind: GitRepository
+    name: shop-deploy
+  path: ./apps/shop/overlays/dev
+  prune: true                      # delete what was removed from Git
+  wait: true                       # health-check everything it applied
+  timeout: 5m
+  targetNamespace: shop-dev</code></pre>
+
+<pre class="yaml" data-file="clusters/dev/podinfo.yaml"><code>apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: podinfo
+  namespace: flux-system
+spec:
+  interval: 1h
+  url: https://stefanprodan.github.io/podinfo
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: podinfo
+  namespace: podinfo
+spec:
+  interval: 10m
+  chart:
+    spec:
+      chart: podinfo
+      version: "6.9.x"             # semver range: patch releases roll out automatically
+      sourceRef:
+        kind: HelmRepository
+        name: podinfo
+        namespace: flux-system
+  values:
+    replicaCount: 2
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3                   # roll back automatically after failed upgrades</code></pre>
+
+<div class="callout">
+  <strong>Flux uses real Helm releases</strong>
+  <p>Unlike Argo CD, the Flux helm controller performs actual Helm installs and upgrades, so <code>helm list</code> and <code>helm history</code> work, hooks run as Helm hooks, and failed upgrades can be remediated with Helm rollbacks.</p>
+</div>
+
+<h3 id="flux-image-automation">Image automation</h3>
+
+<p>Flux can watch a registry and commit new image tags to Git for you, which replaces the "bump the tag" step in CI. An <code>ImageRepository</code> scans tags, an <code>ImagePolicy</code> picks the newest one matching a rule, and an <code>ImageUpdateAutomation</code> writes it into files that carry a marker comment.</p>
+
+<pre class="yaml" data-file="clusters/dev/shop-images.yaml"><code># API version: image.toolkit.fluxcd.io/v1 in recent Flux releases (v1beta2 in older ones);
+# check with: kubectl api-resources --api-group=image.toolkit.fluxcd.io
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImageRepository
+metadata:
+  name: shop
+  namespace: flux-system
+spec:
+  image: ghcr.io/example/shop
+  interval: 5m
+---
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImagePolicy
+metadata:
+  name: shop
+  namespace: flux-system
+spec:
+  imageRepositoryRef:
+    name: shop
+  policy:
+    semver:
+      range: "&gt;=1.4.0 &lt;2.0.0"</code></pre>
+
+<pre class="yaml" data-file="apps/shop/overlays/dev/kustomization.yaml (marker)"><code>images:
+  - name: ghcr.io/example/shop
+    newTag: 1.4.2 # {"$imagepolicy": "flux-system:shop:tag"}</code></pre>
+
+<pre class="shell"><code># Everything Flux manages, and whether it is Ready
+flux get all -A
+
+# Force an immediate reconcile (fetch the source first)
+flux reconcile kustomization shop-dev --with-source
+
+# Preview what a Kustomization would change
+flux diff kustomization shop-dev --path ./apps/shop/overlays/dev
+
+# Pause and resume reconciliation during an incident
+flux suspend kustomization shop-dev
+flux resume kustomization shop-dev
+
+# Errors from all Flux controllers
+flux logs --all-namespaces --level=error</code></pre>
+
+<h3 id="argo-vs-flux">Argo CD or Flux?</h3>
+
+<table>
+  <thead><tr><th></th><th>Argo CD</th><th>Flux</th></tr></thead>
+  <tbody>
+    <tr><td>Architecture</td><td>One application controller plus API server, repo server and UI</td><td>Separate small controllers (GitOps Toolkit) composed with CRDs</td></tr>
+    <tr><td>Main object</td><td><code>Application</code>, <code>ApplicationSet</code></td><td><code>GitRepository</code> + <code>Kustomization</code>, <code>HelmRepository</code> + <code>HelmRelease</code></td></tr>
+    <tr><td>UI</td><td>Rich built-in web UI with diffs, resource tree and logs</td><td>CLI first; UIs available from third parties and add-ons</td></tr>
+    <tr><td>Multi-cluster</td><td>Typically one Argo CD managing many clusters (hub and spoke)</td><td>Typically Flux in every cluster, each pulling its own path</td></tr>
+    <tr><td>Helm</td><td>Renders templates; no Helm release objects</td><td>Real Helm releases with history and remediation</td></tr>
+    <tr><td>Image updates</td><td>Separate Argo CD Image Updater project</td><td>Built-in image automation controllers</td></tr>
+    <tr><td>Access control</td><td>Own RBAC, SSO and AppProjects</td><td>Kubernetes RBAC and service account impersonation</td></tr>
+    <tr><td>Progressive delivery</td><td>Argo Rollouts</td><td>Flagger</td></tr>
+  </tbody>
+</table>
+
+<p>Both are mature and widely used. Teams that want a visual control plane for many developers tend to choose Argo CD; teams that want GitOps as pure Kubernetes building blocks tend to choose Flux. Pick one per cluster.</p>
+
+<h2 id="ci-pipeline">A CI pipeline for GitOps</h2>
+
+<p>In GitOps, CI's job ends at Git: build, test, scan, sign, push the image, then update the config repo. Here is a complete GitHub Actions workflow for the <code>shop</code> app.</p>
+
+<pre class="yaml" data-file=".github/workflows/build.yaml"><code>name: build-and-release
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write        # push to GitHub Container Registry
+  id-token: write        # keyless signing with cosign via GitHub's OIDC token
+
+env:
+  IMAGE: ghcr.io/example/shop
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Unit tests
+        run: go test ./...
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image locally for scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Scan with Trivy (fail on fixable HIGH and CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Push image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Sign the image by digest (keyless)
+        run: cosign sign --yes "${IMAGE}@${{ steps.push.outputs.digest }}"
+
+  deploy-dev:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the config repo
+        uses: actions/checkout@v4
+        with:
+          repository: example/shop-deploy
+          token: ${{ secrets.CONFIG_REPO_TOKEN }}   # fine-grained token: contents write on that repo only
+
+      - name: Point dev at the new image
+        run: |
+          yq -i '.images[0].newTag = "${{ github.sha }}"' apps/shop/overlays/dev/kustomization.yaml
+          git config user.name "shop-ci"
+          git config user.email "ci@example.com"
+          git commit -am "shop: deploy ${{ github.sha }} to dev"
+          git push</code></pre>
+
+<div class="callout warn">
+  <strong>Supply-chain hygiene for the pipeline itself</strong>
+  <p>Third-party actions run with your tokens. Pin them to a full commit SHA rather than a tag (tags can be moved), keep <code>permissions</code> minimal per job, and use short-lived OIDC credentials instead of long-lived cloud keys. Enforce signature verification at admission time (for example with Kyverno or Sigstore's policy-controller, module <a href="19-pod-security.html">19</a>) so an unsigned image cannot run even if someone bypasses CI.</p>
+</div>
+
+<h2 id="promotion">Environment promotion</h2>
+
+<p>The same artifact must move from dev to staging to production; only configuration should differ. How you represent environments in Git decides how painful that is.</p>
+
+<table>
+  <thead><tr><th>Strategy</th><th>How it works</th><th>Verdict</th></tr></thead>
+  <tbody>
+    <tr><td>Folder per environment</td><td>One branch; <code>overlays/dev</code>, <code>overlays/staging</code>, <code>overlays/prod</code> (Kustomize) or <code>values-dev.yaml</code>, <code>values-prod.yaml</code> (Helm). Promotion is a PR that copies the tag from one folder to the next.</td><td>Recommended. Differences between environments are a plain diff; history is linear.</td></tr>
+    <tr><td>Branch per environment</td><td><code>dev</code>, <code>staging</code>, <code>prod</code> branches; promote by merging.</td><td>Avoid. Merges drag unrelated changes along, environment-specific files conflict, and branches drift.</td></tr>
+    <tr><td>Repo per environment</td><td>Separate repos, often for separate production access control.</td><td>Useful for strict separation of duties; promotion needs automation across repos.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># A promotion is a reviewed change of one line: copy the tested tag from staging to prod
+cd shop-deploy
+TAG=$(yq '.images[0].newTag' apps/shop/overlays/staging/kustomization.yaml)
+yq -i ".images[0].newTag = \"$TAG\"" apps/shop/overlays/prod/kustomization.yaml
+git switch -c promote-shop-$TAG
+git commit -am "shop: promote $TAG to prod"
+git push -u origin promote-shop-$TAG
+# Open a pull request; merging it is the production deployment</code></pre>
+
+<p>Tools such as Kargo automate promotion pipelines on top of Argo CD; for most teams a CI job that opens the promotion pull request is enough.</p>
+
+<h2 id="progressive-delivery">Progressive delivery</h2>
+
+<p>A Deployment's rolling update (module <a href="07-deployments.html">07</a>) only checks that new Pods become Ready. It cannot tell that the new version returns 5% errors to real users. <strong>Progressive delivery</strong> shifts real traffic to the new version in steps, measures it, and promotes or rolls back automatically.</p>
+
+<dl class="terms">
+  <dt>Canary</dt>
+  <dd>Send a small percentage of traffic to the new version, watch metrics, increase step by step.</dd>
+  <dt>Blue-green</dt>
+  <dd>Run the new version fully alongside the old, test it on a preview Service, then switch all traffic at once (and back instantly if needed).</dd>
+  <dt>Analysis</dt>
+  <dd>Automated queries (Prometheus, Datadog, a test Job) that decide whether each step passed.</dd>
+</dl>
+
+<figure class="anim">
+<figcaption class="anim-title">A canary release with automated analysis</figcaption>
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="go-canary-title">
+  <title id="go-canary-title">Traffic shifts from version 1 to version 2 in steps while analysis checks the success rate</title>
+  <rect class="k-box" x="20" y="110" width="100" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="70" y="134">users</text>
+  <text class="k-t-sm k-t-c" x="70" y="154">requests</text>
+  <path class="k-line k-flow" d="M120 138 H158" marker-end="url(#k-arrow)"/>
+  <g data-hl="2,4,5,6">
+    <rect class="k-svc" x="160" y="110" width="130" height="56" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="225" y="134">traffic split</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="225" y="154" data-text="1:v1 100% / v2 0%;2:v1 80% / v2 20%;4:v1 50% / v2 50%;5:v2 100% (stable);6:v1 100% (aborted)">v1 100% / v2 0%</text>
+  </g>
+  <path class="k-line-helm" d="M290 125 C 315 125, 315 77, 338 77" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M290 150 C 315 150, 315 215, 338 215" marker-end="url(#k-arrow-helm)" data-show="2-4"/>
+  <rect class="k-panel" x="340" y="20" width="360" height="100" rx="10"/>
+  <text class="k-t-sm k-t-b" x="354" y="40" data-text="1:stable ReplicaSet (v1);5:stable ReplicaSet (v2);6:stable ReplicaSet (v1)">stable ReplicaSet (v1)</text>
+  <rect class="k-pod" x="354" y="52" width="60" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new;6:k-pod"/>
+  <text class="k-t-sm k-t-b k-t-c" x="384" y="82" data-text="1:v1;5:v2;6:v1">v1</text>
+  <rect class="k-pod" x="422" y="52" width="60" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new;6:k-pod"/>
+  <text class="k-t-sm k-t-b k-t-c" x="452" y="82" data-text="1:v1;5:v2;6:v1">v1</text>
+  <rect class="k-pod" x="490" y="52" width="60" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new;6:k-pod"/>
+  <text class="k-t-sm k-t-b k-t-c" x="520" y="82" data-text="1:v1;5:v2;6:v1">v1</text>
+  <rect class="k-pod" x="558" y="52" width="60" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new;6:k-pod"/>
+  <text class="k-t-sm k-t-b k-t-c" x="588" y="82" data-text="1:v1;5:v2;6:v1">v1</text>
+  <rect class="k-pod" x="626" y="52" width="60" height="50" rx="8" data-cls="1:k-pod;5:k-pod-new;6:k-pod"/>
+  <text class="k-t-sm k-t-b k-t-c" x="656" y="82" data-text="1:v1;5:v2;6:v1">v1</text>
+  <rect class="k-panel" x="340" y="160" width="360" height="100" rx="10"/>
+  <text class="k-t-sm k-t-b" x="354" y="180">canary ReplicaSet (v2)</text>
+  <g data-show="2-4,6">
+    <rect class="k-pod-new" x="354" y="192" width="60" height="50" rx="8" data-cls="2:k-pod-new;6:k-pod-bad"/>
+    <text class="k-t-sm k-t-b k-t-c" x="384" y="222">v2</text>
+  </g>
+  <g data-show="4">
+    <rect class="k-pod-new" x="422" y="192" width="60" height="50" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="452" y="222">v2</text>
+    <rect class="k-pod-new" x="490" y="192" width="60" height="50" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="520" y="222">v2</text>
+  </g>
+  <text class="k-t-sm k-t-c" x="520" y="222" data-show="1,5">empty</text>
+  <g data-show="3-4,6" data-hl="3,6">
+    <rect class="k-box" x="160" y="200" width="150" height="60" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="235" y="222">AnalysisRun</text>
+    <text class="k-t-sm k-t-c k-t-mono k-t-ok" x="235" y="244" data-cls="3:k-t-ok;6:k-t-bad" data-text="3:success 99.7% pass;6:success 91% FAIL">success 99.7% pass</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>Version 1 runs as the stable ReplicaSet with five Pods and receives all traffic.</li>
+  <li>You change the image in Git. The Rollout controller creates a canary ReplicaSet for v2 and, at the first step, routes 20% of requests to it (via the ingress controller, Gateway API or a service mesh).</li>
+  <li>During the pause, an AnalysisRun queries Prometheus every minute: is the canary's success rate at least 99%? It measures 99.7%, so the step passes.</li>
+  <li>The next step raises the weight to 50% and scales the canary up. Analysis keeps running in the background.</li>
+  <li>All steps passed. The canary is promoted: v2 becomes the stable ReplicaSet, takes 100% of traffic, and the old v1 Pods are scaled down.</li>
+  <li>Rewind to step 3 and suppose the analysis had measured 91%. The rollout is aborted automatically: traffic goes back to v1 at 100%, the canary is scaled to zero, and no human had to be awake for it.</li>
+</ol>
+</figure>
+
+<h3 id="argo-rollouts">Argo Rollouts</h3>
+
+<p><strong>Argo Rollouts</strong> replaces a Deployment with a <code>Rollout</code> object that has the same Pod template plus a canary or blue-green strategy. It works with or without Argo CD.</p>
+
+<pre class="shell"><code># Install the controller and the kubectl plugin
+kubectl create namespace argo-rollouts
+kubectl apply -n argo-rollouts -f https://github.com/argoproj/argo-rollouts/releases/latest/download/install.yaml
+brew install argoproj/tap/kubectl-argo-rollouts</code></pre>
+
+<pre class="yaml" data-file="shop-rollout.yaml"><code>apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: shop
+spec:
+  replicas: 5
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: shop
+  template:                          # identical to a Deployment's Pod template
+    metadata:
+      labels:
+        app: shop
+    spec:
+      containers:
+        - name: shop
+          image: ghcr.io/example/shop:1.4.2
+          ports:
+            - containerPort: 8080
+  strategy:
+    canary:
+      stableService: shop-stable     # Services the controller re-points at each ReplicaSet
+      canaryService: shop-canary
+      trafficRouting:                # exact percentages via the ingress controller
+        nginx:
+          stableIngress: shop
+      analysis:
+        templates:
+          - templateName: success-rate
+        startingStep: 1              # start background analysis after the first step
+        args:
+          - name: service-name
+            value: shop-canary
+      steps:
+        - setWeight: 20
+        - pause: {duration: 5m}
+        - setWeight: 50
+        - pause: {duration: 10m}
+        - setWeight: 100</code></pre>
+
+<pre class="yaml" data-file="success-rate.yaml"><code>apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: success-rate
+spec:
+  args:
+    - name: service-name
+  metrics:
+    - name: success-rate
+      interval: 1m
+      failureLimit: 1                # one failed measurement aborts the rollout
+      successCondition: result[0] &gt;= 0.99
+      provider:
+        prometheus:
+          address: http://prometheus-operated.monitoring.svc:9090
+          query: |
+            sum(rate(http_requests_total{service="{{args.service-name}}",code!~"5.."}[2m]))
+            /
+            sum(rate(http_requests_total{service="{{args.service-name}}"}[2m]))</code></pre>
+
+<pre class="shell"><code># Live view of steps, weights, ReplicaSets and analysis
+kubectl argo rollouts get rollout shop --watch
+
+# Start a new release (in GitOps you would change the tag in Git instead)
+kubectl argo rollouts set image shop shop=ghcr.io/example/shop:1.4.3
+
+# Skip the current pause, abort back to stable, or retry an aborted rollout
+kubectl argo rollouts promote shop
+kubectl argo rollouts abort shop
+kubectl argo rollouts retry rollout shop</code></pre>
+
+<div class="callout tip">
+  <strong>Without a traffic router</strong>
+  <p>If you leave out <code>trafficRouting</code>, Argo Rollouts approximates the weight with replica counts (20% of 5 replicas = 1 canary Pod behind a shared Service). That is a fine start; precise percentages and header-based routing need an ingress controller, Gateway API implementation or service mesh. <strong>Flagger</strong> offers the same idea for Flux users: a <code>Canary</code> object wraps an existing Deployment and drives Istio, Linkerd, NGINX or Gateway API routing.</p>
+</div>
+
+<h2 id="multi-tenancy">Multi-tenancy</h2>
+
+<p>Most organisations share clusters between teams, because one cluster per team wastes money and multiplies upgrades. Sharing safely means giving every team a well-fenced space. The fence is built from features you already know:</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="go-tenancy-title go-tenancy-desc">
+  <title id="go-tenancy-title">Namespace-based multi-tenancy and the isolation spectrum</title>
+  <desc id="go-tenancy-desc">A shared cluster holds two team namespaces. Each has its own RBAC binding, ResourceQuota, LimitRange, NetworkPolicy, Pod Security level and workloads. On the right, three options ordered by isolation and cost: namespaces, virtual clusters and separate clusters.</desc>
+  <rect class="k-node" x="10" y="10" width="420" height="280" rx="10"/>
+  <text class="k-t-sm k-t-b" x="26" y="30">shared cluster</text>
+  <rect class="k-panel" x="26" y="40" width="190" height="236" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="121" y="58">namespace team-a</text>
+  <rect class="k-box" x="38" y="70" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="121" y="88">RBAC: team-a devs</text>
+  <rect class="k-box" x="38" y="104" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="121" y="122">ResourceQuota</text>
+  <rect class="k-box" x="38" y="138" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="121" y="156">LimitRange</text>
+  <rect class="k-box" x="38" y="172" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="121" y="190">NetworkPolicy</text>
+  <rect class="k-box" x="38" y="206" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="121" y="224">PSA: restricted</text>
+  <rect class="k-pod" x="38" y="240" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="121" y="258">workloads</text>
+  <rect class="k-panel" x="226" y="40" width="190" height="236" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="321" y="58">namespace team-b</text>
+  <rect class="k-box" x="238" y="70" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="321" y="88">RBAC: team-b devs</text>
+  <rect class="k-box" x="238" y="104" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="321" y="122">ResourceQuota</text>
+  <rect class="k-box" x="238" y="138" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="321" y="156">LimitRange</text>
+  <rect class="k-box" x="238" y="172" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="321" y="190">NetworkPolicy</text>
+  <rect class="k-box" x="238" y="206" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="321" y="224">PSA: restricted</text>
+  <rect class="k-pod-new" x="238" y="240" width="166" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="321" y="258">workloads</text>
+  <text class="k-t-sm" x="710" y="22" text-anchor="end">less isolation, cheaper</text>
+  <path class="k-line-helm" d="M455 40 V255" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-box" x="470" y="30" width="240" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="590" y="54">namespaces</text>
+  <text class="k-t-sm k-t-c" x="590" y="74">shared control plane</text>
+  <rect class="k-box" x="470" y="115" width="240" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="590" y="139">virtual clusters</text>
+  <text class="k-t-sm k-t-c" x="590" y="159">vcluster: own API server</text>
+  <rect class="k-box" x="470" y="200" width="240" height="60" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="590" y="224">separate clusters</text>
+  <text class="k-t-sm k-t-c" x="590" y="244">hard isolation, most cost</text>
+  <text class="k-t-sm" x="710" y="282" text-anchor="end">more isolation, more cost</text>
+</svg>
+<figcaption>Each tenant namespace gets the same bundle of guardrails. When tenants need to install CRDs or cluster-wide objects, or do not trust each other at all, move right on the spectrum.</figcaption>
+</figure>
+
+<pre class="yaml" data-file="tenant-team-a.yaml"><code>apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-a
+  labels:
+    pod-security.kubernetes.io/enforce: restricted      # module 19
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding                                       # module 18
+metadata:
+  name: team-a-edit
+  namespace: team-a
+subjects:
+  - kind: Group
+    name: team-a-devs
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: edit
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ResourceQuota                                     # module 14
+metadata:
+  name: team-a-quota
+  namespace: team-a
+spec:
+  hard:
+    requests.cpu: "20"
+    requests.memory: 40Gi
+    limits.memory: 60Gi
+    pods: "200"
+    services.loadbalancers: "2"
+    persistentvolumeclaims: "20"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: team-a-defaults
+  namespace: team-a
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 100m, memory: 128Mi}
+      default: {memory: 256Mi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy                                     # module 11
+metadata:
+  name: same-namespace-only
+  namespace: team-a
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}           # only Pods from this namespace
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx</code></pre>
+
+<p>Keep this bundle as a Helm chart or Kustomize base in the platform repo and let Argo CD or Flux create it for every new team; onboarding a team becomes a pull request.</p>
+
+<dl class="terms">
+  <dt>Hierarchical namespaces and tenant operators</dt>
+  <dd>Tools such as Capsule (and the Hierarchical Namespace Controller, whose development has slowed; check its status) group namespaces into tenants and propagate policies to all of them, so a team can create its own namespaces within limits.</dd>
+  <dt>Virtual clusters</dt>
+  <dd>vcluster runs a lightweight API server per tenant inside a namespace of the host cluster. Tenants get their own CRDs, cluster-scoped objects and admin rights, while Pods still run on the shared nodes. Good for CI environments, platform teams' customers and tenants who need cluster-admin.</dd>
+  <dt>Separate clusters</dt>
+  <dd>The only hard boundary: separate control planes and nodes. Use for regulatory separation, hostile tenants, or very different upgrade needs; manage the fleet with GitOps (ApplicationSet cluster generators, one Flux per cluster).</dd>
+</dl>
+
+<pre class="shell"><code># A virtual cluster for team-a inside the namespace team-a (vcluster CLI)
+vcluster create team-a --namespace team-a
+
+# Switch kubectl to it; you are cluster-admin inside, a namespace user outside
+vcluster connect team-a --namespace team-a
+kubectl get namespaces
+vcluster disconnect</code></pre>
+
+<h2 id="reliability">Reliability</h2>
+
+<p>Kubernetes restarts failed containers and replaces failed Pods, but only you can make sure there is somewhere for them to go and that a single failure never takes every replica at once.</p>
+
+<ul>
+  <li><strong>Multiple zones.</strong> Spread node pools across at least three availability zones; regional managed clusters spread the control plane for you.</li>
+  <li><strong>Spread replicas.</strong> Use topology spread constraints across zones and nodes (module <a href="15-scheduling.html">15</a>).</li>
+  <li><strong>Disruption budgets.</strong> A PodDisruptionBudget stops node drains and upgrades from evicting too many replicas at once (module <a href="17-health-lifecycle.html">17</a>).</li>
+  <li><strong>Priority classes.</strong> When the cluster is full, critical services preempt batch jobs, not the other way round.</li>
+  <li><strong>Graceful shutdown.</strong> Readiness probes, a <code>preStop</code> delay and a sensible <code>terminationGracePeriodSeconds</code> make rollouts and node drains invisible to users.</li>
+  <li><strong>Autoscaling.</strong> HPA for Pods and a node autoscaler (Cluster Autoscaler or Karpenter) for capacity (module <a href="16-autoscaling.html">16</a>).</li>
+</ul>
+
+<pre class="yaml" data-file="shop-reliability.yaml (excerpts)"><code>apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: business-critical
+value: 100000
+description: Customer-facing services; may preempt batch workloads
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: shop
+  namespace: shop-prod
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: shop}
+---
+# In the Deployment's Pod template:
+spec:
+  priorityClassName: business-critical
+  terminationGracePeriodSeconds: 40
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels: {app: shop}
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels: {app: shop}
+  containers:
+    - name: shop
+      lifecycle:
+        preStop:
+          sleep:
+            seconds: 5          # let endpoints update before SIGTERM (sleep action: v1.30+)</code></pre>
+
+<h2 id="cost">Cost management</h2>
+
+<p>In Kubernetes you pay for nodes, and the number of nodes is driven by the sum of <strong>requests</strong>, not by actual usage. A Pod that requests 2 CPUs and uses 0.1 still blocks 2 CPUs. Most clusters run at 20 to 40 percent real utilisation, so cost work is mostly about requests.</p>
+
+<table>
+  <thead><tr><th>Lever</th><th>What to do</th><th>Typical saving</th></tr></thead>
+  <tbody>
+    <tr><td>Right-size requests</td><td>Compare requests with real usage (<code>kubectl top</code>, Prometheus, VPA in recommendation mode) and lower them.</td><td>Often the biggest single win.</td></tr>
+    <tr><td>Autoscale</td><td>HPA scales Pods down at night; the node autoscaler removes empty nodes; KEDA scales event-driven workloads to zero.</td><td>Follows the traffic curve.</td></tr>
+    <tr><td>Spot / preemptible nodes</td><td>Run stateless and batch work on discounted capacity that can be reclaimed, isolated with taints.</td><td>Large discounts on that capacity; requires workloads that tolerate interruption.</td></tr>
+    <tr><td>Bin packing</td><td>Fewer, larger node types; node autoscalers that consolidate under-used nodes.</td><td>Less fragmentation.</td></tr>
+    <tr><td>Idle environments</td><td>Scale dev and preview namespaces to zero outside working hours; delete abandoned ones.</td><td>Easy and often forgotten.</td></tr>
+    <tr><td>Visibility</td><td>Show each team its cost with OpenCost or a commercial tool, by namespace and label.</td><td>Behaviour changes when teams see the bill.</td></tr>
+  </tbody>
+</table>
+
+<pre class="yaml" data-file="spot-workload.yaml (Pod template excerpt)"><code># Spot nodes are tainted so that only workloads that opt in land there
+spec:
+  tolerations:
+    - key: lifecycle
+      operator: Equal
+      value: spot
+      effect: NoSchedule
+  affinity:
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - key: lifecycle
+                operator: In
+                values: ["spot"]</code></pre>
+
+<pre class="yaml" data-file="shop-vpa.yaml"><code># Vertical Pod Autoscaler in recommendation-only mode (needs the VPA components installed)
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: shop
+  namespace: shop-prod
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: shop
+  updatePolicy:
+    updateMode: "Off"       # only recommend; read them with kubectl describe vpa shop</code></pre>
+
+<pre class="shell"><code># Requests versus real usage, per Pod (needs metrics-server)
+kubectl top pods -n shop-prod --containers
+kubectl get pods -n shop-prod -o custom-columns=NAME:.metadata.name,CPU_REQ:.spec.containers[*].resources.requests.cpu,MEM_REQ:.spec.containers[*].resources.requests.memory
+
+# How full each node is, by requests (the scheduler's view)
+kubectl describe nodes | grep -A8 "Allocated resources"
+
+# Namespaces with no running Pods: candidates for cleanup
+for ns in $(kubectl get ns -o jsonpath='{.items[*].metadata.name}'); do
+  [ "$(kubectl get pods -n "$ns" --no-headers 2&gt;/dev/null | wc -l)" -eq 0 ] &amp;&amp; echo "$ns"
+done</code></pre>
+
+<p><strong>OpenCost</strong>, a CNCF project, allocates cluster cost to namespaces, deployments and labels using your cloud's prices; install it from its Helm chart following opencost.io, and expose its numbers next to each team's dashboards.</p>
+
+<h2 id="security-baseline">Security baseline recap</h2>
+
+<p>Security in production is the sum of the earlier modules. As a minimum:</p>
+
+<ul>
+  <li><strong>Access:</strong> SSO for humans, no shared admin kubeconfigs, least-privilege RBAC, and in GitOps clusters almost nobody with write access (module <a href="18-rbac.html">18</a>).</li>
+  <li><strong>Workloads:</strong> Pod Security Admission <code>restricted</code> for application namespaces, non-root, read-only root filesystems, dropped capabilities (module <a href="19-pod-security.html">19</a>).</li>
+  <li><strong>Network:</strong> default-deny NetworkPolicies per namespace with explicit allows, including egress (module <a href="11-network-policies.html">11</a>).</li>
+  <li><strong>Secrets:</strong> encryption at rest for etcd, an external secrets manager or sealed secrets for GitOps, never plain Secrets in Git (module <a href="12-configmaps-secrets.html">12</a>).</li>
+  <li><strong>Supply chain:</strong> pinned, scanned and signed images from trusted registries, verified at admission.</li>
+  <li><strong>Audit:</strong> API server audit logs shipped off the cluster, alerts on unusual access.</li>
+</ul>
+
+<h2 id="observability-slos">Observability and SLOs recap</h2>
+
+<p>Module <a href="20-observability.html">20</a> covers logs, metrics and traces. In production the question changes from "can I see it?" to "do I know when users are hurting?". That is what <strong>service level objectives</strong> are for.</p>
+
+<dl class="terms">
+  <dt>SLI (indicator)</dt>
+  <dd>A measured ratio of good events to all events, such as the fraction of requests answered successfully in under 300 ms.</dd>
+  <dt>SLO (objective)</dt>
+  <dd>The target for that SLI over a window: 99.9% over 30 days.</dd>
+  <dt>Error budget</dt>
+  <dd>What the SLO allows to fail: 0.1% of requests, about 43 minutes of total downtime per 30 days. When the budget is spent, reliability work comes before features.</dd>
+</dl>
+
+<pre class="code" data-lang="PromQL" data-file="fast-burn alert for a 99.9% SLO"><code># Page when the last hour burns the 30-day error budget 14.4 times faster than allowed
+(
+  sum(rate(http_requests_total{job="shop", code=~"5.."}[1h]))
+  /
+  sum(rate(http_requests_total{job="shop"}[1h]))
+) &gt; (14.4 * 0.001)</code></pre>
+
+<p>Alert on symptoms users feel (error rate, latency, burn rate), not on causes such as high CPU, and make every page actionable with a runbook link.</p>
+
+<h2 id="backup-dr">Backup and disaster recovery</h2>
+
+<p>Decide two numbers per service before an incident decides them for you: the <strong>RPO</strong> (how much data you can afford to lose) and the <strong>RTO</strong> (how long recovery may take). Then layer your recovery:</p>
+
+<table>
+  <thead><tr><th>Layer</th><th>Protects</th><th>Tool</th></tr></thead>
+  <tbody>
+    <tr><td>Git</td><td>Every manifest, chart and value: the whole desired state.</td><td>GitOps: a fresh cluster plus Argo CD or Flux pointed at the repo rebuilds all workloads.</td></tr>
+    <tr><td>Cluster objects and volumes</td><td>Objects not in Git (created by operators or by hand) and PersistentVolume data.</td><td>Velero: backs up API objects to object storage and volumes with snapshots or file-level copies.</td></tr>
+    <tr><td>Databases</td><td>Consistent, point-in-time data.</td><td>The database's own tooling or operator (for example CloudNativePG backups to object storage).</td></tr>
+    <tr><td>etcd</td><td>The control plane state of self-managed clusters.</td><td><code>etcdctl snapshot save</code> (module <a href="22-cluster-admin.html">22</a>); managed services do this for you.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Install Velero with an S3-compatible bucket (pick the AWS plugin version that matches
+# your Velero version in the compatibility table at velero.io)
+velero install \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:PLUGIN_VERSION \
+  --bucket velero-backups \
+  --secret-file ./credentials-velero \
+  --backup-location-config region=eu-west-1 \
+  --snapshot-location-config region=eu-west-1
+
+# One-off backup of a namespace, and a nightly schedule kept for 30 days
+velero backup create shop-before-upgrade --include-namespaces shop-prod
+velero schedule create shop-nightly --schedule="0 2 * * *" --include-namespaces shop-prod --ttl 720h
+
+# Inspect, then restore into a new namespace to test it
+velero backup describe shop-before-upgrade --details
+velero restore create --from-backup shop-before-upgrade --namespace-mappings shop-prod:shop-restore-test</code></pre>
+
+<div class="callout danger">
+  <strong>An untested backup is not a backup</strong>
+  <p>Schedule restore drills: restore into a scratch namespace or cluster every quarter, time it against your RTO, and check the application actually works with the restored data. Store backups in a different account or region from the cluster, with deletion protection, so the incident that kills the cluster does not also kill the backups.</p>
+</div>
+
+<h2 id="upgrades">Upgrade cadence</h2>
+
+<p>Kubernetes ships a minor release roughly three times a year, and the upstream project supports each one for about 14 months (one year of patches plus an upgrade window). Managed services have their own support calendars, sometimes with paid extended support. In practice that means upgrading every cluster at least once or twice a year, so it must be routine rather than heroic.</p>
+
+<ol class="steps">
+  <li>Read the release notes and the deprecation guide for every minor version you cross; you can only move one minor version at a time on the control plane.</li>
+  <li>Find workloads using removed APIs before you upgrade: tools such as <code>pluto</code> and <code>kubent</code> scan Git and the cluster, and the API server exposes the <code>apiserver_requested_deprecated_apis</code> metric.</li>
+  <li>Upgrade add-ons (ingress controller, CNI, CSI drivers, cert-manager, Argo CD or Flux) to versions that support the new Kubernetes version.</li>
+  <li>Upgrade a non-production cluster first and let it soak; then the control plane, then node pools with surge upgrades that respect your PodDisruptionBudgets (module <a href="22-cluster-admin.html">22</a>).</li>
+  <li>Consider blue-green clusters for big jumps: build a new cluster, let GitOps deploy everything, shift traffic, retire the old one.</li>
+</ol>
+
+<pre class="shell"><code># Has anything called a deprecated API recently?
+kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis
+
+# Control plane and node versions (kubelets may lag the API server by up to three minor versions)
+kubectl version
+kubectl get nodes -o custom-columns=NAME:.metadata.name,KUBELET:.status.nodeInfo.kubeletVersion</code></pre>
+
+<h2 id="service-mesh">Service mesh: when you need one</h2>
+
+<p>A <strong>service mesh</strong> moves cross-cutting network features out of application code and into the platform: mutual TLS between every service, retries and timeouts, fine-grained traffic shifting, and uniform golden-signal metrics and traces for every call.</p>
+
+<table>
+  <thead><tr><th></th><th>Istio</th><th>Linkerd</th></tr></thead>
+  <tbody>
+    <tr><td>Data plane</td><td>Envoy sidecars, or <strong>ambient mode</strong>: a per-node ztunnel for mTLS and L4, plus optional per-namespace waypoint proxies for L7 features, with no sidecars in your Pods</td><td>Small Rust micro-proxy sidecars</td></tr>
+    <tr><td>Strengths</td><td>Very feature-rich: advanced routing, egress control, multi-cluster, extensibility</td><td>Simplicity, low overhead, mTLS on by default with almost no configuration</td></tr>
+    <tr><td>Cost</td><td>More to learn and operate</td><td>Fewer features</td></tr>
+    <tr><td>Configuration</td><td>Istio APIs and Gateway API</td><td>Linkerd CRDs and Gateway API</td></tr>
+  </tbody>
+</table>
+
+<p>Both support the Gateway API for traffic inside the mesh (module <a href="10-ingress-gateway.html">10</a>). A weighted HTTPRoute attached to a Service shifts traffic between versions:</p>
+
+<pre class="yaml" data-file="shop-split.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop-split
+  namespace: shop-prod
+spec:
+  parentRefs:                 # attach to a Service: applies to mesh traffic for it
+    - group: ""
+      kind: Service
+      name: shop
+      port: 80
+  rules:
+    - backendRefs:
+        - name: shop-v1
+          port: 80
+          weight: 90
+        - name: shop-v2
+          port: 80
+          weight: 10
+      timeouts:
+        request: 5s</code></pre>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>You probably need a mesh when</h4>
+    <p>Compliance requires encryption and identity for all service-to-service traffic; you run dozens of services and want uniform retries, timeouts and metrics; or you need fine-grained traffic shifting for progressive delivery.</p>
+  </div>
+  <div class="panel">
+    <h4>You probably do not when</h4>
+    <p>You have a handful of services, NetworkPolicies and TLS at the ingress meet your requirements, and nobody has time to operate another critical system. Start without one; add it when a concrete need appears.</p>
+  </div>
+</div>
+
+<h2 id="platform-engineering">Platform engineering</h2>
+
+<p>As the number of teams grows, expecting every developer to master everything in this course does not scale. <strong>Platform engineering</strong> treats the cluster, pipelines and guardrails as an internal product built by a platform team for application teams. An <strong>internal developer platform</strong> typically offers:</p>
+
+<ul>
+  <li><strong>Golden paths:</strong> templates that create a new service with a repo, CI pipeline, Helm chart or Kustomize base, dashboards and alerts already wired up.</li>
+  <li><strong>Self-service:</strong> a portal (Backstage is the common open-source choice) or a pull request to request a namespace, a database or a DNS name.</li>
+  <li><strong>Higher-level APIs:</strong> CRDs and controllers (module <a href="24-extending.html">24</a>) or Crossplane compositions, so a team asks for "a Postgres database" rather than writing twenty manifests.</li>
+  <li><strong>Guardrails, not gates:</strong> admission policies and defaults that make the safe way the easy way.</li>
+</ul>
+
+<h2 id="checklist">Production-readiness checklist</h2>
+
+<p>Use this before a service or a cluster goes live. Every row links to the module that explains it.</p>
+
+<table>
+  <thead><tr><th>Area</th><th>Check</th><th>Module</th></tr></thead>
+  <tbody>
+    <tr><td rowspan="5">Workloads</td><td>Run under a Deployment, StatefulSet or Rollout; never bare Pods.</td><td><a href="07-deployments.html">07</a></td></tr>
+    <tr><td>Images pinned to a version or digest, pulled from a trusted registry.</td><td><a href="06-pods.html">06</a></td></tr>
+    <tr><td>CPU and memory requests set from real usage; memory limits set.</td><td><a href="14-resources.html">14</a></td></tr>
+    <tr><td>Readiness, liveness and (if slow to start) startup probes; graceful shutdown tested.</td><td><a href="17-health-lifecycle.html">17</a></td></tr>
+    <tr><td>Configuration in ConfigMaps, credentials in Secrets from a secrets manager.</td><td><a href="12-configmaps-secrets.html">12</a></td></tr>
+    <tr><td rowspan="4">Availability</td><td>At least two replicas (three for critical), spread across zones and nodes.</td><td><a href="15-scheduling.html">15</a></td></tr>
+    <tr><td>PodDisruptionBudget for every multi-replica service.</td><td><a href="17-health-lifecycle.html">17</a></td></tr>
+    <tr><td>HPA and node autoscaling configured and load-tested.</td><td><a href="16-autoscaling.html">16</a></td></tr>
+    <tr><td>PriorityClasses for critical services.</td><td><a href="15-scheduling.html">15</a></td></tr>
+    <tr><td rowspan="3">Networking</td><td>Reached through Services and Ingress or Gateway with TLS.</td><td><a href="09-services.html">09</a>, <a href="10-ingress-gateway.html">10</a></td></tr>
+    <tr><td>Default-deny NetworkPolicies with explicit ingress and egress allows.</td><td><a href="11-network-policies.html">11</a></td></tr>
+    <tr><td>Certificates issued and renewed automatically (cert-manager).</td><td><a href="10-ingress-gateway.html">10</a></td></tr>
+    <tr><td rowspan="4">Security</td><td>Least-privilege RBAC; dedicated ServiceAccount with token mounted only if needed.</td><td><a href="18-rbac.html">18</a></td></tr>
+    <tr><td>Pod Security <code>restricted</code>: non-root, no privilege escalation, read-only root filesystem.</td><td><a href="19-pod-security.html">19</a></td></tr>
+    <tr><td>Images scanned and signed in CI; signatures verified at admission.</td><td><a href="19-pod-security.html">19</a></td></tr>
+    <tr><td>Admission policies for organisation rules (labels, limits, registries).</td><td><a href="24-extending.html">24</a></td></tr>
+    <tr><td rowspan="2">Storage</td><td>StorageClass with the right performance, reclaim policy and expansion.</td><td><a href="13-storage.html">13</a></td></tr>
+    <tr><td>Backups scheduled and a restore tested against the RTO.</td><td>This module</td></tr>
+    <tr><td rowspan="3">Observability</td><td>Structured logs shipped off the cluster; metrics scraped; traces for request paths.</td><td><a href="20-observability.html">20</a></td></tr>
+    <tr><td>SLOs defined with burn-rate alerts and runbooks.</td><td><a href="20-observability.html">20</a></td></tr>
+    <tr><td>On-call knows the troubleshooting method.</td><td><a href="21-troubleshooting.html">21</a></td></tr>
+    <tr><td rowspan="3">Delivery</td><td>Everything in Git, deployed by Argo CD or Flux with pruning and self-heal.</td><td>This module</td></tr>
+    <tr><td>Packaged as a Helm chart or Kustomize base with per-environment values or overlays.</td><td><a href="23-helm-kustomize.html">23</a></td></tr>
+    <tr><td>Progressive delivery or at least automatic rollback for critical services.</td><td>This module</td></tr>
+    <tr><td rowspan="3">Operations</td><td>Namespace, quota, limits and ownership labels per team.</td><td><a href="05-objects-namespaces-labels.html">05</a>, <a href="14-resources.html">14</a></td></tr>
+    <tr><td>Cluster upgrade plan and deprecated-API checks in CI.</td><td><a href="22-cluster-admin.html">22</a></td></tr>
+    <tr><td>Cost visible per team; requests reviewed regularly.</td><td>This module</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+  <h2 id="lab">Lab: GitOps with Argo CD and self-healing</h2>
+  <p class="lab-goal">Goal: install Argo CD on kind, deploy the public guestbook example from Git, turn on automated sync with self-heal, then change the cluster by hand and watch Argo CD put it back. You need kind and kubectl; the argocd CLI is optional.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster and install Argo CD:</p>
+<pre class="shell"><code>kind create cluster --name gitops
+kubectl create namespace argocd
+kubectl apply -n argocd --server-side --force-conflicts \
+  -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl wait --for=condition=Available deployment --all -n argocd --timeout=300s
+kubectl get pods -n argocd</code></pre>
+    </li>
+    <li>
+      <p>Open the UI. In a second terminal start the port-forward, then browse to https://localhost:8080 (accept the self-signed certificate) and log in as <code>admin</code>:</p>
+<pre class="shell"><code>kubectl port-forward svc/argocd-server -n argocd 8080:443
+# In the first terminal: print the admin password
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo</code></pre>
+    </li>
+    <li>
+      <p>Create the Application with <strong>manual</strong> sync first, so you can see the OutOfSync state:</p>
+<pre class="shell"><code>kubectl apply -f - &lt;&lt;'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/argoproj/argocd-example-apps.git
+    targetRevision: HEAD
+    path: guestbook
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: guestbook
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+EOF
+kubectl get applications -n argocd</code></pre>
+      <p>After a few seconds it shows <code>OutOfSync</code> and <code>Missing</code>: Argo CD has read Git but deployed nothing yet. In the UI, open the app to see the resource tree and the diff.</p>
+    </li>
+    <li>
+      <p>Enable automated sync with pruning and self-heal (or click <em>Enable Auto-Sync</em> in the UI):</p>
+<pre class="shell"><code>kubectl patch application guestbook -n argocd --type=merge \
+  -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
+
+# Watch it sync, then look at what it created
+kubectl get applications -n argocd -w
+kubectl get deploy,svc,pods -n guestbook</code></pre>
+<pre class="output"><code>NAME        SYNC STATUS   HEALTH STATUS
+guestbook   Synced        Progressing
+guestbook   Synced        Healthy</code></pre>
+      <p>If the guestbook Pod cannot pull its image on your network, health stays <code>Progressing</code> or turns <code>Degraded</code>; the rest of the lab still works because it is about the Deployment and Service objects.</p>
+    </li>
+    <li>
+      <p>Cause drift: scale the Deployment by hand. Watch the replica count come back to the value in Git within seconds.</p>
+<pre class="shell"><code>kubectl scale deployment guestbook-ui -n guestbook --replicas=4
+kubectl get deployment guestbook-ui -n guestbook -w</code></pre>
+<pre class="output"><code>NAME           READY   UP-TO-DATE   AVAILABLE   AGE
+guestbook-ui   1/4     4            1           3m
+guestbook-ui   1/1     1            1           3m</code></pre>
+    </li>
+    <li>
+      <p>Delete the Service. Argo CD notices the missing object and recreates it:</p>
+<pre class="shell"><code>kubectl delete service guestbook-ui -n guestbook
+kubectl get service guestbook-ui -n guestbook -w</code></pre>
+    </li>
+    <li>
+      <p>Look at the record of what Argo CD did:</p>
+<pre class="shell"><code># Sync history with the Git revision of each sync
+kubectl get application guestbook -n argocd -o jsonpath='{range .status.history[*]}{.id}{"  "}{.revision}{"  "}{.deployedAt}{"\n"}{end}'
+# Recent events about the application
+kubectl get events -n argocd --field-selector involvedObject.name=guestbook</code></pre>
+      <p>With the CLI (after <code>argocd login localhost:8080 --insecure</code>) you can also run <code>argocd app get guestbook</code> and <code>argocd app history guestbook</code>.</p>
+    </li>
+    <li>
+      <p>Optional, to see the full loop: fork <code>argocd-example-apps</code> on GitHub, point <code>repoURL</code> at your fork, change <code>replicas</code> in <code>guestbook/guestbook-ui-deployment.yaml</code> and commit. Argo CD polls Git every few minutes by default; force an immediate check with:</p>
+<pre class="shell"><code>kubectl annotate application guestbook -n argocd argocd.argoproj.io/refresh=normal --overwrite</code></pre>
+    </li>
+    <li>
+      <p>Clean up. Deleting the Application removes the guestbook resources too, because of its finalizer:</p>
+<pre class="shell"><code>kubectl delete application guestbook -n argocd
+kubectl get ns guestbook
+kind delete cluster --name gitops</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml</code></td><td>Install Argo CD.</td></tr>
+    <tr><td><code>kubectl port-forward svc/argocd-server -n argocd 8080:443</code></td><td>Reach the Argo CD UI locally.</td></tr>
+    <tr><td><code>argocd login localhost:8080 --username admin --insecure</code></td><td>Log the CLI in through a port-forward.</td></tr>
+    <tr><td><code>kubectl get applications -n argocd</code></td><td>Sync and health status of every Application.</td></tr>
+    <tr><td><code>argocd app get guestbook</code></td><td>Details and resources of one Application.</td></tr>
+    <tr><td><code>argocd app diff guestbook</code></td><td>Difference between Git and the cluster.</td></tr>
+    <tr><td><code>argocd app sync guestbook</code></td><td>Sync an Application now.</td></tr>
+    <tr><td><code>argocd app set guestbook --sync-policy automated --auto-prune --self-heal</code></td><td>Turn on automated sync, pruning and self-heal.</td></tr>
+    <tr><td><code>argocd app history guestbook</code></td><td>List past syncs.</td></tr>
+    <tr><td><code>argocd app rollback guestbook 1</code></td><td>Roll back to a previous sync (auto-sync must be off).</td></tr>
+    <tr><td><code>flux check --pre</code></td><td>Check cluster prerequisites for Flux.</td></tr>
+    <tr><td><code>flux bootstrap github --owner=my-github-user --repository=fleet-infra --path=clusters/dev --personal</code></td><td>Install Flux and connect it to a GitHub repo.</td></tr>
+    <tr><td><code>flux get all -A</code></td><td>Status of every Flux object.</td></tr>
+    <tr><td><code>flux reconcile kustomization shop-dev --with-source</code></td><td>Fetch Git and apply immediately.</td></tr>
+    <tr><td><code>flux suspend kustomization shop-dev</code></td><td>Pause reconciliation (resume with <code>flux resume</code>).</td></tr>
+    <tr><td><code>kubectl argo rollouts get rollout shop --watch</code></td><td>Watch a canary rollout step by step.</td></tr>
+    <tr><td><code>kubectl argo rollouts promote shop</code></td><td>Advance a paused rollout.</td></tr>
+    <tr><td><code>kubectl argo rollouts abort shop</code></td><td>Abort a rollout and return to stable.</td></tr>
+    <tr><td><code>vcluster create team-a --namespace team-a</code></td><td>Create a virtual cluster for a tenant.</td></tr>
+    <tr><td><code>velero backup create shop-before-upgrade --include-namespaces shop-prod</code></td><td>Back up a namespace.</td></tr>
+    <tr><td><code>velero schedule create shop-nightly --schedule="0 2 * * *" --include-namespaces shop-prod</code></td><td>Schedule recurring backups.</td></tr>
+    <tr><td><code>velero restore create --from-backup shop-before-upgrade</code></td><td>Restore from a backup.</td></tr>
+    <tr><td><code>kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis</code></td><td>Find calls to deprecated APIs before upgrading.</td></tr>
+    <tr><td><code>kubectl describe nodes | grep -A8 "Allocated resources"</code></td><td>See how full nodes are by requests.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Why is pull-based GitOps considered more secure than a CI pipeline that runs <code>kubectl apply</code>?</summary>
+  <p>The cluster credentials never leave the cluster: CI only needs write access to a Git repo, and the in-cluster agent pulls changes. The API server need not be reachable from CI, every change goes through Git review, and the agent keeps correcting unauthorised drift.</p>
+</details>
+
+<details class="quiz">
+  <summary>During an incident someone scales a Deployment to 10 replicas by hand, and a minute later it is back to 3. What happened, and what should they have done?</summary>
+  <p>Argo CD (or Flux) with self-heal saw that the live state differed from Git and re-applied Git's value. The change should be made in Git (a quick commit or PR) or, for an emergency, reconciliation should be suspended explicitly (disable auto-sync, <code>flux suspend</code>) and the fix committed afterwards.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why are branches per environment usually a poor promotion strategy?</summary>
+  <p>Promotion by merging drags unrelated commits along, environment-specific files cause conflicts, and branches drift apart so nobody knows the real differences. Folders per environment on one branch make the differences a plain diff and promotion a one-line PR.</p>
+</details>
+
+<details class="quiz">
+  <summary>A rolling update succeeded, all Pods are Ready, yet users see 5% errors. Which practice would have caught this automatically?</summary>
+  <p>Progressive delivery with analysis: a canary (Argo Rollouts or Flagger) sends a small share of traffic to the new version and checks real metrics such as the success rate, aborting and returning to the stable version when they fail.</p>
+</details>
+
+<details class="quiz">
+  <summary>Name the objects that make up a basic tenant namespace in a shared cluster.</summary>
+  <p>The Namespace with Pod Security labels, a RoleBinding for the team's group, a ResourceQuota, a LimitRange with default requests and limits, and default-deny NetworkPolicies with explicit allows. Virtual clusters or separate clusters are the next steps when that is not enough isolation.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your cluster runs at 25% CPU utilisation but the autoscaler keeps adding nodes. What is the most likely cause?</summary>
+  <p>Requests are much higher than real usage. The scheduler and node autoscaler work with requests, so over-requested Pods fill nodes on paper. Right-size requests using usage data or VPA recommendations.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>GitOps: desired state in Git, pulled and continuously reconciled by an agent in the cluster. Git history is your audit log and rollback.</li>
+  <li>Argo CD offers Applications, ApplicationSets, projects and a rich UI; Flux offers composable controllers and real Helm releases. Both self-heal drift.</li>
+  <li>CI builds, tests, scans, signs and pushes, then updates the config repo; promotion between environments is a reviewed change in Git.</li>
+  <li>Progressive delivery with automated analysis turns bad releases into automatic rollbacks instead of incidents.</li>
+  <li>Share clusters with a standard tenant bundle (RBAC, quota, limits, network policies, Pod Security); move to vcluster or separate clusters when tenants need more.</li>
+  <li>Reliability, cost, backups, upgrades and SLOs are ongoing practices, not one-off setup: run the production-readiness checklist before going live.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,1269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scheduling | Kubernetes | Field Guide</title>
+<meta name="description" content="How the Kubernetes scheduler places Pods: the scheduling cycle and framework, nodeSelector, node affinity, Pod affinity and anti-affinity, taints and tolerations, topology spread, priority and preemption, drains and debugging FailedScheduling.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="scheduling">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">15</p>
+  <h1>Scheduling</h1>
+  <p class="plate-lede">Learn how the scheduler decides where every Pod runs, and how to steer it with labels, affinity, taints, topology spread and priority, then debug it when a Pod stays Pending.</p>
+</header>
+
+<p class="lede">By default the scheduler places Pods wherever they fit, and for many workloads that is all you need. But real clusters have GPU nodes that must stay free for training jobs, replicas that must survive a zone outage, and critical system Pods that must run even when the cluster is full. Scheduling constraints are how you express those rules, and reading scheduler events is how you find out why a Pod is stuck.</p>
+
+<h2 id="what-the-scheduler-does">What the scheduler does</h2>
+
+<p><strong>kube-scheduler</strong> is a control plane component with exactly one job: for every Pod that has no node yet, choose a node and record the choice. It does not start containers, pull images or talk to nodes. It watches the API server for Pods whose <code>spec.nodeName</code> is empty, decides, and writes a <strong>Binding</strong> object that sets <code>spec.nodeName</code>. The kubelet on that node sees a Pod assigned to it and does the rest (see <a href="02-architecture.html">cluster architecture</a>).</p>
+
+<p>The decision takes into account:</p>
+
+<ul>
+  <li><strong>Resource requests</strong>: the node must have enough unreserved CPU, memory and extended resources (GPUs) for the Pod's requests. Actual usage does not matter here; only requests do (see <a href="14-resources.html">requests and limits</a>).</li>
+  <li><strong>Hard constraints</strong> you set: <code>nodeSelector</code>, required node affinity, required Pod affinity and anti-affinity, tolerations for taints, topology spread with <code>DoNotSchedule</code>, host ports, volume topology.</li>
+  <li><strong>Soft preferences</strong>: preferred affinity, <code>PreferNoSchedule</code> taints, topology spread with <code>ScheduleAnyway</code>, balanced resource use, images already present on a node.</li>
+  <li><strong>Priority</strong>: higher-priority Pods are scheduled first and may evict lower-priority Pods to make room.</li>
+</ul>
+
+<h2 id="scheduling-cycle">The scheduling cycle</h2>
+
+<p>Every Pod goes through the same pipeline. Pending Pods wait in a <strong>scheduling queue</strong> sorted by priority. The scheduler takes one Pod at a time and runs the <strong>scheduling cycle</strong>: <em>filter</em> out nodes that cannot run it, <em>score</em> the ones that can, and pick the highest. The <strong>binding cycle</strong> then writes the decision to the API server, asynchronously, so the scheduler can already start on the next Pod.</p>
+
+<figure class="anim" data-autoplay data-interval="3000">
+<figcaption class="anim-title">One Pod through filter, score and bind</figcaption>
+<svg viewBox="0 0 720 340" role="img" aria-labelledby="sched-cycle-title">
+  <title id="sched-cycle-title">The scheduler filters five nodes for a Pod, scores the two feasible ones and binds the Pod to the winner</title>
+  <g data-hl="1">
+    <rect class="k-pod-new" x="20" y="16" width="185" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="112" y="38">Pod api-5f7c</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="112" y="58">cpu request: 2</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="112" y="76">needs disktype=ssd</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="112" y="95" data-text="1:nodeName: (none);7:nodeName: node-5">nodeName: (none)</text>
+  </g>
+  <g data-hl="1">
+    <rect class="k-box" x="225" y="16" width="140" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="295" y="50">Queue</text>
+    <text class="k-t-sm k-t-c" x="295" y="72">sorted by priority</text>
+  </g>
+  <path class="k-line" d="M205 61 H223" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M365 61 H383" marker-end="url(#k-arrow)"/>
+  <g data-hl="2-7">
+    <rect class="k-cp" x="385" y="16" width="315" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="542" y="44">kube-scheduler</text>
+    <text class="k-t k-t-c" x="542" y="76" data-text="1:waiting: the Pod is in the queue;2:Filter: can this node run it?;5:Filter: 2 feasible nodes left;6:Score: rank the feasible nodes;7:Bind: write spec.nodeName;8:done, next Pod please">waiting: the Pod is in the queue</text>
+  </g>
+
+  <path class="k-line-helm" d="M644 106 V136" marker-end="url(#k-arrow-helm)" data-show="7-"/>
+  <text class="k-t-sm k-t-e k-t-helm" x="636" y="126" data-show="7-">POST binding</text>
+
+  <rect class="k-node" x="10" y="140" width="132" height="180" rx="10" data-cls="1:k-node;2:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="76" y="164">node-1</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="76" y="186">free cpu: 1</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="76" y="204">disktype=ssd</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="76" y="222">no taints</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="76" y="256" data-show="2-">Insufficient cpu</text>
+
+  <rect class="k-node" x="152" y="140" width="132" height="180" rx="10" data-cls="1:k-node;3:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="218" y="164">node-2</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="218" y="186">free cpu: 6</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="218" y="204">disktype=ssd</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="218" y="222">taint: gpu</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="218" y="256" data-show="3-">untolerated taint</text>
+
+  <rect class="k-node" x="294" y="140" width="132" height="180" rx="10" data-cls="1:k-node;4:k-pod-bad"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="164">node-3</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="186">free cpu: 4</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="204">disktype=hdd</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="222">no taints</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="360" y="256" data-show="4-">selector mismatch</text>
+
+  <g data-hl="6">
+    <rect class="k-node" x="436" y="140" width="132" height="180" rx="10" data-cls="1:k-node;5:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="502" y="164">node-4</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="502" y="186">free cpu: 3</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="502" y="204">disktype=ssd</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="502" y="222">no taints</text>
+    <text class="k-t-sm k-t-c k-t-ok k-t-b" x="502" y="256" data-show="5-">feasible</text>
+    <text class="k-t k-t-c k-t-helm k-t-b" x="502" y="278" data-show="6-">score 62</text>
+  </g>
+
+  <g data-hl="6-7">
+    <rect class="k-node" x="578" y="140" width="132" height="180" rx="10" data-cls="1:k-node;5:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="644" y="164">node-5</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="644" y="186">free cpu: 7</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="644" y="204">disktype=ssd</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="644" y="222">no taints</text>
+    <text class="k-t-sm k-t-c k-t-ok k-t-b" x="644" y="256" data-show="5-">feasible</text>
+    <text class="k-t k-t-c k-t-helm k-t-b" x="644" y="278" data-show="6-">score 88</text>
+  </g>
+  <g data-show="7-">
+    <rect class="k-ghost" x="589" y="286" width="110" height="28" rx="8" data-cls="7:k-ghost;8:k-pod-new"/>
+    <text class="k-t-sm k-t-c k-t-b" x="644" y="304" data-text="7:api-5f7c;8:Running">api-5f7c</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>You create a Pod (usually through a Deployment). It is stored with no <code>nodeName</code>, so it enters the scheduler's queue. The queue is ordered by Pod priority, then by arrival time.</li>
+  <li>The scheduler pops the Pod and runs the <strong>Filter</strong> plugins against every node. <code>node-1</code> has only 1 CPU unreserved but the Pod requests 2, so <code>NodeResourcesFit</code> rejects it.</li>
+  <li><code>node-2</code> has a taint the Pod does not tolerate, so the <code>TaintToleration</code> plugin rejects it, even though it has plenty of free CPU.</li>
+  <li><code>node-3</code> is labelled <code>disktype=hdd</code>, but the Pod's <code>nodeSelector</code> asks for <code>ssd</code>, so the <code>NodeAffinity</code> plugin rejects it.</li>
+  <li>Two <strong>feasible</strong> nodes are left. If none were left, the PostFilter step would try <em>preemption</em>, and failing that the Pod would go back to the queue as unschedulable.</li>
+  <li>The <strong>Score</strong> plugins rate each feasible node from 0 to 100 (balanced resource use, preferred affinity, images already present, topology spread...). The weighted sum gives <code>node-5</code> the highest score.</li>
+  <li>The scheduler reserves the resources in its cache and the binding cycle sends a Binding to the API server, which sets <code>spec.nodeName: node-5</code>. The <code>PodScheduled</code> condition becomes true.</li>
+  <li>The kubelet on node-5 notices the Pod, pulls the image and starts the containers. The scheduler has long since moved on to the next Pod in the queue.</li>
+</ol>
+</figure>
+
+<h3 id="scheduling-framework">The scheduling framework and its extension points</h3>
+
+<p>The modern scheduler is built on the <strong>scheduling framework</strong>: the cycle is split into named <em>extension points</em>, and every scheduling feature in this module is a <em>plugin</em> attached to one or more of them. That is why scheduler error messages name things like <code>NodeResourcesFit</code> or <code>TaintToleration</code>: those are plugin names.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 200" role="img" aria-labelledby="sched-fw-title sched-fw-desc">
+  <title id="sched-fw-title">Scheduling framework extension points</title>
+  <desc id="sched-fw-desc">The queue (PreEnqueue and QueueSort) feeds the serial scheduling cycle (PreFilter, Filter, PostFilter, PreScore, Score, NormalizeScore, Reserve, Permit), which feeds the asynchronous binding cycle (PreBind, Bind, PostBind).</desc>
+  <rect class="k-box" x="10" y="20" width="120" height="160" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="70" y="84">Queue</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="70" y="108">PreEnqueue</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="70" y="126">QueueSort</text>
+  <path class="k-line" d="M130 100 H148" marker-end="url(#k-arrow)"/>
+  <rect class="k-panel" x="150" y="20" width="390" height="160" rx="10"/>
+  <text class="k-t-sm k-t-b" x="164" y="40">Scheduling cycle (one Pod at a time)</text>
+  <rect class="k-box" x="162" y="50" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="219" y="70">PreFilter</text>
+  <rect class="k-cp" x="288" y="50" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono k-t-b" x="345" y="70">Filter</text>
+  <rect class="k-box" x="414" y="50" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="471" y="70">PostFilter</text>
+  <rect class="k-box" x="162" y="94" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="219" y="114">PreScore</text>
+  <rect class="k-cp" x="288" y="94" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono k-t-b" x="345" y="114">Score</text>
+  <rect class="k-box" x="414" y="94" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="471" y="114">NormalizeScore</text>
+  <rect class="k-box" x="162" y="138" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="219" y="158">Reserve</text>
+  <rect class="k-box" x="288" y="138" width="114" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="345" y="158">Permit</text>
+  <text class="k-t-sm k-t-c" x="471" y="152">(preemption runs</text>
+  <text class="k-t-sm k-t-c" x="471" y="168">in PostFilter)</text>
+  <path class="k-line" d="M540 100 H558" marker-end="url(#k-arrow)"/>
+  <rect class="k-panel" x="560" y="20" width="150" height="160" rx="10"/>
+  <text class="k-t-sm k-t-b" x="572" y="40">Binding (async)</text>
+  <rect class="k-box" x="572" y="50" width="126" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="635" y="70">PreBind</text>
+  <rect class="k-cp" x="572" y="94" width="126" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono k-t-b" x="635" y="114">Bind</text>
+  <rect class="k-box" x="572" y="138" width="126" height="32" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="635" y="158">PostBind</text>
+</svg>
+<figcaption>The scheduling cycle runs serially for one Pod at a time; binding runs in parallel. Filter, Score and Bind (highlighted) are the points you meet most often when reading events.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Extension point</th><th>What happens there</th><th>Default plugins (examples)</th></tr></thead>
+  <tbody>
+    <tr><td><code>PreEnqueue</code></td><td>Decides if a Pod may enter the active queue at all.</td><td><code>SchedulingGates</code></td></tr>
+    <tr><td><code>QueueSort</code></td><td>Orders the queue.</td><td><code>PrioritySort</code></td></tr>
+    <tr><td><code>PreFilter</code> / <code>Filter</code></td><td>Precompute state, then reject nodes that cannot run the Pod.</td><td><code>NodeResourcesFit</code>, <code>NodeAffinity</code>, <code>TaintToleration</code>, <code>NodeName</code>, <code>NodePorts</code>, <code>NodeUnschedulable</code>, <code>InterPodAffinity</code>, <code>PodTopologySpread</code>, <code>VolumeBinding</code>, <code>VolumeZone</code></td></tr>
+    <tr><td><code>PostFilter</code></td><td>Runs only when no node is feasible.</td><td><code>DefaultPreemption</code></td></tr>
+    <tr><td><code>PreScore</code> / <code>Score</code> / <code>NormalizeScore</code></td><td>Rate each feasible node 0 to 100; scores are weighted and summed.</td><td><code>NodeResourcesBalancedAllocation</code>, <code>NodeResourcesFit</code> (LeastAllocated by default), <code>ImageLocality</code>, <code>InterPodAffinity</code>, <code>NodeAffinity</code>, <code>PodTopologySpread</code>, <code>TaintToleration</code></td></tr>
+    <tr><td><code>Reserve</code> / <code>Permit</code></td><td>Hold resources in the scheduler cache; optionally wait or deny (used for gang scheduling plugins).</td><td><code>VolumeBinding</code></td></tr>
+    <tr><td><code>PreBind</code> / <code>Bind</code> / <code>PostBind</code></td><td>Provision volumes, then write the Binding to the API server.</td><td><code>VolumeBinding</code>, <code>DefaultBinder</code></td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <strong>Large clusters do not score every node</strong>
+  <p>To stay fast, the scheduler stops filtering once it has found "enough" feasible nodes, controlled by <code>percentageOfNodesToScore</code> in the scheduler configuration. By default this is adaptive: all nodes in small clusters, a shrinking percentage (never under 5%) in clusters with hundreds or thousands of nodes. Do not be surprised if the "best" node is occasionally not chosen in a large cluster.</p>
+</div>
+
+<pre class="shell"><code># The scheduler runs as a static Pod on kubeadm and kind control planes
+kubectl get pods -n kube-system -l component=kube-scheduler
+
+# Read its log (useful when you change its configuration)
+kubectl logs -n kube-system -l component=kube-scheduler --tail=30
+
+# Which node did a Pod land on, and when was it scheduled?
+kubectl get pod api-5f7c -o jsonpath='{.spec.nodeName}{"\n"}'
+kubectl get pod api-5f7c -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")]}{"\n"}'</code></pre>
+
+<h2 id="node-name">nodeName: bypassing the scheduler</h2>
+
+<p>If you set <code>spec.nodeName</code> yourself, the scheduler ignores the Pod completely and the kubelet on that node tries to run it. Nothing checks taints, affinity or the scheduler's view of free resources. The kubelet still runs its own admission checks, so if the node does not have enough CPU or memory the Pod fails with a reason such as <code>OutOfcpu</code> or <code>OutOfmemory</code> instead of waiting in Pending.</p>
+
+<pre class="yaml" data-file="pinned-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: pinned
+spec:
+  nodeName: worker-2        # no scheduler involved; the Pod is simply bound to worker-2
+  containers:
+    - name: app
+      image: nginx:1.27</code></pre>
+
+<div class="callout warn">
+  <strong>Almost never use nodeName</strong>
+  <p>It is brittle (node names change when nodes are replaced) and skips every safety check. Legitimate uses are custom schedulers, which set it through a Binding, and debugging. To prefer or require a node, use <code>nodeSelector</code> or node affinity with the <code>kubernetes.io/hostname</code> label instead.</p>
+</div>
+
+<h2 id="node-selector">Node labels and nodeSelector</h2>
+
+<p>Nodes are ordinary API objects with labels. The kubelet and cloud provider add a set of <strong>well-known labels</strong> automatically, and you add your own. <code>nodeSelector</code> is the simplest constraint: a map of labels that the node must have, all of them, with exactly those values.</p>
+
+<table>
+  <thead><tr><th>Well-known label</th><th>Example value</th><th>Set by</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubernetes.io/hostname</code></td><td><code>worker-2</code></td><td>kubelet (usually the node name)</td></tr>
+    <tr><td><code>kubernetes.io/os</code></td><td><code>linux</code>, <code>windows</code></td><td>kubelet</td></tr>
+    <tr><td><code>kubernetes.io/arch</code></td><td><code>amd64</code>, <code>arm64</code></td><td>kubelet</td></tr>
+    <tr><td><code>topology.kubernetes.io/region</code></td><td><code>eu-west-1</code></td><td>cloud provider</td></tr>
+    <tr><td><code>topology.kubernetes.io/zone</code></td><td><code>eu-west-1a</code></td><td>cloud provider</td></tr>
+    <tr><td><code>node.kubernetes.io/instance-type</code></td><td><code>m6i.xlarge</code></td><td>cloud provider</td></tr>
+    <tr><td><code>node-role.kubernetes.io/control-plane</code></td><td>(empty)</td><td>kubeadm</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Show every node with all its labels
+kubectl get nodes --show-labels
+
+# Show chosen labels as columns (much easier to read)
+kubectl get nodes -L topology.kubernetes.io/zone,node.kubernetes.io/instance-type,kubernetes.io/arch
+
+# Add your own label to a node
+kubectl label node worker-1 disktype=ssd
+
+# Change an existing value (needs --overwrite) and remove a label (trailing minus)
+kubectl label node worker-1 disktype=nvme --overwrite
+kubectl label node worker-1 disktype-
+
+# List only the nodes that match a selector
+kubectl get nodes -l disktype=ssd</code></pre>
+
+<pre class="yaml" data-file="ssd-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: db-cache
+spec:
+  nodeSelector:                 # every key must match (logical AND)
+    disktype: ssd
+    kubernetes.io/arch: arm64
+  containers:
+    - name: redis
+      image: redis:7.4</code></pre>
+
+<div class="callout tip">
+  <strong>Labels you add on a managed service may be wiped</strong>
+  <p>On EKS, GKE and AKS, nodes are replaced during upgrades and autoscaling, and labels added with <code>kubectl label</code> disappear with them. Set node labels in the node group or node pool definition instead, so every new node gets them. Also note that the NodeRestriction admission plugin stops kubelets from setting most labels under the <code>kubernetes.io/</code> and <code>k8s.io/</code> prefixes (including <code>node-role.kubernetes.io/</code>), so role labels are added by an admin or the provisioning tool.</p>
+</div>
+
+<h2 id="node-affinity">Node affinity</h2>
+
+<p><code>nodeSelector</code> can only say "exactly these labels". <strong>Node affinity</strong> is its more expressive successor: set operators, OR between alternatives, and soft preferences with weights.</p>
+
+<dl class="terms">
+  <dt>requiredDuringSchedulingIgnoredDuringExecution</dt>
+  <dd>A hard rule. A node that does not match is filtered out. If no node matches, the Pod stays Pending.</dd>
+  <dt>preferredDuringSchedulingIgnoredDuringExecution</dt>
+  <dd>A soft rule with a <code>weight</code> from 1 to 100. Matching nodes get the weight added to their score; non-matching nodes are still allowed.</dd>
+  <dt>IgnoredDuringExecution</dt>
+  <dd>The rules are checked only at scheduling time. If you later remove a label from a node, Pods already running there stay. (A "RequiredDuringExecution" variant was planned for years but does not exist.)</dd>
+</dl>
+
+<pre class="yaml" data-file="node-affinity.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:              # terms are ORed: any one term may match
+              - matchExpressions:           # expressions in a term are ANDed
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["amd64", "arm64"]
+                  - key: node.kubernetes.io/instance-type
+                    operator: NotIn
+                    values: ["t3.small", "t3.micro"]
+                  - key: example.com/maintenance
+                    operator: DoesNotExist
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 80                    # strongly prefer zone a
+              preference:
+                matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values: ["eu-west-1a"]
+            - weight: 20                    # mildly prefer nodes with lots of cores
+              preference:
+                matchExpressions:
+                  - key: example.com/cpu-cores
+                    operator: Gt
+                    values: ["15"]
+      containers:
+        - name: api
+          image: ghcr.io/example/api:2.4.1
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi</code></pre>
+
+<table>
+  <thead><tr><th>Operator</th><th>Matches when the node label...</th><th>values</th></tr></thead>
+  <tbody>
+    <tr><td><code>In</code></td><td>exists and equals one of the values</td><td>one or more</td></tr>
+    <tr><td><code>NotIn</code></td><td>is missing, or does not equal any of the values</td><td>one or more</td></tr>
+    <tr><td><code>Exists</code></td><td>exists, with any value</td><td>must be empty</td></tr>
+    <tr><td><code>DoesNotExist</code></td><td>is missing</td><td>must be empty</td></tr>
+    <tr><td><code>Gt</code> / <code>Lt</code></td><td>parses as an integer greater / less than the value</td><td>exactly one integer</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <strong>Combining nodeSelector and nodeAffinity</strong>
+  <p>If a Pod has both, the node must satisfy <em>both</em>. Inside node affinity, multiple <code>nodeSelectorTerms</code> are ORed, but multiple <code>matchExpressions</code> inside one term are ANDed. Putting two expressions in separate terms when you meant AND is a classic mistake that silently widens the rule.</p>
+</div>
+
+<p><code>NotIn</code> and <code>DoesNotExist</code> act as <em>node anti-affinity</em>: "anything but these nodes". They keep Pods away, but unlike taints they only affect Pods that opt in. To keep <em>every</em> Pod off a node, use a taint.</p>
+
+<h2 id="pod-affinity">Inter-Pod affinity and anti-affinity</h2>
+
+<p>Node affinity looks at <em>node</em> labels. <strong>Pod affinity</strong> and <strong>Pod anti-affinity</strong> look at the labels of <em>Pods already running</em>: "put me near Pods labelled <code>app=web</code>" or "keep me away from other Pods labelled <code>app=web</code>".</p>
+
+<p>"Near" and "away" are defined by <strong><code>topologyKey</code></strong>, a node label that groups nodes into domains. With <code>kubernetes.io/hostname</code> each node is its own domain, so "near" means "on the same node". With <code>topologyKey: topology.kubernetes.io/zone</code> all nodes in a zone form one domain, so "away" means "in a different zone".</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 280" role="img" aria-labelledby="pod-aff-title pod-aff-desc">
+  <title id="pod-aff-title">Spreading web replicas with anti-affinity and co-locating caches with affinity</title>
+  <desc id="pod-aff-desc">Three zones each hold one node. Each node runs one web Pod, kept apart from the others by anti-affinity on the zone key, and one cache Pod placed next to it by affinity on the hostname key. A fourth web Pod is Pending because every zone already has a web Pod.</desc>
+  <rect class="k-panel" x="10" y="14" width="180" height="252" rx="10"/>
+  <text class="k-t-sm k-t-b" x="24" y="34">zone-a</text>
+  <rect class="k-node" x="22" y="44" width="156" height="210" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="100" y="64">node-a1</text>
+  <rect class="k-pod" x="34" y="78" width="132" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="100" y="102">web-1</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="100" y="122">app=web</text>
+  <text class="k-t-sm k-t-c k-t-helm" x="100" y="160">affinity: same node</text>
+  <rect class="k-pod-new" x="34" y="182" width="132" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="100" y="206">cache-1</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="100" y="226">app=cache</text>
+
+  <rect class="k-panel" x="200" y="14" width="180" height="252" rx="10"/>
+  <text class="k-t-sm k-t-b" x="214" y="34">zone-b</text>
+  <rect class="k-node" x="212" y="44" width="156" height="210" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="290" y="64">node-b1</text>
+  <rect class="k-pod" x="224" y="78" width="132" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="290" y="102">web-2</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="290" y="122">app=web</text>
+  <text class="k-t-sm k-t-c k-t-helm" x="290" y="160">affinity: same node</text>
+  <rect class="k-pod-new" x="224" y="182" width="132" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="290" y="206">cache-2</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="290" y="226">app=cache</text>
+
+  <rect class="k-panel" x="390" y="14" width="180" height="252" rx="10"/>
+  <text class="k-t-sm k-t-b" x="404" y="34">zone-c</text>
+  <rect class="k-node" x="402" y="44" width="156" height="210" rx="8"/>
+  <text class="k-t-sm k-t-b k-t-c" x="480" y="64">node-c1</text>
+  <rect class="k-pod" x="414" y="78" width="132" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="480" y="102">web-3</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="480" y="122">app=web</text>
+  <text class="k-t-sm k-t-c k-t-helm" x="480" y="160">affinity: same node</text>
+  <rect class="k-pod-new" x="414" y="182" width="132" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="480" y="206">cache-3</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="480" y="226">app=cache</text>
+
+  <path class="k-line-bad k-dash" d="M168 105 H222" marker-start="url(#k-arrow-bad)" marker-end="url(#k-arrow-bad)"/>
+  <path class="k-line-bad k-dash" d="M358 105 H412" marker-start="url(#k-arrow-bad)" marker-end="url(#k-arrow-bad)"/>
+
+  <rect class="k-ghost" x="590" y="78" width="120" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="650" y="102">web-4</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="650" y="122">Pending</text>
+  <text class="k-t-sm k-t-c" x="650" y="160">3 zones, 4 replicas:</text>
+  <text class="k-t-sm k-t-c" x="650" y="178">every zone has web</text>
+  <text class="k-t-sm k-t-c" x="650" y="196">already</text>
+</svg>
+<figcaption>Red arrows: required anti-affinity on <code>topology.kubernetes.io/zone</code> keeps web replicas in different zones. Each cache Pod uses affinity on <code>kubernetes.io/hostname</code> to land on the same node as a web Pod. A fourth web replica has nowhere legal to go and stays Pending.</figcaption>
+</figure>
+
+<pre class="yaml" data-file="web-and-cache.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: web                          # stay away from other web Pods...
+              topologyKey: topology.kubernetes.io/zone   # ...meaning: not in the same zone
+      containers:
+        - name: web
+          image: nginx:1.27
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: cache
+  template:
+    metadata:
+      labels:
+        app: cache
+    spec:
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: web                          # go where web Pods are...
+              topologyKey: kubernetes.io/hostname   # ...on the very same node
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: cache                      # and preferably one cache per node
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: redis
+          image: redis:7.4</code></pre>
+
+<p>By default the label selector only matches Pods in the <em>same namespace</em> as the new Pod. Add <code>namespaces: [...]</code> or a <code>namespaceSelector</code> to match Pods elsewhere; an empty <code>namespaceSelector: {}</code> means all namespaces. Newer versions also support <code>matchLabelKeys</code> on affinity terms (for example <code>pod-template-hash</code>, so that the old and new ReplicaSets of a rolling update do not block each other); check <code>kubectl explain pod.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution</code> on your cluster.</p>
+
+<div class="callout warn">
+  <strong>Gotchas with Pod (anti-)affinity</strong>
+  <p><strong>Required anti-affinity caps your replicas</strong> at the number of topology domains: 4 replicas with a per-node rule on 3 nodes means one Pending Pod forever, and a rolling update with <code>maxSurge</code> can deadlock the same way. Prefer <code>preferred...</code> anti-affinity or topology spread constraints for spreading. <strong>It is expensive</strong>: the scheduler must look at every Pod on every node, so the upstream docs advise against it in clusters larger than several hundred nodes. <strong>Every node needs the topologyKey label</strong>; nodes without it are treated as not matching.</p>
+</div>
+
+<h2 id="taints-tolerations">Taints and tolerations</h2>
+
+<p>Affinity is something a Pod opts <em>into</em>. A <strong>taint</strong> works the other way round: it is set on a <em>node</em> and repels every Pod that does not explicitly <strong>tolerate</strong> it. That makes taints the right tool when a node must be kept free for a specific kind of workload, or when the node has a problem.</p>
+
+<p>A taint has a <code>key</code>, an optional <code>value</code> and an <code>effect</code>:</p>
+
+<table>
+  <thead><tr><th>Effect</th><th>New Pods without a toleration</th><th>Pods already running without a toleration</th></tr></thead>
+  <tbody>
+    <tr><td><code>NoSchedule</code></td><td>Not scheduled here (hard).</td><td>Keep running.</td></tr>
+    <tr><td><code>PreferNoSchedule</code></td><td>Avoided if possible (soft, a scoring penalty).</td><td>Keep running.</td></tr>
+    <tr><td><code>NoExecute</code></td><td>Not scheduled here.</td><td><strong>Evicted</strong>, immediately or after <code>tolerationSeconds</code>.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Taint a node: key=value:effect
+kubectl taint nodes gpu-1 nvidia.com/gpu=present:NoSchedule
+
+# See the taints of every node
+kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints
+
+# Or for one node
+kubectl describe node gpu-1 | grep -A3 Taints
+
+# Remove a taint: the same spec with a trailing minus
+kubectl taint nodes gpu-1 nvidia.com/gpu=present:NoSchedule-
+
+# Remove every taint with a given key, whatever its value and effect
+kubectl taint nodes gpu-1 nvidia.com/gpu-</code></pre>
+
+<p>A <strong>toleration</strong> in the Pod spec matches a taint when the key and effect match and either the values are equal (<code>operator: Equal</code>, the default) or the operator is <code>Exists</code> (any value). An empty <code>effect</code> matches all effects; <code>operator: Exists</code> with no key at all tolerates <em>every</em> taint, which is what many DaemonSets use.</p>
+
+<pre class="yaml" data-file="tolerations.yaml"><code>tolerations:
+  - key: nvidia.com/gpu          # matches nvidia.com/gpu=present:NoSchedule
+    operator: Equal
+    value: present
+    effect: NoSchedule
+  - key: example.com/spot        # matches the key with any value and any effect
+    operator: Exists
+  - key: node.kubernetes.io/unreachable
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 60        # stay 60 s on an unreachable node, then get evicted
+# - operator: Exists             # tolerate everything (DaemonSets, node agents)</code></pre>
+
+<figure class="anim">
+<figcaption class="anim-title">Taints repel, tolerations allow, affinity attracts</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="taint-anim-title">
+  <title id="taint-anim-title">A GPU node taint keeps ordinary Pods off, a toleration alone does not attract a Pod, and a NoExecute taint evicts running Pods</title>
+  <rect class="k-node" x="20" y="110" width="200" height="180" rx="10"/>
+  <text class="k-t k-t-b" x="36" y="134">node-a</text>
+  <text class="k-t-sm" x="36" y="154">general purpose</text>
+  <text class="k-t-sm k-t-mono k-t-bad" x="36" y="174" data-show="5-">maint=true:NoExecute</text>
+
+  <rect class="k-node" x="260" y="110" width="200" height="180" rx="10"/>
+  <text class="k-t k-t-b" x="276" y="134">node-b</text>
+  <text class="k-t-sm" x="276" y="154">general purpose</text>
+
+  <g data-hl="1">
+    <rect class="k-node" x="500" y="110" width="200" height="180" rx="10"/>
+    <text class="k-t k-t-b" x="516" y="134">gpu-1</text>
+    <text class="k-t-sm k-t-mono" x="516" y="154">accelerator=nvidia</text>
+    <text class="k-t-sm k-t-mono k-t-bad" x="516" y="174">gpu=true:NoSchedule</text>
+  </g>
+  <text class="k-t-sm k-t-c k-t-bad" x="600" y="270" data-show="2-3" data-text="2:web: rejected by taint;3:train: allowed, not chosen">web: rejected by taint</text>
+
+  <g data-show="2-5" data-pos="1:0,0;2:0,166">
+    <rect class="k-pod" x="40" y="30" width="160" height="40" rx="8" data-cls="1:k-pod;5:k-pod-bad"/>
+    <text class="k-t k-t-b k-t-c" x="120" y="47" data-text="1:web;5:web (evicted)">web</text>
+    <text class="k-t-sm k-t-c" x="120" y="63">no tolerations</text>
+  </g>
+
+  <g data-show="3-" data-pos="1:0,0;3:0,166;4:240,166">
+    <rect class="k-pod-new" x="280" y="30" width="160" height="40" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="47">train</text>
+    <text class="k-t-sm k-t-c" x="360" y="63" data-text="1:tolerates gpu;4:tolerates + affinity">tolerates gpu</text>
+  </g>
+
+  <g data-show="6-" data-pos="1:0,-166;6:0,0">
+    <rect class="k-pod" x="280" y="196" width="160" height="40" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="213">web (new)</text>
+    <text class="k-t-sm k-t-c" x="360" y="229">recreated by Deployment</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>The admin taints the GPU node: <code>kubectl taint nodes gpu-1 gpu=true:NoSchedule</code>. The node also carries the label <code>accelerator=nvidia</code>.</li>
+  <li>A <code>web</code> Pod without tolerations is scheduled. <code>TaintToleration</code> filters out <code>gpu-1</code>, so the Pod lands on <code>node-a</code>. The expensive GPU node stays free.</li>
+  <li>A <code>train</code> Pod <em>tolerates</em> the taint. But a toleration only <em>permits</em> a node, it does not <em>attract</em> the Pod: the scheduler is free to put it on <code>node-b</code>, and here it does.</li>
+  <li>Add required node affinity for <code>accelerator=nvidia</code> as well. Now <code>train</code> may only go to GPU nodes, and the taint keeps everything else away: a truly <strong>dedicated</strong> node.</li>
+  <li>Now someone adds a <code>NoExecute</code> taint to <code>node-a</code>. Unlike <code>NoSchedule</code>, this also affects Pods <em>already running</em>: <code>web</code> has no toleration, so it is evicted at once.</li>
+  <li>The Deployment notices a missing replica and creates a new <code>web</code> Pod, which the scheduler places on <code>node-b</code>, the only node it tolerates.</li>
+</ol>
+</figure>
+
+<h3 id="dedicated-nodes">Dedicated nodes: use a taint and affinity together</h3>
+
+<p>Taints repel and affinity attracts. Neither alone gives you dedicated nodes: a taint alone lets tolerating Pods drift onto normal nodes, and affinity alone lets any other Pod fill up the GPU node. The standard pattern uses both, plus the GPU resource request itself:</p>
+
+<pre class="shell"><code># 1. Label and taint the dedicated nodes (or do this in the node pool definition)
+kubectl label node gpu-1 accelerator=nvidia
+kubectl taint nodes gpu-1 nvidia.com/gpu=present:NoSchedule</code></pre>
+
+<pre class="yaml" data-file="training-job.yaml"><code>apiVersion: batch/v1
+kind: Job
+metadata:
+  name: train-resnet
+  namespace: ml
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      tolerations:                         # 2. allowed onto tainted GPU nodes
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      affinity:
+        nodeAffinity:                      # 3. and only onto GPU nodes
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: accelerator
+                    operator: In
+                    values: ["nvidia"]
+      containers:
+        - name: train
+          image: ghcr.io/example/trainer:3.2.0
+          resources:
+            limits:
+              nvidia.com/gpu: 1            # 4. the extended resource exposed by the device plugin</code></pre>
+
+<div class="callout tip">
+  <strong>Managed clusters can do the toleration for you</strong>
+  <p>Many GPU setups enable the <code>ExtendedResourceToleration</code> admission plugin, which automatically adds a toleration for a taint named after the extended resource (for example <code>nvidia.com/gpu</code>) to any Pod that requests it. Check with your provider before writing tolerations by hand.</p>
+</div>
+
+<h3 id="built-in-taints">Built-in taints</h3>
+
+<p>Kubernetes itself taints nodes to describe problems. The node lifecycle controller adds them based on node conditions, and the scheduler and eviction logic react to them.</p>
+
+<table>
+  <thead><tr><th>Taint</th><th>Effect</th><th>Added when</th></tr></thead>
+  <tbody>
+    <tr><td><code>node.kubernetes.io/not-ready</code></td><td>NoSchedule, NoExecute</td><td>Node condition <code>Ready</code> is <code>False</code>.</td></tr>
+    <tr><td><code>node.kubernetes.io/unreachable</code></td><td>NoSchedule, NoExecute</td><td>Node controller has not heard from the kubelet (Ready is <code>Unknown</code>).</td></tr>
+    <tr><td><code>node.kubernetes.io/memory-pressure</code></td><td>NoSchedule</td><td>The kubelet reports memory pressure.</td></tr>
+    <tr><td><code>node.kubernetes.io/disk-pressure</code></td><td>NoSchedule</td><td>The kubelet reports low disk or inodes.</td></tr>
+    <tr><td><code>node.kubernetes.io/pid-pressure</code></td><td>NoSchedule</td><td>Too many processes on the node.</td></tr>
+    <tr><td><code>node.kubernetes.io/network-unavailable</code></td><td>NoSchedule</td><td>The node's network is not configured yet.</td></tr>
+    <tr><td><code>node.kubernetes.io/unschedulable</code></td><td>NoSchedule</td><td>The node was cordoned.</td></tr>
+    <tr><td><code>node.cloudprovider.kubernetes.io/uninitialized</code></td><td>NoSchedule</td><td>The cloud controller manager has not initialised the node yet.</td></tr>
+    <tr><td><code>node-role.kubernetes.io/control-plane</code></td><td>NoSchedule</td><td>kubeadm (and kind with several nodes) taints control plane nodes so workloads stay off them.</td></tr>
+  </tbody>
+</table>
+
+<p>Two automatic tolerations explain behaviour that often surprises people:</p>
+
+<ul>
+  <li>The <code>DefaultTolerationSeconds</code> admission plugin adds tolerations for <code>not-ready</code> and <code>unreachable</code> with <code>NoExecute</code> and <code>tolerationSeconds: 300</code> to every Pod that does not set its own. That is why Pods on a dead node are only evicted after about <strong>five minutes</strong>. Lower it per Pod for faster failover of stateless apps.</li>
+  <li>The DaemonSet controller adds tolerations for <code>not-ready</code>, <code>unreachable</code> (without a time limit), the pressure taints and <code>unschedulable</code> to DaemonSet Pods, so node agents keep running on unhealthy or cordoned nodes.</li>
+</ul>
+
+<pre class="shell"><code># See the tolerations Kubernetes added to a Pod you did not give any
+kubectl get pod web -o jsonpath='{range .spec.tolerations[*]}{.key}{" "}{.effect}{" "}{.tolerationSeconds}{"\n"}{end}'</code></pre>
+
+<pre class="output"><code>node.kubernetes.io/not-ready NoExecute 300
+node.kubernetes.io/unreachable NoExecute 300</code></pre>
+
+<h2 id="topology-spread">Topology spread constraints</h2>
+
+<p>Anti-affinity can only say "never together". Usually what you want is "<em>evenly</em> spread across zones and nodes", so that losing one zone loses a third of your replicas, not all of them, while still allowing more replicas than zones. That is what <code>topologySpreadConstraints</code> do.</p>
+
+<dl class="terms">
+  <dt>topologyKey</dt>
+  <dd>The node label that defines the domains: <code>topology.kubernetes.io/zone</code>, <code>kubernetes.io/hostname</code>, or your own.</dd>
+  <dt>labelSelector</dt>
+  <dd>Which Pods to count. Usually the Pod's own app label.</dd>
+  <dt>maxSkew</dt>
+  <dd>The largest allowed difference between the domain with the most matching Pods and the one with the fewest. 1 means as even as possible.</dd>
+  <dt>whenUnsatisfiable</dt>
+  <dd><code>DoNotSchedule</code> (a filter: stay Pending rather than break the skew) or <code>ScheduleAnyway</code> (a score: prefer nodes that reduce the skew).</dd>
+  <dt>minDomains</dt>
+  <dd>Only with <code>DoNotSchedule</code>. If fewer eligible domains than this exist, the minimum count is treated as 0, so once every existing domain holds <code>maxSkew</code> matching Pods further Pods stay Pending instead of piling into the existing domains. Combined with the Cluster Autoscaler this pushes it to bring up nodes in the missing zones.</dd>
+  <dt>matchLabelKeys</dt>
+  <dd>Label keys whose values are taken from the incoming Pod and added to the selector. <code>pod-template-hash</code> makes each ReplicaSet revision spread on its own during rollouts.</dd>
+  <dt>nodeAffinityPolicy / nodeTaintsPolicy</dt>
+  <dd>Whether nodes excluded by the Pod's node affinity (default <code>Honor</code>) or by taints it does not tolerate (default <code>Ignore</code>) count as domains when computing skew.</dd>
+</dl>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="spread-title spread-desc">
+  <title id="spread-title">Computing skew for a new Pod with maxSkew 1</title>
+  <desc id="spread-desc">Zones a and b have two matching Pods each and zone c has one. Placing the fifth Pod in zone a or b would give counts 3, 2, 1 and a skew of 2, which violates maxSkew 1. Placing it in zone c gives 2, 2, 2 and a skew of 0, so zone c is chosen.</desc>
+  <text class="k-t k-t-b k-t-c" x="360" y="32">New Pod, maxSkew: 1, topologyKey: zone</text>
+  <rect class="k-panel" x="20" y="50" width="220" height="196" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="130" y="74">zone-a</text>
+  <rect class="k-pod" x="40" y="90" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="80" y="110">web</text>
+  <rect class="k-pod" x="140" y="90" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="180" y="110">web</text>
+  <rect class="k-ghost" x="90" y="140" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="130" y="160">new?</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="130" y="204">3 / 2 / 1: skew 2</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="130" y="224">violates maxSkew</text>
+
+  <rect class="k-panel" x="250" y="50" width="220" height="196" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="74">zone-b</text>
+  <rect class="k-pod" x="270" y="90" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="310" y="110">web</text>
+  <rect class="k-pod" x="370" y="90" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="410" y="110">web</text>
+  <rect class="k-ghost" x="320" y="140" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="360" y="160">new?</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="204">2 / 3 / 1: skew 2</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="360" y="224">violates maxSkew</text>
+
+  <rect class="k-panel" x="480" y="50" width="220" height="196" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="590" y="74">zone-c</text>
+  <rect class="k-pod" x="500" y="90" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c" x="540" y="110">web</text>
+  <rect class="k-pod-new" x="550" y="140" width="80" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-b" x="590" y="160">new</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="590" y="204">2 / 2 / 2: skew 0</text>
+  <text class="k-t-sm k-t-c k-t-ok k-t-b" x="590" y="224">chosen</text>
+</svg>
+<figcaption>Skew is the count in the fullest domain minus the count in the emptiest. With <code>DoNotSchedule</code> only placements that keep it within <code>maxSkew</code> are allowed, so the fifth replica must go to zone-c.</figcaption>
+</figure>
+
+<pre class="yaml" data-file="spread.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 6
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1                               # zones may differ by at most one replica
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule         # hard rule
+          labelSelector:
+            matchLabels:
+              app: web
+          matchLabelKeys: ["pod-template-hash"]    # spread each rollout revision separately
+          minDomains: 3                            # expect at least three zones
+        - maxSkew: 1                               # and within that, spread across nodes
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway        # soft rule: best effort
+          labelSelector:
+            matchLabels:
+              app: web
+      containers:
+        - name: web
+          image: nginx:1.27
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi</code></pre>
+
+<pre class="shell"><code># Count Pods per node to check the spread
+kubectl get pods -n shop -l app=web -o wide --no-headers | awk '{print $7}' | sort | uniq -c
+
+# And per zone: join each Pod's node to the node's zone label
+kubectl get nodes -L topology.kubernetes.io/zone</code></pre>
+
+<div class="callout">
+  <strong>Spread is enforced at scheduling time only</strong>
+  <p>Like affinity, topology spread is <em>IgnoredDuringExecution</em>. After a scale-down (the ReplicaSet picks which Pods to delete without looking at your spread), a node failure or a rolling update, the distribution can become uneven and stays that way. The <a href="#descheduler">descheduler</a> can evict Pods to rebalance. Also, clusters apply <em>default</em> constraints to Pods that set none (by default a soft skew of 3 per node and 5 per zone), so you get some spreading for free.</p>
+</div>
+
+<h2 id="priority-preemption">Priority and preemption</h2>
+
+<p>When the cluster is full, which Pod gets the last free slot? A <strong>PriorityClass</strong> gives Pods a numeric priority. Higher-priority Pods are taken from the queue first, and if one cannot fit anywhere the scheduler may <strong>preempt</strong> (evict) lower-priority Pods to make room for it.</p>
+
+<pre class="yaml" data-file="priority-classes.yaml"><code>apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: business-critical
+value: 100000                     # higher number = more important (user classes up to 1,000,000,000)
+globalDefault: false
+description: "Customer-facing services. May preempt batch work."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: batch-low
+value: 1000
+preemptionPolicy: Never           # queued ahead of lower Pods, but never evicts anyone
+description: "Batch jobs that can wait."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: default-priority
+value: 10000
+globalDefault: true               # used by Pods that name no class (only one class may set this)
+description: "Default for everything else."</code></pre>
+
+<pre class="yaml" data-file="checkout.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: checkout
+  namespace: shop
+spec:
+  priorityClassName: business-critical   # admission resolves this to spec.priority: 100000
+  containers:
+    - name: checkout
+      image: ghcr.io/example/checkout:1.8.0
+      resources:
+        requests:
+          cpu: "1"
+          memory: 1Gi</code></pre>
+
+<p>How preemption works:</p>
+
+<ol class="steps">
+  <li>The high-priority Pod fails the Filter phase on every node.</li>
+  <li>The <code>DefaultPreemption</code> PostFilter plugin looks for a node where evicting some <em>lower</em>-priority Pods would make it fit, preferring the fewest and lowest victims and, on a best-effort basis, choices that do not violate a PodDisruptionBudget.</li>
+  <li>The scheduler sets <code>status.nominatedNodeName</code> on the preemptor and deletes the victims, which get their normal graceful termination period.</li>
+  <li>Once the victims are gone the Pod is scheduled, usually onto the nominated node. Meanwhile, the victims' controllers recreate them and they wait in Pending.</li>
+</ol>
+
+<table>
+  <thead><tr><th>Built-in class</th><th>Value</th><th>Used for</th></tr></thead>
+  <tbody>
+    <tr><td><code>system-node-critical</code></td><td>2000001000</td><td>Pods that must run on every node (CNI agent, kube-proxy).</td></tr>
+    <tr><td><code>system-cluster-critical</code></td><td>2000000000</td><td>Cluster add-ons such as CoreDNS and metrics-server.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># List classes with their values
+kubectl get priorityclasses
+
+# See each Pod's resolved priority
+kubectl get pods -A -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PRIO:.spec.priority,CLASS:.spec.priorityClassName
+
+# Spot preemption: the preemptor gets a nominated node, the victims get events
+kubectl get pod checkout -n shop -o jsonpath='{.status.nominatedNodeName}{"\n"}'
+kubectl get events -A --field-selector reason=Preempted</code></pre>
+
+<div class="callout danger">
+  <strong>Priority is a powerful foot-gun</strong>
+  <p>Anyone who can create Pods can use any PriorityClass unless you restrict it, for example with a <a href="14-resources.html">ResourceQuota</a> scoped by <code>priorityClass</code>. A runaway Deployment with high priority will evict everything below it. Keep the number of classes small, give batch work <code>preemptionPolicy: Never</code> or a low value, and never hand the <code>system-*</code> classes to application Pods.</p>
+</div>
+
+<h2 id="cordon-drain">Cordon, drain and disruption budgets</h2>
+
+<p>Before you reboot, upgrade or remove a node you need to move its Pods elsewhere. Three commands do this, and they interact with scheduling (full maintenance workflows are in <a href="22-cluster-admin.html">cluster administration</a>):</p>
+
+<dl class="terms">
+  <dt>kubectl cordon</dt>
+  <dd>Sets <code>spec.unschedulable: true</code> (and the <code>node.kubernetes.io/unschedulable</code> taint). No new Pods are scheduled there; running Pods are untouched.</dd>
+  <dt>kubectl drain</dt>
+  <dd>Cordons the node, then <strong>evicts</strong> its Pods through the Eviction API, one request per Pod. Controllers recreate them and the scheduler places them on other nodes.</dd>
+  <dt>kubectl uncordon</dt>
+  <dd>Makes the node schedulable again. Existing Pods do not move back automatically.</dd>
+</dl>
+
+<pre class="shell"><code># Stop new Pods landing on the node
+kubectl cordon worker-2
+
+# Evict everything except DaemonSet Pods; also allow deleting emptyDir data
+kubectl drain worker-2 --ignore-daemonsets --delete-emptydir-data --timeout=5m
+
+# The node now shows SchedulingDisabled
+kubectl get nodes
+
+# Back in service after maintenance
+kubectl uncordon worker-2</code></pre>
+
+<p>Because drain uses the Eviction API, it respects <strong>PodDisruptionBudgets</strong>: if evicting a Pod would drop an application below its budget, the API answers <code>429 Too Many Requests</code> and drain retries until replacements are Ready elsewhere. A budget that can never be met (for example <code>minAvailable</code> equal to the replica count) blocks drains forever. PDBs, probes and graceful shutdown are covered in <a href="17-health-lifecycle.html#pdb">health checks and Pod lifecycle</a>.</p>
+
+<div class="callout warn">
+  <strong>Bare Pods are lost on drain</strong>
+  <p>drain refuses to delete Pods that no controller manages unless you add <code>--force</code>, because nothing would recreate them. That is one more reason to always run workloads through a Deployment, StatefulSet or Job.</p>
+</div>
+
+<h2 id="scheduling-gates">Scheduling gates</h2>
+
+<p>Sometimes a Pod should exist but not be scheduled yet, for example while an external quota system, a batch queue (such as Kueue) or a provisioning step decides whether it may run. Before scheduling gates, such Pods sat in the scheduler queue and were retried over and over. <strong><code>schedulingGates</code></strong> (stable since v1.30) keep a Pod out of the active queue until every gate is removed.</p>
+
+<pre class="yaml" data-file="gated-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: gated
+spec:
+  schedulingGates:
+    - name: example.com/quota-check     # any name; something must remove it later
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sleep", "3600"]</code></pre>
+
+<pre class="shell"><code>kubectl apply -f gated-pod.yaml
+
+# STATUS shows SchedulingGated; the scheduler does not even try
+kubectl get pod gated
+
+# Remove the gate (gates can only be removed, never added after creation)
+kubectl patch pod gated --type=json -p '[{"op":"remove","path":"/spec/schedulingGates"}]'
+
+# Now it is scheduled normally
+kubectl get pod gated -o wide</code></pre>
+
+<p>While a Pod is gated you may also <em>tighten</em> its scheduling constraints (add node affinity terms or a <code>nodeSelector</code>), which lets a controller decide where it should run before releasing it.</p>
+
+<h2 id="scheduler-profiles">Scheduler profiles and multiple schedulers</h2>
+
+<p>The scheduler is configured with a <code>KubeSchedulerConfiguration</code> file, passed with <code>--config</code>. One scheduler process can serve several <strong>profiles</strong>, each with its own name and plugin settings. A Pod picks a profile (or a completely separate scheduler) with <code>spec.schedulerName</code>; the default is <code>default-scheduler</code>.</p>
+
+<pre class="yaml" data-file="scheduler-config.yaml"><code>apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+  - schedulerName: default-scheduler
+  - schedulerName: bin-packing           # pack Pods tightly to free whole nodes for scale-down
+    pluginConfig:
+      - name: NodeResourcesFit
+        args:
+          scoringStrategy:
+            type: MostAllocated
+            resources:
+              - name: cpu
+                weight: 1
+              - name: memory
+                weight: 1
+    plugins:
+      score:
+        disabled:
+          - name: NodeResourcesBalancedAllocation</code></pre>
+
+<pre class="yaml" data-file="batch-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: report
+spec:
+  schedulerName: bin-packing     # handled by the second profile
+  containers:
+    - name: report
+      image: busybox:1.36
+      command: ["sh", "-c", "echo building report; sleep 30"]</code></pre>
+
+<p>You can also run an entirely separate scheduler Deployment (for example a gang scheduler for ML jobs, such as Volcano or the scheduler-plugins project's coscheduling) and point Pods at it by name. If no scheduler with that name exists, the Pod stays Pending forever with no events, which is a confusing symptom worth remembering.</p>
+
+<div class="callout tip">
+  <strong>Managed control planes</strong>
+  <p>On EKS, GKE and AKS you cannot edit the built-in scheduler's configuration. You can still deploy a second scheduler as a normal workload and use <code>schedulerName</code>.</p>
+</div>
+
+<h2 id="descheduler">The descheduler</h2>
+
+<p>The scheduler makes one decision per Pod and never revisits it. Over time clusters drift: new nodes join empty, labels change, taints are added, spread becomes uneven. The <strong>descheduler</strong> (a kubernetes-sigs project, installed separately) runs periodically, finds Pods that violate a policy and <em>evicts</em> them so the scheduler can place them again. It uses the Eviction API, so it respects PodDisruptionBudgets and skips system-critical and bare Pods by default.</p>
+
+<table>
+  <thead><tr><th>Descheduler plugin</th><th>Evicts Pods that...</th></tr></thead>
+  <tbody>
+    <tr><td><code>RemoveDuplicates</code></td><td>are one of several replicas of the same owner on one node.</td></tr>
+    <tr><td><code>LowNodeUtilization</code></td><td>sit on overused nodes when underused nodes exist.</td></tr>
+    <tr><td><code>RemovePodsViolatingTopologySpreadConstraint</code></td><td>break their spread constraints.</td></tr>
+    <tr><td><code>RemovePodsViolatingInterPodAntiAffinity</code></td><td>break anti-affinity rules.</td></tr>
+    <tr><td><code>RemovePodsViolatingNodeAffinity</code> / <code>NodeTaints</code></td><td>no longer match node affinity or tolerate new taints.</td></tr>
+    <tr><td><code>RemovePodsHavingTooManyRestarts</code>, <code>PodLifeTime</code></td><td>restart too often or are older than a limit.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Install with Helm as a CronJob (see the project's README for the current chart version)
+helm repo add descheduler https://kubernetes-sigs.github.io/descheduler/
+helm install descheduler descheduler/descheduler --namespace kube-system</code></pre>
+
+<h2 id="debugging-scheduling">Debugging Pending Pods and FailedScheduling</h2>
+
+<p>When a Pod is stuck in <code>Pending</code> with no node assigned, the scheduler always says why, in a <code>FailedScheduling</code> event. The message lists, for every node, which filter rejected it, followed by the preemption attempt.</p>
+
+<pre class="shell"><code># Pods that have not been scheduled anywhere
+kubectl get pods -A --field-selector=status.phase=Pending
+
+# The Events section at the bottom gives the reason
+kubectl describe pod api-5f7c | tail -n 15
+
+# Or list all scheduling failures, newest last
+kubectl get events -A --field-selector reason=FailedScheduling --sort-by=.lastTimestamp</code></pre>
+
+<pre class="output"><code>Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  12s   default-scheduler  0/5 nodes are available: 1 Insufficient cpu,
+  1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint {gpu: true},
+  2 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }. preemption: 0/5 nodes
+  are available: 1 No preemption victims found for incoming pod, 4 Preemption is not helpful for scheduling.</code></pre>
+
+<table>
+  <thead><tr><th>Message fragment</th><th>Meaning</th><th>Typical fix</th></tr></thead>
+  <tbody>
+    <tr><td><code>Insufficient cpu</code> / <code>memory</code></td><td>Requests do not fit in any node's unreserved capacity.</td><td>Lower requests, add nodes (or let the <a href="16-autoscaling.html">Cluster Autoscaler</a> do it), remove idle workloads.</td></tr>
+    <tr><td><code>didn't match Pod's node affinity/selector</code></td><td>No node has the required labels.</td><td>Check label spelling with <code>kubectl get nodes -L key</code>.</td></tr>
+    <tr><td><code>had untolerated taint {key: value}</code></td><td>Taint without a matching toleration.</td><td>Add the toleration, or remove the taint.</td></tr>
+    <tr><td><code>didn't match pod anti-affinity rules</code></td><td>Every domain already has a conflicting Pod.</td><td>Use preferred anti-affinity or topology spread, add domains.</td></tr>
+    <tr><td><code>didn't match pod topology spread constraints</code></td><td>Placing it anywhere would exceed <code>maxSkew</code>.</td><td>Check domains have capacity; consider <code>ScheduleAnyway</code>.</td></tr>
+    <tr><td><code>pod has unbound immediate PersistentVolumeClaims</code></td><td>The PVC is not bound yet.</td><td>See <a href="13-storage.html">storage</a>: StorageClass, <code>WaitForFirstConsumer</code>.</td></tr>
+    <tr><td><code>node(s) had volume node affinity conflict</code></td><td>The PV lives in a zone with no usable node.</td><td>Add capacity in that zone.</td></tr>
+    <tr><td><code>node(s) were unschedulable</code></td><td>Nodes are cordoned.</td><td><code>kubectl uncordon</code> when maintenance is over.</td></tr>
+    <tr><td>No events at all</td><td>No scheduler handles this <code>schedulerName</code>, or the Pod is gated.</td><td>Check <code>spec.schedulerName</code> and <code>spec.schedulingGates</code>.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <strong>Compare requests with what is reserved</strong>
+  <p><code>kubectl describe node NAME</code> ends with an "Allocated resources" table showing the sum of requests on that node versus its allocatable capacity. A node at 95% CPU <em>requests</em> rejects a Pod even if its real CPU usage is 5%. Module <a href="21-troubleshooting.html">21</a> has a full Pending-Pod checklist.</p>
+</div>
+
+<section class="lab">
+  <h2 id="lab">Lab: steer Pods with labels, taints, spread and priority</h2>
+  <p class="lab-goal">Goal: on a local kind cluster with three worker nodes, see every major scheduling feature succeed and fail, and read the scheduler's reasons. Requires <code>kind</code> and <code>kubectl</code> (see <a href="03-cluster-setup.html">module 03</a>).</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster with one control plane node and three workers:</p>
+<pre class="yaml" data-file="kind-sched.yaml"><code>kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+  - role: worker</code></pre>
+<pre class="shell"><code>kind create cluster --name sched-lab --config kind-sched.yaml
+# The control plane node carries a NoSchedule taint, the workers do not
+kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints</code></pre>
+    </li>
+    <li>
+      <p>Pretend the workers live in three zones and give one of them an SSD:</p>
+<pre class="shell"><code>kubectl label node sched-lab-worker topology.kubernetes.io/zone=zone-a disktype=ssd
+kubectl label node sched-lab-worker2 topology.kubernetes.io/zone=zone-b
+kubectl label node sched-lab-worker3 topology.kubernetes.io/zone=zone-c
+kubectl get nodes -L topology.kubernetes.io/zone,disktype</code></pre>
+    </li>
+    <li>
+      <p><strong>nodeSelector.</strong> Run a Pod that needs an SSD, then one that needs a label no node has:</p>
+<pre class="shell"><code>kubectl run ssd --image=nginx:1.27 --overrides='{"spec":{"nodeSelector":{"disktype":"ssd"}}}'
+kubectl run nvme --image=nginx:1.27 --overrides='{"spec":{"nodeSelector":{"disktype":"nvme"}}}'
+# ssd runs on sched-lab-worker; nvme stays Pending
+kubectl get pods -o wide
+# Read the reason
+kubectl describe pod nvme | tail -n 5</code></pre>
+      <p>You should see <code>didn't match Pod's node affinity/selector</code>. Fix it by labelling a node and watch the Pod get scheduled immediately:</p>
+<pre class="shell"><code>kubectl label node sched-lab-worker2 disktype=nvme
+kubectl get pod nvme -o wide
+kubectl delete pod ssd nvme</code></pre>
+    </li>
+    <li>
+      <p><strong>Node affinity.</strong> Require "not zone-a" and prefer zone-c:</p>
+<pre class="yaml" data-file="affinity-lab.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aff
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: aff
+  template:
+    metadata:
+      labels:
+        app: aff
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: NotIn
+                    values: ["zone-a"]
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values: ["zone-c"]
+      containers:
+        - name: app
+          image: nginx:1.27</code></pre>
+<pre class="shell"><code>kubectl apply -f affinity-lab.yaml
+# None on worker (zone-a); most or all on worker3 (zone-c)
+kubectl get pods -l app=aff -o wide
+kubectl delete -f affinity-lab.yaml</code></pre>
+    </li>
+    <li>
+      <p><strong>Taints and tolerations.</strong> Dedicate worker3 to "GPU" work and see ordinary Pods avoid it:</p>
+<pre class="shell"><code>kubectl label node sched-lab-worker3 accelerator=nvidia
+kubectl taint nodes sched-lab-worker3 gpu=true:NoSchedule
+kubectl create deployment plain --image=nginx:1.27 --replicas=6
+# No plain Pod on worker3
+kubectl get pods -l app=plain -o wide</code></pre>
+      <p>Now create a Pod that tolerates the taint <em>and</em> requires the label, so it can only go to worker3:</p>
+<pre class="yaml" data-file="gpu-lab.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: trainer
+spec:
+  tolerations:
+    - key: gpu
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: accelerator
+                operator: In
+                values: ["nvidia"]
+  containers:
+    - name: trainer
+      image: busybox:1.36
+      command: ["sleep", "3600"]</code></pre>
+<pre class="shell"><code>kubectl apply -f gpu-lab.yaml
+kubectl get pod trainer -o wide
+# Now try NoExecute on worker2 and watch the plain Pods there get evicted and rescheduled
+kubectl taint nodes sched-lab-worker2 maint=true:NoExecute
+kubectl get pods -l app=plain -o wide --watch</code></pre>
+      <p>Press Ctrl+C when the Pods have moved, then clean up the taints and Pods:</p>
+<pre class="shell"><code>kubectl taint nodes sched-lab-worker2 maint-
+kubectl taint nodes sched-lab-worker3 gpu-
+kubectl delete deployment plain
+kubectl delete pod trainer</code></pre>
+    </li>
+    <li>
+      <p><strong>Topology spread and anti-affinity.</strong> Apply the <code>spread.yaml</code> Deployment from this module without the namespace and <code>minDomains</code> lines, or use this shorter one:</p>
+<pre class="shell"><code>kubectl create deployment spread --image=nginx:1.27 --replicas=6 --dry-run=client -o yaml &gt; spread-lab.yaml</code></pre>
+      <p>Edit <code>spread-lab.yaml</code> and add under <code>spec.template.spec</code>:</p>
+<pre class="yaml" data-file="spread-lab.yaml (excerpt)"><code>      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: spread</code></pre>
+<pre class="shell"><code>kubectl apply -f spread-lab.yaml
+# Expect exactly two Pods per worker (one worker per zone)
+kubectl get pods -l app=spread -o wide --no-headers | awk '{print $7}' | sort | uniq -c</code></pre>
+      <p>Now try required anti-affinity with more replicas than worker nodes:</p>
+<pre class="shell"><code>kubectl create deployment solo --image=nginx:1.27 --replicas=4 --dry-run=client -o yaml &gt; solo.yaml</code></pre>
+<pre class="yaml" data-file="solo.yaml (excerpt)"><code>      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: solo
+              topologyKey: kubernetes.io/hostname</code></pre>
+<pre class="shell"><code>kubectl apply -f solo.yaml
+# Three run, one stays Pending: the control plane is tainted and each worker already has one
+kubectl get pods -l app=solo -o wide
+kubectl describe pod -l app=solo | grep -A3 FailedScheduling
+kubectl delete deployment spread solo</code></pre>
+    </li>
+    <li>
+      <p><strong>Priority and preemption.</strong> To make "the node is full" easy to reproduce, advertise a fake extended resource with only two units on one worker:</p>
+<pre class="shell"><code>kubectl patch node sched-lab-worker --subresource=status --type=json -p '[{"op":"add","path":"/status/capacity/example.com~1dongle","value":"2"}]'
+# Should show example.com/dongle: 2 under Capacity and Allocatable
+kubectl describe node sched-lab-worker | grep dongle</code></pre>
+<pre class="yaml" data-file="preempt-lab.yaml"><code>apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: lab-low
+value: 1000
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: lab-high
+value: 1000000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: low
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: low
+  template:
+    metadata:
+      labels:
+        app: low
+    spec:
+      priorityClassName: lab-low
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["sleep", "3600"]
+          resources:
+            limits:
+              example.com/dongle: 1    # extended resources: requests default to limits</code></pre>
+<pre class="shell"><code>kubectl apply -f preempt-lab.yaml
+# Both low Pods use the two dongles
+kubectl get pods -l app=low -o wide
+# Now a high-priority Pod that also needs a dongle
+kubectl run vip --image=busybox:1.36 --overrides='{"spec":{"priorityClassName":"lab-high","containers":[{"name":"vip","image":"busybox:1.36","command":["sleep","3600"],"resources":{"limits":{"example.com/dongle":"1"}}}]}}'
+# One low Pod is preempted; its replacement is Pending; vip runs
+kubectl get pods -o wide
+kubectl get events --field-selector reason=Preempted</code></pre>
+      <p>If the dongle capacity disappears from the node, simply run the patch command again.</p>
+    </li>
+    <li>
+      <p>Clean up by deleting the whole cluster:</p>
+<pre class="shell"><code>kind delete cluster --name sched-lab</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get nodes --show-labels</code></td><td>List nodes with all their labels.</td></tr>
+    <tr><td><code>kubectl get nodes -L topology.kubernetes.io/zone</code></td><td>Show a label as a column.</td></tr>
+    <tr><td><code>kubectl label node worker-1 disktype=ssd</code></td><td>Add a label to a node.</td></tr>
+    <tr><td><code>kubectl label node worker-1 disktype-</code></td><td>Remove a label from a node.</td></tr>
+    <tr><td><code>kubectl taint nodes gpu-1 gpu=true:NoSchedule</code></td><td>Add a taint.</td></tr>
+    <tr><td><code>kubectl taint nodes gpu-1 gpu=true:NoSchedule-</code></td><td>Remove that taint.</td></tr>
+    <tr><td><code>kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints</code></td><td>Show every node's taints.</td></tr>
+    <tr><td><code>kubectl describe node worker-1</code></td><td>Labels, taints, conditions and allocated requests.</td></tr>
+    <tr><td><code>kubectl get pods -o wide</code></td><td>See which node each Pod landed on.</td></tr>
+    <tr><td><code>kubectl get pods -A --field-selector=status.phase=Pending</code></td><td>Find unscheduled Pods.</td></tr>
+    <tr><td><code>kubectl get events -A --field-selector reason=FailedScheduling</code></td><td>List scheduling failures with reasons.</td></tr>
+    <tr><td><code>kubectl describe pod web</code></td><td>Read the FailedScheduling message for one Pod.</td></tr>
+    <tr><td><code>kubectl explain pod.spec.affinity.nodeAffinity</code></td><td>Field documentation for affinity rules.</td></tr>
+    <tr><td><code>kubectl explain pod.spec.topologySpreadConstraints</code></td><td>Field documentation for topology spread.</td></tr>
+    <tr><td><code>kubectl get priorityclasses</code></td><td>List PriorityClasses and their values.</td></tr>
+    <tr><td><code>kubectl get events -A --field-selector reason=Preempted</code></td><td>See which Pods were preempted.</td></tr>
+    <tr><td><code>kubectl cordon worker-2</code></td><td>Stop scheduling new Pods onto a node.</td></tr>
+    <tr><td><code>kubectl drain worker-2 --ignore-daemonsets --delete-emptydir-data</code></td><td>Evict all Pods from a node, respecting PDBs.</td></tr>
+    <tr><td><code>kubectl uncordon worker-2</code></td><td>Make a node schedulable again.</td></tr>
+    <tr><td><code>kubectl patch pod gated --type=json -p '[{"op":"remove","path":"/spec/schedulingGates"}]'</code></td><td>Release a gated Pod for scheduling.</td></tr>
+    <tr><td><code>kubectl logs -n kube-system -l component=kube-scheduler</code></td><td>Read the scheduler's own log.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>You taint a node with <code>gpu=true:NoSchedule</code> and give your training Pods a matching toleration. Some training Pods still land on ordinary nodes. Why, and how do you fix it?</summary>
+  <p>A toleration only <em>allows</em> a Pod onto the tainted node; it does not attract it. Add required node affinity (or a <code>nodeSelector</code>) for a label that only the GPU nodes carry. Taint plus affinity gives you dedicated nodes.</p>
+</details>
+
+<details class="quiz">
+  <summary>A node becomes unreachable. Why do its Pods keep showing as Running for about five minutes before being replaced?</summary>
+  <p>The node controller adds the <code>node.kubernetes.io/unreachable:NoExecute</code> taint, but every Pod has an automatically added toleration for it with <code>tolerationSeconds: 300</code>. Only after those 300 seconds is the Pod evicted. Set a shorter toleration on Pods that should fail over faster.</p>
+</details>
+
+<details class="quiz">
+  <summary>What is the difference between <code>whenUnsatisfiable: DoNotSchedule</code> and <code>ScheduleAnyway</code>?</summary>
+  <p><code>DoNotSchedule</code> is a filter: if every placement would exceed <code>maxSkew</code>, the Pod stays Pending. <code>ScheduleAnyway</code> is a scoring preference: the scheduler favours nodes that reduce skew but will still place the Pod somewhere if it must.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Deployment with 5 replicas uses required Pod anti-affinity on <code>kubernetes.io/hostname</code> and the cluster has 4 schedulable nodes. What happens, and what would you use instead?</summary>
+  <p>Four Pods run and the fifth stays Pending forever with <code>didn't match pod anti-affinity rules</code>; rolling updates with surge can also stall. Use <code>topologySpreadConstraints</code> with <code>maxSkew: 1</code> or preferred anti-affinity to spread without capping the replica count.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Pod is Pending and <code>kubectl describe</code> shows no events at all. Name two likely causes.</summary>
+  <p>The Pod's <code>schedulerName</code> refers to a scheduler that is not running, so nobody looks at it; or the Pod has <code>schedulingGates</code> and its status is <code>SchedulingGated</code>. (Very rarely, the default scheduler itself is down: check its Pod in <code>kube-system</code>.)</p>
+</details>
+
+<details class="quiz">
+  <summary>Why might a high-priority Pod with <code>preemptionPolicy: Never</code> still be scheduled before lower-priority Pods?</summary>
+  <p>Priority still orders the scheduling queue, so the Pod is tried first whenever room exists. <code>preemptionPolicy: Never</code> only stops it from evicting other Pods to create that room.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>The scheduler only chooses a node: queue, filter, score, bind. Filters remove nodes, scores rank the rest, and plugin names in error messages tell you which rule fired.</li>
+  <li>Scheduling looks at resource <em>requests</em>, never actual usage.</li>
+  <li><code>nodeSelector</code> and node affinity attract Pods to labelled nodes; Pod affinity and anti-affinity place Pods relative to other Pods within a <code>topologyKey</code> domain.</li>
+  <li>Taints repel every Pod that does not tolerate them; use a taint plus node affinity for dedicated nodes. <code>NoExecute</code> also evicts running Pods.</li>
+  <li><code>topologySpreadConstraints</code> spread replicas evenly across zones and nodes without capping the replica count.</li>
+  <li>PriorityClasses order the queue and enable preemption; drains and the descheduler evict through the Eviction API and respect PodDisruptionBudgets.</li>
+  <li>When a Pod is Pending, read the <code>FailedScheduling</code> event: it names the reason for every node.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

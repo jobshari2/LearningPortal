@@ -1,0 +1,1164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pod and cluster security | Kubernetes | Field Guide</title>
+<meta name="description" content="Harden Pods and clusters: securityContext fields, Pod Security Standards and Pod Security Admission, admission control, ValidatingAdmissionPolicy with CEL, Kyverno and Gatekeeper, image scanning and signing, audit logging, runtime security and CIS benchmarks.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="pod-security">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">19</p>
+  <h1>Pod and cluster security</h1>
+  <p class="plate-lede">Run containers with the least privilege they need, enforce that across the cluster with admission control and policy, trust only the images you build, and harden the API server and nodes underneath.</p>
+</header>
+
+<p class="lede">RBAC (module <a href="18-rbac.html">18</a>) decides who may create a Pod. This module decides what that Pod may do once it runs. By default a container can run as root, keep a dozen Linux capabilities, write anywhere in its filesystem and pull any image from anywhere. Every one of those defaults is a gift to an attacker who finds a bug in your app, so a large part of securing Kubernetes is simply switching them off and making sure nobody can switch them back on.</p>
+
+<h2 id="four-cs">Defence in depth: the 4C model</h2>
+
+<p>Kubernetes security is usually described as four nested layers: <strong>Cloud</strong>, <strong>Cluster</strong>, <strong>Container</strong> and <strong>Code</strong>. Each layer depends on the ones around it. A perfectly hardened container does not help if the cloud account's admin key is in a public repository, and a locked-down cluster does not help if the application has a SQL injection bug.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="ps-4c-title ps-4c-desc">
+  <title id="ps-4c-title">The 4C model of cloud native security</title>
+  <desc id="ps-4c-desc">Four nested rectangles: Cloud contains Cluster, which contains Container, which contains Code. Each layer lists its main controls.</desc>
+  <rect class="k-node" x="10" y="10" width="700" height="300" rx="14"/>
+  <text class="k-t k-t-b" x="28" y="36">Cloud</text>
+  <text class="k-t-sm" x="96" y="36">provider IAM, network firewalls, private API endpoint, node OS patching</text>
+  <rect class="k-cp" x="40" y="50" width="640" height="250" rx="12"/>
+  <text class="k-t k-t-b" x="58" y="76">Cluster</text>
+  <text class="k-t-sm" x="128" y="76">RBAC, admission policy, NetworkPolicies, Secret encryption, audit logs</text>
+  <rect class="k-pod-new" x="70" y="90" width="580" height="200" rx="12"/>
+  <text class="k-t k-t-b" x="88" y="116">Container</text>
+  <text class="k-t-sm" x="170" y="116">securityContext, minimal signed images, non-root, read-only filesystem</text>
+  <rect class="k-pod" x="100" y="130" width="520" height="150" rx="12"/>
+  <text class="k-t k-t-b" x="118" y="156">Code</text>
+  <text class="k-t-sm" x="166" y="156">dependencies, TLS everywhere, input validation, no hard-coded secrets</text>
+  <text class="k-t k-t-c" x="360" y="208">Each layer is only as strong as the layers around it.</text>
+  <text class="k-t-sm k-t-c" x="360" y="232">This module covers the Container layer and the controls that enforce it.</text>
+  <text class="k-t-sm k-t-c" x="360" y="252">RBAC is module 18, NetworkPolicies module 11, Secrets module 12.</text>
+</svg>
+<figcaption>Security is layered. An attacker who breaks one layer should land in another locked room, not in the control plane.</figcaption>
+</figure>
+
+<h2 id="security-context">Security contexts</h2>
+
+<p>A <strong>securityContext</strong> tells the container runtime which Linux user to run as, which kernel privileges to keep and how the filesystem behaves. It exists at two levels:</p>
+
+<ul>
+  <li><code>spec.securityContext</code> (Pod level) applies to every container and to volumes: user and group defaults, <code>fsGroup</code>, seccomp, sysctls.</li>
+  <li><code>spec.containers[].securityContext</code> (container level) applies to one container and <strong>overrides</strong> the Pod-level value where both exist. Capabilities, <code>privileged</code>, <code>readOnlyRootFilesystem</code> and <code>allowPrivilegeEscalation</code> only exist here.</li>
+</ul>
+
+<table>
+  <thead><tr><th>Field</th><th>Level</th><th>What it does</th><th>Recommended</th></tr></thead>
+  <tbody>
+    <tr><td><code>runAsUser</code></td><td>Pod, container</td><td>UID of the container's main process, overriding the image's <code>USER</code>.</td><td>A non-zero UID, ideally above 10000.</td></tr>
+    <tr><td><code>runAsGroup</code></td><td>Pod, container</td><td>Primary GID of the process.</td><td>Non-zero.</td></tr>
+    <tr><td><code>runAsNonRoot</code></td><td>Pod, container</td><td>The kubelet refuses to start the container if it would run as UID 0. It cannot check a non-numeric image <code>USER</code>, so set a numeric <code>runAsUser</code> too.</td><td><code>true</code></td></tr>
+    <tr><td><code>fsGroup</code></td><td>Pod</td><td>Supplementary group added to all processes; supported volumes are made group-owned and group-writable by it.</td><td>Set when the app writes to volumes.</td></tr>
+    <tr><td><code>readOnlyRootFilesystem</code></td><td>Container</td><td>Mounts the image filesystem read-only. Mount an <code>emptyDir</code> where the app needs scratch space.</td><td><code>true</code></td></tr>
+    <tr><td><code>allowPrivilegeEscalation</code></td><td>Container</td><td>Sets the <code>no_new_privs</code> flag, so setuid binaries and file capabilities cannot raise privileges.</td><td><code>false</code></td></tr>
+    <tr><td><code>privileged</code></td><td>Container</td><td>Gives the container almost all host capabilities and device access. Equivalent to root on the node.</td><td>Never for applications.</td></tr>
+    <tr><td><code>capabilities</code></td><td>Container</td><td>Add or drop Linux capabilities. Runtimes grant a default set (for example <code>CHOWN</code>, <code>NET_RAW</code>, <code>SETUID</code>).</td><td><code>drop: ["ALL"]</code>, add only <code>NET_BIND_SERVICE</code> if needed.</td></tr>
+    <tr><td><code>seccompProfile</code></td><td>Pod, container</td><td>Filters which system calls the process may make. <code>RuntimeDefault</code> blocks a few dozen dangerous ones.</td><td><code>type: RuntimeDefault</code></td></tr>
+    <tr><td><code>appArmorProfile</code></td><td>Pod, container</td><td>Applies an AppArmor profile on nodes that support it. A first-class field since v1.30; older clusters used annotations.</td><td><code>type: RuntimeDefault</code></td></tr>
+    <tr><td><code>seLinuxOptions</code></td><td>Pod, container</td><td>SELinux user, role, type and level labels on SELinux-enabled nodes (RHEL, OpenShift).</td><td>Usually left to the runtime.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="hardened-deployment">A hardened Deployment</h3>
+
+<p>This Deployment passes the strictest Pod Security Standard. It uses the unprivileged NGINX image, which runs as UID 101 and listens on port 8080, so it needs no capabilities at all. NGINX writes its PID file and caches to <code>/tmp</code>, so <code>/tmp</code> is an <code>emptyDir</code> while the rest of the filesystem stays read-only.</p>
+
+<pre class="yaml" data-file="web-hardened.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: payments
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      automountServiceAccountToken: false   # this app never calls the Kubernetes API
+      securityContext:                      # Pod level: applies to all containers
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.27
+          ports:
+            - containerPort: 8080
+          securityContext:                  # container level
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi</code></pre>
+
+<div class="callout tip">
+  <strong>Binding to port 80 without root</strong>
+  <p>Ports below 1024 need the <code>NET_BIND_SERVICE</code> capability. Either listen on a high port (8080) and let the Service map port 80 to it, which is the simplest option, or drop <code>ALL</code> and add back only <code>NET_BIND_SERVICE</code>. The restricted profile allows exactly that one capability.</p>
+</div>
+
+<h3 id="security-context-demo">See it for yourself</h3>
+
+<pre class="yaml" data-file="sc-demo.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: sc-demo
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+    fsGroup: 2000
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      emptyDir: {}</code></pre>
+
+<pre class="shell"><code>kubectl apply -f sc-demo.yaml
+
+# Which user and groups is the process running as?
+kubectl exec sc-demo -- id
+
+# The root filesystem is read-only...
+kubectl exec sc-demo -- touch /hello
+
+# ...but the emptyDir volume is writable, and new files belong to the fsGroup
+kubectl exec sc-demo -- sh -c 'touch /data/hello &amp;&amp; ls -ln /data'
+
+# No effective capabilities at all
+kubectl exec sc-demo -- grep Cap /proc/1/status</code></pre>
+
+<pre class="output"><code>uid=1000 gid=3000 groups=2000,3000
+touch: /hello: Read-only file system
+command terminated with exit code 1
+-rw-r--r--    1 1000     2000             0 Dec 14 10:12 hello
+CapInh: 0000000000000000
+CapPrm: 0000000000000000
+CapEff: 0000000000000000
+CapBnd: 0000000000000000
+CapAmb: 0000000000000000</code></pre>
+
+<p>Compare with the defaults by running <code>kubectl run root-demo --image=busybox:1.36 --restart=Never -- sleep 3600</code> and then <code>kubectl exec root-demo -- id</code>: you get <code>uid=0(root)</code>, a writable root filesystem and a non-zero <code>CapEff</code>.</p>
+
+<div class="callout warn">
+  <strong>runAsNonRoot needs a numeric user</strong>
+  <p>If the image says <code>USER nginx</code> and you only set <code>runAsNonRoot: true</code>, the kubelet cannot prove the user is not root and the container fails with <code>CreateContainerConfigError: container has runAsNonRoot and image has non-numeric user</code>. Set <code>runAsUser</code> explicitly, or build images with a numeric <code>USER 10001</code>.</p>
+</div>
+
+<h3 id="host-namespaces">Host namespaces and hostPath: the escape hatches</h3>
+
+<p>A few Pod fields deliberately break container isolation. Legitimate infrastructure (CNI plugins, log agents, node exporters, CSI drivers) sometimes needs them. Application Pods never do, and each one is a well-known path from "shell in a container" to "root on the node":</p>
+
+<table>
+  <thead><tr><th>Field</th><th>What it shares</th><th>What an attacker gains</th></tr></thead>
+  <tbody>
+    <tr><td><code>hostNetwork: true</code></td><td>The node's network stack</td><td>Sniff node traffic, reach services bound to localhost on the node (including the kubelet), bypass NetworkPolicies.</td></tr>
+    <tr><td><code>hostPID: true</code></td><td>The node's process table</td><td>See every process on the node and their environment variables; with privileges, <code>nsenter</code> into PID 1 to get a root shell on the host.</td></tr>
+    <tr><td><code>hostIPC: true</code></td><td>The node's IPC namespace</td><td>Read shared memory of other processes.</td></tr>
+    <tr><td><code>hostPath</code> volume</td><td>A directory of the node's filesystem</td><td>Mounting <code>/</code>, <code>/etc</code>, <code>/var/lib/kubelet</code> or the container runtime socket means full control of the node.</td></tr>
+    <tr><td><code>hostPort</code></td><td>A port on the node's IP</td><td>Bypass Services and some network controls; also limits scheduling.</td></tr>
+    <tr><td><code>privileged: true</code></td><td>All devices and capabilities</td><td>Mount the host disk, load kernel modules. Game over.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="pod-security-standards">Pod Security Standards</h2>
+
+<p>The <strong>Pod Security Standards</strong> (PSS) define three cumulative profiles. They are just a specification; Pod Security Admission (next section) and third-party policy engines enforce them.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="ps-pss-title ps-pss-desc">
+  <title id="ps-pss-title">The three Pod Security Standards profiles</title>
+  <desc id="ps-pss-desc">Three columns from least to most restrictive: Privileged allows everything, Baseline blocks known privilege escalations such as host namespaces and privileged containers, Restricted additionally requires non-root, no privilege escalation, dropped capabilities and a seccomp profile.</desc>
+  <path class="k-line" d="M20 38 H700" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="28">more restrictive</text>
+  <rect class="k-pod-bad" x="20" y="60" width="210" height="220" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="125" y="88">Privileged</text>
+  <text class="k-t-sm k-t-c" x="125" y="108">no restrictions at all</text>
+  <text class="k-t-sm" x="38" y="142">host namespaces allowed</text>
+  <text class="k-t-sm" x="38" y="164">privileged containers</text>
+  <text class="k-t-sm" x="38" y="186">any capabilities</text>
+  <text class="k-t-sm" x="38" y="208">hostPath volumes</text>
+  <text class="k-t-sm k-t-b" x="38" y="250">for system and infra only</text>
+  <rect class="k-svc" x="255" y="60" width="210" height="220" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="88">Baseline</text>
+  <text class="k-t-sm k-t-c" x="360" y="108">blocks known escalations</text>
+  <text class="k-t-sm" x="273" y="142">no hostNetwork, PID, IPC</text>
+  <text class="k-t-sm" x="273" y="164">no privileged: true</text>
+  <text class="k-t-sm" x="273" y="186">no hostPath, no hostPort</text>
+  <text class="k-t-sm" x="273" y="208">only default capabilities</text>
+  <text class="k-t-sm" x="273" y="230">no Unconfined seccomp</text>
+  <text class="k-t-sm k-t-b" x="273" y="250">sensible minimum everywhere</text>
+  <rect class="k-pod" x="490" y="60" width="210" height="220" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="595" y="88">Restricted</text>
+  <text class="k-t-sm k-t-c" x="595" y="108">baseline plus hardening</text>
+  <text class="k-t-sm" x="508" y="142">runAsNonRoot: true</text>
+  <text class="k-t-sm" x="508" y="164">no privilege escalation</text>
+  <text class="k-t-sm" x="508" y="186">drop ALL capabilities</text>
+  <text class="k-t-sm" x="508" y="208">seccomp RuntimeDefault</text>
+  <text class="k-t-sm" x="508" y="230">limited volume types</text>
+  <text class="k-t-sm k-t-b" x="508" y="250">target for application Pods</text>
+</svg>
+<figcaption>Each profile includes everything the one to its left forbids. Aim for <em>restricted</em> on application namespaces and keep <em>privileged</em> for the few system namespaces that genuinely need it.</figcaption>
+</figure>
+
+<p>What the <strong>restricted</strong> profile requires, on top of everything baseline forbids:</p>
+
+<table>
+  <thead><tr><th>Control</th><th>Requirement</th></tr></thead>
+  <tbody>
+    <tr><td>Volume types</td><td>Only <code>configMap</code>, <code>csi</code>, <code>downwardAPI</code>, <code>emptyDir</code>, <code>ephemeral</code>, <code>persistentVolumeClaim</code>, <code>projected</code> and <code>secret</code>.</td></tr>
+    <tr><td>Privilege escalation</td><td><code>allowPrivilegeEscalation</code> must be explicitly <code>false</code> on every container.</td></tr>
+    <tr><td>Running as non-root</td><td><code>runAsNonRoot: true</code> at Pod or container level, and <code>runAsUser</code> must not be 0.</td></tr>
+    <tr><td>Seccomp</td><td><code>seccompProfile.type</code> must be <code>RuntimeDefault</code> or <code>Localhost</code> (it cannot be left unset).</td></tr>
+    <tr><td>Capabilities</td><td>Must drop <code>ALL</code>; may add back only <code>NET_BIND_SERVICE</code>.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="pod-security-admission">Pod Security Admission</h2>
+
+<p><strong>Pod Security Admission</strong> (PSA) is a built-in admission controller, enabled by default, that enforces the Pod Security Standards per namespace using labels. It replaced PodSecurityPolicy, which was deprecated in v1.21 and <strong>removed in v1.25</strong>; if you find PSP manifests in old repositories, they no longer do anything.</p>
+
+<p>Each namespace can set a profile for three independent <em>modes</em>:</p>
+
+<dl class="terms">
+  <dt><code>enforce</code></dt>
+  <dd>Pods that violate the profile are rejected. Only checks Pods, not the templates inside Deployments or Jobs.</dd>
+  <dt><code>warn</code></dt>
+  <dd>The request is allowed, but the user gets a warning in kubectl. Also checks workload templates, so you hear about a bad Deployment immediately.</dd>
+  <dt><code>audit</code></dt>
+  <dd>The request is allowed and an annotation is added to the API audit log event. Also checks workload templates.</dd>
+</dl>
+
+<pre class="yaml" data-file="payments-namespace.yaml"><code>apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+  labels:
+    # Reject anything that is not restricted, judged by the v1.32 rules
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.32
+    # Warn and audit against the newest rules, to spot future breakage early
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest</code></pre>
+
+<p>The <code>-version</code> labels pin which release's definition of the profile is used. The standards occasionally tighten; pinning <code>enforce</code> to a known version means a cluster upgrade cannot suddenly start rejecting your Pods, while <code>warn</code> at <code>latest</code> tells you what the next version will complain about. Without a version label, <code>latest</code> is used.</p>
+
+<pre class="shell"><code># Before enforcing: which existing Pods would violate the profile? (server-side dry run)
+kubectl label --dry-run=server --overwrite namespace payments \
+  pod-security.kubernetes.io/enforce=restricted
+
+# Check every namespace at once against baseline
+kubectl label --dry-run=server --overwrite namespace --all \
+  pod-security.kubernetes.io/enforce=baseline
+
+# Apply the label for real
+kubectl label --overwrite namespace payments pod-security.kubernetes.io/enforce=restricted
+
+# See the Pod Security labels of all namespaces
+kubectl get namespaces -L pod-security.kubernetes.io/enforce,pod-security.kubernetes.io/warn</code></pre>
+
+<pre class="output"><code>Warning: existing pods in namespace "payments" violate the new PodSecurity enforce level "restricted:latest"
+Warning: legacy-api-6c9f7b-2xk4p: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/payments labeled (server dry run)</code></pre>
+
+<div class="callout warn">
+  <strong>enforce does not check Deployments</strong>
+  <p>With only an <code>enforce</code> label, <code>kubectl apply</code> of a non-compliant Deployment succeeds. The ReplicaSet controller then fails to create Pods, the Deployment sits at 0 ready replicas, and the reason is only visible in <code>kubectl describe replicaset</code> events. Always set <code>warn</code> alongside <code>enforce</code> so the person applying the manifest sees the problem.</p>
+</div>
+
+<figure class="anim">
+<figcaption class="anim-title">enforce, warn and audit on one namespace</figcaption>
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="ps-modes-title">
+  <title id="ps-modes-title">A Deployment passes through the three Pod Security Admission modes</title>
+  <rect class="k-box" x="10" y="40" width="110" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="65" y="66">kubectl</text>
+  <text class="k-t-sm k-t-c" x="65" y="86">apply deploy</text>
+  <path class="k-line" d="M120 70 H148" marker-end="url(#k-arrow)"/>
+  <rect class="k-node" x="150" y="20" width="300" height="225" rx="12"/>
+  <text class="k-t-sm k-t-b" x="164" y="234">namespace shop</text>
+  <g data-hl="2,5-6">
+    <rect class="k-box" x="170" y="34" width="260" height="50" rx="8" data-cls="1:k-box;5:k-pod;6:k-pod-bad"/>
+    <text class="k-t k-t-b k-t-c" x="300" y="56">enforce: baseline</text>
+    <text class="k-t-sm k-t-c" x="300" y="74" data-text="1:checks Pods only;2:Deployment template not checked;5:Pods pass baseline;6:privileged Pods rejected">checks Pods only</text>
+  </g>
+  <g data-hl="3">
+    <rect class="k-box" x="170" y="94" width="260" height="50" rx="8" data-cls="1:k-box;3:k-svc"/>
+    <text class="k-t k-t-b k-t-c" x="300" y="116">warn: restricted</text>
+    <text class="k-t-sm k-t-c" x="300" y="134" data-text="1:checks templates too;3:violation: runs as root">checks templates too</text>
+  </g>
+  <g data-hl="4">
+    <rect class="k-box" x="170" y="154" width="260" height="50" rx="8" data-cls="1:k-box;4:k-svc"/>
+    <text class="k-t k-t-b k-t-c" x="300" y="176">audit: restricted</text>
+    <text class="k-t-sm k-t-c" x="300" y="194" data-text="1:checks templates too;4:violation recorded">checks templates too</text>
+  </g>
+  <rect class="k-panel" x="490" y="30" width="220" height="90" rx="10"/>
+  <text class="k-t-sm k-t-b" x="504" y="50">terminal</text>
+  <text class="k-t-sm k-t-mono" x="504" y="74" data-text="1:$ kubectl apply -f web.yaml;3:Warning: would violate;5:deployment.apps/web;6:deployment.apps/web">$ kubectl apply -f web.yaml</text>
+  <text class="k-t-sm k-t-mono" x="504" y="94" data-text="1: ;3:PodSecurity restricted;5:created;6:configured (+ warnings)"> </text>
+  <path class="k-line-helm" d="M430 119 L488 92" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+  <rect class="k-store" x="490" y="150" width="220" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="600" y="176">API audit log</text>
+  <text class="k-t-sm k-t-c" x="600" y="198" data-text="1:no entry yet;4:audit-violations annotation">no entry yet</text>
+  <path class="k-line-helm" d="M430 179 H488" marker-end="url(#k-arrow-helm)" data-show="4-"/>
+  <g data-show="5-">
+    <rect class="k-pod" x="10" y="150" width="110" height="70" rx="10" data-cls="5:k-pod;6:k-pod-bad"/>
+    <text class="k-t k-t-b k-t-c" x="65" y="180">Pods</text>
+    <text class="k-t-sm k-t-c" x="65" y="200" data-text="5:2/2 running;6:FailedCreate">2/2 running</text>
+  </g>
+  <path class="k-line" d="M150 185 H122" marker-end="url(#k-arrow)" data-show="5-"/>
+</svg>
+<ol class="anim-steps">
+  <li>Namespace <code>shop</code> is labelled <code>enforce=baseline</code>, <code>warn=restricted</code> and <code>audit=restricted</code>. A developer applies a Deployment whose Pods run as root but are otherwise ordinary: not privileged, no host namespaces.</li>
+  <li><strong>enforce</strong> ignores the Deployment itself; it only judges Pods when they are created. Nothing is blocked at this point.</li>
+  <li><strong>warn</strong> evaluates the Pod template against <em>restricted</em>, finds violations (root user, no seccomp, capabilities not dropped) and returns a warning that kubectl prints. The request still succeeds.</li>
+  <li><strong>audit</strong> does the same evaluation and adds a <code>pod-security.kubernetes.io/audit-violations</code> annotation to the request's audit event, so the security team can find every non-compliant workload.</li>
+  <li>The ReplicaSet creates the Pods. They satisfy <em>baseline</em>, so <strong>enforce</strong> lets them in and they run. This is a typical migration setup: enforce what you already meet, warn and audit on the target.</li>
+  <li>Later someone adds <code>privileged: true</code>. The Deployment update is accepted with warnings, but every new Pod violates baseline and is rejected: the ReplicaSet shows <code>FailedCreate</code> events and the rollout stalls.</li>
+</ol>
+</figure>
+
+<p>Cluster administrators can also set cluster-wide defaults and exemptions (by user, RuntimeClass or namespace) in the <code>PodSecurity</code> plugin configuration passed to the API server with <code>--admission-control-config-file</code>. Use exemptions sparingly; a labelled namespace is easier to audit.</p>
+
+<h2 id="admission-control">Admission control</h2>
+
+<p>Admission controllers are plugins in the API server that intercept requests <em>after</em> authentication and authorization but <em>before</em> the object is stored. They come in two flavours and run in a fixed order:</p>
+
+<ol>
+  <li><strong>Mutating admission</strong> may change the object: set defaults, inject a sidecar, add labels. Built-in examples are <code>ServiceAccount</code> (mounts the token volume), <code>DefaultStorageClass</code>, <code>DefaultTolerationSeconds</code> and <code>MutatingAdmissionWebhook</code>, which calls your own services.</li>
+  <li><strong>Schema validation</strong> checks the (possibly mutated) object against the API schema.</li>
+  <li><strong>Validating admission</strong> may only accept or reject: <code>PodSecurity</code>, <code>ResourceQuota</code>, <code>LimitRanger</code> (which also mutates), <code>NodeRestriction</code>, <code>ValidatingAdmissionPolicy</code> and <code>ValidatingAdmissionWebhook</code>.</li>
+</ol>
+
+<p>Mutation runs first so that validators always judge the final object. If any validator rejects the request, nothing is persisted, and the error is returned to the client.</p>
+
+<figure class="anim" data-autoplay data-interval="3000">
+<figcaption class="anim-title">A root Pod meets Pod Security Admission</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="ps-adm-title">
+  <title id="ps-adm-title">A Pod is mutated, rejected by Pod Security Admission, then fixed and accepted</title>
+  <rect class="k-box" x="10" y="60" width="90" height="90" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="55" y="100">kubectl</text>
+  <text class="k-t-sm k-t-c" x="55" y="120">apply</text>
+  <path class="k-line" d="M100 105 H113" marker-end="url(#k-arrow)"/>
+  <g data-hl="2">
+    <rect class="k-cp" x="115" y="60" width="100" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="165" y="92">AuthN/Z</text>
+    <text class="k-t-sm k-t-c" x="165" y="112">who, may you?</text>
+  </g>
+  <text class="k-t-sm k-t-b k-t-c k-t-ok" x="165" y="138" data-show="2-">allowed</text>
+  <path class="k-line" d="M215 105 H228" marker-end="url(#k-arrow)"/>
+  <g data-hl="3">
+    <rect class="k-cp" x="230" y="60" width="110" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="285" y="92">Mutating</text>
+    <text class="k-t-sm k-t-c" x="285" y="112">adds defaults</text>
+  </g>
+  <text class="k-t-sm k-t-b k-t-c k-t-ok" x="285" y="138" data-show="3-">changed</text>
+  <path class="k-line" d="M340 105 H353" marker-end="url(#k-arrow)"/>
+  <g data-hl="4">
+    <rect class="k-cp" x="355" y="60" width="100" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="405" y="92">Schema</text>
+    <text class="k-t-sm k-t-c" x="405" y="112">valid object?</text>
+  </g>
+  <text class="k-t-sm k-t-b k-t-c k-t-ok" x="405" y="138" data-show="4-">valid</text>
+  <path class="k-line" d="M455 105 H468" marker-end="url(#k-arrow)"/>
+  <g data-hl="5,7">
+    <rect class="k-cp" x="470" y="60" width="115" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="527" y="92">Validating</text>
+    <text class="k-t-sm k-t-c" x="527" y="112">PSA, VAP, hooks</text>
+  </g>
+  <text class="k-t-sm k-t-b k-t-c k-t-bad" x="527" y="138" data-show="5-6">rejected</text>
+  <text class="k-t-sm k-t-b k-t-c k-t-ok" x="527" y="138" data-show="7">accepted</text>
+  <path class="k-line" d="M585 105 H608" marker-end="url(#k-arrow)"/>
+  <rect class="k-store" x="610" y="60" width="100" height="90" rx="10" data-cls="1:k-store;7:k-pod"/>
+  <text class="k-t k-t-b k-t-c" x="660" y="100">etcd</text>
+  <text class="k-t-sm k-t-c" x="660" y="120" data-text="1:nothing yet;7:Pod stored">nothing yet</text>
+  <g data-pos="1:0,0;2:105,0;3:225,0;4:345,0;5:467,0;7:600,0">
+    <rect class="k-box" x="5" y="168" width="110" height="78" rx="10" data-cls="1:k-box;5:k-pod-bad;7:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="60" y="190">Pod web</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="60" y="210" data-text="1:runAsUser: 0;7:runAsUser: 101">runAsUser: 0</text>
+    <text class="k-t-sm k-t-c" x="60" y="230" data-text="1:no hardening;3:+ token volume;7:restricted-ready">no hardening</text>
+  </g>
+  <path class="k-line-bad" d="M527 258 H62" marker-end="url(#k-arrow-bad)" data-show="6"/>
+  <text class="k-t k-t-c" x="360" y="288" data-show="1-4" data-text="1:namespace payments: enforce=restricted;2:jane may create pods in payments;3:token volume mounted by the ServiceAccount plugin;4:fields and types match the Pod schema">namespace payments: enforce=restricted</text>
+  <text class="k-t k-t-b k-t-c k-t-bad" x="360" y="288" data-show="5-6" data-text="5:PodSecurity: violates restricted;6:403 Forbidden, nothing stored">PodSecurity: violates restricted</text>
+  <text class="k-t k-t-b k-t-c k-t-ok" x="360" y="288" data-show="7">201 Created</text>
+</svg>
+<ol class="anim-steps">
+  <li>Jane applies a Pod with no securityContext in namespace <code>payments</code>, which is labelled <code>pod-security.kubernetes.io/enforce=restricted</code>. The image's default user is root.</li>
+  <li>Authentication and RBAC pass: Jane is allowed to create Pods in this namespace (module <a href="18-rbac.html">18</a>). Being allowed to create a Pod says nothing about what the Pod may contain.</li>
+  <li>Mutating admission runs first. The <code>ServiceAccount</code> plugin adds the projected token volume; a mutating webhook could also inject a sidecar or labels. Validators will see this final version.</li>
+  <li>Schema validation confirms that the object is a well-formed Pod.</li>
+  <li>The <code>PodSecurity</code> validating plugin evaluates the restricted profile and finds four violations: <code>allowPrivilegeEscalation</code> not false, capabilities not dropped, <code>runAsNonRoot</code> not true, no seccomp profile.</li>
+  <li>The request is rejected with <code>403 Forbidden</code> and a message listing every violation. Nothing is written to etcd, so nothing is scheduled.</li>
+  <li>Jane adds a securityContext (non-root UID 101, drop ALL, no escalation, RuntimeDefault seccomp) and re-applies. Every stage passes and the Pod is stored.</li>
+</ol>
+</figure>
+
+<pre class="output"><code>Error from server (Forbidden): error when creating "web-pod.yaml": pods "web" is forbidden: violates PodSecurity "restricted:latest":
+allowPrivilegeEscalation != false (container "web" must set securityContext.allowPrivilegeEscalation=false),
+unrestricted capabilities (container "web" must set securityContext.capabilities.drop=["ALL"]),
+runAsNonRoot != true (pod or container "web" must set securityContext.runAsNonRoot=true),
+seccompProfile (pod or container "web" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")</code></pre>
+
+<pre class="shell"><code># Which admission plugins are enabled on a kubeadm or kind control plane?
+kubectl -n kube-system get pod -l component=kube-apiserver -o yaml | grep admission-plugins
+
+# Webhooks and policies registered in the cluster
+kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations
+kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings</code></pre>
+
+<div class="callout warn">
+  <strong>Webhooks can take the cluster down</strong>
+  <p>An admission webhook with <code>failurePolicy: Fail</code> that is unreachable blocks every matching request, including the Pods that would bring the webhook back. Exclude <code>kube-system</code> and the webhook's own namespace with a <code>namespaceSelector</code>, run several replicas with a PodDisruptionBudget, and keep <code>timeoutSeconds</code> low. Writing your own webhooks is covered in module <a href="24-extending.html">24</a>.</p>
+</div>
+
+<h2 id="validating-admission-policy">ValidatingAdmissionPolicy with CEL</h2>
+
+<p><strong>ValidatingAdmissionPolicy</strong> (VAP), stable since v1.30, lets you write validation rules in the Common Expression Language (CEL) that run <em>inside</em> the API server. There is no webhook to deploy, scale or secure, and no network hop on every request. A policy says what to check; a separate binding says where and how to enforce it.</p>
+
+<pre class="yaml" data-file="disallow-latest.yaml"><code>apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-latest-tag
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    # Every container needs a digest, or an explicit tag that is not "latest".
+    # The tag is whatever follows ":" in the last path segment, so registry ports are ignored.
+    - expression: &gt;-
+        object.spec.containers.all(c,
+          c.image.contains('@') ||
+          (c.image.substring(c.image.lastIndexOf('/') + 1).contains(':') &amp;&amp;
+           !c.image.endsWith(':latest')))
+      message: "Images must use a pinned tag or digest, not latest or no tag."
+    - expression: &gt;-
+        !has(object.spec.initContainers) ||
+        object.spec.initContainers.all(c,
+          c.image.contains('@') ||
+          (c.image.substring(c.image.lastIndexOf('/') + 1).contains(':') &amp;&amp;
+           !c.image.endsWith(':latest')))
+      message: "Init container images must use a pinned tag or digest."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: disallow-latest-tag-binding
+spec:
+  policyName: disallow-latest-tag
+  validationActions: ["Deny"]        # or ["Warn", "Audit"] while rolling out
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        policy.example.com/pinned-images: "required"</code></pre>
+
+<pre class="shell"><code>kubectl apply -f disallow-latest.yaml
+
+# Opt a namespace in to the policy
+kubectl create namespace shop
+kubectl label namespace shop policy.example.com/pinned-images=required
+
+# Rejected: latest tag, and no tag at all (which means latest)
+kubectl run bad1 -n shop --image=nginx:latest
+kubectl run bad2 -n shop --image=nginx
+
+# Accepted: a pinned tag
+kubectl run good -n shop --image=nginx:1.27 --dry-run=server</code></pre>
+
+<div class="callout tip">
+  <strong>Several validators, one error</strong>
+  <p>Validating plugins run one after another, and the first rejection is returned. In a namespace that also enforces Pod Security, a root Pod with a <code>:latest</code> image may be reported by PodSecurity before your policy ever runs. Test policies in a namespace where only they apply, or with an otherwise compliant Pod.</p>
+</div>
+
+<p>Useful extras: <code>paramKind</code> and <code>paramRef</code> feed a ConfigMap or custom resource into the expression (for example a list of allowed registries), <code>messageExpression</code> builds a dynamic message, <code>matchConditions</code> pre-filter requests, and <code>variables</code> name sub-expressions. A mutating counterpart, MutatingAdmissionPolicy, is newer; check its status for your version before relying on it.</p>
+
+<div class="callout">
+  <strong>Policies on Pods also cover Deployments, eventually</strong>
+  <p>A policy that matches <code>pods</code> also judges Pods created by controllers, but the rejection then lands on the ReplicaSet, not in your terminal. Matching <code>deployments</code>, <code>statefulsets</code>, <code>daemonsets</code>, <code>jobs</code> and <code>cronjobs</code> as well (with expressions over their Pod template) gives users immediate feedback. Kyverno generates these extra rules automatically.</p>
+</div>
+
+<h2 id="policy-engines">Policy engines: Kyverno and Gatekeeper</h2>
+
+<p>Built-in PSA covers Pod security only, and VAP is validation only. A policy engine adds mutation, generation of resources, image verification, background scans of existing objects, reports and a library of ready-made policies.</p>
+
+<h3 id="kyverno">Kyverno</h3>
+
+<p><a href="https://kyverno.io/">Kyverno</a> policies are Kubernetes YAML, with pattern matching and JMESPath or CEL expressions. Install it with Helm:</p>
+
+<pre class="shell"><code>helm repo add kyverno https://kyverno.github.io/kyverno/
+helm repo update
+helm install kyverno kyverno/kyverno -n kyverno --create-namespace
+
+# Wait for the admission controller, then list policies and their reports
+kubectl -n kyverno rollout status deployment/kyverno-admission-controller
+kubectl get clusterpolicies
+kubectl get policyreports -A</code></pre>
+
+<pre class="yaml" data-file="kyverno-policies.yaml"><code>apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-team-label
+spec:
+  background: true                       # also report on existing resources
+  rules:
+    - name: check-team-label
+      match:
+        any:
+          - resources:
+              kinds: ["Deployment", "StatefulSet"]
+      validate:
+        failureAction: Enforce           # Audit only reports
+        message: "The label app.kubernetes.io/part-of is required."
+        pattern:
+          metadata:
+            labels:
+              app.kubernetes.io/part-of: "?*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-latest-tag
+spec:
+  rules:
+    - name: require-tag
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]           # Kyverno auto-generates rules for Deployments etc.
+      validate:
+        failureAction: Enforce
+        message: "An explicit image tag is required."
+        pattern:
+          spec:
+            containers:
+              - image: "*:*"
+    - name: forbid-latest
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        failureAction: Enforce
+        message: "The mutable tag 'latest' is not allowed."
+        pattern:
+          spec:
+            containers:
+              - image: "!*:latest"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: add-default-securitycontext
+spec:
+  rules:
+    - name: harden-pods
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      mutate:
+        patchStrategicMerge:
+          spec:
+            securityContext:
+              +(runAsNonRoot): true      # +( ) adds the field only if it is missing
+              +(seccompProfile):
+                type: RuntimeDefault
+            containers:
+              - (name): "*"              # ( ) anchors match every container
+                securityContext:
+                  +(allowPrivilegeEscalation): false
+                  +(capabilities):
+                    drop: ["ALL"]</code></pre>
+
+<div class="callout tip">
+  <strong>Kyverno versions</strong>
+  <p>Kyverno 1.13 moved <code>failureAction</code> into each validate rule; older releases use <code>spec.validationFailureAction</code> on the policy. Newer Kyverno releases also add CEL-based policy kinds. Check the docs for the version you install.</p>
+</div>
+
+<h3 id="gatekeeper">OPA Gatekeeper</h3>
+
+<p><a href="https://open-policy-agent.github.io/gatekeeper/">Gatekeeper</a> runs Open Policy Agent as an admission webhook. A <strong>ConstraintTemplate</strong> holds the logic in Rego and creates a new CRD; a <strong>Constraint</strong> of that kind applies it with parameters.</p>
+
+<pre class="yaml" data-file="required-labels.yaml"><code>apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            labels:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+
+        violation[{"msg": msg}] {
+          provided := {label | input.review.object.metadata.labels[label]}
+          required := {label | label := input.parameters.labels[_]}
+          missing := required - provided
+          count(missing) &gt; 0
+          msg := sprintf("missing required labels: %v", [missing])
+        }
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: namespaces-need-owner
+spec:
+  enforcementAction: deny               # or dryrun / warn
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Namespace"]
+  parameters:
+    labels: ["owner"]</code></pre>
+
+<table>
+  <thead><tr><th></th><th>PSA</th><th>ValidatingAdmissionPolicy</th><th>Kyverno</th><th>Gatekeeper</th></tr></thead>
+  <tbody>
+    <tr><td>Install</td><td>Built in</td><td>Built in</td><td>Helm chart</td><td>Helm chart</td></tr>
+    <tr><td>Language</td><td>Labels only</td><td>CEL</td><td>YAML patterns, CEL</td><td>Rego</td></tr>
+    <tr><td>Validate</td><td>Pod security only</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+    <tr><td>Mutate</td><td>No</td><td>No (see MutatingAdmissionPolicy)</td><td>Yes</td><td>Yes (Assign, AssignMetadata)</td></tr>
+    <tr><td>Generate resources</td><td>No</td><td>No</td><td>Yes</td><td>No</td></tr>
+    <tr><td>Verify image signatures</td><td>No</td><td>No</td><td>Yes</td><td>Via external data providers</td></tr>
+    <tr><td>Audit existing objects</td><td>Warnings on label change</td><td>No</td><td>Policy reports</td><td>Audit controller</td></tr>
+    <tr><td>Runs as</td><td>API server</td><td>API server</td><td>Webhook</td><td>Webhook</td></tr>
+  </tbody>
+</table>
+
+<p>A pragmatic combination: PSA <code>restricted</code> on every application namespace, VAP for simple organisation rules, and Kyverno or Gatekeeper when you need mutation, generation or image verification.</p>
+
+<h2 id="supply-chain">Supply chain security</h2>
+
+<p>Everything above protects a running Pod. Supply chain security makes sure the image inside it is the one you built, from code you reviewed, without known critical vulnerabilities.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 200" role="img" aria-labelledby="ps-chain-title ps-chain-desc">
+  <title id="ps-chain-title">A secure image supply chain</title>
+  <desc id="ps-chain-desc">Six stages from left to right: source with pinned dependencies, build on a minimal base, scan with Trivy or Grype, sign with cosign and attach an SBOM, push to a private registry referenced by digest, and verify the signature at admission with Kyverno.</desc>
+  <rect class="k-box" x="10" y="50" width="100" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="60" y="84">Source</text>
+  <text class="k-t-sm k-t-c" x="60" y="104">pinned deps</text>
+  <rect class="k-box" x="130" y="50" width="100" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="180" y="84">Build</text>
+  <text class="k-t-sm k-t-c" x="180" y="104">minimal base</text>
+  <rect class="k-box" x="250" y="50" width="100" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="300" y="84">Scan</text>
+  <text class="k-t-sm k-t-c" x="300" y="104">Trivy, Grype</text>
+  <rect class="k-box" x="370" y="50" width="100" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="420" y="84">Sign</text>
+  <text class="k-t-sm k-t-c" x="420" y="104">cosign + SBOM</text>
+  <rect class="k-store" x="490" y="50" width="100" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="540" y="84">Registry</text>
+  <text class="k-t-sm k-t-c" x="540" y="104">by digest</text>
+  <rect class="k-cp" x="610" y="50" width="100" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="660" y="84">Verify</text>
+  <text class="k-t-sm k-t-c" x="660" y="104">at admission</text>
+  <path class="k-line-helm" d="M110 90 H128" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M230 90 H248" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M350 90 H368" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M470 90 H488" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M590 90 H608" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c" x="360" y="166">Problems caught at build time are cheap; problems found in production are not.</text>
+</svg>
+<figcaption>Each stage produces evidence (scan results, signatures, SBOMs) that the next stage can check. Admission control is the last gate before an image runs.</figcaption>
+</figure>
+
+<h3 id="image-scanning">Scanning images with Trivy</h3>
+
+<p><a href="https://trivy.dev/">Trivy</a> finds known CVEs in OS packages and language dependencies, misconfigurations in manifests, and leaked secrets. Run it in CI on every build and regularly against what is already deployed, because new CVEs are published against old images every day.</p>
+
+<pre class="shell"><code># Scan an image with the Trivy container (no install needed)
+docker run --rm aquasec/trivy:0.76.1 image nginx:1.27
+
+# Only what matters and can be fixed; fail the CI job (exit code 1) if anything is found
+docker run --rm aquasec/trivy:0.76.1 image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 nginx:1.27
+
+# Scan your Kubernetes manifests for misconfigurations
+docker run --rm -v "$PWD":/work aquasec/trivy:0.76.1 config /work
+
+# Generate an SBOM (CycloneDX) for an image
+docker run --rm -v "$PWD":/work aquasec/trivy:0.76.1 image --format cyclonedx --output /work/sbom.json nginx:1.27</code></pre>
+
+<p>In a cluster, the <a href="https://aquasecurity.github.io/trivy-operator/">Trivy Operator</a> scans every workload continuously and stores results as <code>VulnerabilityReport</code> custom resources, and <code>trivy k8s</code> scans a whole cluster from your machine.</p>
+
+<h3 id="image-signing">Signing and verifying with cosign</h3>
+
+<p><a href="https://www.sigstore.dev/">Sigstore</a>'s <code>cosign</code> signs images and stores the signature next to the image in the registry. With <em>keyless</em> signing in CI, the signature is tied to the workflow's OIDC identity and recorded in a public transparency log, so there is no private key to leak.</p>
+
+<pre class="shell"><code># Key-based signing
+cosign generate-key-pair
+cosign sign --key cosign.key ghcr.io/example/api@sha256:4f1c2b...
+
+# Verify with the public key
+cosign verify --key cosign.pub ghcr.io/example/api@sha256:4f1c2b...
+
+# Keyless verification of an image signed by a GitHub Actions workflow
+cosign verify ghcr.io/example/api@sha256:4f1c2b... \
+  --certificate-identity=https://github.com/example/api/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com
+
+# Attach the SBOM as a signed attestation
+cosign attest --key cosign.key --type cyclonedx --predicate sbom.json ghcr.io/example/api@sha256:4f1c2b...</code></pre>
+
+<p>Then refuse unsigned images at admission. This Kyverno policy checks the signature of every image from your registry and rewrites the tag to the verified digest:</p>
+
+<pre class="yaml" data-file="verify-images.yaml"><code>apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-signed-images
+spec:
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: check-signature
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      verifyImages:
+        - imageReferences:
+            - "ghcr.io/example/*"
+          failureAction: Enforce
+          mutateDigest: true             # replace the tag with the digest that was verified
+          attestors:
+            - entries:
+                - keys:
+                    publicKeys: |-
+                      -----BEGIN PUBLIC KEY-----
+                      MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...
+                      -----END PUBLIC KEY-----</code></pre>
+
+<h3 id="image-hygiene">Image hygiene</h3>
+
+<ul>
+  <li><strong>Pin by digest.</strong> Tags are mutable: <code>nginx:1.27</code> can point to a different image tomorrow. <code>nginx:1.27@sha256:...</code> is immutable (when a digest is present, the tag is ignored and only documents intent). Tools such as Renovate keep digests up to date.</li>
+  <li><strong>Minimal images.</strong> Distroless, Chainguard, or <code>scratch</code>-based images contain no shell or package manager, so they have fewer CVEs and give an attacker nothing to work with. Debug them with <code>kubectl debug</code> (module <a href="21-troubleshooting.html">21</a>).</li>
+  <li><strong>Private registries.</strong> Mirror the public images you use into a registry you control, scan them there, and pull with <code>imagePullSecrets</code> (see module <a href="06-pods.html#image-pull-policy">06</a>). Restrict allowed registries with a policy.</li>
+  <li><strong>SBOMs.</strong> A software bill of materials lists every package in an image, so when the next big CVE lands you can answer "are we affected?" in minutes. Generate with <code>trivy</code> or <code>syft</code>, attach with <code>cosign attest</code>.</li>
+  <li><strong>Non-root by construction.</strong> Put <code>USER 10001</code> in the Dockerfile so the image is safe even if someone forgets the securityContext.</li>
+</ul>
+
+<pre class="shell"><code># Find the digest behind a tag
+docker buildx imagetools inspect nginx:1.27
+
+# Or with crane (go-containerregistry)
+crane digest nginx:1.27</code></pre>
+
+<h2 id="secrets-hygiene">Secrets hygiene recap</h2>
+
+<p>Module <a href="12-configmaps-secrets.html">12</a> covers Secrets in detail. From a security point of view, remember:</p>
+
+<ul>
+  <li>Secrets are only base64-encoded. Enable encryption at rest (below), and restrict <code>get</code>/<code>list</code>/<code>watch</code> on <code>secrets</code> with RBAC.</li>
+  <li>Prefer mounting Secrets as files over environment variables; env vars leak into crash dumps, child processes and <code>kubectl describe</code> output of some tools.</li>
+  <li>Keep real secrets out of Git: use an external secret store (External Secrets Operator, the Secrets Store CSI driver) or encrypt them (Sealed Secrets, SOPS).</li>
+  <li>Rotate credentials, and avoid long-lived ServiceAccount token Secrets.</li>
+</ul>
+
+<h2 id="cluster-hardening">Hardening the API server and nodes</h2>
+
+<p>Managed services handle most control plane hardening for you. On self-managed clusters (kubeadm), check these settings; the CIS benchmark tools in the next section test all of them.</p>
+
+<h3 id="api-server-hardening">API server</h3>
+
+<ul>
+  <li><strong>Anonymous access.</strong> Anonymous requests become <code>system:anonymous</code>. Either disable them with <code>--anonymous-auth=false</code> (check that your health probes still work) or, on recent versions, restrict them to health endpoints only with the structured authentication configuration. Never bind roles to <code>system:anonymous</code> or <code>system:unauthenticated</code>.</li>
+  <li><strong>Authorization.</strong> Use <code>--authorization-mode=Node,RBAC</code>; never <code>AlwaysAllow</code>.</li>
+  <li><strong>Admission.</strong> Make sure <code>NodeRestriction</code> is enabled so a kubelet can only modify its own Node and Pods.</li>
+  <li><strong>Network exposure.</strong> Keep the API endpoint private or behind an allowlist; it does not need to be on the internet.</li>
+  <li><strong>Dashboards.</strong> Never expose a web UI with a cluster-admin ServiceAccount. Web UIs should log users in with their own credentials (module <a href="20-observability.html#ui-tools">20</a>).</li>
+</ul>
+
+<h3 id="kubelet-hardening">Kubelet</h3>
+
+<p>The kubelet API on port 10250 can run commands in any Pod on the node. It must authenticate callers and ask the API server whether they are authorized:</p>
+
+<pre class="yaml" data-file="kubelet-config.yaml"><code>apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+authentication:
+  anonymous:
+    enabled: false                 # no anonymous calls to the kubelet API
+  webhook:
+    enabled: true                  # validate bearer tokens with the API server
+  x509:
+    clientCAFile: /etc/kubernetes/pki/ca.crt
+authorization:
+  mode: Webhook                    # ask the API server (SubjectAccessReview), never AlwaysAllow
+readOnlyPort: 0                    # disable the unauthenticated read-only port 10255
+seccompDefault: true               # RuntimeDefault seccomp for every Pod that does not set one
+protectKernelDefaults: true
+rotateCertificates: true</code></pre>
+
+<h3 id="etcd-encryption">Encrypting Secrets in etcd</h3>
+
+<p>Without encryption at rest, anyone with a copy of etcd or its backups can read every Secret. The API server encrypts selected resources before writing them, using the first provider in the list; the others are only used for decryption, which makes key rotation possible.</p>
+
+<pre class="yaml" data-file="encryption-config.yaml"><code>apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+    providers:
+      - secretbox:                 # in production prefer kms (v2) with a cloud KMS or HSM
+          keys:
+            - name: key1
+              secret: &lt;base64 of 32 random bytes, for example: head -c 32 /dev/urandom | base64&gt;
+      - identity: {}               # lets the API server still read old, unencrypted data</code></pre>
+
+<pre class="shell"><code># After adding --encryption-provider-config=/etc/kubernetes/enc/encryption-config.yaml
+# to the API server and restarting it, rewrite existing Secrets so they get encrypted
+kubectl get secrets -A -o json | kubectl replace -f -</code></pre>
+
+<h3 id="audit-logging">Audit logging</h3>
+
+<p>The API server can record every request in an audit log: who did what, to which object, from which IP, and the result. It is the first thing you need after a suspected compromise and is required by most compliance frameworks. An audit <strong>policy</strong> decides how much is recorded for each kind of request; the first matching rule wins.</p>
+
+<table>
+  <thead><tr><th>Level</th><th>Records</th></tr></thead>
+  <tbody>
+    <tr><td><code>None</code></td><td>Nothing.</td></tr>
+    <tr><td><code>Metadata</code></td><td>User, groups, verb, resource, namespace, source IP, response code. No bodies.</td></tr>
+    <tr><td><code>Request</code></td><td>Metadata plus the request body.</td></tr>
+    <tr><td><code>RequestResponse</code></td><td>Metadata plus request and response bodies. Expensive; use for small, sensitive resources.</td></tr>
+  </tbody>
+</table>
+
+<pre class="yaml" data-file="audit-policy.yaml"><code>apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+  - "RequestReceived"                # one event per request is enough
+rules:
+  # Drop high-volume, low-value noise
+  - level: None
+    users: ["system:kube-proxy"]
+    verbs: ["watch"]
+  - level: None
+    nonResourceURLs: ["/healthz*", "/readyz*", "/livez*", "/version"]
+  # Never log Secret or token contents, only that they were accessed
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets", "configmaps", "serviceaccounts/token"]
+      - group: "authentication.k8s.io"
+        resources: ["tokenreviews"]
+  # Full detail for permission changes
+  - level: RequestResponse
+    resources:
+      - group: "rbac.authorization.k8s.io"
+  # Bodies of all other writes
+  - level: Request
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+  # Everything else: metadata only
+  - level: Metadata</code></pre>
+
+<pre class="code" data-lang="kube-apiserver flags"><code>--audit-policy-file=/etc/kubernetes/audit/policy.yaml
+--audit-log-path=/var/log/kubernetes/audit/audit.log
+--audit-log-maxage=30
+--audit-log-maxbackup=10
+--audit-log-maxsize=100</code></pre>
+
+<p>On kubeadm the API server is a static Pod, so the policy file and log directory must also be mounted into it with <code>hostPath</code> volumes in <code>/etc/kubernetes/manifests/kube-apiserver.yaml</code>. Ship the log to your log platform (module <a href="20-observability.html#logging-architecture">20</a>) so an attacker on the control plane cannot erase it.</p>
+
+<pre class="shell"><code># On the control plane node: who deleted something in namespace payments?
+sudo jq -c 'select(.verb=="delete" and .objectRef.namespace=="payments") | {user: .user.username, res: .objectRef.resource, name: .objectRef.name, code: .responseStatus.code}' /var/log/kubernetes/audit/audit.log</code></pre>
+
+<h2 id="runtime-security">Runtime security and benchmarks</h2>
+
+<h3 id="falco">Falco</h3>
+
+<p>Admission control decides what may start; <a href="https://falco.org/">Falco</a> watches what containers actually do once running. It reads system calls through an eBPF probe on every node and raises alerts on suspicious behaviour: a shell spawned in a container, a write below <code>/etc</code>, a read of <code>/etc/shadow</code>, an unexpected outbound connection, a process reading a ServiceAccount token.</p>
+
+<pre class="shell"><code>helm repo add falcosecurity https://falcosecurity.github.io/charts
+helm repo update
+helm install falco falcosecurity/falco -n falco --create-namespace
+
+# Trigger the default "Terminal shell in container" rule, then read the alert
+kubectl exec -it deploy/web -n payments -- sh -c 'echo hello'
+kubectl logs -n falco -l app.kubernetes.io/name=falco -c falco | grep -i shell</code></pre>
+
+<pre class="yaml" data-file="falco-custom-rules.yaml"><code>- rule: Package manager run in a container
+  desc: Containers should be immutable; installing packages at runtime is a red flag
+  condition: &gt;
+    spawned_process and container
+    and proc.name in (apt, apt-get, apk, yum, dnf, pip, pip3, npm)
+  output: &gt;
+    Package manager in container (user=%user.name cmd=%proc.cmdline
+    pod=%k8s.pod.name ns=%k8s.ns.name image=%container.image.repository)
+  priority: WARNING
+  tags: [container, mitre_persistence]</code></pre>
+
+<p>Load custom rules through the chart's <code>customRules</code> value (a map of file name to rules YAML), and forward alerts to Slack, a SIEM or your log platform with the companion <code>falcosidekick</code> chart.</p>
+
+<h3 id="cis-benchmarks">CIS benchmark and posture scanning</h3>
+
+<p>The CIS Kubernetes Benchmark is a long checklist of control plane, etcd, kubelet and policy settings. <strong>kube-bench</strong> tests a node against it; <strong>kubescape</strong> scans the whole cluster against CIS, NSA/CISA hardening guidance and MITRE ATT&amp;CK, including workloads and RBAC.</p>
+
+<pre class="shell"><code># Run kube-bench as a Job on a node and read the report
+kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job.yaml
+kubectl wait --for=condition=complete job/kube-bench --timeout=120s
+kubectl logs job/kube-bench | grep -E "^\[(FAIL|WARN)\]" | head -20
+
+# kubescape from your machine (install instructions: kubescape.io)
+kubescape scan framework nsa
+kubescape scan framework mitre --include-namespaces payments</code></pre>
+
+<pre class="output"><code>[FAIL] 1.2.16 Ensure that the --audit-log-path argument is set (Automated)
+[FAIL] 1.2.17 Ensure that the --audit-log-maxage argument is set to 30 or as appropriate (Automated)
+[WARN] 1.2.1 Ensure that the --anonymous-auth argument is set to false (Manual)
+[WARN] 5.2.2 Minimize the admission of privileged containers (Manual)</code></pre>
+
+<p>Treat findings as a prioritised to-do list, not a score to maximise: some checks do not apply to managed control planes or to a lab cluster.</p>
+
+<h2 id="user-namespaces">User namespaces</h2>
+
+<p>Even a non-root container shares the host's user IDs. With <strong>user namespaces</strong>, UID 0 inside the container maps to an unprivileged, unique UID range on the node, so a process that escapes the container is nobody on the host. Enable it per Pod:</p>
+
+<pre class="yaml" data-file="userns-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: userns-demo
+spec:
+  hostUsers: false                   # run in a new user namespace
+  containers:
+    - name: demo
+      image: busybox:1.36
+      command: ["sh", "-c", "id; cat /proc/self/uid_map; sleep 3600"]</code></pre>
+
+<p>This feature has been maturing over several releases (beta in recent versions) and needs node support: a recent Linux kernel with idmapped mounts and a container runtime that supports it. Check <code>kubectl version</code> and the documentation for your release before relying on it. <code>/proc/self/uid_map</code> shows the mapping: <code>0 &lt;large host uid&gt; 65536</code> instead of <code>0 0 4294967295</code>.</p>
+
+<h2 id="related-controls">Related controls in other modules</h2>
+
+<ul>
+  <li><a href="11-network-policies.html">Network policies</a> (module 11): default-deny traffic so a compromised Pod cannot reach everything.</li>
+  <li><a href="18-rbac.html">Authentication and RBAC</a> (module 18): who can create Pods, read Secrets and exec into containers.</li>
+  <li><a href="14-resources.html">Requests, limits and quotas</a> (module 14): resource limits stop one Pod from starving a node, which is also a denial-of-service control.</li>
+  <li><a href="25-production-gitops.html">Production practices and GitOps</a> (module 25): reviewed, versioned changes and multi-tenancy.</li>
+</ul>
+
+<section class="lab">
+  <h2 id="lab">Lab: from rejected to restricted</h2>
+  <p class="lab-goal">Goal: enforce the restricted profile on a namespace, watch an insecure Pod get rejected, fix it one field at a time, scan an image with Trivy, and block <code>:latest</code> with a ValidatingAdmissionPolicy. Works on kind or minikube running Kubernetes v1.30 or later.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a namespace that enforces, warns and audits at <code>restricted</code>:</p>
+<pre class="shell"><code>kubectl create namespace psa-lab
+kubectl label namespace psa-lab \
+  pod-security.kubernetes.io/enforce=restricted \
+  pod-security.kubernetes.io/warn=restricted \
+  pod-security.kubernetes.io/audit=restricted
+kubectl get namespace psa-lab --show-labels</code></pre>
+    </li>
+    <li>
+      <p>Try an ordinary Pod. It is rejected with four violations:</p>
+<pre class="shell"><code>kubectl run insecure -n psa-lab --image=nginx:1.27</code></pre>
+      <p>Now try a Deployment instead. It is <em>accepted</em> with a warning, but no Pod appears; find out why:</p>
+<pre class="shell"><code>kubectl create deployment insecure -n psa-lab --image=nginx:1.27
+kubectl get deployment insecure -n psa-lab
+kubectl describe replicaset -n psa-lab -l app=insecure | tail -n 5
+kubectl delete deployment insecure -n psa-lab</code></pre>
+    </li>
+    <li>
+      <p>Write a Pod with no securityContext and iterate with a server-side dry run, which runs admission without creating anything:</p>
+<pre class="yaml" data-file="lab-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: psa-lab
+spec:
+  containers:
+    - name: web
+      image: nginxinc/nginx-unprivileged:1.27
+      ports:
+        - containerPort: 8080</code></pre>
+<pre class="shell"><code>kubectl apply -f lab-pod.yaml --dry-run=server</code></pre>
+      <p>Add the fields one by one and re-run the dry run after each change, watching the list of violations shrink: first <code>securityContext.allowPrivilegeEscalation: false</code> on the container, then <code>capabilities.drop: ["ALL"]</code>, then a Pod-level <code>runAsNonRoot: true</code> with <code>runAsUser: 101</code>, and finally <code>seccompProfile.type: RuntimeDefault</code>. When the dry run prints <code>pod/web created (server dry run)</code>, apply it for real and check the user:</p>
+<pre class="shell"><code>kubectl apply -f lab-pod.yaml
+kubectl wait --for=condition=Ready pod/web -n psa-lab --timeout=90s
+kubectl exec -n psa-lab web -- id</code></pre>
+    </li>
+    <li>
+      <p>Add <code>readOnlyRootFilesystem: true</code> plus an <code>emptyDir</code> mounted at <code>/tmp</code> (as in the hardened Deployment above). Delete and re-create the Pod, then confirm writes outside <code>/tmp</code> fail:</p>
+<pre class="shell"><code>kubectl delete pod web -n psa-lab
+kubectl apply -f lab-pod.yaml
+kubectl exec -n psa-lab web -- sh -c 'touch /etc/x; touch /tmp/x &amp;&amp; echo tmp is writable'</code></pre>
+    </li>
+    <li>
+      <p>Scan the images you have been using with Trivy, either with Docker or as a one-off Pod in another namespace:</p>
+<pre class="shell"><code># With Docker on your machine
+docker run --rm aquasec/trivy:0.76.1 image --severity HIGH,CRITICAL nginx:1.27
+
+# Or inside the cluster (the default namespace has no Pod Security label)
+kubectl run trivy --rm -it --restart=Never --image=aquasec/trivy:0.76.1 -- \
+  image --severity HIGH,CRITICAL nginxinc/nginx-unprivileged:1.27</code></pre>
+      <p>Compare the number of findings with a distroless image such as <code>gcr.io/distroless/static-debian12:nonroot</code>.</p>
+    </li>
+    <li>
+      <p>Apply the <code>disallow-latest-tag</code> policy and binding from the <a href="#validating-admission-policy">VAP section</a>. Test it in a second namespace without Pod Security labels, so the policy's message is not hidden behind a PodSecurity rejection:</p>
+<pre class="shell"><code>kubectl apply -f disallow-latest.yaml
+kubectl create namespace vap-lab
+kubectl label namespace vap-lab policy.example.com/pinned-images=required
+
+# Both are rejected by the policy: no tag means latest
+kubectl run tagless -n vap-lab --image=busybox --dry-run=server
+kubectl run latest -n vap-lab --image=busybox:latest --dry-run=server
+
+# A pinned tag or a digest passes
+kubectl run pinned -n vap-lab --image=busybox:1.36 --dry-run=server
+
+# Switch the binding to Warn and see the difference: allowed, but with a warning
+kubectl patch validatingadmissionpolicybinding disallow-latest-tag-binding --type=merge -p '{"spec":{"validationActions":["Warn"]}}'
+kubectl run latest -n vap-lab --image=busybox:latest --dry-run=server</code></pre>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>kubectl delete namespace psa-lab vap-lab
+kubectl delete validatingadmissionpolicybinding disallow-latest-tag-binding
+kubectl delete validatingadmissionpolicy disallow-latest-tag</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl explain pod.spec.securityContext</code></td><td>Document the Pod-level security fields.</td></tr>
+    <tr><td><code>kubectl explain pod.spec.containers.securityContext</code></td><td>Document the container-level security fields.</td></tr>
+    <tr><td><code>kubectl exec sc-demo -- id</code></td><td>Show the UID, GID and groups a container runs as.</td></tr>
+    <tr><td><code>kubectl label ns payments pod-security.kubernetes.io/enforce=restricted</code></td><td>Enforce the restricted profile on a namespace.</td></tr>
+    <tr><td><code>kubectl label ns payments pod-security.kubernetes.io/warn=restricted</code></td><td>Warn on violations without rejecting.</td></tr>
+    <tr><td><code>kubectl label --dry-run=server --overwrite ns --all pod-security.kubernetes.io/enforce=baseline</code></td><td>Preview which existing Pods would violate a profile.</td></tr>
+    <tr><td><code>kubectl get ns -L pod-security.kubernetes.io/enforce</code></td><td>Show the enforced profile of every namespace.</td></tr>
+    <tr><td><code>kubectl apply -f pod.yaml --dry-run=server</code></td><td>Run admission (PSA, policies) without creating anything.</td></tr>
+    <tr><td><code>kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings</code></td><td>List CEL admission policies and their bindings.</td></tr>
+    <tr><td><code>kubectl get validatingwebhookconfigurations</code></td><td>List registered validating webhooks.</td></tr>
+    <tr><td><code>kubectl get mutatingwebhookconfigurations</code></td><td>List registered mutating webhooks.</td></tr>
+    <tr><td><code>helm install kyverno kyverno/kyverno -n kyverno --create-namespace</code></td><td>Install the Kyverno policy engine.</td></tr>
+    <tr><td><code>kubectl get clusterpolicies</code></td><td>List Kyverno cluster policies.</td></tr>
+    <tr><td><code>kubectl get policyreports -A</code></td><td>Show policy results for existing resources.</td></tr>
+    <tr><td><code>kubectl get constrainttemplates</code></td><td>List Gatekeeper templates.</td></tr>
+    <tr><td><code>docker run --rm aquasec/trivy:0.76.1 image --severity HIGH,CRITICAL nginx:1.27</code></td><td>Scan an image for serious vulnerabilities.</td></tr>
+    <tr><td><code>cosign sign --key cosign.key IMAGE@DIGEST</code></td><td>Sign an image by digest.</td></tr>
+    <tr><td><code>cosign verify --key cosign.pub IMAGE@DIGEST</code></td><td>Verify an image signature.</td></tr>
+    <tr><td><code>crane digest nginx:1.27</code></td><td>Resolve a tag to its immutable digest.</td></tr>
+    <tr><td><code>kubectl apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job.yaml</code></td><td>Run the CIS benchmark on a node.</td></tr>
+    <tr><td><code>kubescape scan framework nsa</code></td><td>Scan the cluster against NSA/CISA hardening guidance.</td></tr>
+    <tr><td><code>helm install falco falcosecurity/falco -n falco --create-namespace</code></td><td>Install Falco runtime detection.</td></tr>
+    <tr><td><code>kubectl get secrets -A -o json | kubectl replace -f -</code></td><td>Rewrite Secrets so they are encrypted with the current key.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>Your namespace has only the label enforce=restricted. You apply a Deployment whose Pods run as root, and kubectl says "created". Where did the rejection go?</summary>
+  <p><code>enforce</code> checks Pods, not workload templates. The ReplicaSet controller's Pod creation is rejected, so the Deployment shows 0 ready replicas and the reason appears in the ReplicaSet's events. Add <code>warn=restricted</code> so users see the violation when they apply the Deployment.</p>
+</details>
+
+<details class="quiz">
+  <summary>Which four securityContext settings does a typical Pod need to pass the restricted profile?</summary>
+  <p><code>runAsNonRoot: true</code> (with a non-zero <code>runAsUser</code>), <code>allowPrivilegeEscalation: false</code>, <code>capabilities.drop: ["ALL"]</code> and <code>seccompProfile.type: RuntimeDefault</code>. It must also use only allowed volume types.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why does mutating admission run before validating admission?</summary>
+  <p>So that validators judge the final object. If a mutating webhook injected a privileged sidecar after validation, the policy check would be meaningless.</p>
+</details>
+
+<details class="quiz">
+  <summary>When would you choose a ValidatingAdmissionPolicy over Kyverno or Gatekeeper?</summary>
+  <p>For simple validation rules: VAP runs in the API server with CEL, so there is no webhook to install, scale or keep available. Choose a policy engine when you need mutation, resource generation, image signature verification or reports on existing objects.</p>
+</details>
+
+<details class="quiz">
+  <summary>An image is referenced as registry.example.com/api:2.1. Why might the same manifest run different code next week, and how do you prevent it?</summary>
+  <p>Tags are mutable; someone can push a new image under <code>2.1</code>. Reference the image by digest (<code>@sha256:...</code>), and verify its signature at admission so only images your pipeline built and signed can run.</p>
+</details>
+
+<details class="quiz">
+  <summary>Name three Pod settings that let a compromised container take over its node.</summary>
+  <p>Any of <code>privileged: true</code>, <code>hostPID: true</code> (with enough privileges to nsenter into PID 1), <code>hostNetwork: true</code> (reach node-local services), or a <code>hostPath</code> mount of a sensitive path such as <code>/</code> or the container runtime socket. The baseline profile forbids all of them.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Security is layered (Cloud, Cluster, Container, Code); this module hardens the container layer and enforces it from the cluster.</li>
+  <li>Run as a numeric non-root user, drop all capabilities, forbid privilege escalation, use RuntimeDefault seccomp and a read-only root filesystem.</li>
+  <li>Pod Security Admission enforces the privileged, baseline and restricted standards with namespace labels; always pair enforce with warn, and pin versions.</li>
+  <li>Admission runs mutating, then schema, then validating checks; ValidatingAdmissionPolicy brings CEL rules without webhooks, and Kyverno or Gatekeeper add mutation and image verification.</li>
+  <li>Trust images through scanning, signing, digests, minimal bases and SBOMs, and verify signatures at admission.</li>
+  <li>Harden the platform: no anonymous kubelet access, Secrets encrypted at rest, an audit policy, runtime detection with Falco and regular CIS scans.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

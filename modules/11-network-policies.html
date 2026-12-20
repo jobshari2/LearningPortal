@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network policies | Kubernetes | Field Guide</title>
+<meta name="description" content="Firewall rules for Pods: how NetworkPolicy works, selectors and the AND versus OR trap, default deny, DNS egress, namespace isolation, egress to external CIDRs, testing policies and CNI-specific extensions.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="network-policies">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">11</p>
+  <h1>Network policies</h1>
+  <p class="plate-lede">Turn the cluster's wide-open Pod network into least-privilege traffic flows: default deny, explicit allow rules, namespace isolation and controlled egress.</p>
+</header>
+
+<p class="lede">The <a href="09-services.html">Kubernetes network model</a> lets every Pod reach every other Pod. That is convenient and dangerous: one compromised Pod can scan and attack the whole cluster, including databases in other teams' namespaces. NetworkPolicies are the built-in firewall that limits who can talk to whom, and they are a standard requirement in security reviews and compliance frameworks.</p>
+
+<h2 id="default-behaviour">Default behaviour: everything is allowed</h2>
+
+<p>Out of the box, Kubernetes applies no network restrictions between Pods. A Pod in namespace <code>dev</code> can open a connection to the database in <code>prod</code>, and any Pod can reach any external address. A Pod becomes <strong>isolated</strong> only when at least one NetworkPolicy selects it, and only in the direction (ingress, egress) that policy covers.</p>
+
+<h3 id="cni-enforcement">Enforcement depends on your CNI plugin</h3>
+
+<p>The NetworkPolicy object is part of the core API, but Kubernetes itself does not enforce it. The <strong>CNI plugin</strong> watches policies and programs the data plane. If your plugin does not support NetworkPolicy, the API happily accepts your policies and nothing changes. No error, no warning.</p>
+
+<table>
+  <thead><tr><th>CNI</th><th>NetworkPolicy support</th></tr></thead>
+  <tbody>
+    <tr><td>Calico</td><td>Yes, plus its own <code>NetworkPolicy</code> and <code>GlobalNetworkPolicy</code> CRDs.</td></tr>
+    <tr><td>Cilium</td><td>Yes, plus <code>CiliumNetworkPolicy</code> with L7 and DNS-name rules.</td></tr>
+    <tr><td>Antrea, Weave Net, kube-router</td><td>Yes.</td></tr>
+    <tr><td>Flannel</td><td>No on its own (often paired with Calico as "Canal").</td></tr>
+    <tr><td>kindnet (kind's default)</td><td>Recent kind releases bundle a kindnet with basic NetworkPolicy support; older ones ignore policies. Check your kind version, or use Calico or Cilium to be sure.</td></tr>
+    <tr><td>Managed clouds</td><td>Usually an option to enable at cluster creation (for example Calico or Cilium-based data planes on EKS, AKS and GKE).</td></tr>
+  </tbody>
+</table>
+
+<p>To practise safely, create a kind cluster without its default CNI and install Calico or Cilium yourself:</p>
+
+<pre class="yaml" data-file="kind-calico.yaml"><code>kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true        # do not install kindnet
+  podSubnet: 192.168.0.0/16      # Calico's default pool
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker</code></pre>
+
+<pre class="shell"><code># Nodes stay NotReady until a CNI is installed; that is expected
+kind create cluster --name netpol --config kind-calico.yaml
+
+# Option A: Calico (check https://docs.tigera.io for the current release and install method)
+kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.30.0/manifests/calico.yaml
+kubectl wait -n kube-system --for=condition=Ready pod -l k8s-app=calico-node --timeout=300s
+
+# Option B (instead of A): Cilium with the cilium CLI, which picks a matching version
+cilium install
+cilium status --wait
+
+# Either way, nodes should now be Ready
+kubectl get nodes</code></pre>
+
+<div class="callout tip">
+  <strong>Prove enforcement before trusting it</strong>
+  <p>Whatever cluster you use, run a two-minute test first: start two Pods, check that one can reach the other, apply a deny-all ingress policy to the target, and check that the connection now times out. The <a href="#lab">lab</a> does exactly this. If the connection still works, your CNI is not enforcing policies.</p>
+</div>
+
+<h2 id="anatomy">Anatomy of a NetworkPolicy</h2>
+
+<p>A NetworkPolicy (<code>networking.k8s.io/v1</code>) is namespaced. It selects a set of Pods in its own namespace and lists what traffic those Pods may receive (<code>ingress</code>) and send (<code>egress</code>).</p>
+
+<pre class="yaml" data-file="api-policy.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api
+  namespace: shop
+spec:
+  podSelector:                 # which Pods in namespace "shop" this policy applies to
+    matchLabels:
+      app: api
+  policyTypes:                 # which directions become isolated for those Pods
+    - Ingress
+    - Egress
+  ingress:                     # allowed incoming connections (a list of rules, ORed)
+    - from:                    # sources (a list of peers, ORed)
+        - podSelector:
+            matchLabels:
+              app: frontend    # Pods with app=frontend in this same namespace
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring   # any Pod in namespace monitoring
+      ports:                   # ...and only to these ports on the api Pods
+        - protocol: TCP
+          port: 8080           # a number or a named containerPort
+  egress:                      # allowed outgoing connections
+    - to:
+        - podSelector:
+            matchLabels:
+              app: db
+      ports:
+        - protocol: TCP
+          port: 5432</code></pre>
+
+<table>
+  <thead><tr><th>Field</th><th>Meaning</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td><code>podSelector</code></td><td>The Pods the policy protects, in the policy's namespace. <code>{}</code> selects every Pod in the namespace.</td><td>It never selects Pods in other namespaces.</td></tr>
+    <tr><td><code>policyTypes</code></td><td><code>Ingress</code>, <code>Egress</code> or both.</td><td>If omitted, <code>Ingress</code> is always assumed and <code>Egress</code> only if the policy has an <code>egress</code> section. Be explicit.</td></tr>
+    <tr><td><code>ingress[].from</code></td><td>Allowed sources. Omit <code>from</code> to allow from everywhere (on the listed ports).</td><td>An empty rule <code>ingress: [{}]</code> allows all ingress.</td></tr>
+    <tr><td><code>egress[].to</code></td><td>Allowed destinations.</td><td>Egress rules also restrict DNS; see <a href="#allow-dns">allowing DNS</a>.</td></tr>
+    <tr><td><code>ports</code></td><td>Protocol (TCP, UDP, SCTP), port, optional <code>endPort</code>.</td><td>These are Pod ports (the Service's <code>targetPort</code>), not Service ports.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="peers">The three kinds of peer</h3>
+
+<dl class="terms">
+  <dt><code>podSelector</code> (alone)</dt>
+  <dd>Pods with these labels <em>in the same namespace as the policy</em>.</dd>
+  <dt><code>namespaceSelector</code> (alone)</dt>
+  <dd>All Pods in namespaces whose labels match. Every namespace automatically carries the immutable label <code>kubernetes.io/metadata.name: &lt;name&gt;</code>, so you can select a namespace by name without labelling it yourself. <code>namespaceSelector: {}</code> means every namespace.</dd>
+  <dt><code>namespaceSelector</code> + <code>podSelector</code> (in one item)</dt>
+  <dd>Pods with these labels, in namespaces with those labels. See the AND versus OR trap below.</dd>
+  <dt><code>ipBlock</code></dt>
+  <dd>A CIDR range, with optional <code>except</code> ranges carved out. Meant for addresses outside the cluster; Pod IPs change too often to list.</dd>
+</dl>
+
+<pre class="yaml" data-file="peer-examples.yaml"><code>ingress:
+  - from:
+      - ipBlock:
+          cidr: 10.20.0.0/16          # the corporate VPN range
+          except:
+            - 10.20.99.0/24           # ...except the guest Wi-Fi slice
+    ports:
+      - protocol: TCP
+        port: 32000
+        endPort: 32768                # a port range: 32000 to 32768 inclusive</code></pre>
+
+<h2 id="and-vs-or">The AND versus OR trap</h2>
+
+<p>This is the single most common NetworkPolicy mistake, and it is one dash of YAML. Each item in a <code>from</code> or <code>to</code> list is a separate peer, and the peers are ORed. Inside a single item, <code>namespaceSelector</code> and <code>podSelector</code> are ANDed.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="np-andor-title np-andor-desc">
+  <title id="np-andor-title">One list item ANDs the selectors; two list items OR them</title>
+  <desc id="np-andor-desc">Two side-by-side panels for a policy in namespace shop. Left: namespaceSelector and podSelector in one item, so only prometheus Pods in the monitoring namespace are allowed. Right: the same selectors as two items, so every Pod in monitoring and every prometheus Pod in shop are allowed.</desc>
+  <rect class="k-panel" x="10" y="10" width="345" height="280" rx="10"/>
+  <text class="k-t k-t-b" x="26" y="34">One list item = AND</text>
+  <text class="k-t-sm k-t-mono" x="26" y="60">from:</text>
+  <text class="k-t-sm k-t-mono" x="26" y="78">- namespaceSelector:</text>
+  <text class="k-t-sm k-t-mono" x="50" y="96">matchLabels: {team: monitoring}</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="40" y="114">podSelector:</text>
+  <text class="k-t-sm k-t-mono" x="50" y="132">matchLabels: {app: prometheus}</text>
+  <rect class="k-node" x="26" y="150" width="174" height="112" rx="8"/>
+  <text class="k-t-sm k-t-b" x="34" y="168">ns monitoring</text>
+  <rect class="k-pod" x="36" y="176" width="154" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c" x="113" y="197">prometheus: allowed</text>
+  <rect class="k-pod-bad" x="36" y="220" width="154" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c" x="113" y="241">grafana: blocked</text>
+  <rect class="k-node" x="210" y="150" width="130" height="112" rx="8"/>
+  <text class="k-t-sm k-t-b" x="218" y="168">ns shop</text>
+  <rect class="k-pod-bad" x="220" y="176" width="110" height="50" rx="8"/>
+  <text class="k-t-sm k-t-c" x="275" y="197">prometheus</text>
+  <text class="k-t-sm k-t-c" x="275" y="215">blocked</text>
+  <text class="k-t-sm" x="26" y="280">Only prometheus in monitoring gets in.</text>
+
+  <rect class="k-panel" x="365" y="10" width="345" height="280" rx="10"/>
+  <text class="k-t k-t-b" x="381" y="34">Two list items = OR</text>
+  <text class="k-t-sm k-t-mono" x="381" y="60">from:</text>
+  <text class="k-t-sm k-t-mono" x="381" y="78">- namespaceSelector:</text>
+  <text class="k-t-sm k-t-mono" x="405" y="96">matchLabels: {team: monitoring}</text>
+  <text class="k-t-sm k-t-mono k-t-helm" x="381" y="114">- podSelector:</text>
+  <text class="k-t-sm k-t-mono" x="405" y="132">matchLabels: {app: prometheus}</text>
+  <rect class="k-node" x="381" y="150" width="174" height="112" rx="8"/>
+  <text class="k-t-sm k-t-b" x="389" y="168">ns monitoring</text>
+  <rect class="k-pod" x="391" y="176" width="154" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c" x="468" y="197">prometheus: allowed</text>
+  <rect class="k-pod" x="391" y="220" width="154" height="34" rx="8"/>
+  <text class="k-t-sm k-t-c" x="468" y="241">grafana: allowed</text>
+  <rect class="k-node" x="565" y="150" width="130" height="112" rx="8"/>
+  <text class="k-t-sm k-t-b" x="573" y="168">ns shop</text>
+  <rect class="k-pod" x="575" y="176" width="110" height="50" rx="8"/>
+  <text class="k-t-sm k-t-c" x="630" y="197">prometheus</text>
+  <text class="k-t-sm k-t-c" x="630" y="215">allowed</text>
+  <text class="k-t-sm" x="381" y="280">All of monitoring, plus prometheus in shop.</text>
+</svg>
+<figcaption>The policy lives in namespace <code>shop</code>. On the left, <code>podSelector</code> continues the same list item, so both conditions must hold. On the right, the extra dash starts a new item: "any Pod in monitoring" OR "prometheus Pods in shop" (a lone podSelector means the policy's own namespace).</figcaption>
+</figure>
+
+<pre class="yaml" data-file="and-vs-or.yaml"><code># AND: one peer. Prometheus Pods that are also in a monitoring namespace.
+ingress:
+  - from:
+      - namespaceSelector:
+          matchLabels:
+            team: monitoring
+        podSelector:                 # no dash: same list item
+          matchLabels:
+            app: prometheus
+
+# OR: two peers. Anything in monitoring, or prometheus Pods in this namespace.
+ingress:
+  - from:
+      - namespaceSelector:
+          matchLabels:
+            team: monitoring
+      - podSelector:                 # dash: a new list item
+          matchLabels:
+            app: prometheus</code></pre>
+
+<div class="callout warn">
+  <strong>Read it back from the API</strong>
+  <p><code>kubectl describe networkpolicy NAME</code> prints the peers in plain English, for example "NamespaceSelector: team=monitoring, PodSelector: app=prometheus" for the AND form versus two separate entries for the OR form. Check it every time you write a policy with both selectors.</p>
+</div>
+
+<p>The same logic applies one level up: separate items in the <code>ingress</code> list are separate rules, ORed, and each rule's <code>from</code> applies only to that rule's <code>ports</code>.</p>
+
+<h2 id="semantics">How policies combine</h2>
+
+<ul>
+  <li><strong>Allow-lists only.</strong> The standard API has no deny rules. Selecting a Pod isolates it (denies everything in that direction); each rule then punches a hole.</li>
+  <li><strong>Additive.</strong> If several policies select the same Pod, the allowed traffic is the union of all of them. Order does not matter and there is no way for one policy to cancel another.</li>
+  <li><strong>Directional, and both ends count.</strong> A connection from A to B must be allowed by A's egress (if A is isolated for egress) <em>and</em> by B's ingress (if B is isolated for ingress).</li>
+  <li><strong>Stateful.</strong> Rules apply to who opens the connection. Replies on an allowed connection flow back automatically; you never write a rule for return traffic.</li>
+  <li><strong>Pods, not Services.</strong> Policies match Pod labels and Pod ports after the Service's DNAT, so allow the <code>targetPort</code>, not the Service port.</li>
+</ul>
+
+<figure class="anim">
+<figcaption class="anim-title">Both ends must agree: egress of the client and ingress of the server</figcaption>
+<svg viewBox="0 0 720 210" role="img" aria-labelledby="np-dir-title">
+  <title id="np-dir-title">A connection from web to api needs web's egress and api's ingress to allow it; replies are allowed automatically</title>
+  <rect class="k-pod" x="30" y="80" width="170" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="115" y="105">Pod web</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="115" y="125">10.244.1.5</text>
+  <rect class="k-box" x="220" y="80" width="110" height="60" rx="8" data-cls="1:k-box;2:k-pod-bad;3:k-pod"/>
+  <text class="k-t-sm k-t-b k-t-c" x="275" y="104">egress of web</text>
+  <text class="k-t-sm k-t-c" x="275" y="124" data-text="1:not isolated;2:deny all;3:allows api">not isolated</text>
+  <rect class="k-box" x="390" y="80" width="110" height="60" rx="8" data-cls="1:k-box;3:k-pod-bad;4:k-pod"/>
+  <text class="k-t-sm k-t-b k-t-c" x="445" y="104">ingress of api</text>
+  <text class="k-t-sm k-t-c" x="445" y="124" data-text="1:not isolated;3:deny all;4:allows web">not isolated</text>
+  <rect class="k-pod" x="520" y="80" width="170" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="605" y="105">Pod api</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="605" y="125">10.244.2.9:8080</text>
+
+  <text class="k-t-sm k-t-c" x="360" y="40">connection opened by web</text>
+  <path class="k-line-ok k-flow" d="M200 110 H218" marker-end="url(#k-arrow-ok)" data-show="1,3-"/>
+  <path class="k-line-bad" d="M200 110 H218" marker-end="url(#k-arrow-bad)" data-show="2"/>
+  <path class="k-line-ok k-flow" d="M330 110 H388" marker-end="url(#k-arrow-ok)" data-show="1,3-"/>
+  <path class="k-line k-dash" d="M330 110 H388" data-show="2"/>
+  <path class="k-line-ok k-flow" d="M500 110 H518" marker-end="url(#k-arrow-ok)" data-show="1,4-"/>
+  <path class="k-line-bad" d="M500 110 H518" marker-end="url(#k-arrow-bad)" data-show="3"/>
+  <path class="k-line k-dash" d="M500 110 H518" data-show="2"/>
+  <path class="k-line-helm k-flow" d="M518 160 H202" marker-end="url(#k-arrow-helm)" data-show="5"/>
+  <text class="k-t-sm k-t-c" x="360" y="192" data-cls="1:k-t-ok;2:k-t-bad;4:k-t-ok;5:k-t-helm" data-text="1:connected: nothing is isolated yet;2:blocked: web may not send;3:blocked at api: api may not receive;4:connected: both ends allow it;5:replies return without any rule">connected: nothing is isolated yet</text>
+</svg>
+<ol class="anim-steps">
+  <li>No policy selects either Pod, so neither is isolated and the connection succeeds.</li>
+  <li>A default-deny egress policy now selects <code>web</code>. The packet is dropped as it leaves <code>web</code>; <code>api</code> never sees it.</li>
+  <li>You add an egress rule allowing <code>web</code> to reach <code>api</code> on 8080. But <code>api</code>'s namespace has a default-deny ingress policy, so the packet is dropped on arrival.</li>
+  <li>An ingress rule on <code>api</code> allows <code>web</code> on 8080. Both ends agree, and the connection opens.</li>
+  <li>Return packets belong to an allowed connection, so they pass through both policies without any rule of their own. Policies are stateful.</li>
+</ol>
+</figure>
+
+<div class="callout">
+  <strong>Things NetworkPolicy does not cover</strong>
+  <p>Pods with <code>hostNetwork: true</code> use the node's network and are generally not subject to Pod policies. Traffic from the node itself (kubelet health probes) is always allowed by most plugins. Whether existing connections are cut when a new policy arrives depends on the plugin. The standard API has no logging, no explicit deny, no ordering, and no DNS-name rules; plugins add those as extensions.</p>
+</div>
+
+<h2 id="default-deny">Default deny</h2>
+
+<p>The safe baseline is to deny everything in a namespace and then allow the flows you need. Because policies are additive, a deny-all policy with no rules simply isolates every Pod, and your allow policies layer on top.</p>
+
+<pre class="yaml" data-file="default-deny.yaml"><code># Deny all incoming traffic to every Pod in the namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: shop
+spec:
+  podSelector: {}          # every Pod in "shop"
+  policyTypes: ["Ingress"] # no ingress rules listed, so nothing is allowed in
+---
+# Deny all outgoing traffic from every Pod in the namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+---
+# Or both directions in one object
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]</code></pre>
+
+<p>The opposite exists too, and is occasionally useful to make an exception explicit: <code>ingress: [{}]</code> with <code>podSelector: {}</code> allows all ingress to every Pod, whatever other policies say.</p>
+
+<h3 id="allow-dns">Allowing DNS egress</h3>
+
+<p>The moment you deny egress, Pods can no longer reach CoreDNS, and every lookup fails. The app's error is usually a confusing "could not resolve host" rather than anything mentioning policies. Allow DNS to the cluster DNS Pods on both UDP and TCP port 53 (TCP is used for large answers and retries):</p>
+
+<pre class="yaml" data-file="allow-dns.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: shop
+spec:
+  podSelector: {}                  # every Pod in the namespace may resolve names
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:             # AND: the CoreDNS Pods in kube-system
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53</code></pre>
+
+<div class="callout tip">
+  <strong>Check the labels on your DNS Pods</strong>
+  <p>CoreDNS Pods carry <code>k8s-app=kube-dns</code> on kubeadm, kind and most managed clusters, but verify with <code>kubectl get pods -n kube-system --show-labels | grep -i dns</code>. If you run NodeLocal DNSCache, Pods talk to a link-local address on the node instead, which needs an <code>ipBlock</code> rule for that address.</p>
+</div>
+
+<h2 id="three-tier">A worked example: frontend, api, db</h2>
+
+<p>Take a classic three-tier app in namespace <code>shop</code>: <code>frontend</code> receives traffic from a gateway in namespace <code>edge</code>, calls <code>api</code> on 8080, and only <code>api</code> may reach <code>db</code> on 5432. Here is how the flows change as you add policies.</p>
+
+<figure class="anim" data-autoplay data-interval="3400">
+<figcaption class="anim-title">Locking down a three-tier app, one policy at a time</figcaption>
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="np-tier-title">
+  <title id="np-tier-title">Traffic between gateway, frontend, api, db and a stray debug Pod before policies, after default deny, and after specific allow rules</title>
+  <rect class="k-svc" x="20" y="113" width="120" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="80" y="135">gateway</text>
+  <text class="k-t-sm k-t-c" x="80" y="153">ns edge</text>
+
+  <rect class="k-panel" x="160" y="20" width="540" height="280" rx="12"/>
+  <text class="k-t-sm k-t-b" x="176" y="42">namespace shop</text>
+  <text class="k-t-sm k-t-bad" x="684" y="42" text-anchor="end" data-show="2-">default deny: all Pods isolated</text>
+
+  <rect class="k-pod" x="180" y="110" width="130" height="56" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="245" y="134">frontend</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="245" y="154">:8080</text>
+  <rect class="k-pod" x="365" y="110" width="130" height="56" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="430" y="134">api</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="430" y="154">:8080</text>
+  <rect class="k-pod" x="550" y="110" width="130" height="56" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="615" y="134">db</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="615" y="154">:5432</text>
+  <rect class="k-box" x="365" y="210" width="130" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="430" y="232">debug</text>
+  <text class="k-t-sm k-t-c" x="430" y="250">no role label</text>
+
+  <path class="k-line-ok k-flow" d="M140 138 H178" marker-end="url(#k-arrow-ok)" data-show="1,4-"/>
+  <path class="k-line-bad k-dash" d="M140 138 H178" marker-end="url(#k-arrow-bad)" data-show="2-3"/>
+  <path class="k-line-ok k-flow" d="M310 138 H363" marker-end="url(#k-arrow-ok)" data-show="1,5-"/>
+  <path class="k-line-bad k-dash" d="M310 138 H363" marker-end="url(#k-arrow-bad)" data-show="2-4"/>
+  <path class="k-line-ok k-flow" d="M495 138 H548" marker-end="url(#k-arrow-ok)" data-show="1,6-"/>
+  <path class="k-line-bad k-dash" d="M495 138 H548" marker-end="url(#k-arrow-bad)" data-show="2-5"/>
+  <path class="k-line-ok" d="M245 110 C 245 64, 615 64, 615 108" marker-end="url(#k-arrow-ok)" data-show="1"/>
+  <path class="k-line-bad k-dash" d="M245 110 C 245 64, 615 64, 615 108" marker-end="url(#k-arrow-bad)" data-show="2-"/>
+  <path class="k-line-ok" d="M495 235 C 575 235, 615 215, 615 168" marker-end="url(#k-arrow-ok)" data-show="1"/>
+  <path class="k-line-bad k-dash" d="M495 235 C 575 235, 615 215, 615 168" marker-end="url(#k-arrow-bad)" data-show="2-"/>
+
+  <rect class="k-box" x="14" y="180" width="132" height="132" rx="8"/>
+  <text class="k-t-sm k-t-b" x="24" y="198">policies</text>
+  <text class="k-t-sm" x="24" y="216" data-show="1">none</text>
+  <text class="k-t-sm" x="24" y="216" data-show="2-">default-deny-all</text>
+  <text class="k-t-sm" x="24" y="230" data-show="3-">allow-dns</text>
+  <text class="k-t-sm" x="24" y="244" data-show="4-">frontend-from-edge</text>
+  <text class="k-t-sm" x="24" y="258" data-show="5-">frontend-to-api</text>
+  <text class="k-t-sm" x="24" y="272" data-show="5-">api-from-frontend</text>
+  <text class="k-t-sm" x="24" y="286" data-show="6-">api-to-db</text>
+  <text class="k-t-sm" x="24" y="300" data-show="6-">db-from-api</text>
+</svg>
+<ol class="anim-steps">
+  <li>No policies: every flow works, including ones nobody intended. <code>frontend</code> can query <code>db</code> directly, and a stray <code>debug</code> Pod (or an attacker who compromised any Pod) can too.</li>
+  <li>Apply <code>default-deny-all</code> (ingress and egress, <code>podSelector: {}</code>). Every Pod in <code>shop</code> is isolated in both directions. Nothing works, not even DNS.</li>
+  <li>Add <code>allow-dns</code> so names resolve again. Still no application traffic: DNS egress is the only hole so far.</li>
+  <li>Add <code>frontend-from-edge</code>: ingress to <code>frontend</code> on 8080 from namespace <code>edge</code>. The gateway is not in <code>shop</code>, so only <code>frontend</code>'s ingress needs a rule.</li>
+  <li>For <code>frontend</code> to call <code>api</code>, two policies are needed: egress from <code>frontend</code> to <code>api</code>, and ingress to <code>api</code> from <code>frontend</code>, both on 8080.</li>
+  <li>Same for <code>api</code> to <code>db</code> on 5432. The unintended paths stay blocked: <code>frontend</code> to <code>db</code> and <code>debug</code> to <code>db</code> match no rule. That is least privilege.</li>
+</ol>
+</figure>
+
+<pre class="yaml" data-file="shop-policies.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-from-edge
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: { role: frontend }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: edge
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-to-api
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: { role: frontend }
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { role: api }
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-from-frontend
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: { role: api }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { role: frontend }
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-to-db
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: { role: api }
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { role: db }
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-from-api
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: { role: db }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { role: api }
+      ports:
+        - { protocol: TCP, port: 5432 }</code></pre>
+
+<p>Splitting ingress and egress into small, single-purpose policies keeps each one easy to read and review. You could equally write one policy per tier that has both an ingress and an egress section; the result is the same because policies add up.</p>
+
+<h2 id="namespace-isolation">Namespace isolation</h2>
+
+<p>A common baseline for multi-tenant clusters: Pods may talk freely <em>inside</em> their own namespace, but nothing from other namespaces gets in except named exceptions such as the ingress controller and monitoring.</p>
+
+<pre class="yaml" data-file="namespace-isolation.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector: {}          # any Pod in this namespace (and only this namespace)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-platform
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system   # the gateway's proxies
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring             # Prometheus scrapes
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus</code></pre>
+
+<div class="callout warn">
+  <strong>Do not trust labels that tenants can set</strong>
+  <p>If you select namespaces by a custom label such as <code>team: monitoring</code>, anyone allowed to label namespaces can grant themselves access. The <code>kubernetes.io/metadata.name</code> label is set by the API server and cannot be changed, which makes it the safer choice. Restrict who may edit namespace labels with <a href="18-rbac.html">RBAC</a>.</p>
+</div>
+
+<h2 id="egress-external">Egress to external addresses</h2>
+
+<p>To let a Pod call an outside service, allow its address range with <code>ipBlock</code>. A common pattern allows HTTPS to the internet while blocking private ranges and the cloud metadata endpoint, which would otherwise hand out node credentials:</p>
+
+<pre class="yaml" data-file="payments-egress.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payments-egress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: { role: payments }
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8            # private ranges, including the cluster itself
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.169.254/32    # cloud instance metadata
+      ports:
+        - { protocol: TCP, port: 443 }</code></pre>
+
+<ul>
+  <li>Standard NetworkPolicy cannot use DNS names. Allowing <code>api.stripe.com</code> means allowing its IP ranges, which change. DNS-aware rules are a CNI extension (see Cilium below).</li>
+  <li>Traffic leaving through a NAT gateway or egress proxy is matched on the destination as the Pod sees it. If you force egress through a proxy in the cluster, allow the proxy's Pods instead of the internet.</li>
+  <li>Whether <code>ipBlock</code> can match Pod or node IPs inside the cluster is implementation-specific; use selectors for in-cluster peers.</li>
+</ul>
+
+<h2 id="testing">Testing policies</h2>
+
+<p>Test from a Pod that carries the <em>same labels</em> as the real client, in the same namespace, because policies match labels. Use short timeouts: a blocked connection is silently dropped and otherwise hangs for a long time.</p>
+
+<pre class="shell"><code># A throwaway client that looks like the frontend to the policies
+kubectl run probe -n shop --rm -it --restart=Never --labels=role=frontend --image=nicolaka/netshoot:v0.13 -- bash
+
+# Inside it: TCP check with a 2 second timeout (-z: just connect, -v: report)
+nc -zv -w 2 api 8080
+nc -zv -w 2 db 5432
+
+# HTTP check with busybox-style wget (any image with busybox works)
+wget -qO- --timeout=2 http://api:8080/ || echo "blocked or failed"</code></pre>
+
+<pre class="output"><code>Connection to api (10.96.88.14) 8080 port [tcp/http-alt] succeeded!
+nc: connect to db (10.96.40.201) port 5432 (tcp) timed out: Operation in progress</code></pre>
+
+<table>
+  <thead><tr><th>Result</th><th>Usually means</th></tr></thead>
+  <tbody>
+    <tr><td>Succeeded</td><td>Allowed, and something is listening.</td></tr>
+    <tr><td>Timed out</td><td>Dropped by a policy (or no route). Policies drop silently.</td></tr>
+    <tr><td>Connection refused</td><td>The network allowed it, but nothing listens on that port. Not a policy problem.</td></tr>
+    <tr><td>Could not resolve host</td><td>Egress to DNS is blocked, or the name is wrong.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Which policies exist, and which Pods do they select?
+kubectl get networkpolicy -n shop
+kubectl describe networkpolicy -n shop api-from-frontend
+
+# Labels decide everything; compare them with the selectors
+kubectl get pods -n shop --show-labels
+kubectl get namespaces --show-labels
+
+# With Cilium and Hubble enabled, watch dropped flows live
+hubble observe --namespace shop --verdict DROPPED</code></pre>
+
+<h2 id="cni-extensions">CNI-specific extensions</h2>
+
+<p>The standard API is deliberately small. Calico and Cilium add their own CRDs for features it lacks: explicit deny, ordering, cluster-wide scope, logging, layer 7 rules and DNS names. They are powerful, but they tie your policies to one plugin.</p>
+
+<h3 id="cilium-policy">CiliumNetworkPolicy: L7 and DNS-aware rules</h3>
+
+<pre class="yaml" data-file="cilium-policies.yaml"><code># Only GET requests under /products from the frontend may reach the api
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: api-l7
+  namespace: shop
+spec:
+  endpointSelector:
+    matchLabels: { role: api }
+  ingress:
+    - fromEndpoints:
+        - matchLabels: { role: frontend }
+      toPorts:
+        - ports:
+            - { port: "8080", protocol: TCP }
+          rules:
+            http:
+              - method: GET
+                path: "/products.*"       # regular expression
+---
+# Payments may call api.stripe.com by name; DNS answers are inspected to learn its IPs
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: payments-fqdn
+  namespace: shop
+spec:
+  endpointSelector:
+    matchLabels: { role: payments }
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: ANY }
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: api.stripe.com
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }</code></pre>
+
+<h3 id="calico-policy">Calico GlobalNetworkPolicy: cluster-wide rules</h3>
+
+<p>Calico's <code>GlobalNetworkPolicy</code> is not namespaced, supports <code>Allow</code>, <code>Deny</code>, <code>Log</code> and <code>Pass</code> actions, and has an <code>order</code> field. The example below, adapted from Calico's documentation, gives every application namespace a default deny with DNS allowed, without having to add a policy to each namespace. It uses Calico's own API, applied with <code>calicoctl</code> or through the Calico API server.</p>
+
+<pre class="yaml" data-file="calico-default-deny.yaml"><code>apiVersion: projectcalico.org/v3
+kind: GlobalNetworkPolicy
+metadata:
+  name: default-app-policy
+spec:
+  # every namespace except Calico's and Kubernetes' own
+  namespaceSelector: has(projectcalico.org/name) &amp;&amp; projectcalico.org/name not in {"kube-system", "calico-system", "calico-apiserver"}
+  types: ["Ingress", "Egress"]
+  egress:
+    - action: Allow
+      protocol: UDP
+      destination:
+        selector: k8s-app == "kube-dns"
+        ports: [53]
+    - action: Allow
+      protocol: TCP
+      destination:
+        selector: k8s-app == "kube-dns"
+        ports: [53]</code></pre>
+
+<div class="callout warn">
+  <strong>Cluster-wide policies can lock you out</strong>
+  <p>A global default deny also hits ingress controllers, operators, admission webhooks and monitoring agents in the selected namespaces. Roll it out on a test cluster first, with allow rules for platform components ready to go.</p>
+</div>
+
+<h2 id="admin-policies">Cluster-wide policies in upstream Kubernetes</h2>
+
+<p>The standard NetworkPolicy is written by namespace owners, so cluster administrators have no portable way to enforce rules that tenants cannot override, such as "nobody may reach the payments namespace except monitoring". SIG Network's <em>network-policy-api</em> project has been developing <strong>AdminNetworkPolicy</strong> and <strong>BaselineAdminNetworkPolicy</strong> (alpha, group <code>policy.networking.k8s.io</code>) for this: cluster-scoped, with explicit priorities and <code>Allow</code>, <code>Deny</code> and <code>Pass</code> actions, evaluated before (admin) and after (baseline) the namespaced policies. The design has been evolving, including work on consolidating these into a single <strong>ClusterNetworkPolicy</strong> resource, and support differs between CNIs. Treat the example below as illustrative and check the project's site and your CNI's docs for the current API before using it.</p>
+
+<pre class="yaml" data-file="admin-policy-example.yaml"><code># Illustrative alpha API: verify the current version and fields before use
+apiVersion: policy.networking.k8s.io/v1alpha1
+kind: AdminNetworkPolicy
+metadata:
+  name: protect-payments
+spec:
+  priority: 10                       # lower numbers are evaluated first
+  subject:
+    namespaces:
+      matchLabels:
+        kubernetes.io/metadata.name: payments
+  ingress:
+    - name: allow-monitoring
+      action: Allow
+      from:
+        - namespaces:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+    - name: deny-everyone-else
+      action: Deny                   # tenants cannot open this with their own policies
+      from:
+        - namespaces: {}</code></pre>
+
+<section class="lab">
+  <h2 id="lab">Lab: lock down a three-tier app step by step</h2>
+  <p class="lab-goal">Goal: on a kind cluster with a policy-enforcing CNI, deploy frontend, api and db, confirm that everything can reach everything, apply default deny, then open exactly the flows the app needs and verify each one.</p>
+  <ol class="steps">
+    <li>
+      <p>Create the cluster with Calico (or Cilium) as shown in <a href="#cni-enforcement">Enforcement depends on your CNI plugin</a>, and wait until all nodes are Ready:</p>
+<pre class="shell"><code>kind create cluster --name netpol --config kind-calico.yaml
+kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.30.0/manifests/calico.yaml
+kubectl wait -n kube-system --for=condition=Ready pod -l k8s-app=calico-node --timeout=300s
+kubectl get nodes</code></pre>
+    </li>
+    <li>
+      <p>Deploy the three tiers as small busybox web servers (frontend and api on 8080, db on 5432), each with a Service, plus a gateway stand-in in namespace <code>edge</code>:</p>
+<pre class="yaml" data-file="tiers.yaml"><code>apiVersion: v1
+kind: Namespace
+metadata: { name: shop }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: edge }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: frontend, namespace: shop, labels: { role: frontend } }
+spec:
+  containers:
+    - name: web
+      image: busybox:1.36
+      command: ["sh", "-c", "echo frontend &gt; /tmp/index.html &amp;&amp; httpd -f -p 8080 -h /tmp"]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: api, namespace: shop, labels: { role: api } }
+spec:
+  containers:
+    - name: web
+      image: busybox:1.36
+      command: ["sh", "-c", "echo api &gt; /tmp/index.html &amp;&amp; httpd -f -p 8080 -h /tmp"]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: db, namespace: shop, labels: { role: db } }
+spec:
+  containers:
+    - name: web
+      image: busybox:1.36
+      command: ["sh", "-c", "echo db &gt; /tmp/index.html &amp;&amp; httpd -f -p 5432 -h /tmp"]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: gateway, namespace: edge, labels: { role: gateway } }
+spec:
+  containers:
+    - name: client
+      image: busybox:1.36
+      command: ["sleep", "86400"]</code></pre>
+<pre class="shell"><code>kubectl apply -f tiers.yaml
+kubectl expose pod frontend -n shop --port=8080
+kubectl expose pod api -n shop --port=8080
+kubectl expose pod db -n shop --port=5432
+kubectl wait -n shop --for=condition=Ready pod --all --timeout=120s
+kubectl get pods,svc -n shop -o wide</code></pre>
+    </li>
+    <li>
+      <p>Define a quick check you can rerun after every change. Each line prints the flow and either the server's answer or <code>BLOCKED</code>:</p>
+<pre class="shell"><code>check() {
+  echo "edge -&gt; frontend: $(kubectl exec -n edge gateway -- wget -qO- --timeout=2 http://frontend.shop:8080 2&gt;/dev/null || echo BLOCKED)"
+  echo "frontend -&gt; api:  $(kubectl exec -n shop frontend -- wget -qO- --timeout=2 http://api:8080 2&gt;/dev/null || echo BLOCKED)"
+  echo "api -&gt; db:        $(kubectl exec -n shop api -- wget -qO- --timeout=2 http://db:5432 2&gt;/dev/null || echo BLOCKED)"
+  echo "frontend -&gt; db:   $(kubectl exec -n shop frontend -- wget -qO- --timeout=2 http://db:5432 2&gt;/dev/null || echo BLOCKED)"
+}
+check</code></pre>
+<pre class="output"><code>edge -&gt; frontend: frontend
+frontend -&gt; api:  api
+api -&gt; db:        db
+frontend -&gt; db:   db</code></pre>
+      <p>Everything is open, including <code>frontend</code> to <code>db</code>, which should not be.</p>
+    </li>
+    <li>
+      <p>Apply default deny for both directions in <code>shop</code> and check again. Every flow should report <code>BLOCKED</code>, the edge one included, because <code>frontend</code> now refuses all ingress. The <code>shop</code> Pods also lose DNS, so their names fail to resolve:</p>
+<pre class="shell"><code>kubectl apply -f default-deny.yaml   # the file from the Default deny section
+check
+
+# Confirm DNS is the first casualty
+kubectl exec -n shop frontend -- nslookup api</code></pre>
+    </li>
+    <li>
+      <p>Allow DNS, then the edge-to-frontend flow, checking after each step. Only the first line should turn green:</p>
+<pre class="shell"><code>kubectl apply -f allow-dns.yaml
+kubectl exec -n shop frontend -- nslookup api
+kubectl apply -f - &lt;&lt;'EOF'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: frontend-from-edge, namespace: shop }
+spec:
+  podSelector: { matchLabels: { role: frontend } }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+      ports: [{ protocol: TCP, port: 8080 }]
+EOF
+check</code></pre>
+    </li>
+    <li>
+      <p>Apply the full set from <a href="#three-tier">the worked example</a> (save it as <code>shop-policies.yaml</code>). The three intended flows work and <code>frontend -&gt; db</code> stays blocked:</p>
+<pre class="shell"><code>kubectl apply -f shop-policies.yaml
+kubectl get networkpolicy -n shop
+check</code></pre>
+<pre class="output"><code>edge -&gt; frontend: frontend
+frontend -&gt; api:  api
+api -&gt; db:        db
+frontend -&gt; db:   BLOCKED</code></pre>
+    </li>
+    <li>
+      <p>Prove that labels, not names, decide. A new Pod labelled <code>role=api</code> is instantly allowed to reach the database, and the same Pod without the label is not:</p>
+<pre class="shell"><code>kubectl run fake-api -n shop --rm -it --restart=Never --labels=role=api --image=busybox:1.36 -- wget -qO- --timeout=2 http://db:5432
+kubectl run nobody -n shop --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- --timeout=2 http://db:5432</code></pre>
+      <p>This is why controlling who can create Pods with which labels (RBAC, admission policies) is part of network security.</p>
+    </li>
+    <li>
+      <p>Try the AND versus OR trap: edit <code>db-from-api</code> so its peer becomes two items, a <code>namespaceSelector</code> for <code>edge</code> and the <code>podSelector</code>, and see that the gateway in <code>edge</code> can now reach the database:</p>
+<pre class="shell"><code>kubectl edit networkpolicy db-from-api -n shop
+kubectl describe networkpolicy db-from-api -n shop
+kubectl exec -n edge gateway -- wget -qO- --timeout=2 http://db.shop:5432</code></pre>
+      <p>Undo the change by applying <code>shop-policies.yaml</code> again.</p>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name netpol</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get networkpolicy -A</code></td><td>List NetworkPolicies in every namespace.</td></tr>
+    <tr><td><code>kubectl get netpol -n shop</code></td><td>Short name; policies and their Pod selectors in one namespace.</td></tr>
+    <tr><td><code>kubectl describe networkpolicy api -n shop</code></td><td>Peers, ports and directions in readable form (spot AND versus OR here).</td></tr>
+    <tr><td><code>kubectl get networkpolicy api -n shop -o yaml</code></td><td>The stored policy, exactly as the CNI sees it.</td></tr>
+    <tr><td><code>kubectl explain networkpolicy.spec.ingress.from</code></td><td>Field documentation for policy peers.</td></tr>
+    <tr><td><code>kubectl apply -f default-deny.yaml</code></td><td>Apply default-deny policies to a namespace.</td></tr>
+    <tr><td><code>kubectl delete networkpolicy default-deny-all -n shop</code></td><td>Remove a policy (traffic it isolated opens up again).</td></tr>
+    <tr><td><code>kubectl get pods -n shop --show-labels</code></td><td>Pod labels to compare against selectors.</td></tr>
+    <tr><td><code>kubectl get namespaces --show-labels</code></td><td>Namespace labels, including kubernetes.io/metadata.name.</td></tr>
+    <tr><td><code>kubectl label namespace monitoring team=monitoring</code></td><td>Add a label that namespaceSelectors can match.</td></tr>
+    <tr><td><code>kubectl get pods -n kube-system -l k8s-app=kube-dns --show-labels</code></td><td>Confirm the CoreDNS labels used in DNS egress rules.</td></tr>
+    <tr><td><code>kubectl run probe -n shop --rm -it --restart=Never --labels=role=frontend --image=nicolaka/netshoot:v0.13 -- bash</code></td><td>Test from a Pod that the policies treat as the frontend.</td></tr>
+    <tr><td><code>nc -zv -w 2 api 8080</code></td><td>TCP reachability check with a short timeout (inside a Pod).</td></tr>
+    <tr><td><code>wget -qO- --timeout=2 http://api:8080/</code></td><td>HTTP reachability check with a short timeout (inside a Pod).</td></tr>
+    <tr><td><code>kubectl exec -n shop frontend -- nslookup api</code></td><td>Check that DNS still works after an egress policy.</td></tr>
+    <tr><td><code>kubectl get daemonsets -n kube-system</code></td><td>See which CNI is installed.</td></tr>
+    <tr><td><code>kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.30.0/manifests/calico.yaml</code></td><td>Install Calico from its manifest (check the version).</td></tr>
+    <tr><td><code>cilium install</code></td><td>Install Cilium with the cilium CLI.</td></tr>
+    <tr><td><code>cilium status --wait</code></td><td>Wait until Cilium is healthy.</td></tr>
+    <tr><td><code>hubble observe --namespace shop --verdict DROPPED</code></td><td>Watch flows dropped by policy (Cilium with Hubble).</td></tr>
+    <tr><td><code>kubectl get ciliumnetworkpolicies -A</code></td><td>List Cilium-specific policies.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>You applied a deny-all policy and traffic still flows. What are the two most likely reasons?</summary>
+  <p>The CNI plugin does not enforce NetworkPolicy (for example plain Flannel or an old kindnet), or the policy does not select the Pods you think: wrong namespace, a <code>podSelector</code> that matches nothing, or <code>policyTypes</code> that does not include the direction you are testing.</p>
+</details>
+
+<details class="quiz">
+  <summary>A policy has <code>from: [{namespaceSelector: {matchLabels: {team: ops}}, podSelector: {matchLabels: {app: agent}}}]</code>. Which Pods are allowed in?</summary>
+  <p>Only Pods labelled <code>app=agent</code> that run in namespaces labelled <code>team=ops</code>. Both selectors are in one list item, so they are ANDed. With a dash before <code>podSelector</code> it would be "any Pod in team=ops namespaces OR app=agent Pods in the policy's own namespace".</p>
+</details>
+
+<details class="quiz">
+  <summary>After adding a default-deny egress policy, your app logs "could not resolve host" for every call. Why, and what is the fix?</summary>
+  <p>Egress to CoreDNS is now blocked, so lookups fail before any connection is attempted. Add an egress rule to the kube-dns Pods in <code>kube-system</code> on UDP and TCP port 53.</p>
+</details>
+
+<details class="quiz">
+  <summary>Pod A has an egress policy allowing traffic to Pod B, but the connection still times out. What else must be true?</summary>
+  <p>If B is isolated for ingress (any policy with <code>Ingress</code> in <code>policyTypes</code> selects it), one of B's ingress rules must allow A on that port. Both ends must allow a connection. Also check the port is B's container port, not the Service port.</p>
+</details>
+
+<details class="quiz">
+  <summary>Two policies select the same Pod: one allows ingress from frontend, the other is a namespace-wide default deny. Is frontend allowed in?</summary>
+  <p>Yes. Policies are additive allow-lists. The default deny isolates the Pod, and the other policy adds an allowed source. There is no way in the standard API for one policy to override another's allow.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why is <code>kubernetes.io/metadata.name</code> a better namespace selector than a custom label like <code>team: monitoring</code>?</summary>
+  <p>The API server sets it automatically to the namespace's name and it cannot be changed, whereas anyone allowed to edit namespace labels could add <code>team: monitoring</code> to their own namespace and gain access.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Without policies every Pod can reach every Pod; a Pod becomes isolated only when a policy selects it for that direction.</li>
+  <li>The CNI enforces NetworkPolicy. If it does not support policies, they are silently ignored, so test enforcement first.</li>
+  <li>Policies are additive, stateful allow-lists; both the sender's egress and the receiver's ingress must allow a connection.</li>
+  <li>One list item ANDs <code>namespaceSelector</code> and <code>podSelector</code>; two items OR them. Read policies back with <code>kubectl describe</code>.</li>
+  <li>Start each namespace with default deny, then allow DNS on UDP and TCP 53, then each intended flow.</li>
+  <li>Select namespaces with <code>kubernetes.io/metadata.name</code>, and match Pod ports, not Service ports.</li>
+  <li>Test with labelled probe Pods and short timeouts: timeout means dropped, refused means nothing is listening.</li>
+  <li>CNI extensions add L7, DNS-name, deny and cluster-wide rules; upstream admin policies are still evolving.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

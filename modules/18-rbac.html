@@ -1,0 +1,1050 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authentication and RBAC | Kubernetes | Field Guide</title>
+<meta name="description" content="How the Kubernetes API server decides who you are and what you may do: authentication methods, ServiceAccounts and bound tokens, Roles, ClusterRoles and bindings, certificate-based users, OIDC, kubectl auth can-i and least-privilege patterns.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="rbac">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">18</p>
+  <h1>Authentication and RBAC</h1>
+  <p class="plate-lede">Learn how the API server decides who is calling and what they are allowed to do, give people and workloads exactly the access they need, and prove it with <code>kubectl auth can-i</code>.</p>
+</header>
+
+<p class="lede">Every <code>kubectl</code> command, every controller and every Pod that talks to the cluster goes through the same front door: the API server. Whoever can call that API with enough permissions owns the cluster, its Secrets and every node. Role-based access control (RBAC) is how you keep that power in the right hands, and it is one of the first things auditors, attackers and certification exams look at.</p>
+
+<h2 id="request-pipeline">The life of an API request</h2>
+
+<p>The API server handles every request in a fixed sequence of stages. A request must pass each one before it reaches the next, and the stage that rejects it determines the HTTP status code you see:</p>
+
+<ol>
+  <li><strong>Authentication</strong> answers <em>who are you?</em> The API server tries each configured authenticator (client certificate, bearer token, OIDC token, webhook) until one recognises the credentials. Failure returns <code>401 Unauthorized</code>.</li>
+  <li><strong>Authorization</strong> answers <em>are you allowed to do this?</em> The authenticated user, the verb, the resource and the namespace are checked against the configured authorizers (Node, RBAC, Webhook). Failure returns <code>403 Forbidden</code>.</li>
+  <li><strong>Admission control</strong> answers <em>is this object acceptable?</em> Mutating admission can change the object (add defaults, inject sidecars); validating admission can reject it (Pod Security, quotas, policies). Admission only runs for requests that create, update, delete or connect, never for reads. Module <a href="19-pod-security.html">19</a> covers it in depth.</li>
+  <li>Only then is the object <strong>persisted to etcd</strong> and the response returned.</li>
+</ol>
+
+<figure class="anim" data-autoplay data-interval="3000">
+<figcaption class="anim-title">A request through authentication, authorization and admission</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="rbac-pipe-title">
+  <title id="rbac-pipe-title">An API request passing and failing the API server stages</title>
+  <rect class="k-box" x="10" y="70" width="110" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="65" y="104">kubectl</text>
+  <text class="k-t-sm k-t-c" x="65" y="124">jane's laptop</text>
+  <path class="k-line" d="M120 110 H147" marker-end="url(#k-arrow)"/>
+  <rect class="k-panel" x="140" y="30" width="445" height="220" rx="12"/>
+  <text class="k-t-sm k-t-b" x="154" y="50">kube-apiserver</text>
+  <g data-hl="2,7">
+    <rect class="k-cp" x="150" y="62" width="130" height="96" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="215" y="90">Authentication</text>
+    <text class="k-t-sm k-t-c" x="215" y="110">who are you?</text>
+  </g>
+  <text class="k-t-sm k-t-c k-t-ok k-t-b" x="215" y="140" data-show="2-6">user: jane</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="215" y="140" data-show="7">not recognised</text>
+  <path class="k-line" d="M280 110 H293" marker-end="url(#k-arrow)"/>
+  <g data-hl="3,6">
+    <rect class="k-cp" x="295" y="62" width="130" height="96" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="90">Authorization</text>
+    <text class="k-t-sm k-t-c" x="360" y="110">may you do it?</text>
+  </g>
+  <text class="k-t-sm k-t-c k-t-ok k-t-b" x="360" y="140" data-show="3-5">RBAC: allow</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="360" y="140" data-show="6">RBAC: no rule</text>
+  <path class="k-line" d="M425 110 H438" marker-end="url(#k-arrow)"/>
+  <g data-hl="4">
+    <rect class="k-cp" x="440" y="62" width="130" height="96" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="505" y="90">Admission</text>
+    <text class="k-t-sm k-t-c" x="505" y="110">is it acceptable?</text>
+  </g>
+  <text class="k-t-sm k-t-c k-t-ok k-t-b" x="505" y="140" data-show="4-5">mutate, validate</text>
+  <path class="k-line" d="M570 110 H608" marker-end="url(#k-arrow)"/>
+  <g data-hl="5">
+    <rect class="k-store" x="610" y="70" width="100" height="80" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="660" y="104">etcd</text>
+  </g>
+  <text class="k-t-sm k-t-c k-t-ok k-t-b" x="660" y="128" data-show="5">stored</text>
+  <g data-pos="1:0,0;2:145,0;3:290,0;4:435,0;5:590,0;6:290,0;7:145,0">
+    <rect class="k-box" x="15" y="180" width="110" height="48" rx="8" data-cls="1:k-box;5:k-pod;6:k-pod-bad"/>
+    <text class="k-t-sm k-t-b k-t-c" x="70" y="200" data-text="1:POST pods;6:DELETE secret;7:GET pods">POST pods</text>
+    <text class="k-t-sm k-t-c" x="70" y="218" data-text="1:cert CN=jane;7:expired token">cert CN=jane</text>
+  </g>
+  <text class="k-t k-t-c" x="360" y="280" data-show="1-4" data-text="1:request sent over TLS with a client certificate;2:identity attached: user jane, group dev;3:RBAC finds a rule: jane may create pods in shop;4:defaults added, policies checked">request sent over TLS with a client certificate</text>
+  <text class="k-t k-t-b k-t-c k-t-ok" x="360" y="280" data-show="5">201 Created</text>
+  <text class="k-t k-t-b k-t-c k-t-bad" x="360" y="280" data-show="6-7" data-text="6:403 Forbidden;7:401 Unauthorized">403 Forbidden</text>
+</svg>
+<ol class="anim-steps">
+  <li>Jane runs <code>kubectl apply -f pod.yaml</code>. kubectl sends <code>POST /api/v1/namespaces/shop/pods</code> over TLS and presents the client certificate from her kubeconfig.</li>
+  <li><strong>Authentication.</strong> The certificate is signed by the cluster CA, so the API server trusts it. The common name becomes the user name (<code>jane</code>) and each organisation becomes a group (<code>dev</code>). Nothing is looked up in a user database: Kubernetes has none.</li>
+  <li><strong>Authorization.</strong> The RBAC authorizer looks for any binding that gives <code>jane</code> or group <code>dev</code> the verb <code>create</code> on <code>pods</code> in namespace <code>shop</code>. It finds one, so the request is allowed.</li>
+  <li><strong>Admission.</strong> Mutating plugins add defaults (for example the ServiceAccount token volume), then validating plugins such as Pod Security and ResourceQuota check the final object.</li>
+  <li>The Pod is written to etcd and the API server answers <code>201 Created</code>. The scheduler and kubelet take it from here.</li>
+  <li>Jane now tries <code>kubectl delete secret db-password</code>. Authentication succeeds, but no rule grants <code>delete</code> on <code>secrets</code>. RBAC has no deny rules: no matching allow simply means <code>403 Forbidden</code>.</li>
+  <li>A script uses an expired or forged token. No authenticator accepts it, so the request never reaches authorization and gets <code>401 Unauthorized</code>. (Anonymous requests, if enabled, become <code>system:anonymous</code> and are then usually refused with 403.)</li>
+</ol>
+</figure>
+
+<div class="callout tip">
+  <strong>401 versus 403 tells you where to look</strong>
+  <p>A <code>401 Unauthorized</code> means your credentials are wrong or expired: fix the kubeconfig, refresh the token or renew the certificate. A <code>403 Forbidden</code> means the cluster knows exactly who you are and has no rule allowing the action: fix RBAC. The 403 message even names the user, verb, resource and namespace that were denied.</p>
+</div>
+
+<pre class="output"><code>Error from server (Forbidden): secrets "db-password" is forbidden: User "jane" cannot delete resource "secrets" in API group "" in the namespace "shop"</code></pre>
+
+<h2 id="authentication">Authentication: proving who you are</h2>
+
+<p>Kubernetes distinguishes two kinds of identity:</p>
+
+<dl class="terms">
+  <dt>Normal users</dt>
+  <dd>Humans and external systems. <strong>Kubernetes has no User or Group objects</strong>: there is nothing to <code>kubectl create user</code>. A user exists only as a name (and optional groups) asserted by a credential that the API server trusts, such as a certificate signed by the cluster CA or a token from your identity provider. Managing people therefore happens outside the cluster, in your CA or your IdP.</dd>
+  <dt>ServiceAccounts</dt>
+  <dd>Identities for workloads running in the cluster. These <em>are</em> API objects, live in a namespace, and are managed with kubectl. Their user name has the form <code>system:serviceaccount:NAMESPACE:NAME</code>.</dd>
+</dl>
+
+<h3 id="authn-methods">Authentication methods</h3>
+
+<table>
+  <thead><tr><th>Method</th><th>How identity is carried</th><th>Typical use</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>X.509 client certificates</td><td>Certificate signed by the cluster CA. <code>CN</code> = user name, each <code>O</code> = a group.</td><td>Break-glass admin, kubeadm's <code>admin.conf</code>, components such as the kubelet and scheduler.</td><td>Certificates cannot be revoked; access lasts until expiry. Keep them short-lived.</td></tr>
+    <tr><td>OpenID Connect (OIDC)</td><td>A signed JWT ID token from your identity provider (Entra ID, Okta, Google, Keycloak, Dex). Claims map to user name and groups.</td><td>Human users in any serious cluster. Single sign-on, MFA and offboarding stay in the IdP.</td><td>Needs API server configuration and a kubectl plugin to fetch tokens.</td></tr>
+    <tr><td>ServiceAccount tokens</td><td>A JWT signed by the API server's service account key, bound to a Pod or with an expiry.</td><td>Pods, CI pipelines, in-cluster controllers.</td><td>Long-lived legacy token Secrets; avoid them.</td></tr>
+    <tr><td>Webhook token authentication</td><td>The API server sends the bearer token to an external service that answers with user and groups.</td><td>Managed clouds (for example AWS IAM authentication on EKS), custom SSO bridges.</td><td>The webhook is on the critical path for every request.</td></tr>
+    <tr><td>Authenticating proxy</td><td>A front proxy authenticates and passes <code>X-Remote-User</code> / <code>X-Remote-Group</code> headers.</td><td>Special setups, API aggregation.</td><td>The proxy must be the only thing able to reach the API server with those headers.</td></tr>
+    <tr><td>Static token file</td><td>A CSV of tokens on the control plane node.</td><td>Nothing in production.</td><td>Requires an API server restart to change; tokens never expire.</td></tr>
+  </tbody>
+</table>
+
+<p>Managed services layer their cloud identity on top: <code>aws eks get-token</code>, <code>gcloud</code>'s <code>gke-gcloud-auth-plugin</code> and Azure's <code>kubelogin</code> all produce short-lived tokens through the kubeconfig <code>exec</code> mechanism, which you will see in the <a href="#oidc">OIDC section</a>.</p>
+
+<h3 id="special-groups">Built-in users and groups</h3>
+
+<table>
+  <thead><tr><th>Name</th><th>Who gets it</th></tr></thead>
+  <tbody>
+    <tr><td><code>system:authenticated</code></td><td>Every successfully authenticated request.</td></tr>
+    <tr><td><code>system:unauthenticated</code> / <code>system:anonymous</code></td><td>Requests with no credentials when anonymous auth is enabled.</td></tr>
+    <tr><td><code>system:serviceaccounts</code></td><td>Every ServiceAccount in the cluster.</td></tr>
+    <tr><td><code>system:serviceaccounts:shop</code></td><td>Every ServiceAccount in namespace <code>shop</code>.</td></tr>
+    <tr><td><code>system:nodes</code> and user <code>system:node:NODENAME</code></td><td>Kubelets, authorized by the Node authorizer.</td></tr>
+    <tr><td><code>system:masters</code></td><td>Superuser group. Members <strong>bypass authorization entirely</strong>, even if every RBAC object is deleted.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout danger">
+  <strong>Never hand out system:masters certificates</strong>
+  <p>Because a client certificate cannot be revoked and <code>system:masters</code> skips RBAC, a leaked certificate in that group is a full, unrevocable cluster compromise until it expires. Since kubeadm v1.29 the regular <code>admin.conf</code> uses the group <code>kubeadm:cluster-admins</code>, which is bound to <code>cluster-admin</code> through normal RBAC and can be revoked; a separate <code>super-admin.conf</code> holds the <code>system:masters</code> credential for emergencies. Keep that file offline.</p>
+</div>
+
+<pre class="shell"><code># Who does the API server think I am? (uses the SelfSubjectReview API)
+kubectl auth whoami
+
+# Same, as YAML, including any extra attributes
+kubectl auth whoami -o yaml
+
+# Which credential is my current context using?
+kubectl config view --minify</code></pre>
+
+<pre class="output"><code>ATTRIBUTE   VALUE
+Username    kubernetes-admin
+Groups      [kubeadm:cluster-admins system:authenticated]</code></pre>
+
+<h2 id="serviceaccounts">ServiceAccounts: identities for workloads</h2>
+
+<p>A <strong>ServiceAccount</strong> gives a Pod an identity so that it can call the Kubernetes API (or, through workload identity federation, a cloud API). Controllers, operators, CI runners and anything that lists or watches objects need one.</p>
+
+<ul>
+  <li>Every namespace gets a ServiceAccount called <code>default</code>, created automatically by the ServiceAccount controller.</li>
+  <li>A Pod that does not set <code>serviceAccountName</code> runs as <code>default</code> in its namespace.</li>
+  <li>The <code>default</code> ServiceAccount has no RBAC permissions beyond API discovery, unless someone binds a role to it. Do not do that; create a dedicated ServiceAccount per application instead.</li>
+</ul>
+
+<h3 id="bound-tokens">Bound, projected tokens</h3>
+
+<p>Older clusters created a <code>Secret</code> holding a token that never expired for every ServiceAccount. Since v1.24 that no longer happens, and recent versions label and clean up unused legacy token Secrets. Today a Pod receives a <strong>bound service account token</strong> through a projected volume:</p>
+
+<ul>
+  <li><strong>Time-limited.</strong> The token has an expiry (about an hour by default). The kubelet requests a fresh one before it expires and rewrites the file, so applications must re-read the file rather than cache it forever. Client libraries do this for you.</li>
+  <li><strong>Audience-bound.</strong> The token states which audience it is for (the API server by default), so a service that receives it cannot replay it elsewhere.</li>
+  <li><strong>Object-bound.</strong> The token is tied to the Pod (and node). When the Pod is deleted, the token stops being valid, even before expiry.</li>
+</ul>
+
+<p>The admission controller mounts it automatically at <code>/var/run/secrets/kubernetes.io/serviceaccount/</code> with three files: <code>token</code>, <code>ca.crt</code> and <code>namespace</code>. You can also project extra tokens for other audiences, for example for Vault or a cloud provider:</p>
+
+<pre class="yaml" data-file="sa-and-pod.yaml"><code>apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inventory-reader
+  namespace: shop
+automountServiceAccountToken: false      # opt out by default for this SA
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: inventory-sync
+  namespace: shop
+spec:
+  serviceAccountName: inventory-reader
+  automountServiceAccountToken: true     # the Pod setting wins over the SA setting
+  containers:
+    - name: sync
+      image: ghcr.io/example/inventory-sync:1.8.2
+      volumeMounts:
+        - name: vault-token
+          mountPath: /var/run/secrets/vault
+          readOnly: true
+  volumes:
+    - name: vault-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: vault            # only Vault should accept this token
+              expirationSeconds: 600     # minimum 600 seconds
+              path: token</code></pre>
+
+<div class="callout tip">
+  <strong>Turn off automounting for Pods that never call the API</strong>
+  <p>Most application Pods (web servers, workers, databases) never talk to the Kubernetes API. Set <code>automountServiceAccountToken: false</code> on the ServiceAccount or the Pod spec so that an attacker who gets a shell in the container does not also get a token. The Pod-level field overrides the ServiceAccount-level one.</p>
+</div>
+
+<h3 id="sa-commands">Creating ServiceAccounts and tokens</h3>
+
+<pre class="shell"><code># Create a ServiceAccount
+kubectl create serviceaccount inventory-reader -n shop
+
+# List ServiceAccounts in the namespace (note the automatic "default")
+kubectl get serviceaccounts -n shop
+
+# Mint a short-lived token for it, for a CI job or a quick test (default 1 hour)
+kubectl create token inventory-reader -n shop
+
+# A shorter lifetime
+kubectl create token inventory-reader -n shop --duration=15m
+
+# A token meant for another service; the API server itself will reject this audience
+kubectl create token inventory-reader -n shop --audience=vault</code></pre>
+
+<p>A token is a JWT, so you can decode its payload to see what it asserts. The interesting claims are <code>sub</code> (the user name), <code>aud</code>, <code>exp</code> and, for Pod tokens, the bound Pod name and UID under <code>kubernetes.io</code>.</p>
+
+<pre class="shell"><code># Decode the middle (payload) part of the token. Base64url may need padding, so ignore decode warnings.
+TOKEN=$(kubectl create token inventory-reader -n shop)
+echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2&gt;/dev/null; echo</code></pre>
+
+<pre class="output"><code>{"aud":["https://kubernetes.default.svc.cluster.local"],"exp":1797251473,"iat":1797247873,
+ "iss":"https://kubernetes.default.svc.cluster.local",
+ "kubernetes.io":{"namespace":"shop","serviceaccount":{"name":"inventory-reader","uid":"6f1c..."}},
+ "nbf":1797247873,"sub":"system:serviceaccount:shop:inventory-reader"}</code></pre>
+
+<h3 id="sa-from-pod">Calling the API from inside a Pod</h3>
+
+<p>Inside the cluster the API server is always reachable as <code>https://kubernetes.default.svc</code>. A Pod presents its token as a bearer token and verifies the server with the mounted CA. This is exactly what client-go and every other client library does under the hood:</p>
+
+<pre class="shell"><code># Run a throwaway Pod as the inventory-reader ServiceAccount
+kubectl run api-test -n shop --rm -it --restart=Never \
+  --image=curlimages/curl:8.10.1 \
+  --overrides='{"spec":{"serviceAccountName":"inventory-reader","automountServiceAccountToken":true}}' \
+  --command -- sh
+
+# Inside the Pod: read the mounted credentials
+SA=/var/run/secrets/kubernetes.io/serviceaccount
+TOKEN=$(cat $SA/token)
+NS=$(cat $SA/namespace)
+
+# List Pods in our own namespace through the REST API
+curl -s --cacert $SA/ca.crt -H "Authorization: Bearer $TOKEN" \
+  https://kubernetes.default.svc/api/v1/namespaces/$NS/pods</code></pre>
+
+<p>Without any RBAC rule you get a JSON <code>Status</code> object with <code>"code": 403</code> and the message <code>system:serviceaccount:shop:inventory-reader cannot list resource "pods"</code>. Authentication worked; authorization did not. The next sections fix that.</p>
+
+<h2 id="authorization-modes">Authorization modes</h2>
+
+<p>The API server runs a chain of authorizers configured with <code>--authorization-mode</code> (or, on newer versions, a structured <code>--authorization-config</code> file). Each authorizer can <em>allow</em>, <em>deny</em> or have <em>no opinion</em>; the first decisive answer wins, and if none allows the request it is denied. kubeadm clusters use <code>Node,RBAC</code>.</p>
+
+<table>
+  <thead><tr><th>Mode</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>Node</code></td><td>A special-purpose authorizer for kubelets. A kubelet may only read the Secrets, ConfigMaps and volumes of Pods scheduled to its own node. Paired with the <code>NodeRestriction</code> admission plugin, it limits the damage of a compromised node.</td></tr>
+    <tr><td><code>RBAC</code></td><td>Role-based access control using Role, ClusterRole and binding objects stored in the API. The standard for everything else.</td></tr>
+    <tr><td><code>Webhook</code></td><td>Sends a <code>SubjectAccessReview</code> to an external service. Used by some managed clouds to map cloud IAM permissions and by policy tools.</td></tr>
+    <tr><td><code>ABAC</code></td><td>Legacy attribute-based policy file. Needs a restart to change; avoid.</td></tr>
+    <tr><td><code>AlwaysAllow</code> / <code>AlwaysDeny</code></td><td>For testing only. <code>AlwaysAllow</code> makes every authenticated (and possibly anonymous) user a cluster admin.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># On a kubeadm or kind control plane: see the configured modes
+kubectl -n kube-system get pod -l component=kube-apiserver -o yaml | grep -E "authorization-(mode|config)"</code></pre>
+
+<h2 id="rbac-model">The RBAC model</h2>
+
+<p>RBAC has exactly four object kinds, all in the <code>rbac.authorization.k8s.io/v1</code> API group. Two describe <em>what</em> may be done, two describe <em>who</em> gets it:</p>
+
+<table>
+  <thead><tr><th>Object</th><th>Scope</th><th>Purpose</th></tr></thead>
+  <tbody>
+    <tr><td><code>Role</code></td><td>One namespace</td><td>A list of rules (verbs on resources) valid inside its namespace.</td></tr>
+    <tr><td><code>ClusterRole</code></td><td>Cluster-wide</td><td>Rules that can cover cluster-scoped resources (nodes, namespaces, PersistentVolumes), non-resource URLs (<code>/healthz</code>, <code>/metrics</code>) or be reused in many namespaces.</td></tr>
+    <tr><td><code>RoleBinding</code></td><td>One namespace</td><td>Grants a Role <em>or a ClusterRole</em> to subjects, but only within the binding's namespace.</td></tr>
+    <tr><td><code>ClusterRoleBinding</code></td><td>Cluster-wide</td><td>Grants a ClusterRole to subjects in every namespace and for cluster-scoped resources.</td></tr>
+  </tbody>
+</table>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="rbac-model-title rbac-model-desc">
+  <title id="rbac-model-title">Subjects, bindings and roles</title>
+  <desc id="rbac-model-desc">Three subjects, a user, a group and a ServiceAccount, are listed in a RoleBinding named read-pods in namespace shop. The binding's roleRef points to the Role pod-reader, whose rule allows get, list and watch on pods and pods/log.</desc>
+  <text class="k-t-sm k-t-b k-t-c" x="105" y="30">Subjects: who</text>
+  <text class="k-t-sm k-t-b k-t-c" x="360" y="30">Binding: connects</text>
+  <text class="k-t-sm k-t-b k-t-c" x="615" y="30">Role: what</text>
+  <rect class="k-box" x="20" y="50" width="170" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="105" y="74">User: jane</text>
+  <text class="k-t-sm k-t-c" x="105" y="94">from a cert or OIDC</text>
+  <rect class="k-box" x="20" y="125" width="170" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="105" y="149">Group: dev</text>
+  <text class="k-t-sm k-t-c" x="105" y="169">cert O= or IdP claim</text>
+  <rect class="k-pod" x="20" y="200" width="170" height="56" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="105" y="224">ServiceAccount: ci</text>
+  <text class="k-t-sm k-t-c" x="105" y="244">API object in shop</text>
+  <path class="k-line" d="M190 78 L263 128" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M190 153 L263 153" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M190 228 L263 178" marker-end="url(#k-arrow)"/>
+  <rect class="k-svc" x="265" y="98" width="190" height="110" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="126">RoleBinding</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="146">read-pods</text>
+  <text class="k-t-sm k-t-c" x="360" y="166">namespace: shop</text>
+  <text class="k-t-sm k-t-c" x="360" y="186">3 subjects, 1 roleRef</text>
+  <path class="k-line-helm" d="M455 153 H523" marker-end="url(#k-arrow-helm)"/>
+  <text class="k-t-sm k-t-c k-t-helm" x="489" y="145">roleRef</text>
+  <rect class="k-cp" x="525" y="50" width="180" height="206" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="615" y="76">Role: pod-reader</text>
+  <text class="k-t-sm k-t-c" x="615" y="96">namespace: shop</text>
+  <text class="k-t-sm k-t-mono" x="545" y="128">apiGroups: [""]</text>
+  <text class="k-t-sm k-t-mono" x="545" y="150">resources:</text>
+  <text class="k-t-sm k-t-mono" x="545" y="170">  pods, pods/log</text>
+  <text class="k-t-sm k-t-mono" x="545" y="192">verbs:</text>
+  <text class="k-t-sm k-t-mono" x="545" y="212">  get, list, watch</text>
+  <text class="k-t-sm k-t-c" x="360" y="296">Rules only ever add permissions. There are no deny rules: to take access away, remove the binding.</text>
+</svg>
+<figcaption>A binding is the glue: it lists one or more subjects and points at exactly one role through <code>roleRef</code>. The role never mentions who uses it, so the same role can be bound many times.</figcaption>
+</figure>
+
+<h3 id="role-example">A Role and a RoleBinding</h3>
+
+<pre class="yaml" data-file="pod-reader.yaml"><code>apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: shop
+rules:
+  - apiGroups: [""]                  # "" is the core group: pods, services, secrets ...
+    resources: ["pods", "pods/log"]  # pods/log is a subresource, granted separately
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: read-pods
+  namespace: shop
+subjects:
+  - kind: User
+    name: jane                       # case-sensitive, exactly as the authenticator reports it
+    apiGroup: rbac.authorization.k8s.io
+  - kind: Group
+    name: dev
+    apiGroup: rbac.authorization.k8s.io
+  - kind: ServiceAccount
+    name: ci
+    namespace: shop                  # ServiceAccounts always need their namespace
+roleRef:                             # immutable once created
+  kind: Role
+  name: pod-reader
+  apiGroup: rbac.authorization.k8s.io</code></pre>
+
+<p>The same objects imperatively, which is much faster in an exam or an experiment:</p>
+
+<pre class="shell"><code># Role with two rules is easier in YAML; a single rule works imperatively
+kubectl create role pod-reader -n shop --verb=get,list,watch --resource=pods,pods/log
+
+# Bind it to a user, a group and a ServiceAccount in one go
+kubectl create rolebinding read-pods -n shop --role=pod-reader \
+  --user=jane --group=dev --serviceaccount=shop:ci
+
+# Inspect what you made
+kubectl describe role pod-reader -n shop
+kubectl describe rolebinding read-pods -n shop</code></pre>
+
+<pre class="output"><code>Name:         pod-reader
+Labels:       &lt;none&gt;
+Annotations:  &lt;none&gt;
+PolicyRule:
+  Resources  Non-Resource URLs  Resource Names  Verbs
+  ---------  -----------------  --------------  -----
+  pods/log   []                 []              [get list watch]
+  pods       []                 []              [get list watch]</code></pre>
+
+<div class="callout warn">
+  <strong>roleRef cannot be changed</strong>
+  <p>Once a binding exists, its <code>roleRef</code> is immutable, because silently swapping the role under existing subjects is a security surprise. To point a binding at a different role, delete and recreate it. <code>kubectl auth reconcile</code> does this for you when needed.</p>
+</div>
+
+<h2 id="rules">Writing rules</h2>
+
+<p>Each rule is a combination of API groups, resources, verbs and optionally specific object names. A request is allowed if <em>any</em> rule in <em>any</em> bound role matches all of its attributes.</p>
+
+<h3 id="api-groups-resources">API groups, resources and subresources</h3>
+
+<ul>
+  <li><strong>apiGroups</strong>: <code>""</code> for the core group (pods, services, configmaps, secrets, namespaces, nodes), <code>apps</code> for deployments and statefulsets, <code>batch</code> for jobs, <code>networking.k8s.io</code> for ingresses and network policies, and so on. <code>kubectl api-resources</code> lists the group of every resource.</li>
+  <li><strong>resources</strong>: always the lowercase plural (<code>deployments</code>, not <code>Deployment</code>).</li>
+  <li><strong>Subresources</strong> are written <code>resource/subresource</code> and must be granted explicitly: <code>pods/log</code>, <code>pods/exec</code>, <code>pods/attach</code>, <code>pods/portforward</code>, <code>pods/eviction</code>, <code>deployments/scale</code>, <code>services/proxy</code>, <code>nodes/proxy</code>, and <code>*/status</code> for controllers that update status.</li>
+  <li><strong>resourceNames</strong> restrict the rule to named objects, for example one ConfigMap. They cannot restrict <code>list</code>, <code>watch</code> or <code>create</code> in a meaningful way, because those requests do not carry a single name in the URL (create has no name until the object exists).</li>
+  <li><strong>nonResourceURLs</strong> (ClusterRoles only) cover paths such as <code>/healthz</code>, <code>/version</code> and <code>/metrics</code>.</li>
+</ul>
+
+<pre class="shell"><code># Which API group does each resource belong to, and which verbs does it support?
+kubectl api-resources -o wide
+
+# Only namespaced resources, or only cluster-scoped ones
+kubectl api-resources --namespaced=true
+kubectl api-resources --namespaced=false</code></pre>
+
+<h3 id="verbs">Verbs</h3>
+
+<table>
+  <thead><tr><th>Verb</th><th>HTTP request</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><code>get</code></td><td>GET one named object</td><td>Also used by <code>kubectl logs</code> on <code>pods/log</code>.</td></tr>
+    <tr><td><code>list</code></td><td>GET a collection</td><td><strong>list on secrets returns their full contents</strong>, not just names.</td></tr>
+    <tr><td><code>watch</code></td><td>GET with <code>?watch=true</code></td><td>Streams changes; controllers need list and watch together.</td></tr>
+    <tr><td><code>create</code></td><td>POST</td><td>Also needed for <code>pods/exec</code>, <code>pods/eviction</code>, tokens and reviews.</td></tr>
+    <tr><td><code>update</code></td><td>PUT</td><td>Replace the whole object.</td></tr>
+    <tr><td><code>patch</code></td><td>PATCH</td><td>Used by <code>kubectl apply</code>, <code>edit</code>, <code>label</code>, <code>scale</code>.</td></tr>
+    <tr><td><code>delete</code></td><td>DELETE one object</td><td></td></tr>
+    <tr><td><code>deletecollection</code></td><td>DELETE a collection</td><td>For example <code>kubectl delete pods --all</code> via one call.</td></tr>
+    <tr><td><code>escalate</code></td><td>special, on roles/clusterroles</td><td>Create or edit a role containing permissions you do not have yourself.</td></tr>
+    <tr><td><code>bind</code></td><td>special, on roles/clusterroles</td><td>Create a binding to a role whose permissions you do not have yourself.</td></tr>
+    <tr><td><code>impersonate</code></td><td>special, on users, groups, serviceaccounts, uids, userextras</td><td>Act as another identity with <code>--as</code> / <code>--as-group</code>.</td></tr>
+    <tr><td><code>approve</code>, <code>sign</code></td><td>special, on signers</td><td>Approve or sign CertificateSigningRequests for a given signer.</td></tr>
+    <tr><td><code>*</code></td><td>everything</td><td>Includes verbs and resources added in the future. Avoid.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <strong>Escalation prevention is built in</strong>
+  <p>You cannot grant what you do not have. The RBAC API refuses to let a user create or update a Role, or create a binding, that would give someone permissions the user does not already hold in that scope. The only ways around this are the <code>escalate</code> and <code>bind</code> verbs, which is exactly why those two verbs are as sensitive as cluster-admin.</p>
+</div>
+
+<h3 id="resource-names">Restricting by name</h3>
+
+<pre class="yaml" data-file="config-editor.yaml"><code>apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: feature-flags-editor
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["feature-flags"]     # only this one ConfigMap
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]      # may scale, but not otherwise edit, Deployments
+    verbs: ["get", "update", "patch"]</code></pre>
+
+<h2 id="clusterroles">ClusterRoles and ClusterRoleBindings</h2>
+
+<p>Use a ClusterRole when the rules must cover something that is not namespaced (nodes, namespaces, PersistentVolumes, StorageClasses, CRDs) or when you want to define a set of permissions once and reuse it in many namespaces. Grant it in one of two ways:</p>
+
+<ul>
+  <li>With a <strong>ClusterRoleBinding</strong>: the permissions apply in <em>every</em> namespace, now and in the future, plus to cluster-scoped resources.</li>
+  <li>With a <strong>RoleBinding</strong>: the ClusterRole acts as a template, and the permissions apply <em>only</em> in the RoleBinding's namespace. This is the normal way to hand a team the built-in <code>edit</code> or <code>view</code> role in its own namespace.</li>
+</ul>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 310" role="img" aria-labelledby="rbac-reuse-title rbac-reuse-desc">
+  <title id="rbac-reuse-title">One ClusterRole bound three ways</title>
+  <desc id="rbac-reuse-desc">A ClusterRole pod-reader is referenced by a RoleBinding in namespace team-a, a RoleBinding in namespace team-b and a ClusterRoleBinding. The RoleBindings grant pod reading only in their own namespace; the ClusterRoleBinding grants it in every namespace.</desc>
+  <rect class="k-cp" x="230" y="16" width="260" height="58" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="40">ClusterRole: pod-reader</text>
+  <text class="k-t-sm k-t-c" x="360" y="60">cluster-scoped, defines rules only</text>
+  <rect class="k-node" x="20" y="120" width="220" height="172" rx="10"/>
+  <rect class="k-box" x="40" y="152" width="180" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="130" y="172">RoleBinding</text>
+  <text class="k-t-sm k-t-c" x="130" y="190">subject: group team-a</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="130" y="228">team-a reads pods</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="130" y="246">in team-a only</text>
+  <text class="k-t-sm k-t-b" x="34" y="280">namespace team-a</text>
+  <rect class="k-node" x="250" y="120" width="220" height="172" rx="10"/>
+  <rect class="k-box" x="270" y="152" width="180" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="172">RoleBinding</text>
+  <text class="k-t-sm k-t-c" x="360" y="190">subject: group team-b</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="360" y="228">team-b reads pods</text>
+  <text class="k-t-sm k-t-c k-t-ok" x="360" y="246">in team-b only</text>
+  <text class="k-t-sm k-t-b" x="264" y="280">namespace team-b</text>
+  <rect class="k-node" x="480" y="120" width="220" height="172" rx="10"/>
+  <rect class="k-svc" x="500" y="152" width="180" height="48" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="590" y="172">ClusterRoleBinding</text>
+  <text class="k-t-sm k-t-c" x="590" y="190">subject: group sre</text>
+  <text class="k-t-sm k-t-c k-t-bad" x="590" y="228">sre reads pods in</text>
+  <text class="k-t-sm k-t-c k-t-bad" x="590" y="246">every namespace</text>
+  <text class="k-t-sm k-t-b" x="494" y="280">cluster scope</text>
+  <path class="k-line-helm" d="M130 152 L300 76" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M360 152 V76" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M590 152 L420 76" marker-end="url(#k-arrow-helm)"/>
+</svg>
+<figcaption>Define permissions once as a ClusterRole, then decide the scope at binding time. A RoleBinding confines the ClusterRole to one namespace; a ClusterRoleBinding applies it everywhere. Prefer the narrow option.</figcaption>
+</figure>
+
+<pre class="yaml" data-file="team-a-edit.yaml"><code># Give group team-a the built-in "edit" ClusterRole, but only inside namespace team-a
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: team-a-edit
+  namespace: team-a
+subjects:
+  - kind: Group
+    name: team-a
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole                  # a ClusterRole, bound with a namespaced RoleBinding
+  name: edit
+  apiGroup: rbac.authorization.k8s.io
+---
+# A ClusterRole for a cluster-scoped resource, bound cluster-wide
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-viewer
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - nonResourceURLs: ["/healthz", "/readyz", "/livez"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-node-viewer
+subjects:
+  - kind: Group
+    name: sre
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: node-viewer
+  apiGroup: rbac.authorization.k8s.io</code></pre>
+
+<pre class="shell"><code># Same bindings imperatively
+kubectl create rolebinding team-a-edit -n team-a --clusterrole=edit --group=team-a
+kubectl create clusterrole node-viewer --verb=get,list,watch --resource=nodes
+kubectl create clusterrolebinding sre-node-viewer --clusterrole=node-viewer --group=sre</code></pre>
+
+<h3 id="aggregated-clusterroles">Aggregated ClusterRoles</h3>
+
+<p>An <strong>aggregated ClusterRole</strong> has no rules of its own. Instead it has an <code>aggregationRule</code> with label selectors, and a controller continuously fills its <code>rules</code> with the union of every ClusterRole that matches. The built-in <code>admin</code>, <code>edit</code> and <code>view</code> roles are aggregated, which is how you extend them for custom resources: when you install a CRD, label a small ClusterRole and every namespace admin, editor or viewer automatically gains the right access.</p>
+
+<pre class="yaml" data-file="aggregate-backups.yaml"><code># Teach the built-in view and edit roles about a custom resource
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: backups-view
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups: ["backup.example.com"]
+    resources: ["backups"]
+    verbs: ["get", "list", "watch"]
+---
+# Your own aggregated role: picks up every ClusterRole labelled monitoring=true
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: monitoring
+aggregationRule:
+  clusterRoleSelectors:
+    - matchLabels:
+        rbac.example.com/aggregate-to-monitoring: "true"
+rules: []                            # filled in automatically by the controller</code></pre>
+
+<h2 id="default-roles">Default roles</h2>
+
+<p>Every cluster ships with ClusterRoles you should reuse rather than reinvent. The four <em>user-facing</em> roles:</p>
+
+<table>
+  <thead><tr><th>ClusterRole</th><th>Allows</th><th>Does not allow</th></tr></thead>
+  <tbody>
+    <tr><td><code>cluster-admin</code></td><td>Everything, everywhere. Bound to <code>kubeadm:cluster-admins</code> (or <code>system:masters</code>) by default.</td><td>Nothing is off limits.</td></tr>
+    <tr><td><code>admin</code></td><td>Full control inside a namespace, including Roles and RoleBindings in it. Meant for namespace owners via a RoleBinding.</td><td>ResourceQuotas, LimitRanges and the Namespace object itself.</td></tr>
+    <tr><td><code>edit</code></td><td>Create, update and delete most namespaced objects, read Secrets, exec into Pods.</td><td>Viewing or changing Roles and RoleBindings.</td></tr>
+    <tr><td><code>view</code></td><td>Read most namespaced objects.</td><td>Secrets (reading a Secret, and therefore any ServiceAccount token, would be an escalation), Roles and bindings.</td></tr>
+  </tbody>
+</table>
+
+<p>Alongside these, dozens of <code>system:</code> roles exist for the cluster's own components: <code>system:kube-scheduler</code>, <code>system:kube-controller-manager</code>, <code>system:node</code>, one <code>system:controller:*</code> role per built-in controller, and the discovery roles <code>system:basic-user</code>, <code>system:discovery</code> and <code>system:public-info-viewer</code> that every authenticated user needs. The API server re-creates and repairs these at every start (they carry the annotation <code>rbac.authorization.kubernetes.io/autoupdate: "true"</code>). Do not edit them; bind additional roles instead.</p>
+
+<pre class="shell"><code># User-facing roles plus everything else
+kubectl get clusterroles
+
+# Exactly what "edit" grants, after aggregation
+kubectl describe clusterrole edit
+
+# Who has cluster-admin? Look at the subjects of every binding that references it
+kubectl get clusterrolebindings -o wide | grep -E "NAME|cluster-admin"</code></pre>
+
+<div class="callout warn">
+  <strong>edit is more powerful than it sounds</strong>
+  <p>Anyone with <code>edit</code> in a namespace can read every Secret there and create Pods that run as any ServiceAccount in that namespace. In effect they hold the union of all those ServiceAccounts' permissions. Keep powerful ServiceAccounts (operators, CI deployers) in namespaces that only their owners can edit.</p>
+</div>
+
+<h2 id="checking-permissions">Checking permissions</h2>
+
+<p>Never guess whether RBAC is right; ask the API server. <code>kubectl auth can-i</code> sends a <code>SelfSubjectAccessReview</code> (or a <code>SubjectAccessReview</code> when impersonating) and prints the authorizer's decision.</p>
+
+<pre class="shell"><code># Can I do this, in this namespace?
+kubectl auth can-i create deployments -n shop
+
+# Subresources and specific names
+kubectl auth can-i get pods --subresource=log -n shop
+kubectl auth can-i update configmaps/feature-flags -n shop
+
+# Everything I can do in a namespace
+kubectl auth can-i --list -n shop
+
+# Ask on behalf of someone else (needs the impersonate verb, cluster admins have it)
+kubectl auth can-i list secrets -n shop --as=jane
+kubectl auth can-i list secrets -n shop --as=jane --as-group=dev
+
+# ServiceAccounts use their full user name
+kubectl auth can-i list pods -n shop --as=system:serviceaccount:shop:inventory-reader
+kubectl auth can-i --list -n shop --as=system:serviceaccount:shop:inventory-reader
+
+# Any verb on any resource anywhere: am I effectively cluster-admin?
+kubectl auth can-i '*' '*' --all-namespaces</code></pre>
+
+<pre class="output"><code>Resources                                       Non-Resource URLs   Resource Names   Verbs
+selfsubjectreviews.authentication.k8s.io        []                  []               [create]
+selfsubjectaccessreviews.authorization.k8s.io   []                  []               [create]
+selfsubjectrulesreviews.authorization.k8s.io    []                  []               [create]
+pods                                            []                  []               [get list watch]
+                                                [/api/*]            []               [get]
+                                                [/healthz]          []               [get]
+...</code></pre>
+
+<div class="callout tip">
+  <strong>Impersonation works for any command</strong>
+  <p><code>--as</code> and <code>--as-group</code> are global kubectl flags. <code>kubectl get pods -n shop --as=system:serviceaccount:shop:ci</code> runs the real request as that identity, which is the most honest test of a new role before you hand out credentials.</p>
+</div>
+
+<h3 id="auth-reconcile">Applying RBAC safely with kubectl auth reconcile</h3>
+
+<p><code>kubectl apply</code> fails when a binding's <code>roleRef</code> changes, and it replaces rule lists wholesale. <code>kubectl auth reconcile</code> is RBAC-aware: it creates missing objects, adds missing rules and subjects, recreates bindings whose <code>roleRef</code> changed, and only removes extra permissions if you ask it to.</p>
+
+<pre class="shell"><code># Preview, then apply RBAC manifests idempotently
+kubectl auth reconcile -f rbac.yaml --dry-run=client
+kubectl auth reconcile -f rbac.yaml
+
+# Also remove rules and subjects that are no longer in the file
+kubectl auth reconcile -f rbac.yaml --remove-extra-permissions --remove-extra-subjects</code></pre>
+
+<h2 id="cert-users">Creating a user with a client certificate</h2>
+
+<p>On a cluster without an identity provider (kind, minikube, a kubeadm lab) a client certificate is the simplest way to create a real, separate user. The Kubernetes <code>certificates.k8s.io/v1</code> API lets you do it without ever touching the CA's private key: you submit a <strong>CertificateSigningRequest</strong> (CSR) object, an administrator approves it, and the controller manager signs it with the cluster CA.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">From private key to working kubeconfig</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="rbac-csr-title">
+  <title id="rbac-csr-title">The CertificateSigningRequest flow for a new user</title>
+  <rect class="k-node" x="10" y="30" width="200" height="240" rx="10"/>
+  <text class="k-t-sm k-t-b" x="24" y="50">Jane's laptop</text>
+  <g data-hl="1">
+    <rect class="k-store" x="30" y="64" width="160" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="110" y="83">jane.key (private)</text>
+  </g>
+  <g data-show="2-" data-hl="2">
+    <rect class="k-store" x="30" y="104" width="160" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="110" y="123">jane.csr CN=jane</text>
+  </g>
+  <g data-show="6-" data-hl="6">
+    <rect class="k-pod" x="30" y="144" width="160" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="110" y="163">jane.crt (signed)</text>
+  </g>
+  <g data-show="7-" data-hl="7">
+    <rect class="k-pod-new" x="30" y="184" width="160" height="30" rx="6"/>
+    <text class="k-t-sm k-t-c k-t-mono" x="110" y="203">kubeconfig: jane</text>
+  </g>
+  <text class="k-t-sm k-t-c k-t-ok k-t-b" x="110" y="244" data-show="7">whoami: jane, group dev</text>
+  <rect class="k-cp" x="270" y="30" width="180" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="65">kube-apiserver</text>
+  <path class="k-line" d="M360 90 V128" marker-end="url(#k-arrow)" data-show="3-"/>
+  <g data-show="3-">
+    <rect class="k-box" x="270" y="130" width="180" height="110" rx="10" data-cls="3:k-box;4:k-svc;5:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="156">CSR object: jane</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="360" y="176">kube-apiserver-client</text>
+    <text class="k-t k-t-b k-t-c" x="360" y="202" data-text="3:status: Pending;4:status: Approved;5:status: Issued">status: Pending</text>
+    <text class="k-t-sm k-t-c" x="360" y="224" data-text="3:waiting for approval;4:condition Approved=True;5:status.certificate set">waiting for approval</text>
+  </g>
+  <g data-hl="3-4">
+    <rect class="k-box" x="520" y="30" width="190" height="60" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="615" y="56">cluster admin</text>
+    <text class="k-t-sm k-t-c" x="615" y="76">reviews and approves</text>
+  </g>
+  <path class="k-line-helm" d="M520 60 H453" marker-end="url(#k-arrow-helm)" data-show="3-4"/>
+  <text class="k-t-sm k-t-c k-t-helm" x="486" y="52" data-show="3-4" data-text="3:apply;4:approve">apply</text>
+  <g data-hl="5">
+    <rect class="k-cp" x="520" y="160" width="190" height="70" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="615" y="190">kube-controller-manager</text>
+    <text class="k-t-sm k-t-c" x="615" y="210">csrsigning: cluster CA</text>
+  </g>
+  <path class="k-line-ok" d="M520 195 H453" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <text class="k-t-sm k-t-c k-t-ok" x="486" y="187" data-show="5">sign</text>
+  <path class="k-line-helm k-dash" d="M192 119 L268 150" marker-end="url(#k-arrow-helm)" data-show="3"/>
+  <path class="k-line-ok k-dash" d="M268 215 L194 166" marker-end="url(#k-arrow-ok)" data-show="6"/>
+</svg>
+<ol class="anim-steps">
+  <li>Jane generates a private key with <code>openssl genrsa</code>. It never leaves her machine; nobody else, not even the cluster admin, ever sees it.</li>
+  <li>She creates a certificate signing request with <code>openssl req</code>. The subject <code>/CN=jane/O=dev</code> decides her user name and group.</li>
+  <li>She sends the CSR file (it is public information) to an admin, who wraps it in a <code>CertificateSigningRequest</code> object with signer <code>kubernetes.io/kube-apiserver-client</code> and applies it. Its status is <code>Pending</code>.</li>
+  <li>The admin checks that the subject is what they expect and runs <code>kubectl certificate approve jane</code>. Approval alone signs nothing; it only records the decision.</li>
+  <li>The CSR signing controller in kube-controller-manager sees an approved request for its signer, signs it with the cluster CA and writes the certificate into <code>status.certificate</code>.</li>
+  <li>The admin extracts and base64-decodes the certificate and sends <code>jane.crt</code> back to Jane, together with the cluster's CA certificate and API server URL.</li>
+  <li>Jane adds credentials and a context to her kubeconfig. <code>kubectl auth whoami</code> shows user <code>jane</code> in group <code>dev</code>. She can authenticate, but can do nothing until a binding grants her a role.</li>
+</ol>
+</figure>
+
+<h3 id="csr-steps">Step by step</h3>
+
+<p>Generate the key and the request (on Jane's machine):</p>
+
+<pre class="shell"><code># 1. Private key (keep it secret, keep it safe)
+openssl genrsa -out jane.key 2048
+
+# 2. Certificate signing request: CN = user name, O = group (repeat O= for more groups)
+openssl req -new -key jane.key -out jane.csr -subj "/CN=jane/O=dev"
+
+# Check what you are asking for
+openssl req -in jane.csr -noout -subject</code></pre>
+
+<p>Wrap it in a CertificateSigningRequest object (as an admin). The <code>request</code> field holds the base64-encoded CSR on a single line:</p>
+
+<pre class="shell"><code># Base64 without line breaks (macOS: base64 -i jane.csr | tr -d '\n')
+CSR=$(base64 &lt; jane.csr | tr -d '\n')
+
+cat &lt;&lt;EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: jane
+spec:
+  request: ${CSR}
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 604800        # ask for 7 days; the signer may cap it
+  usages:
+    - client auth
+EOF
+
+# The request is waiting for a decision
+kubectl get csr jane</code></pre>
+
+<pre class="output"><code>NAME   AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+jane   5s    kubernetes.io/kube-apiserver-client   kubernetes-admin   7d                  Pending</code></pre>
+
+<pre class="shell"><code># Approve (or: kubectl certificate deny jane)
+kubectl certificate approve jane
+
+# CONDITION becomes Approved,Issued once the controller has signed it
+kubectl get csr jane
+
+# Extract the signed certificate
+kubectl get csr jane -o jsonpath='{.status.certificate}' | base64 -d &gt; jane.crt
+
+# Inspect it: subject, issuer and validity window
+openssl x509 -in jane.crt -noout -subject -issuer -dates</code></pre>
+
+<p>Now build a kubeconfig entry for Jane. You reuse the existing cluster entry (server URL and CA) and add a new user plus a context that joins them:</p>
+
+<pre class="shell"><code># Name of the cluster entry in the current kubeconfig (kind calls it kind-CLUSTERNAME)
+CLUSTER=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')
+
+# Add credentials for jane, embedding the files so the kubeconfig is self-contained
+kubectl config set-credentials jane --client-certificate=jane.crt --client-key=jane.key --embed-certs=true
+
+# A context = cluster + user + default namespace
+kubectl config set-context jane@$CLUSTER --cluster=$CLUSTER --user=jane --namespace=shop
+
+# Try it without switching: authenticated, but no permissions yet
+kubectl --context=jane@$CLUSTER auth whoami
+kubectl --context=jane@$CLUSTER get pods</code></pre>
+
+<pre class="output"><code>ATTRIBUTE   VALUE
+Username    jane
+Groups      [dev system:authenticated]
+Error from server (Forbidden): pods is forbidden: User "jane" cannot list resource "pods" in API group "" in the namespace "shop"</code></pre>
+
+<div class="callout warn">
+  <strong>Certificates are hard to take back</strong>
+  <p>Kubernetes does not check certificate revocation lists. If Jane leaves, deleting her RoleBindings is the only immediate way to cut her off, and only if you bound roles to her user or a group you control (bindings to group <code>dev</code> keep working for any certificate with <code>O=dev</code>). Issue short-lived certificates (<code>expirationSeconds</code>) and use OIDC for people wherever you can.</p>
+</div>
+
+<h2 id="oidc">OIDC login in practice</h2>
+
+<p>With OIDC the API server trusts JWTs signed by your identity provider. Users log in through the browser with SSO and MFA, kubectl caches a short-lived ID token, and groups come from the IdP, so joining or leaving a team changes cluster access without touching Kubernetes.</p>
+
+<p>The API server is configured with the issuer and the claims to use, either with flags or (on newer versions) a structured <code>AuthenticationConfiguration</code> file that supports several issuers and CEL claim mappings. Check your version's documentation for the file format.</p>
+
+<pre class="code" data-lang="kube-apiserver flags"><code>--oidc-issuer-url=https://login.example.com/realms/platform
+--oidc-client-id=kubernetes
+--oidc-username-claim=email
+--oidc-username-prefix=oidc:
+--oidc-groups-claim=groups
+--oidc-groups-prefix=oidc:</code></pre>
+
+<p>On the client side the popular <a href="https://github.com/int128/kubelogin">kubelogin</a> plugin (installed as <code>kubectl oidc-login</code>) opens the browser, handles the OAuth flow and hands the token to kubectl through the kubeconfig <code>exec</code> credential mechanism:</p>
+
+<pre class="shell"><code># Install the plugin with krew
+kubectl krew install oidc-login
+
+# Register a user that fetches tokens through the plugin
+kubectl config set-credentials oidc-user \
+  --exec-api-version=client.authentication.k8s.io/v1 \
+  --exec-command=kubectl \
+  --exec-arg=oidc-login --exec-arg=get-token \
+  --exec-arg=--oidc-issuer-url=https://login.example.com/realms/platform \
+  --exec-arg=--oidc-client-id=kubernetes
+
+# First request opens the browser; later ones reuse the cached token
+kubectl --user=oidc-user auth whoami</code></pre>
+
+<p>Bind roles to the prefixed group names your IdP sends, for example <code>--group=oidc:platform-team</code>. The prefix stops an IdP group from accidentally matching a <code>system:</code> group.</p>
+
+<h2 id="least-privilege">Least privilege and dangerous permissions</h2>
+
+<p>Good RBAC is boring: small namespaced roles, bound to groups, granted to dedicated ServiceAccounts. These patterns get you most of the way:</p>
+
+<ul>
+  <li>Bind to <strong>groups</strong> from your IdP, not to individual users, so access follows team membership.</li>
+  <li>Prefer <strong>RoleBindings</strong> (even to ClusterRoles) over ClusterRoleBindings.</li>
+  <li>Give each workload its <strong>own ServiceAccount</strong> with only the verbs it uses; turn off token automounting for the rest.</li>
+  <li>Never use wildcards (<code>*</code>) in verbs, resources or apiGroups outside of break-glass roles.</li>
+  <li>Keep RBAC in Git and apply it with <code>kubectl auth reconcile</code> or GitOps (module <a href="25-production-gitops.html">25</a>), so every change is reviewed.</li>
+</ul>
+
+<p>Some permissions look harmless but are equivalent, or nearly, to cluster-admin. Review any role that contains them:</p>
+
+<table>
+  <thead><tr><th>Permission</th><th>Why it is dangerous</th></tr></thead>
+  <tbody>
+    <tr><td><code>get</code>/<code>list</code>/<code>watch</code> on <code>secrets</code></td><td>Reveals passwords, TLS keys and any legacy ServiceAccount tokens. <code>list</code> returns full contents.</td></tr>
+    <tr><td><code>create</code> on <code>pods</code> (or Deployments, Jobs, any workload)</td><td>A Pod can mount any Secret in the namespace and run as any ServiceAccount there. Without Pod Security it can also be privileged and take over its node.</td></tr>
+    <tr><td><code>pods/exec</code>, <code>pods/attach</code>, <code>pods/portforward</code></td><td>A shell inside someone else's workload, with its token and data. Treat any verb granted on these subresources as shell access.</td></tr>
+    <tr><td><code>escalate</code>, <code>bind</code> on roles</td><td>Write yourself any permission, including cluster-admin.</td></tr>
+    <tr><td><code>impersonate</code></td><td>Act as any user, group or ServiceAccount, including <code>system:masters</code>.</td></tr>
+    <tr><td><code>nodes/proxy</code></td><td>Direct access to the kubelet API, which can run commands in any Pod on the node and bypasses audit logging of the individual actions.</td></tr>
+    <tr><td><code>create</code> on <code>serviceaccounts/token</code></td><td>Mint tokens for other ServiceAccounts and act as them.</td></tr>
+    <tr><td><code>update</code>/<code>patch</code> on <code>validatingwebhookconfigurations</code>, <code>mutatingwebhookconfigurations</code></td><td>Disable policy enforcement or intercept every object, including Secrets.</td></tr>
+    <tr><td><code>approve</code> on CSRs plus <code>update</code> on <code>certificatesigningrequests/approval</code></td><td>Issue yourself a certificate for any user or group.</td></tr>
+    <tr><td><code>*</code> on <code>*</code></td><td>Obviously everything, including resources that will exist in the future.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="auditing-rbac">Auditing who can do what</h2>
+
+<p><code>kubectl auth can-i</code> answers "can this subject do X". The reverse question, "who can do X", needs a plugin that reads every binding. Install them with <a href="https://krew.sigs.k8s.io/">krew</a>:</p>
+
+<pre class="shell"><code># Who can read Secrets in namespace shop?
+kubectl krew install who-can
+kubectl who-can get secrets -n shop
+
+# Who can exec into Pods anywhere?
+kubectl who-can create pods --subresource=exec -A
+
+# rbac-tool: policy rules per subject, risky-permission analysis and a visual graph
+kubectl krew install rbac-tool
+kubectl rbac-tool policy-rules -e '^jane$'
+kubectl rbac-tool analysis
+kubectl rbac-tool viz --outformat dot
+
+# A matrix of what the current user can do per resource
+kubectl krew install access-matrix
+kubectl access-matrix -n shop</code></pre>
+
+<p>Permissions show what <em>could</em> happen; the API server's <strong>audit log</strong> records what <em>did</em> happen: every request with the user, groups, verb, resource, response code and, optionally, the request body. Configuring an audit policy is covered in module <a href="19-pod-security.html#audit-logging">19</a>; reading audit logs during an incident is part of module <a href="21-troubleshooting.html">21</a>.</p>
+
+<section class="lab">
+  <h2 id="lab">Lab: a read-only ServiceAccount and a certificate user</h2>
+  <p class="lab-goal">Goal: create a least-privilege ServiceAccount, prove its permissions with <code>can-i</code> and with a real API call from a Pod, then create a human user with a client certificate and switch to it. Works on kind or minikube (see <a href="03-cluster-setup.html">module 03</a>); you need <code>openssl</code> locally.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a namespace, a ServiceAccount and a read-only Role bound to it:</p>
+<pre class="shell"><code>kubectl create namespace rbac-lab
+kubectl create serviceaccount pod-lister -n rbac-lab
+kubectl create role pod-read -n rbac-lab --verb=get,list,watch --resource=pods
+kubectl create rolebinding pod-lister-read -n rbac-lab --role=pod-read --serviceaccount=rbac-lab:pod-lister
+
+# Something to list
+kubectl create deployment web -n rbac-lab --image=nginx:1.27 --replicas=2</code></pre>
+    </li>
+    <li>
+      <p>Verify with impersonation. Expect <code>yes</code>, <code>no</code>, <code>no</code>, <code>no</code>:</p>
+<pre class="shell"><code>kubectl auth can-i list pods -n rbac-lab --as=system:serviceaccount:rbac-lab:pod-lister
+kubectl auth can-i delete pods -n rbac-lab --as=system:serviceaccount:rbac-lab:pod-lister
+kubectl auth can-i list pods -n default --as=system:serviceaccount:rbac-lab:pod-lister
+kubectl auth can-i get secrets -n rbac-lab --as=system:serviceaccount:rbac-lab:pod-lister
+
+# The complete list of what it may do
+kubectl auth can-i --list -n rbac-lab --as=system:serviceaccount:rbac-lab:pod-lister</code></pre>
+    </li>
+    <li>
+      <p>Run a Pod as that ServiceAccount and call the API with its token:</p>
+<pre class="shell"><code>kubectl run api-client -n rbac-lab --restart=Never --image=curlimages/curl:8.10.1 \
+  --overrides='{"spec":{"serviceAccountName":"pod-lister"}}' \
+  --command -- sleep 3600
+kubectl wait --for=condition=Ready pod/api-client -n rbac-lab --timeout=90s
+
+# List Pod names through the REST API (allowed)
+kubectl exec -n rbac-lab api-client -- sh -c 'SA=/var/run/secrets/kubernetes.io/serviceaccount; curl -s --cacert $SA/ca.crt -H "Authorization: Bearer $(cat $SA/token)" https://kubernetes.default.svc/api/v1/namespaces/rbac-lab/pods | grep "\"name\": \"web-"'
+
+# Try to list Secrets (denied with a 403 Status object)
+kubectl exec -n rbac-lab api-client -- sh -c 'SA=/var/run/secrets/kubernetes.io/serviceaccount; curl -s --cacert $SA/ca.crt -H "Authorization: Bearer $(cat $SA/token)" https://kubernetes.default.svc/api/v1/namespaces/rbac-lab/secrets'</code></pre>
+    </li>
+    <li>
+      <p>Create a certificate-based user <code>alice</code> in group <code>lab-viewers</code>:</p>
+<pre class="shell"><code>openssl genrsa -out alice.key 2048
+openssl req -new -key alice.key -out alice.csr -subj "/CN=alice/O=lab-viewers"
+
+cat &lt;&lt;EOF | kubectl apply -f -
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: alice
+spec:
+  request: $(base64 &lt; alice.csr | tr -d '\n')
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages: ["client auth"]
+EOF
+
+kubectl certificate approve alice
+kubectl get csr alice -o jsonpath='{.status.certificate}' | base64 -d &gt; alice.crt</code></pre>
+    </li>
+    <li>
+      <p>Grant the group read access in the lab namespace with the built-in <code>view</code> ClusterRole, then add and use a context:</p>
+<pre class="shell"><code>kubectl create rolebinding lab-viewers -n rbac-lab --clusterrole=view --group=lab-viewers
+
+CLUSTER=$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')
+ADMIN_CTX=$(kubectl config current-context)
+kubectl config set-credentials alice --client-certificate=alice.crt --client-key=alice.key --embed-certs=true
+kubectl config set-context alice --cluster=$CLUSTER --user=alice --namespace=rbac-lab
+kubectl config use-context alice
+
+kubectl auth whoami
+kubectl get pods                       # allowed by view
+kubectl get secrets                    # forbidden: view excludes Secrets
+kubectl delete deployment web          # forbidden: view is read-only</code></pre>
+    </li>
+    <li>
+      <p>Switch back and clean up:</p>
+<pre class="shell"><code>kubectl config use-context $ADMIN_CTX
+kubectl delete namespace rbac-lab
+kubectl delete csr alice
+kubectl config delete-context alice
+kubectl config delete-user alice
+rm -f alice.key alice.csr alice.crt</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl auth whoami</code></td><td>Show the user name and groups the API server sees for you.</td></tr>
+    <tr><td><code>kubectl auth can-i create pods -n shop</code></td><td>Check one permission for yourself.</td></tr>
+    <tr><td><code>kubectl auth can-i --list -n shop</code></td><td>List everything you may do in a namespace.</td></tr>
+    <tr><td><code>kubectl auth can-i list secrets -n shop --as=jane --as-group=dev</code></td><td>Check a permission for another user and group.</td></tr>
+    <tr><td><code>kubectl auth can-i list pods --as=system:serviceaccount:shop:ci</code></td><td>Check a permission for a ServiceAccount.</td></tr>
+    <tr><td><code>kubectl create serviceaccount ci -n shop</code></td><td>Create a ServiceAccount.</td></tr>
+    <tr><td><code>kubectl create token ci -n shop --duration=1h</code></td><td>Mint a short-lived token for a ServiceAccount.</td></tr>
+    <tr><td><code>kubectl create role pod-reader -n shop --verb=get,list,watch --resource=pods</code></td><td>Create a namespaced Role.</td></tr>
+    <tr><td><code>kubectl create clusterrole node-viewer --verb=get,list,watch --resource=nodes</code></td><td>Create a ClusterRole.</td></tr>
+    <tr><td><code>kubectl create rolebinding read-pods -n shop --role=pod-reader --user=jane</code></td><td>Bind a Role to a user in a namespace.</td></tr>
+    <tr><td><code>kubectl create rolebinding team-edit -n shop --clusterrole=edit --group=team-a</code></td><td>Reuse a ClusterRole inside one namespace.</td></tr>
+    <tr><td><code>kubectl create clusterrolebinding sre-view --clusterrole=view --group=sre</code></td><td>Grant a ClusterRole in every namespace.</td></tr>
+    <tr><td><code>kubectl describe clusterrole edit</code></td><td>Show the rules of a role after aggregation.</td></tr>
+    <tr><td><code>kubectl get rolebindings,clusterrolebindings -A -o wide</code></td><td>List bindings with their roles and subjects.</td></tr>
+    <tr><td><code>kubectl auth reconcile -f rbac.yaml</code></td><td>Apply RBAC objects idempotently, recreating changed bindings.</td></tr>
+    <tr><td><code>kubectl api-resources -o wide</code></td><td>Resource names, API groups and supported verbs for rules.</td></tr>
+    <tr><td><code>openssl req -new -key jane.key -out jane.csr -subj "/CN=jane/O=dev"</code></td><td>Create a certificate request for user jane in group dev.</td></tr>
+    <tr><td><code>kubectl get csr</code></td><td>List CertificateSigningRequests and their state.</td></tr>
+    <tr><td><code>kubectl certificate approve jane</code></td><td>Approve a pending CSR so it gets signed.</td></tr>
+    <tr><td><code>kubectl get csr jane -o jsonpath='{.status.certificate}'</code></td><td>Print the issued certificate (base64).</td></tr>
+    <tr><td><code>kubectl config set-credentials jane --client-certificate=jane.crt --client-key=jane.key --embed-certs=true</code></td><td>Add certificate credentials to the kubeconfig.</td></tr>
+    <tr><td><code>kubectl config set-context jane --cluster=kind-kind --user=jane --namespace=shop</code></td><td>Create a context joining a cluster and a user.</td></tr>
+    <tr><td><code>kubectl config use-context jane</code></td><td>Switch the current context.</td></tr>
+    <tr><td><code>kubectl who-can get secrets -n shop</code></td><td>List subjects that can perform an action (krew plugin).</td></tr>
+    <tr><td><code>kubectl rbac-tool analysis</code></td><td>Report risky RBAC permissions (krew plugin).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A request fails with 401 Unauthorized. Another fails with 403 Forbidden. What does each tell you?</summary>
+  <p>401 means authentication failed: the API server could not identify the caller (expired token, wrong certificate, missing credentials). 403 means authentication succeeded but no authorizer allowed the action, so you need an RBAC rule and binding (or the action is blocked by design).</p>
+</details>
+
+<details class="quiz">
+  <summary>How do you create a user called jane with kubectl?</summary>
+  <p>You cannot: Kubernetes has no User objects. You issue jane a credential the API server already trusts, such as a client certificate with <code>CN=jane</code> signed through a CertificateSigningRequest, or an OIDC token from your identity provider, and then bind roles to the name <code>jane</code> or to her groups.</p>
+</details>
+
+<details class="quiz">
+  <summary>You bind the ClusterRole edit to group team-a using a RoleBinding in namespace team-a. Can team-a delete Deployments in namespace team-b?</summary>
+  <p>No. A RoleBinding only ever grants permissions inside its own namespace, even when it references a ClusterRole. Only a ClusterRoleBinding (or another RoleBinding in team-b) would extend the access.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why does the built-in view role exclude Secrets, and why is edit riskier than its name suggests?</summary>
+  <p>Reading Secrets exposes credentials, including tokens of other ServiceAccounts, which would let a "viewer" escalate. <code>edit</code> can read Secrets and create Pods that run as any ServiceAccount in the namespace, so it effectively holds the permissions of every ServiceAccount there.</p>
+</details>
+
+<details class="quiz">
+  <summary>A web server Pod never calls the Kubernetes API. What should you change, and why?</summary>
+  <p>Set <code>automountServiceAccountToken: false</code> on its Pod spec or ServiceAccount (and give it a dedicated ServiceAccount with no bindings). Then a compromised container has no API token to steal or abuse.</p>
+</details>
+
+<details class="quiz">
+  <summary>Which RBAC verbs let a user get around the rule that you cannot grant permissions you do not hold?</summary>
+  <p><code>escalate</code> (create or edit roles with more permissions than you have) and <code>bind</code> (bind roles you do not hold). <code>impersonate</code> is equally dangerous because it lets you act as a more privileged identity.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Every request is authenticated (401 on failure), authorized (403 on failure) and, for writes, admitted before it reaches etcd.</li>
+  <li>Kubernetes has no User objects; people come from certificates or an identity provider, workloads use ServiceAccounts.</li>
+  <li>Pods get short-lived, audience- and Pod-bound tokens; disable automounting when a Pod does not need the API.</li>
+  <li>RBAC is additive: Roles and ClusterRoles say what, bindings say who and where. A RoleBinding to a ClusterRole confines it to one namespace.</li>
+  <li>Reuse <code>view</code>, <code>edit</code> and <code>admin</code>; extend them with aggregation labels for custom resources.</li>
+  <li>Verify with <code>kubectl auth can-i</code> and <code>--as</code>, audit with who-can and rbac-tool, and treat secrets, pod creation, exec, escalate, bind, impersonate and nodes/proxy as admin-level grants.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

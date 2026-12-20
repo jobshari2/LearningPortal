@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Health checks and Pod lifecycle | Kubernetes | Field Guide</title>
+<meta name="description" content="Liveness, readiness and startup probes, probe timing, lifecycle hooks, graceful shutdown and SIGTERM handling, readiness gates, PodDisruptionBudgets and a zero-downtime deployment checklist.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="health-lifecycle">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">17</p>
+  <h1>Health checks and Pod lifecycle</h1>
+  <p class="plate-lede">Teach Kubernetes how to tell a healthy container from a broken one, shut Pods down without dropping requests, and keep enough replicas running while nodes are drained.</p>
+</header>
+
+<p class="lede">A running process is not the same as a working service. An app can be deadlocked, still warming its cache, or halfway through shutting down while its container looks perfectly fine. Probes give the kubelet a way to ask the app itself, lifecycle hooks and graceful termination let it leave cleanly, and disruption budgets stop maintenance from taking everything down at once. Together they are what "zero downtime" is made of.</p>
+
+<h2 id="why-health-checks">Why health checks</h2>
+
+<p>Without probes, Kubernetes knows only one thing about a container: whether its main process is running. That leaves three common failures invisible:</p>
+
+<ul>
+  <li><strong>Stuck but alive.</strong> A deadlock, an exhausted thread pool or a corrupted in-memory state. The process never exits, so it is never restarted, and it fails every request.</li>
+  <li><strong>Alive but not ready.</strong> The app is starting, loading data, or temporarily overloaded. Sending it traffic now only produces errors.</li>
+  <li><strong>Slow to start.</strong> A JVM or a large model loader that needs two minutes before it can answer anything. Any health check that runs too early kills it before it ever comes up.</li>
+</ul>
+
+<p>Kubernetes offers one probe for each problem. The kubelet on the Pod's node runs them, so they work even if the control plane is busy, and their results become Pod status that the rest of the cluster reacts to.</p>
+
+<h2 id="three-probes">The three probes</h2>
+
+<dl class="terms">
+  <dt>livenessProbe: "should this container be restarted?"</dt>
+  <dd>If it fails <code>failureThreshold</code> times in a row, the kubelet kills the container and starts a new one (subject to <code>restartPolicy</code>). Use it only to detect states the app cannot recover from on its own.</dd>
+  <dt>readinessProbe: "should this Pod receive traffic right now?"</dt>
+  <dd>While it fails, the Pod's <code>Ready</code> condition is false and the Pod is marked not ready in its Services' EndpointSlices, so it receives no new traffic. It <strong>never restarts</strong> anything, and it keeps running for the Pod's whole life, not only at startup.</dd>
+  <dt>startupProbe: "has the app finished starting?"</dt>
+  <dd>While it has not yet succeeded, liveness and readiness probes are <em>not run at all</em>. Once it succeeds it never runs again. If it fails <code>failureThreshold</code> times, the container is restarted, like a liveness failure.</dd>
+</dl>
+
+<table>
+  <thead><tr><th></th><th>startupProbe</th><th>livenessProbe</th><th>readinessProbe</th></tr></thead>
+  <tbody>
+    <tr><td>Question</td><td>Has it started?</td><td>Is it irrecoverably broken?</td><td>Can it serve now?</td></tr>
+    <tr><td>Runs</td><td>From container start until first success</td><td>After startup succeeds, for the container's life</td><td>After startup succeeds, for the container's life</td></tr>
+    <tr><td>On failure</td><td>Restart container (after threshold)</td><td>Restart container (after threshold)</td><td>Mark not Ready; remove from endpoints</td></tr>
+    <tr><td>On success</td><td>Hand over to the other probes</td><td>Nothing</td><td>Mark Ready; add to endpoints</td></tr>
+    <tr><td><code>successThreshold</code></td><td>Must be 1</td><td>Must be 1</td><td>Any value, 1 by default</td></tr>
+    <tr><td>If not defined</td><td>Treated as succeeded</td><td>Never restarted for health</td><td>Ready as soon as containers run</td></tr>
+  </tbody>
+</table>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 220" role="img" aria-labelledby="probe-time-title probe-time-desc">
+  <title id="probe-time-title">When each probe runs</title>
+  <desc id="probe-time-desc">From container start the startup probe runs until it succeeds. Until then the liveness and readiness probes are held off. After the startup probe succeeds, liveness and readiness both run for the rest of the container's life; liveness failures restart the container and readiness failures remove it from Service endpoints.</desc>
+  <text class="k-t-sm k-t-b k-t-c" x="150" y="28">container starts</text>
+  <text class="k-t-sm k-t-b k-t-c" x="330" y="28">startup probe succeeds</text>
+  <path class="k-line k-dash" d="M150 36 V186"/>
+  <path class="k-line k-dash" d="M330 36 V186"/>
+  <text class="k-t-sm k-t-mono" x="20" y="65">startupProbe</text>
+  <rect class="k-svc" x="150" y="48" width="180" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="240" y="65">every 10 s until success</text>
+  <text class="k-t-sm k-t-mono" x="20" y="115">livenessProbe</text>
+  <rect class="k-ghost" x="150" y="98" width="180" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="240" y="115">held off</text>
+  <rect class="k-pod" x="330" y="98" width="370" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="515" y="115">fails threshold times: container is restarted</text>
+  <text class="k-t-sm k-t-mono" x="20" y="165">readinessProbe</text>
+  <rect class="k-ghost" x="150" y="148" width="180" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="240" y="165">held off</text>
+  <rect class="k-pod-new" x="330" y="148" width="370" height="26" rx="6"/>
+  <text class="k-t-sm k-t-c" x="515" y="165">while failing: removed from Service endpoints</text>
+  <path class="k-line" d="M150 200 H698" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-e" x="690" y="216">time</text>
+</svg>
+<figcaption>The startup probe protects slow starters; after it succeeds, liveness and readiness run side by side, independently, until the container stops.</figcaption>
+</figure>
+
+<h2 id="probe-mechanisms">Probe mechanisms</h2>
+
+<p>Every probe uses exactly one of four handlers. The kubelet runs <code>httpGet</code>, <code>tcpSocket</code> and <code>grpc</code> probes from the node against the Pod's IP; <code>exec</code> probes run a command inside the container.</p>
+
+<table>
+  <thead><tr><th>Handler</th><th>Succeeds when</th><th>Good for</th></tr></thead>
+  <tbody>
+    <tr><td><code>httpGet</code></td><td>The response status is 200 to 399.</td><td>HTTP services: a dedicated <code>/healthz</code> or <code>/ready</code> endpoint.</td></tr>
+    <tr><td><code>tcpSocket</code></td><td>A TCP connection can be opened.</td><td>Non-HTTP servers (databases, brokers). Proves only that the port is open.</td></tr>
+    <tr><td><code>exec</code></td><td>The command exits with code 0.</td><td>Tools that ship a check command (<code>pg_isready</code>, <code>redis-cli ping</code>), file-based health flags.</td></tr>
+    <tr><td><code>grpc</code></td><td>The standard gRPC health service returns <code>SERVING</code>.</td><td>gRPC servers implementing <code>grpc.health.v1</code> (stable since v1.27).</td></tr>
+  </tbody>
+</table>
+
+<pre class="yaml" data-file="probe-handlers.yaml (excerpts)"><code># HTTP: path, port (number or named port), optional headers and scheme
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: http
+    scheme: HTTP
+    httpHeaders:
+      - name: X-Health-Check
+        value: kubelet
+
+# TCP: just open a connection
+livenessProbe:
+  tcpSocket:
+    port: 5432
+
+# exec: run a command inside the container
+readinessProbe:
+  exec:
+    command: ["pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+
+# gRPC: the server must implement grpc.health.v1.Health
+livenessProbe:
+  grpc:
+    port: 9090
+    service: ""        # empty means overall server health</code></pre>
+
+<div class="callout warn">
+  <strong>exec probes are not free</strong>
+  <p>Each <code>exec</code> probe forks a process in the container every period. With hundreds of Pods and short periods this costs real CPU on the node, and a probe command that hangs piles up processes. Prefer <code>httpGet</code> or <code>grpc</code> when the app can serve a health endpoint.</p>
+</div>
+
+<h2 id="probe-timing">Probe timing and detection time</h2>
+
+<table>
+  <thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>initialDelaySeconds</code></td><td>0</td><td>Wait this long after the container starts before the first probe.</td></tr>
+    <tr><td><code>periodSeconds</code></td><td>10</td><td>How often to probe.</td></tr>
+    <tr><td><code>timeoutSeconds</code></td><td>1</td><td>How long to wait for an answer before counting a failure.</td></tr>
+    <tr><td><code>successThreshold</code></td><td>1</td><td>Consecutive successes needed to count as passing again (readiness only; must be 1 for liveness and startup).</td></tr>
+    <tr><td><code>failureThreshold</code></td><td>3</td><td>Consecutive failures needed to act.</td></tr>
+    <tr><td><code>terminationGracePeriodSeconds</code></td><td>(Pod value)</td><td>Liveness and startup probes only: a shorter grace period for kills caused by this probe.</td></tr>
+  </tbody>
+</table>
+
+<p>From these you can calculate how quickly a failure is acted on, which you should do for every probe you write:</p>
+
+<pre class="code" data-lang="arithmetic"><code>Worst-case time to detect a failure  ≈  periodSeconds × failureThreshold  (+ timeoutSeconds)
+  defaults: 10 s × 3 + 1 s  ≈  31 s before a liveness restart or a readiness removal
+
+Maximum time allowed to start (startupProbe) = failureThreshold × periodSeconds
+  failureThreshold: 30, periodSeconds: 10  →  up to 300 s to start
+
+Time to become Ready again after recovering   ≈  periodSeconds × successThreshold</code></pre>
+
+<p>For readiness, add the time it takes the EndpointSlice change to reach kube-proxy and external load balancers, usually a second or two inside the cluster and sometimes much longer for cloud load balancers that do their own health checks.</p>
+
+<h2 id="readiness">Readiness probes in action</h2>
+
+<p>Readiness is the probe that protects your users. When it fails, the Pod stays up and keeps its state; it simply stops getting new requests until it recovers. This makes it the right tool for temporary conditions: warming up, overload, a dependency that the Pod truly cannot work without.</p>
+
+<figure class="anim" data-autoplay data-interval="3000">
+<figcaption class="anim-title">A failing readiness probe takes a Pod out of rotation</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="ready-anim-title">
+  <title id="ready-anim-title">pod-2 fails its readiness probe, is marked not ready in the EndpointSlice and stops receiving traffic, then recovers and is added back</title>
+  <rect class="k-svc" x="20" y="115" width="140" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="90" y="144">Service web</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="90" y="166">10.96.0.20</text>
+
+  <g data-hl="4,6">
+    <rect class="k-store" x="200" y="16" width="320" height="70" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="360" y="42">EndpointSlice web-x7k2p</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="360" y="68" data-text="1:ready: pod-1, pod-2, pod-3;4:ready: pod-1, pod-3;6:ready: pod-1, pod-2, pod-3">ready: pod-1, pod-2, pod-3</text>
+  </g>
+  <path class="k-line k-dash" d="M200 60 C 120 60, 90 80, 90 113" marker-end="url(#k-arrow)"/>
+
+  <path class="k-line-helm" d="M160 142 C 240 142, 250 128, 326 128" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M160 150 C 240 150, 250 194, 326 194" marker-end="url(#k-arrow-helm)" data-show="1-3,6-"/>
+  <path class="k-line-helm" d="M160 158 C 240 158, 250 260, 326 260" marker-end="url(#k-arrow-helm)"/>
+
+  <rect class="k-pod" x="330" y="100" width="200" height="56" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="430" y="124">pod-1</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="430" y="144">READY 1/1  restarts 0</text>
+  <g data-hl="2-3,5">
+    <rect class="k-pod" x="330" y="166" width="200" height="56" rx="10" data-cls="1:k-pod;3:k-pod-bad;5:k-pod"/>
+    <text class="k-t k-t-b k-t-c" x="430" y="190" data-text="1:pod-2;2:pod-2 (overloaded);5:pod-2">pod-2</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="430" y="210" data-text="1:READY 1/1  restarts 0;3:READY 0/1  restarts 0;5:READY 1/1  restarts 0">READY 1/1  restarts 0</text>
+  </g>
+  <rect class="k-pod" x="330" y="232" width="200" height="56" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="430" y="256">pod-3</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="430" y="276">READY 1/1  restarts 0</text>
+
+  <rect class="k-box" x="560" y="88" width="150" height="202" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="635" y="108">kubelet</text>
+  <path class="k-line k-dash" d="M560 128 H534" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M560 194 H534" marker-end="url(#k-arrow)"/>
+  <path class="k-line k-dash" d="M560 260 H534" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="635" y="133">200 OK</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="635" y="199" data-text="1:200 OK;2:503 (1 of 3);3:503 (3 of 3);5:200 OK">200 OK</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="635" y="265">200 OK</text>
+</svg>
+<ol class="anim-steps">
+  <li>Three Pods pass their readiness probe (<code>GET /ready</code> every 5 seconds). The EndpointSlice lists all three as ready, and kube-proxy spreads Service traffic across them.</li>
+  <li><code>pod-2</code> becomes overloaded and its <code>/ready</code> endpoint starts returning 503. One failure is not enough: with <code>failureThreshold: 3</code> it stays Ready for now.</li>
+  <li>After the third consecutive failure the kubelet sets the Pod's <code>Ready</code> condition to false. <code>kubectl get pods</code> shows <code>READY 0/1</code>. The restart count stays at 0: readiness never restarts a container.</li>
+  <li>The EndpointSlice controller marks pod-2's endpoint <code>ready: false</code>. kube-proxy on every node removes it from the Service rules, so new connections go only to pod-1 and pod-3, giving pod-2 room to recover.</li>
+  <li>With no new traffic, pod-2 catches up and <code>/ready</code> returns 200. After <code>successThreshold</code> successes (1 by default) the kubelet sets <code>Ready</code> back to true.</li>
+  <li>The endpoint is marked ready again and traffic flows to all three Pods. No restart, no lost in-memory state, no human involved.</li>
+</ol>
+</figure>
+
+<pre class="yaml" data-file="web-readiness.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/example/web:3.1.0
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /ready          # checks what this Pod needs to serve requests
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3     # about 15 s to leave rotation
+            successThreshold: 1</code></pre>
+
+<pre class="shell"><code># READY column: ready containers / total containers
+kubectl get pods -n shop -l app=web
+
+# Which endpoints are ready right now
+kubectl get endpointslices -n shop -l kubernetes.io/service-name=web -o wide
+
+# Per-endpoint conditions (ready, serving, terminating)
+kubectl get endpointslices -n shop -l kubernetes.io/service-name=web -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{" ready="}{.conditions.ready}{"\n"}{end}'
+
+# Probe failures appear as Warning events with reason Unhealthy
+kubectl get events -n shop --field-selector reason=Unhealthy</code></pre>
+
+<pre class="output"><code>LAST SEEN   TYPE      REASON      OBJECT             MESSAGE
+12s         Warning   Unhealthy   pod/web-7d9c-x2l   Readiness probe failed: HTTP probe failed with statuscode: 503</code></pre>
+
+<div class="callout tip">
+  <strong>Readiness also gates rollouts</strong>
+  <p>A Deployment's rolling update only counts a new Pod as available once it is Ready (and has stayed Ready for <code>minReadySeconds</code>). A good readiness probe therefore stops a broken release from replacing working Pods: the rollout stalls instead of taking you down. See <a href="07-deployments.html">Deployments</a>.</p>
+</div>
+
+<h2 id="liveness">Liveness probes in action</h2>
+
+<p>Liveness is the blunt instrument: kill and restart. It is valuable for apps that can get stuck in a way only a restart fixes, and dangerous when it fires for anything else.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Three failed liveness checks, one restart</figcaption>
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="live-anim-title">
+  <title id="live-anim-title">A deadlocked container fails its liveness probe three times and the kubelet restarts it in the same Pod</title>
+  <rect class="k-pod" x="20" y="30" width="320" height="200" rx="12"/>
+  <text class="k-t k-t-b" x="40" y="54">Pod api-7c9 on node-1</text>
+  <rect class="k-ctr" x="40" y="70" width="280" height="140" rx="10" data-cls="1:k-ctr;2:k-pod-bad;4:k-ghost;5:k-pod-new;6:k-ctr"/>
+  <text class="k-t k-t-b k-t-c" x="180" y="100">container: api</text>
+  <text class="k-t k-t-c" x="180" y="130" data-text="1:Running;2:Running, but deadlocked;4:killed (exit 137);5:new instance starting;6:Running">Running</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="180" y="160" data-text="1:restartCount: 0;5:restartCount: 1">restartCount: 0</text>
+  <text class="k-t-sm k-t-c" x="180" y="190" data-show="5-">same Pod, same IP, same node</text>
+
+  <text class="k-t-sm k-t-c" x="380" y="122">probe</text>
+  <path class="k-line-helm" d="M420 132 H324" marker-end="url(#k-arrow-helm)" data-show="1,5-"/>
+  <path class="k-line-bad k-dash" d="M420 132 H324" marker-end="url(#k-arrow-bad)" data-show="2-4"/>
+
+  <g data-hl="4">
+    <rect class="k-cp" x="420" y="30" width="280" height="200" rx="12"/>
+    <text class="k-t k-t-b k-t-c" x="560" y="56">kubelet</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="560" y="84">GET :8080/healthz</text>
+    <text class="k-t k-t-b k-t-c" x="560" y="118" data-text="1:200 OK;2:timeout (1 of 3);3:timeout (2 of 3);4:timeout (3 of 3);5:waiting for startup;6:200 OK">200 OK</text>
+    <text class="k-t k-t-c" x="560" y="150" data-text="1:healthy;2:failure counted;3:failure counted;4:kill and restart;5:probes resume after startup;6:healthy again">healthy</text>
+    <text class="k-t-sm k-t-c" x="560" y="204">period 10s, timeout 1s, threshold 3</text>
+  </g>
+</svg>
+<ol class="anim-steps">
+  <li>The kubelet calls <code>GET /healthz</code> every 10 seconds and gets 200 OK.</li>
+  <li>The app deadlocks. The process is still running, so without a liveness probe nothing would ever notice. The next probe times out after 1 second: failure 1 of 3.</li>
+  <li>Ten seconds later, another timeout: failure 2 of 3. Nothing happens yet; a single slow response should not cause a restart.</li>
+  <li>Third consecutive failure. The kubelet kills the container: <code>preStop</code> hook, <code>SIGTERM</code>, then <code>SIGKILL</code> after the grace period. The event says <code>Container api failed liveness probe, will be restarted</code>.</li>
+  <li>Following <code>restartPolicy: Always</code>, the kubelet starts a fresh container <em>in the same Pod</em>: same name, IP and node, restart count 1. Probes start again once the startup probe (if any) succeeds.</li>
+  <li>The new instance is healthy. If it kept failing instead, the kubelet would back off between restarts and the Pod would show <code>CrashLoopBackOff</code> (see <a href="06-pods.html#restart-policy">Pods</a>).</li>
+</ol>
+</figure>
+
+<pre class="yaml" data-file="liveness.yaml (excerpt)"><code>          livenessProbe:
+            httpGet:
+              path: /healthz          # cheap, local check: "is my event loop responsive?"
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3       # about 30 s of consecutive failures before a restart</code></pre>
+
+<pre class="shell"><code># RESTARTS climbing is the visible symptom of liveness failures
+kubectl get pods -l app=api
+
+# The kubelet's reasons, including "failed liveness probe, will be restarted"
+kubectl describe pod api-7c9 | grep -A12 Events
+
+# Logs from the instance that was killed
+kubectl logs api-7c9 --previous</code></pre>
+
+<h2 id="startup-probes">Startup probes for slow starters</h2>
+
+<p>Before startup probes existed, people protected slow apps with a large <code>initialDelaySeconds</code> on the liveness probe. That has two problems: the delay is wasted when the app starts quickly, and when it starts slowly (a cold cache, a busy node) the liveness probe still kills it. A startup probe replaces the guess with a generous budget that ends as soon as the app is up.</p>
+
+<pre class="yaml" data-file="jvm-app.yaml (excerpt)"><code>      containers:
+        - name: orders
+          image: ghcr.io/example/orders:5.0.2     # a Spring Boot app, 60-120 s to start
+          ports:
+            - name: http
+              containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30                  # up to 300 s to start, checked every 10 s
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3                   # once started, react within about 30 s
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2</code></pre>
+
+<h2 id="probe-mistakes">Common probe mistakes</h2>
+
+<div class="callout danger">
+  <strong>Liveness probes that check dependencies</strong>
+  <p>If <code>/healthz</code> fails when the database is unreachable, a database outage makes <em>every</em> replica fail liveness at the same moment, and Kubernetes restarts them all, over and over. Restarting your app cannot fix the database, and the restart storm adds load just as the database recovers. A liveness probe should only test the process itself. Let readiness (or better, the app's own error handling) deal with dependencies.</p>
+</div>
+
+<div class="callout warn">
+  <strong>The same endpoint for liveness and readiness</strong>
+  <p>If both probes hit the same URL with the same thresholds, any condition that makes the Pod unready also gets it restarted, and readiness loses its point: you never get a "stay alive but take a break" state. Use separate endpoints, or at least give liveness a higher <code>failureThreshold</code> than readiness.</p>
+</div>
+
+<div class="callout warn">
+  <strong>Timeouts that are too tight</strong>
+  <p>The default <code>timeoutSeconds: 1</code> is short for an app under heavy load or a garbage-collection pause. A liveness probe that times out under load restarts Pods exactly when you need capacity most, making the overload worse. Give probes realistic timeouts and make health endpoints cheap: no database queries, no downstream calls, no heavy locking.</p>
+</div>
+
+<div class="callout warn">
+  <strong>No startup probe for slow apps</strong>
+  <p>A JVM or a model server that takes 90 seconds to start, with a liveness probe allowing 30 seconds, is killed before it ever finishes starting and lands in CrashLoopBackOff with nothing useful in its logs. Add a startup probe sized to the slowest realistic start.</p>
+</div>
+
+<p>A sensible default when in doubt: always define a readiness probe, add a startup probe for anything that takes more than a few seconds to boot, and add a liveness probe only when you know of a failure mode that a restart actually fixes.</p>
+
+<h2 id="lifecycle-hooks">Container lifecycle hooks</h2>
+
+<p>Hooks let you run something at two moments in a container's life. Each hook uses an <code>exec</code>, <code>httpGet</code> or <code>sleep</code> handler.</p>
+
+<dl class="terms">
+  <dt>postStart</dt>
+  <dd>Runs immediately after the container is created, <strong>at the same time</strong> as its entrypoint: there is no guarantee it runs first. The container is not marked Running, and probes do not start, until the hook finishes. If it fails, the container is killed. Useful for small setup steps; for anything substantial, prefer an init container.</dd>
+  <dt>preStop</dt>
+  <dd>Runs when the container is about to be terminated (Pod deletion, liveness failure, eviction), <strong>before</strong> the stop signal is sent. It must finish within the Pod's <code>terminationGracePeriodSeconds</code>, which also covers the time after SIGTERM. Use it to delay shutdown or ask the app to drain.</dd>
+</dl>
+
+<pre class="yaml" data-file="hooks.yaml (excerpt)"><code>      containers:
+        - name: web
+          image: nginx:1.27
+          lifecycle:
+            postStart:
+              exec:
+                command: ["sh", "-c", "echo started at $(date) &gt; /usr/share/nginx/html/started.txt"]
+            preStop:
+              exec:
+                # let load balancers notice, then ask nginx to finish requests and quit
+                command: ["sh", "-c", "sleep 5 &amp;&amp; nginx -s quit &amp;&amp; while pgrep -x nginx; do sleep 1; done"]</code></pre>
+
+<p>Newer Kubernetes versions add a built-in <strong><code>sleep</code></strong> handler, so you no longer need a <code>sleep</code> binary in the image (it was beta and enabled by default from v1.30; check <code>kubectl explain pod.spec.containers.lifecycle.preStop.sleep</code> on your cluster). This is ideal for distroless images:</p>
+
+<pre class="yaml" data-file="prestop-sleep.yaml (excerpt)"><code>          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5          # handled by the kubelet; no shell or sleep binary needed</code></pre>
+
+<div class="callout">
+  <strong>Hooks are delivered at least once</strong>
+  <p>Hook handlers can, rarely, run more than once, and a failed <code>preStop</code> does not stop the container from being killed. Hook output is not in <code>kubectl logs</code>; failures appear as <code>FailedPostStartHook</code> or <code>FailedPreStopHook</code> events.</p>
+</div>
+
+<h2 id="graceful-shutdown">Graceful shutdown</h2>
+
+<p>Pods are terminated constantly: rolling updates, scale-down, node drains, evictions. Each time, in-flight requests can be dropped and new requests can be sent to a Pod that is already gone. Understanding the exact shutdown sequence is the key to avoiding both.</p>
+
+<p>When you delete a Pod, two things start <strong>in parallel</strong>:</p>
+
+<ol class="steps">
+  <li>The API server sets <code>deletionTimestamp</code> on the Pod. The Pod shows <code>Terminating</code>.</li>
+  <li><strong>Path A, the network:</strong> the EndpointSlice controller marks the endpoint as not ready and terminating. Every node's kube-proxy (and any ingress controller or cloud load balancer) then updates its own routing, each in its own time.</li>
+  <li><strong>Path B, the node:</strong> the kubelet sees the deletion, runs the <code>preStop</code> hook if there is one, then sends <code>SIGTERM</code> (or the image's <code>STOPSIGNAL</code>) to PID 1 of each container.</li>
+  <li>The app should stop accepting new connections, finish the requests it has, close database connections and exit.</li>
+  <li>If containers are still running when <code>terminationGracePeriodSeconds</code> (30 by default, counted from the start of termination and including <code>preStop</code>) expires, the kubelet sends <code>SIGKILL</code>. The Pod object is then removed.</li>
+</ol>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="shutdown-title shutdown-desc">
+  <title id="shutdown-title">Timeline of a graceful Pod shutdown</title>
+  <desc id="shutdown-desc">At time zero the Pod gets a deletion timestamp. The EndpointSlice marks it not ready and kube-proxy on each node stops routing to it over the next few seconds. Meanwhile the kubelet runs a five-second preStop sleep, then sends SIGTERM; the app drains in-flight requests and exits. If anything still runs at 30 seconds it is killed with SIGKILL.</desc>
+  <text class="k-t-sm k-t-b" x="12" y="46">API server</text>
+  <rect class="k-cp" x="120" y="28" width="220" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="230" y="46">Pod gets deletionTimestamp</text>
+
+  <text class="k-t-sm k-t-b" x="12" y="86">EndpointSlice</text>
+  <rect class="k-svc" x="124" y="68" width="110" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="179" y="86">ready: false</text>
+
+  <text class="k-t-sm k-t-b" x="12" y="126">kube-proxy</text>
+  <rect class="k-svc" x="150" y="108" width="200" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="250" y="126">nodes stop routing to it</text>
+
+  <text class="k-t-sm k-t-b" x="12" y="166">kubelet</text>
+  <rect class="k-box" x="124" y="148" width="91" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="169" y="166">preStop 5 s</text>
+
+  <text class="k-t-sm k-t-b" x="12" y="206">app process</text>
+  <rect class="k-pod" x="217" y="188" width="240" height="28" rx="6"/>
+  <text class="k-t-sm k-t-c" x="337" y="206">drains in-flight requests, exits</text>
+
+  <path class="k-line-bad" d="M215 140 V228"/>
+  <path class="k-line-bad k-dash" d="M690 52 V228"/>
+  <text class="k-t-sm k-t-e k-t-bad" x="684" y="44">SIGKILL if still running</text>
+
+  <path class="k-line" d="M120 236 H690"/>
+  <text class="k-t-sm k-t-c" x="120" y="252">0 s</text>
+  <text class="k-t-sm k-t-c" x="215" y="252">5 s</text>
+  <text class="k-t-sm k-t-c" x="310" y="252">10 s</text>
+  <text class="k-t-sm k-t-c" x="500" y="252">20 s</text>
+  <text class="k-t-sm k-t-e" x="690" y="252">30 s</text>
+  <text class="k-t-sm k-t-c k-t-b k-t-bad" x="215" y="274">SIGTERM</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="470" y="274">terminationGracePeriodSeconds: 30</text>
+</svg>
+<figcaption>The network path (EndpointSlice, kube-proxy, load balancers) and the node path (preStop, SIGTERM) run at the same time. The 5-second preStop sleep makes sure routing has been updated before the app stops accepting connections.</figcaption>
+</figure>
+
+<p>The race is the whole problem. Without a <code>preStop</code> delay, SIGTERM can arrive while kube-proxy on some nodes, or an external load balancer, is still sending new connections to the Pod. If the app closes its listener immediately on SIGTERM, those connections are refused and users see errors during every deploy. A short sleep (5 to 15 seconds, more for cloud load balancers with slow health checks) lets the network catch up first.</p>
+
+<pre class="yaml" data-file="graceful.yaml (excerpt)"><code>    spec:
+      terminationGracePeriodSeconds: 45      # preStop (10) + longest request (30) + margin
+      containers:
+        - name: api
+          image: ghcr.io/example/api:2.4.1
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10                  # use exec: ["sleep", "10"] on older clusters</code></pre>
+
+<pre class="shell"><code># Delete and watch the Pod go through Terminating
+kubectl delete pod api-7c9 &amp;
+kubectl get pod api-7c9 -w
+
+# Endpoint conditions during termination: ready=false, serving may stay true, terminating=true
+kubectl get endpointslices -l kubernetes.io/service-name=api -o yaml | grep -A4 conditions</code></pre>
+
+<div class="callout warn">
+  <strong>Long-lived connections need extra care</strong>
+  <p>WebSockets, gRPC streams and HTTP keep-alive connections already established to the Pod are not affected by endpoint removal; only new connections are. Your app must close idle keep-alive connections on SIGTERM (most HTTP servers' graceful shutdown does this) and tell streaming clients to reconnect, within the grace period.</p>
+</div>
+
+<h3 id="sigterm-in-apps">Handling SIGTERM in your application</h3>
+
+<p>All of this only works if SIGTERM actually reaches your code and your code does something sensible with it. Three classic traps:</p>
+
+<ul>
+  <li><strong>Shell form in the Dockerfile.</strong> <code>CMD python app.py</code> runs <code>/bin/sh -c "python app.py"</code>. The shell becomes PID 1 and typically does not forward SIGTERM to Python, so the app is SIGKILLed after 30 seconds instead of shutting down. Use the exec form: <code>CMD ["python", "app.py"]</code>, or <code>exec</code> in wrapper scripts.</li>
+  <li><strong>PID 1 has no default signal handlers.</strong> The Linux kernel does not apply default signal actions to PID 1, so a process that never installed a SIGTERM handler ignores it. A tiny init such as <strong>tini</strong> (or <code>dumb-init</code>) runs as PID 1, forwards signals to your app and reaps zombie processes.</li>
+  <li><strong>Not draining.</strong> Exiting instantly on SIGTERM drops in-flight requests. Stop accepting new work, finish what you have, then exit.</li>
+</ul>
+
+<pre class="code" data-lang="Dockerfile"><code>FROM python:3.12-slim
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends tini &amp;&amp; rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY app.py .
+# tini is PID 1 and forwards SIGTERM to python; exec form, no shell in between
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["python", "app.py"]</code></pre>
+
+<pre class="code" data-lang="Go"><code>// Graceful shutdown in Go: stop on SIGTERM, finish in-flight requests, then exit.
+ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+defer stop()
+
+srv := &amp;http.Server{Addr: ":8080", Handler: mux}
+go srv.ListenAndServe()
+
+&lt;-ctx.Done()                                    // SIGTERM received
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+defer cancel()
+srv.Shutdown(shutdownCtx)                       // stops listening, waits for active requests</code></pre>
+
+<div class="callout tip">
+  <strong>Test it</strong>
+  <p>Run your image locally, send it SIGTERM with <code>docker stop</code> (which waits 10 seconds by default before SIGKILL) and time how long it takes to exit. If it always takes the full 10 seconds, the signal is not reaching your app.</p>
+</div>
+
+<h2 id="restart-policy-recap">restartPolicy recap</h2>
+
+<p>Liveness and startup failures restart containers through the same mechanism as crashes, governed by the Pod-level <code>restartPolicy</code> (covered in detail in <a href="06-pods.html#restart-policy">Pods</a>):</p>
+
+<table>
+  <thead><tr><th>restartPolicy</th><th>Used by</th><th>After a crash or failed liveness probe</th></tr></thead>
+  <tbody>
+    <tr><td><code>Always</code></td><td>Deployments, StatefulSets, DaemonSets</td><td>Restart, with exponential back-off up to 5 minutes (CrashLoopBackOff).</td></tr>
+    <tr><td><code>OnFailure</code></td><td>Jobs</td><td>Restart only after a non-zero exit (a liveness kill counts as failure).</td></tr>
+    <tr><td><code>Never</code></td><td>Jobs, one-off Pods</td><td>Do not restart; the Pod ends as Failed.</td></tr>
+  </tbody>
+</table>
+
+<p>Restarts happen <em>in place</em>: the same Pod on the same node. Replacing a Pod on another node is always the job of a controller, never of the kubelet.</p>
+
+<h2 id="conditions-readiness-gates">Pod conditions and readiness gates</h2>
+
+<p>A Pod's readiness is the combination of its conditions. <code>ContainersReady</code> becomes true when every container passes its readiness probe; <code>Ready</code> becomes true when <code>ContainersReady</code> is true <em>and</em> every <strong>readiness gate</strong> is true.</p>
+
+<p>Readiness gates let an external controller add its own requirement. The classic example is a cloud load balancer controller that registers Pod IPs directly as targets: it should only count the Pod as ready once the load balancer's own health check passes, so a rolling update does not remove old Pods before new ones actually receive traffic.</p>
+
+<pre class="yaml" data-file="readiness-gate.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: gated-web
+spec:
+  readinessGates:
+    - conditionType: "example.com/lb-registered"   # a controller must set this condition to True
+  containers:
+    - name: web
+      image: nginx:1.27
+      readinessProbe:
+        httpGet:
+          path: /
+          port: 80</code></pre>
+
+<pre class="shell"><code># READINESS GATES column shows how many gates are satisfied, for example 0/1
+kubectl get pod gated-web -o wide
+
+# All conditions with their status and reason
+kubectl get pod gated-web -o jsonpath='{range .status.conditions[*]}{.type}{"="}{.status}{"\n"}{end}'</code></pre>
+
+<p>Some load balancer controllers inject their gate automatically when you label the namespace; check your controller's documentation. Another condition worth knowing is <code>DisruptionTarget</code>, which Kubernetes adds when a Pod is about to be deleted because of preemption, eviction or taint-based eviction, so tools can tell <em>why</em> a Pod went away.</p>
+
+<h2 id="pdb">PodDisruptionBudgets</h2>
+
+<p>Probes protect you from broken Pods. A <strong>PodDisruptionBudget</strong> (PDB) protects you from the cluster itself: from node drains, cluster upgrades, autoscaler scale-downs and descheduler evictions removing too many replicas at once.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Voluntary disruptions</h4>
+    <p>Deliberate actions through the <strong>Eviction API</strong>: <code>kubectl drain</code>, node upgrades by managed services, Cluster Autoscaler and Karpenter consolidation, the descheduler. <strong>PDBs apply.</strong></p>
+  </div>
+  <div class="panel">
+    <h4>Involuntary disruptions</h4>
+    <p>Hardware failure, kernel panic, a VM deleted by mistake, a node out of memory, a network partition. Nothing asks permission, so <strong>PDBs cannot help</strong>; only spreading replicas across nodes and zones does (see <a href="15-scheduling.html#topology-spread">topology spread</a>).</p>
+  </div>
+</div>
+
+<p>Note that a plain <code>kubectl delete pod</code> and a Deployment's rolling update do <em>not</em> go through the Eviction API and ignore PDBs; rolling updates have their own <code>maxUnavailable</code> setting.</p>
+
+<pre class="yaml" data-file="web-pdb.yaml"><code>apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+  namespace: shop
+spec:
+  maxUnavailable: 1                          # or minAvailable: 2 (choose exactly one); numbers or "50%"
+  selector:
+    matchLabels:
+      app: web                               # the same Pods the Deployment manages
+  unhealthyPodEvictionPolicy: AlwaysAllow    # let drains evict Pods that are not Ready anyway</code></pre>
+
+<table>
+  <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>minAvailable</code></td><td>At least this many (or this percentage) of selected Pods must stay available.</td></tr>
+    <tr><td><code>maxUnavailable</code></td><td>At most this many may be unavailable. Usually the better choice: it keeps working when you scale the Deployment.</td></tr>
+    <tr><td><code>unhealthyPodEvictionPolicy</code></td><td><code>IfHealthyBudget</code> (default): unhealthy Pods may only be evicted if the budget is currently met. <code>AlwaysAllow</code>: Pods that are running but not Ready can always be evicted, so a broken app cannot block node maintenance.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Create a PDB imperatively
+kubectl create poddisruptionbudget web --selector=app=web --max-unavailable=1 -n shop
+
+# ALLOWED DISRUPTIONS is how many Pods may be evicted right now
+kubectl get pdb -n shop
+kubectl describe pdb web -n shop</code></pre>
+
+<pre class="output"><code>NAME   MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+web    N/A             1                 1                     2m</code></pre>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="pdb-title pdb-desc">
+  <title id="pdb-title">A drain blocked by a PodDisruptionBudget</title>
+  <desc id="pdb-desc">kubectl drain asks the Eviction API to evict web-1 from cordoned node-1. The API server checks the PDB, which requires two available Pods and allows zero disruptions, and answers 429 Too Many Requests. web-1 stays on node-1 while node-2 runs web-2 and node-3 has spare room.</desc>
+  <rect class="k-box" x="20" y="20" width="180" height="70" rx="10"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="110" y="59">kubectl drain node-1</text>
+  <rect class="k-cp" x="260" y="20" width="200" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="48">API server</text>
+  <text class="k-t-sm k-t-c" x="360" y="70">Eviction API</text>
+  <rect class="k-svc" x="520" y="20" width="190" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="615" y="42">PDB web</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="615" y="62">minAvailable: 2</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="615" y="80">allowed disruptions: 0</text>
+  <path class="k-line-helm" d="M200 42 H258" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-bad" d="M260 68 H202" marker-end="url(#k-arrow-bad)"/>
+  <path class="k-line" d="M460 55 H518" marker-end="url(#k-arrow)"/>
+  <text class="k-t-sm k-t-c k-t-helm" x="230" y="112">evict web-1</text>
+  <text class="k-t-sm k-t-c k-t-bad k-t-b" x="230" y="128">429 Too Many Requests</text>
+  <text class="k-t-sm k-t-c" x="490" y="112">check budget</text>
+
+  <rect class="k-node" x="20" y="145" width="210" height="105" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="125" y="167">node-1 (cordoned)</text>
+  <rect class="k-pod" x="45" y="180" width="160" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="125" y="202">web-1</text>
+  <text class="k-t-sm k-t-c k-t-bad" x="125" y="222">eviction refused</text>
+
+  <rect class="k-node" x="255" y="145" width="210" height="105" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="167">node-2</text>
+  <rect class="k-pod" x="280" y="180" width="160" height="54" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="202">web-2</text>
+  <text class="k-t-sm k-t-c" x="360" y="222">Ready</text>
+
+  <rect class="k-node" x="490" y="145" width="210" height="105" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="595" y="167">node-3</text>
+  <rect class="k-ghost" x="515" y="180" width="160" height="54" rx="8"/>
+  <text class="k-t-sm k-t-c k-t-b" x="595" y="202">spare room</text>
+  <text class="k-t-sm k-t-c" x="595" y="222">but the budget says no</text>
+</svg>
+<figcaption>With 2 replicas and <code>minAvailable: 2</code>, no voluntary eviction is ever allowed, so the drain retries forever. Use <code>maxUnavailable: 1</code> (or more replicas) and the drain evicts web-1, waits for its replacement on node-3 to become Ready, and continues.</figcaption>
+</figure>
+
+<pre class="output"><code>evicting pod shop/web-7d9c-x2l
+error when evicting pods/"web-7d9c-x2l" -n "shop" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.</code></pre>
+
+<div class="callout danger">
+  <strong>PDBs that can never be satisfied</strong>
+  <p><code>minAvailable</code> equal to the replica count, <code>maxUnavailable: 0</code>, or a single-replica Deployment with <code>minAvailable: 1</code> all mean zero allowed disruptions. Node drains, managed cluster upgrades and autoscaler scale-downs then hang or time out. Many managed services eventually force the drain anyway after a timeout. Budget for at least one disruption and run enough replicas to afford it.</p>
+</div>
+
+<p>Drains evict one Pod at a time per request and retry blocked ones every few seconds, so with <code>maxUnavailable: 1</code> a drain proceeds as fast as replacements become Ready elsewhere. That is exactly why readiness probes and PDBs belong together: the PDB counts a Pod as available only when it is Ready. Node maintenance itself is covered in <a href="22-cluster-admin.html">cluster administration</a>.</p>
+
+<h2 id="zero-downtime">Zero-downtime deployment checklist</h2>
+
+<p>Put everything in this module together and you get a short list that makes rolling updates, scale-downs and node maintenance invisible to users:</p>
+
+<ol class="steps">
+  <li><strong>At least two replicas</strong>, spread across nodes (and zones) with topology spread constraints.</li>
+  <li><strong>A readiness probe</strong> that checks the Pod can really serve, so new Pods get traffic only when ready and broken releases stall.</li>
+  <li><strong>A startup probe</strong> for anything slow to boot; a <strong>liveness probe</strong> only for failures a restart fixes, never checking dependencies.</li>
+  <li><strong>A rolling update strategy</strong> with <code>maxUnavailable: 0</code> and <code>maxSurge: 1</code> (or 25%), plus <code>minReadySeconds</code> if you want new Pods to prove themselves.</li>
+  <li><strong>A preStop delay</strong> of 5 to 15 seconds so endpoints and load balancers update before the app stops listening.</li>
+  <li><strong>SIGTERM handling</strong>: exec-form entrypoint or an init like tini, stop accepting work, drain in-flight requests, close keep-alives, exit.</li>
+  <li><strong><code>terminationGracePeriodSeconds</code></strong> longer than preStop plus your longest request.</li>
+  <li><strong>A PodDisruptionBudget</strong> with <code>maxUnavailable: 1</code> (or a percentage) and <code>unhealthyPodEvictionPolicy: AlwaysAllow</code>.</li>
+  <li><strong>Accurate resource requests</strong>, so new Pods can be scheduled during the rollout (or the autoscaler can make room).</li>
+</ol>
+
+<section class="lab">
+  <h2 id="lab">Lab: break probes on purpose and drain a protected app</h2>
+  <p class="lab-goal">Goal: watch readiness remove a Pod from a Service without restarting it, watch liveness restart a container, and see a PodDisruptionBudget block and then pace a node drain. Uses kind with two worker nodes.</p>
+  <ol class="steps">
+    <li>
+      <p>Create a cluster with two workers:</p>
+<pre class="yaml" data-file="kind-health.yaml"><code>kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker</code></pre>
+<pre class="shell"><code>kind create cluster --name health-lab --config kind-health.yaml
+kubectl get nodes</code></pre>
+    </li>
+    <li>
+      <p>Deploy nginx with file-based health checks you can toggle. A <code>postStart</code> hook creates a readiness page and a liveness flag file:</p>
+<pre class="yaml" data-file="web-probes.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: web
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+          lifecycle:
+            postStart:
+              exec:
+                command: ["sh", "-c", "echo ok &gt; /usr/share/nginx/html/ready.html; touch /tmp/alive"]
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          readinessProbe:
+            httpGet:
+              path: /ready.html
+              port: 80
+            periodSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            exec:
+              command: ["cat", "/tmp/alive"]
+            periodSeconds: 5
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80</code></pre>
+<pre class="shell"><code>kubectl apply -f web-probes.yaml
+kubectl rollout status deployment web
+kubectl get pods -l app=web -o wide</code></pre>
+    </li>
+    <li>
+      <p><strong>Break readiness.</strong> Keep a watch on the Pods in a second terminal, then delete the readiness page in one Pod:</p>
+<pre class="shell"><code>kubectl get pods -l app=web -w</code></pre>
+<pre class="shell"><code>POD=$(kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.name}')
+kubectl exec "$POD" -- rm /usr/share/nginx/html/ready.html
+# After about 6 s: READY 0/1 but RESTARTS still 0
+kubectl get pod "$POD"
+# The endpoint is now ready=false
+kubectl get endpointslices -l kubernetes.io/service-name=web -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{" ready="}{.conditions.ready}{"\n"}{end}'
+kubectl get events --field-selector reason=Unhealthy</code></pre>
+      <p>Restore it and watch the Pod become Ready and rejoin the endpoints:</p>
+<pre class="shell"><code>kubectl exec "$POD" -- sh -c 'echo ok &gt; /usr/share/nginx/html/ready.html'
+kubectl get pod "$POD"</code></pre>
+    </li>
+    <li>
+      <p><strong>Break liveness.</strong> Remove the liveness flag file in the same Pod:</p>
+<pre class="shell"><code>kubectl exec "$POD" -- rm /tmp/alive
+# After about 15 s RESTARTS becomes 1; postStart recreates the file in the new container
+kubectl get pod "$POD" -w</code></pre>
+<pre class="shell"><code># The reason is in the events
+kubectl describe pod "$POD" | grep -E "Liveness|Killing|Started"</code></pre>
+      <p>You should see <code>Liveness probe failed</code> followed by <code>Container web failed liveness probe, will be restarted</code>. Notice the Pod name, IP and node did not change.</p>
+    </li>
+    <li>
+      <p><strong>Add a PDB that is too strict</strong> and try to drain a worker:</p>
+<pre class="shell"><code>kubectl create poddisruptionbudget web --selector=app=web --min-available=3
+# ALLOWED DISRUPTIONS is 0
+kubectl get pdb web
+# The drain retries and times out after 60 s
+kubectl drain health-lab-worker --ignore-daemonsets --delete-emptydir-data --timeout=60s</code></pre>
+      <p>You will see repeated <code>Cannot evict pod as it would violate the pod's disruption budget</code> messages. The node stays cordoned.</p>
+    </li>
+    <li>
+      <p><strong>Fix the budget</strong> so one Pod may be disrupted at a time, then drain again:</p>
+<pre class="shell"><code>kubectl patch pdb web --type=merge -p '{"spec":{"minAvailable":null,"maxUnavailable":1}}'
+kubectl get pdb web
+kubectl drain health-lab-worker --ignore-daemonsets --delete-emptydir-data --timeout=120s
+# All web Pods now run on the other worker
+kubectl get pods -l app=web -o wide
+# Bring the node back
+kubectl uncordon health-lab-worker</code></pre>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>kind delete cluster --name health-lab</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get pods -l app=web</code></td><td>READY and RESTARTS columns show probe effects.</td></tr>
+    <tr><td><code>kubectl get pods -l app=web -w</code></td><td>Watch readiness and restarts change live.</td></tr>
+    <tr><td><code>kubectl describe pod web-7d9c</code></td><td>Probe settings, conditions and probe failure events.</td></tr>
+    <tr><td><code>kubectl get events --field-selector reason=Unhealthy</code></td><td>List probe failures.</td></tr>
+    <tr><td><code>kubectl logs web-7d9c --previous</code></td><td>Logs from the container a liveness probe killed.</td></tr>
+    <tr><td><code>kubectl explain pod.spec.containers.livenessProbe</code></td><td>Documentation for probe fields.</td></tr>
+    <tr><td><code>kubectl explain pod.spec.containers.lifecycle</code></td><td>Documentation for postStart and preStop.</td></tr>
+    <tr><td><code>kubectl get endpointslices -l kubernetes.io/service-name=web</code></td><td>Endpoints behind a Service.</td></tr>
+    <tr><td><code>kubectl get endpointslices -l kubernetes.io/service-name=web -o yaml</code></td><td>Per-endpoint ready, serving and terminating conditions.</td></tr>
+    <tr><td><code>kubectl get pod web-7d9c -o jsonpath='{.status.conditions}'</code></td><td>Raw Pod conditions.</td></tr>
+    <tr><td><code>kubectl wait --for=condition=Ready pod -l app=web --timeout=120s</code></td><td>Block until Pods are Ready.</td></tr>
+    <tr><td><code>kubectl delete pod web-7d9c --grace-period=60</code></td><td>Delete with a custom grace period.</td></tr>
+    <tr><td><code>kubectl create poddisruptionbudget web --selector=app=web --max-unavailable=1</code></td><td>Create a PDB.</td></tr>
+    <tr><td><code>kubectl get pdb -A</code></td><td>List PDBs and allowed disruptions.</td></tr>
+    <tr><td><code>kubectl describe pdb web</code></td><td>PDB status and the Pods it covers.</td></tr>
+    <tr><td><code>kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data</code></td><td>Evict Pods from a node, respecting PDBs.</td></tr>
+    <tr><td><code>kubectl uncordon node-1</code></td><td>Make a drained node schedulable again.</td></tr>
+    <tr><td><code>kubectl rollout status deployment web</code></td><td>Wait for a rollout, which depends on readiness.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A Pod shows <code>READY 0/1</code> and <code>RESTARTS 0</code> for several minutes. Which probe is failing, and what is Kubernetes doing about it?</summary>
+  <p>The readiness probe. Kubernetes keeps the container running and keeps probing, but marks the Pod not ready so its Services send it no new traffic. It will never restart the container for a readiness failure.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your liveness probe calls the database. The database goes down for two minutes. What happens to your app, and how should the probe be changed?</summary>
+  <p>Every replica fails liveness at the same time and is restarted repeatedly, possibly ending in CrashLoopBackOff, and the restarts add load when the database comes back. The liveness probe should check only the process itself; handle dependency failures in the app or, at most, in the readiness probe.</p>
+</details>
+
+<details class="quiz">
+  <summary>A probe has <code>periodSeconds: 5</code>, <code>timeoutSeconds: 2</code> and <code>failureThreshold: 4</code>. Roughly how long after the app hangs is it restarted?</summary>
+  <p>About <code>5 × 4 = 20</code> seconds plus up to 2 seconds for the last timeout, so 20 to 22 seconds, followed by the termination grace period before the new container starts.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why can users get connection errors during a rolling update even though every Pod handles SIGTERM correctly?</summary>
+  <p>Endpoint removal and SIGTERM happen in parallel. kube-proxy on some nodes, or an external load balancer, can still send new connections for a few seconds after the app has stopped listening. A short <code>preStop</code> sleep delays SIGTERM until routing has caught up.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your Dockerfile ends with <code>CMD node server.js</code> and every Pod takes exactly 30 seconds to terminate. Why?</summary>
+  <p>The shell form runs the command through <code>/bin/sh -c</code>, so the shell is PID 1 and does not forward SIGTERM to Node.js. Nothing shuts down until the 30-second grace period ends and SIGKILL arrives. Use <code>CMD ["node", "server.js"]</code> (and ideally an init such as tini) and handle SIGTERM in the app.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Deployment has 2 replicas and a PDB with <code>minAvailable: 2</code>. What happens when the cloud provider upgrades the node pool?</summary>
+  <p>The drain of each node cannot evict those Pods because zero disruptions are allowed, so the upgrade stalls until it times out, and some providers then force-delete the Pods anyway. Use <code>maxUnavailable: 1</code> with enough replicas to tolerate losing one.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Readiness controls traffic and never restarts; liveness restarts; startup holds the other two off until a slow app is up.</li>
+  <li>Keep liveness checks local and cheap; never make them depend on databases or other services.</li>
+  <li>Detection time is roughly <code>periodSeconds × failureThreshold</code>; calculate it for every probe.</li>
+  <li>On deletion, endpoint removal and SIGTERM race each other: a short <code>preStop</code> sleep and real SIGTERM handling give zero-downtime shutdowns.</li>
+  <li>Use exec-form entrypoints and an init such as tini so signals reach your app; size <code>terminationGracePeriodSeconds</code> to preStop plus your longest request.</li>
+  <li>PodDisruptionBudgets limit voluntary evictions (drains, upgrades, autoscalers), not crashes; prefer <code>maxUnavailable</code> and always allow at least one disruption.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

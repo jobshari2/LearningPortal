@@ -1,0 +1,892 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReplicaSets and Deployments | Kubernetes | Field Guide</title>
+<meta name="description" content="ReplicaSets and Deployments explained: rolling updates with maxSurge and maxUnavailable, Recreate, rollout history and rollback, stalled rollouts, scaling, blue/green and canary releases, and a zero-downtime checklist.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="deployments">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">07</p>
+  <h1>ReplicaSets and Deployments</h1>
+  <p class="plate-lede">Run stateless applications with a fixed number of identical Pods, roll out new versions without downtime, and roll back in seconds when a release goes wrong.</p>
+</header>
+
+<p class="lede">A Deployment is the object you will write more often than any other. It keeps the right number of Pods running, replaces them gradually when you change the image or configuration, and remembers previous versions so that undoing a bad release is a single command. Underneath, it does all of this by managing ReplicaSets, so we start there.</p>
+
+<h2 id="replicaset">ReplicaSet: keep N Pods running</h2>
+
+<p>A <strong>ReplicaSet</strong> has exactly one job: make sure that a specified number of Pods matching a label selector are running at all times. If there are too few (a node died, someone deleted a Pod), it creates more from its Pod template. If there are too many (someone created a matching Pod by hand), it deletes the surplus.</p>
+
+<p>Its spec has three essential parts:</p>
+
+<dl class="terms">
+  <dt>replicas</dt>
+  <dd>How many Pods you want. Defaults to 1.</dd>
+  <dt>selector</dt>
+  <dd>Which Pods count towards that number. The ReplicaSet owns every Pod that matches and has no other controller, including Pods it did not create.</dd>
+  <dt>template</dt>
+  <dd>The Pod to create when more are needed. Its labels must satisfy the selector, or the API server rejects the ReplicaSet.</dd>
+</dl>
+
+<pre class="yaml" data-file="web-rs.yaml"><code>apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web          # must match the selector
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.26
+          ports:
+            - containerPort: 80</code></pre>
+
+<pre class="shell"><code>kubectl apply -f web-rs.yaml
+
+# DESIRED, CURRENT (created) and READY counts
+kubectl get rs web
+
+# Delete one Pod and watch the ReplicaSet replace it within seconds
+kubectl delete pod "$(kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.name}')" --wait=false
+kubectl get pods -l app=web --watch</code></pre>
+
+<pre class="output"><code>NAME   DESIRED   CURRENT   READY   AGE
+web    3         3         3       41s</code></pre>
+
+<h3 id="why-not-replicaset">Why you rarely create ReplicaSets yourself</h3>
+
+<p>Try changing the image in <code>web-rs.yaml</code> to <code>nginx:1.27</code> and applying it again. The ReplicaSet accepts the new template, but <strong>nothing happens to the running Pods</strong>. A ReplicaSet only uses its template when it needs to create a new Pod; it has no notion of "old" and "new" versions. To upgrade, you would have to delete the Pods yourself, losing capacity, with no way back.</p>
+
+<p>That missing piece, replacing Pods gradually and keeping a history, is exactly what a Deployment adds. In practice you create Deployments and let them manage ReplicaSets for you. Clean up before moving on:</p>
+
+<pre class="shell"><code>kubectl delete rs web</code></pre>
+
+<h2 id="deployment">Deployment: versioned ReplicaSets</h2>
+
+<p>A <strong>Deployment</strong> manages ReplicaSets the way a ReplicaSet manages Pods. Every time you change the Pod template (a new image, a new environment variable, new resource limits), the Deployment creates a <em>new</em> ReplicaSet for that template and gradually shifts the replica count from the old ReplicaSet to the new one. Old ReplicaSets are kept, scaled to zero, as the rollout history.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="deploy-tree-title deploy-tree-desc">
+  <title id="deploy-tree-title">A Deployment managing two ReplicaSets</title>
+  <desc id="deploy-tree-desc">The Deployment web owns two ReplicaSets. The old one, revision 1 with nginx 1.26, is scaled to zero and kept for rollback. The new one, revision 2 with nginx 1.27, owns three running Pods.</desc>
+  <rect class="k-cp" x="20" y="100" width="170" height="80" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="105" y="126">Deployment web</text>
+  <text class="k-t-mono k-t-c" x="105" y="148">replicas: 3</text>
+  <text class="k-t-mono k-t-c" x="105" y="166">image: nginx:1.27</text>
+  <rect class="k-box" x="260" y="30" width="200" height="72" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="54">ReplicaSet web-5d4f8</text>
+  <text class="k-t-sm k-t-c" x="360" y="72">revision 1, replicas 0</text>
+  <text class="k-t-mono k-t-c" x="360" y="90">nginx:1.26</text>
+  <rect class="k-box" x="260" y="180" width="200" height="72" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="360" y="204">ReplicaSet web-6f8b9</text>
+  <text class="k-t-sm k-t-c" x="360" y="222">revision 2, replicas 3</text>
+  <text class="k-t-mono k-t-c" x="360" y="240">nginx:1.27</text>
+  <path class="k-line k-dash" d="M190 124 L258 72" marker-end="url(#k-arrow)"/>
+  <path class="k-line-helm" d="M190 156 L258 210" marker-end="url(#k-arrow-helm)"/>
+  <rect class="k-ghost" x="530" y="40" width="170" height="52" rx="10"/>
+  <text class="k-t-sm k-t-b k-t-c" x="615" y="62">0 Pods</text>
+  <text class="k-t-sm k-t-c" x="615" y="80">kept for rollback</text>
+  <path class="k-line k-dash" d="M460 66 H528" marker-end="url(#k-arrow)"/>
+  <rect class="k-pod-new" x="530" y="140" width="170" height="40" rx="8"/>
+  <text class="k-t-mono k-t-c" x="615" y="165">web-6f8b9-2kq8n</text>
+  <rect class="k-pod-new" x="530" y="188" width="170" height="40" rx="8"/>
+  <text class="k-t-mono k-t-c" x="615" y="213">web-6f8b9-7hx4p</text>
+  <rect class="k-pod-new" x="530" y="236" width="170" height="40" rx="8"/>
+  <text class="k-t-mono k-t-c" x="615" y="261">web-6f8b9-c9w5z</text>
+  <path class="k-line-helm" d="M460 216 L528 162" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M460 216 H528" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M460 216 L528 254" marker-end="url(#k-arrow-helm)"/>
+</svg>
+<figcaption>The suffix in each ReplicaSet name is the <code>pod-template-hash</code>, a hash of the Pod template. The Deployment adds it as a label to the ReplicaSet's selector and Pods, so two ReplicaSets of the same Deployment never fight over the same Pods.</figcaption>
+</figure>
+
+<h3 id="deployment-manifest">A production-shaped Deployment</h3>
+
+<pre class="yaml" data-file="web-deployment.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+  annotations:
+    kubernetes.io/change-cause: "initial release, nginx 1.26"
+spec:
+  replicas: 4
+  revisionHistoryLimit: 5          # old ReplicaSets to keep (default 10)
+  minReadySeconds: 5               # a new Pod must stay Ready this long to count as available
+  progressDeadlineSeconds: 120     # mark the rollout failed if no progress for this long (default 600)
+  selector:
+    matchLabels:
+      app: web                     # immutable after creation
+  strategy:
+    type: RollingUpdate            # or Recreate
+    rollingUpdate:
+      maxSurge: 1                  # at most 1 Pod above replicas during the update
+      maxUnavailable: 0            # never drop below replicas available Pods
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.26
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:          # rollouts rely on this to know a Pod is ready
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi</code></pre>
+
+<table>
+  <thead><tr><th>Field</th><th>Default</th><th>What it controls</th></tr></thead>
+  <tbody>
+    <tr><td><code>replicas</code></td><td>1</td><td>Desired number of Pods. Omit it when an autoscaler manages the count.</td></tr>
+    <tr><td><code>selector</code></td><td>required</td><td>Which Pods (and ReplicaSets) belong to this Deployment. Immutable.</td></tr>
+    <tr><td><code>template</code></td><td>required</td><td>The Pod template. Any change here triggers a rollout; changes elsewhere do not.</td></tr>
+    <tr><td><code>strategy.type</code></td><td><code>RollingUpdate</code></td><td>How old Pods are replaced: gradually, or all at once with <code>Recreate</code>.</td></tr>
+    <tr><td><code>strategy.rollingUpdate.maxSurge</code></td><td>25%</td><td>Extra Pods allowed above <code>replicas</code> during a rollout. Percentages round up.</td></tr>
+    <tr><td><code>strategy.rollingUpdate.maxUnavailable</code></td><td>25%</td><td>Pods allowed to be unavailable during a rollout. Percentages round down.</td></tr>
+    <tr><td><code>minReadySeconds</code></td><td>0</td><td>How long a new Pod must be Ready, without crashing, before it counts as available.</td></tr>
+    <tr><td><code>revisionHistoryLimit</code></td><td>10</td><td>Old ReplicaSets kept for rollback.</td></tr>
+    <tr><td><code>progressDeadlineSeconds</code></td><td>600</td><td>Seconds without progress before the rollout is reported as failed.</td></tr>
+    <tr><td><code>paused</code></td><td>false</td><td>When true, template changes are recorded but not rolled out.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Quick start without a file (the container is named after the image: "nginx")
+kubectl create deployment hello --image=nginx:1.26 --replicas=3
+
+# Or generate a manifest to edit
+kubectl create deployment web --image=nginx:1.26 --replicas=4 --dry-run=client -o yaml &gt; web-deployment.yaml
+
+kubectl apply -f web-deployment.yaml
+
+# The three layers at once
+kubectl get deploy,rs,pods -l app=web</code></pre>
+
+<pre class="output"><code>NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   4/4     4            4           52s
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-5d4f8c7b9d   4         4         4       52s
+
+NAME                             READY   STATUS    RESTARTS   AGE
+pod/web-5d4f8c7b9d-2kq8n         1/1     Running   0          52s
+pod/web-5d4f8c7b9d-7hx4p         1/1     Running   0          52s
+pod/web-5d4f8c7b9d-c9w5z         1/1     Running   0          52s
+pod/web-5d4f8c7b9d-m3t6d         1/1     Running   0          52s</code></pre>
+
+<dl class="terms">
+  <dt>READY</dt>
+  <dd>Ready Pods out of desired replicas.</dd>
+  <dt>UP-TO-DATE</dt>
+  <dd>Pods running the current template (owned by the newest ReplicaSet).</dd>
+  <dt>AVAILABLE</dt>
+  <dd>Pods that have been Ready for at least <code>minReadySeconds</code>. This is the number <code>maxUnavailable</code> protects.</dd>
+</dl>
+
+<h2 id="rolling-update">Rolling updates</h2>
+
+<p>With the default <code>RollingUpdate</code> strategy, changing the template makes the Deployment controller create a new ReplicaSet and then repeatedly scale the new one up and the old one down, within two limits:</p>
+
+<ul>
+  <li><strong>maxSurge</strong>: how many Pods may exist <em>above</em> the desired count. It controls speed and extra resource use.</li>
+  <li><strong>maxUnavailable</strong>: how many Pods may be <em>unavailable</em> below the desired count. It controls how much capacity you are willing to lose.</li>
+</ul>
+
+<p>Both accept an absolute number or a percentage of <code>replicas</code>, and they cannot both be zero (the rollout could never make progress). The animation shows the safest common setting for 4 replicas: <code>maxSurge: 1</code>, <code>maxUnavailable: 0</code>. Capacity never drops below 4, and at most 5 Pods run at once.</p>
+
+<figure class="anim" data-autoplay data-interval="3000">
+<figcaption class="anim-title">Rolling update from v1 to v2: 4 replicas, maxSurge 1, maxUnavailable 0</figcaption>
+<svg viewBox="0 0 720 250" role="img" aria-labelledby="rolling-title">
+  <title id="rolling-title">A rolling update replaces four v1 Pods with four v2 Pods one at a time</title>
+  <rect class="k-cp" x="20" y="28" width="180" height="164" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="110" y="54">Deployment web</text>
+  <text class="k-t-mono k-t-c" x="110" y="76">replicas: 4</text>
+  <text class="k-t-mono k-t-c" x="110" y="96">maxSurge: 1</text>
+  <text class="k-t-mono k-t-c" x="110" y="116">maxUnavailable: 0</text>
+  <path class="k-line" d="M36 130 H184"/>
+  <text class="k-t-sm k-t-c" x="110" y="152" data-text="1:running Pods: 4;2:running Pods: 5;6:running Pods: 4">running Pods: 4</text>
+  <text class="k-t-sm k-t-c k-t-b" x="110" y="172">available: 4</text>
+  <path class="k-line" d="M200 60 H218" marker-end="url(#k-arrow)"/>
+  <path class="k-line-helm" d="M200 160 H218" marker-end="url(#k-arrow-helm)" data-show="2-"/>
+  <rect class="k-box" x="220" y="28" width="150" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="295" y="50">old ReplicaSet</text>
+  <text class="k-t-mono k-t-c" x="295" y="68">nginx:1.26</text>
+  <text class="k-t-sm k-t-c" x="295" y="84" data-text="1:replicas: 4;3:replicas: 3;4:replicas: 2;5:replicas: 1;6:replicas: 0">replicas: 4</text>
+  <rect class="k-box" x="220" y="128" width="150" height="64" rx="10" data-cls="1:k-ghost;2:k-box"/>
+  <text class="k-t k-t-b k-t-c" x="295" y="150">new ReplicaSet</text>
+  <text class="k-t-mono k-t-c" x="295" y="168">nginx:1.27</text>
+  <text class="k-t-sm k-t-c" x="295" y="184" data-text="1:not created yet;2:replicas: 1;3:replicas: 2;4:replicas: 3;5:replicas: 4">not created yet</text>
+  <g data-show="-3">
+    <rect class="k-pod" x="390" y="28" width="72" height="64" rx="8" data-cls="1:k-pod;3:k-ghost"/>
+    <text class="k-t-mono k-t-b k-t-c" x="426" y="56">v1-a</text>
+    <text class="k-t-sm k-t-c" x="426" y="76" data-text="1:Ready;3:stopping">Ready</text>
+  </g>
+  <g data-show="-4">
+    <rect class="k-pod" x="470" y="28" width="72" height="64" rx="8" data-cls="1:k-pod;4:k-ghost"/>
+    <text class="k-t-mono k-t-b k-t-c" x="506" y="56">v1-b</text>
+    <text class="k-t-sm k-t-c" x="506" y="76" data-text="1:Ready;4:stopping">Ready</text>
+  </g>
+  <g data-show="-5">
+    <rect class="k-pod" x="550" y="28" width="72" height="64" rx="8" data-cls="1:k-pod;5:k-ghost"/>
+    <text class="k-t-mono k-t-b k-t-c" x="586" y="56">v1-c</text>
+    <text class="k-t-sm k-t-c" x="586" y="76" data-text="1:Ready;5:stopping">Ready</text>
+  </g>
+  <g>
+    <rect class="k-pod" x="630" y="28" width="72" height="64" rx="8" data-cls="1:k-pod;6:k-ghost"/>
+    <text class="k-t-mono k-t-b k-t-c" x="666" y="56">v1-d</text>
+    <text class="k-t-sm k-t-c" x="666" y="76" data-text="1:Ready;6:stopping">Ready</text>
+  </g>
+  <g data-show="2-">
+    <rect class="k-pod-new" x="390" y="128" width="72" height="64" rx="8" data-cls="2:k-ghost;3:k-pod-new"/>
+    <text class="k-t-mono k-t-b k-t-c" x="426" y="156">v2-a</text>
+    <text class="k-t-sm k-t-c" x="426" y="176" data-text="2:starting;3:Ready">starting</text>
+  </g>
+  <g data-show="3-">
+    <rect class="k-pod-new" x="470" y="128" width="72" height="64" rx="8" data-cls="3:k-ghost;4:k-pod-new"/>
+    <text class="k-t-mono k-t-b k-t-c" x="506" y="156">v2-b</text>
+    <text class="k-t-sm k-t-c" x="506" y="176" data-text="3:starting;4:Ready">starting</text>
+  </g>
+  <g data-show="4-">
+    <rect class="k-pod-new" x="550" y="128" width="72" height="64" rx="8" data-cls="4:k-ghost;5:k-pod-new"/>
+    <text class="k-t-mono k-t-b k-t-c" x="586" y="156">v2-c</text>
+    <text class="k-t-sm k-t-c" x="586" y="176" data-text="4:starting;5:Ready">starting</text>
+  </g>
+  <g data-show="5-">
+    <rect class="k-pod-new" x="630" y="128" width="72" height="64" rx="8" data-cls="5:k-ghost;6:k-pod-new"/>
+    <text class="k-t-mono k-t-b k-t-c" x="666" y="156">v2-d</text>
+    <text class="k-t-sm k-t-c" x="666" y="176" data-text="5:starting;6:Ready">starting</text>
+  </g>
+  <text class="k-t-sm k-t-c" x="360" y="230">Limits for this rollout: at most 4 + 1 = 5 Pods, at least 4 - 0 = 4 available.</text>
+</svg>
+<ol class="anim-steps">
+  <li>Steady state: the old ReplicaSet runs four v1 Pods, all available. No new ReplicaSet exists yet.</li>
+  <li>You run <code>kubectl set image deployment/web web=nginx:1.27</code>. The controller creates a new ReplicaSet and scales it to 1. That is the one surge Pod allowed: 5 Pods exist, 4 are available.</li>
+  <li><code>v2-a</code> passes its readiness probe (and <code>minReadySeconds</code>), so 5 are available. The controller may now scale the old ReplicaSet down to 3, which stops <code>v1-a</code>, and scale the new one up to 2.</li>
+  <li><code>v2-b</code> becomes available: <code>v1-b</code> is stopped and <code>v2-c</code> starts. At no point does availability drop below 4.</li>
+  <li>Same again: <code>v2-c</code> is ready, <code>v1-c</code> stops, <code>v2-d</code> starts. The new ReplicaSet is now at its full 4.</li>
+  <li><code>v2-d</code> is ready and the last v1 Pod stops. The old ReplicaSet stays at 0 replicas: it is the revision <code>kubectl rollout undo</code> scales back up.</li>
+</ol>
+</figure>
+
+<h3 id="surge-unavailable">Choosing maxSurge and maxUnavailable</h3>
+
+<table>
+  <thead><tr><th>Setting</th><th>Behaviour</th><th>Good for</th></tr></thead>
+  <tbody>
+    <tr><td><code>maxSurge: 1</code>, <code>maxUnavailable: 0</code></td><td>One extra Pod at a time; full capacity throughout. Slowest.</td><td>Production services with tight capacity.</td></tr>
+    <tr><td><code>maxSurge: 25%</code>, <code>maxUnavailable: 25%</code> (default)</td><td>Replaces about a quarter at a time; small temporary capacity dip.</td><td>Most workloads with some headroom.</td></tr>
+    <tr><td><code>maxSurge: 100%</code>, <code>maxUnavailable: 0</code></td><td>Starts a full new set, then removes the old one. Fast, doubles resources briefly.</td><td>Small Deployments when the cluster has room.</td></tr>
+    <tr><td><code>maxSurge: 0</code>, <code>maxUnavailable: 1</code></td><td>Stops one, then starts one. No extra resources needed.</td><td>Clusters with no spare capacity, or quota-limited namespaces.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <strong>Rounding can surprise you</strong>
+  <p>Percentages for <code>maxSurge</code> round <em>up</em> and for <code>maxUnavailable</code> round <em>down</em>. With 3 replicas and the defaults, surge is 1 (0.75 rounded up) and unavailable is 0 (0.75 rounded down). With 1 replica and the defaults, the rollout surges a second Pod and never drops to zero, which is what you want.</p>
+</div>
+
+<h3 id="recreate">The Recreate strategy</h3>
+
+<p><code>Recreate</code> scales the old ReplicaSet to zero, waits until all old Pods have terminated, and only then creates the new ones. You get downtime, but you are guaranteed that two versions never run at the same time. Use it when:</p>
+
+<ul>
+  <li>The app mounts a <code>ReadWriteOnce</code> volume that only one Pod can attach at a time.</li>
+  <li>Old and new versions cannot coexist, for example because of an incompatible database schema migration.</li>
+  <li>It is a development environment and you just want the fastest replacement.</li>
+</ul>
+
+<pre class="yaml" data-file="recreate-strategy.yaml"><code>spec:
+  strategy:
+    type: Recreate      # no rollingUpdate block allowed with Recreate</code></pre>
+
+<h2 id="rollouts">Managing rollouts</h2>
+
+<p>A rollout is triggered by <strong>any change to <code>spec.template</code></strong>, and only by that. Scaling, or changing labels on the Deployment itself, does not create a new revision. The <code>kubectl rollout</code> family lets you follow, inspect and reverse rollouts.</p>
+
+<h3 id="rollout-status">Following a rollout</h3>
+
+<pre class="shell"><code># Change the image; "web" is the container name inside the template
+kubectl set image deployment/web web=nginx:1.27
+
+# Record why, for the history (the old --record flag is deprecated)
+kubectl annotate deployment/web kubernetes.io/change-cause="upgrade nginx to 1.27" --overwrite
+
+# Block until the rollout finishes or fails; exit code is non-zero on failure (great in CI)
+kubectl rollout status deployment/web --timeout=5m
+
+# In another terminal: watch ReplicaSets trade replicas
+kubectl get rs -l app=web --watch</code></pre>
+
+<pre class="output"><code>Waiting for deployment "web" rollout to finish: 1 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 3 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 1 old replicas are pending termination...
+deployment "web" successfully rolled out</code></pre>
+
+<h3 id="rollout-history">History and rollback</h3>
+
+<p>Each ReplicaSet carries a <code>deployment.kubernetes.io/revision</code> annotation, and the Deployment copies its <code>kubernetes.io/change-cause</code> annotation onto the ReplicaSet it creates. Together they form the history.</p>
+
+<pre class="shell"><code># List revisions with their change-cause
+kubectl rollout history deployment/web
+
+# Show the full Pod template of one revision
+kubectl rollout history deployment/web --revision=2
+
+# Roll back to the previous revision
+kubectl rollout undo deployment/web
+
+# Roll back to a specific revision
+kubectl rollout undo deployment/web --to-revision=1</code></pre>
+
+<pre class="output"><code>deployment.apps/web
+REVISION  CHANGE-CAUSE
+1         initial release, nginx 1.26
+2         upgrade nginx to 1.27
+3         try nginx 1.27 with new config</code></pre>
+
+<p>A rollback is itself a rollout: the Deployment copies the old template back into <code>spec.template</code>, scales the matching old ReplicaSet back up under the same surge and unavailability rules, and the restored revision gets a new, higher number (it disappears from its old position in the list).</p>
+
+<div class="callout warn">
+  <strong>Rollback does not undo your Git repository</strong>
+  <p><code>kubectl rollout undo</code> changes the live object only. If a GitOps tool or your next <code>kubectl apply</code> pushes the manifest from Git again, the bad version comes straight back. In GitOps setups, roll back by reverting the commit (see module <a href="25-production-gitops.html">25</a>).</p>
+</div>
+
+<h3 id="pause-resume-restart">Pause, resume and restart</h3>
+
+<pre class="shell"><code># Pause: template changes are recorded but not rolled out yet
+kubectl rollout pause deployment/web
+
+# Batch several changes into a single rollout
+kubectl set image deployment/web web=nginx:1.27
+kubectl set resources deployment/web -c web --limits=memory=256Mi
+kubectl set env deployment/web LOG_LEVEL=info
+
+# Resume: one rollout with all three changes
+kubectl rollout resume deployment/web
+
+# Replace every Pod with an identical new one (picks up a changed ConfigMap or Secret, for example)
+kubectl rollout restart deployment/web</code></pre>
+
+<p><code>rollout restart</code> works by writing a <code>kubectl.kubernetes.io/restartedAt</code> timestamp annotation into the Pod template. Because the template changed, a normal rolling update follows, with all its safety limits. That makes it far safer than deleting Pods by hand. Note that a paused Deployment cannot be rolled back; resume it first.</p>
+
+<h3 id="history-limit">revisionHistoryLimit</h3>
+
+<p>Every revision costs an old ReplicaSet object (with zero Pods). <code>revisionHistoryLimit</code> (default 10) caps how many are kept; the oldest are garbage collected. Keep enough to roll back a few releases, but not so many that <code>kubectl get rs</code> becomes noise. Setting it to <code>0</code> removes all history and makes <code>rollout undo</code> impossible.</p>
+
+<h3 id="min-ready-progress">minReadySeconds and progressDeadlineSeconds</h3>
+
+<p><strong><code>minReadySeconds</code></strong> adds a soak time: a new Pod must be Ready continuously for this many seconds before it counts as available, and only then does the rollout continue. It catches apps that pass their first readiness check and crash ten seconds later.</p>
+
+<p><strong><code>progressDeadlineSeconds</code></strong> (default 600) is how long the controller waits without any progress (no new Pod becoming available) before it declares the rollout failed. It does <em>not</em> roll back automatically; it sets a condition that tools and humans can react to.</p>
+
+<h3 id="stalled-rollout">What a stalled rollout looks like</h3>
+
+<p>Suppose you push an image tag that does not exist. With <code>maxUnavailable: 0</code> the old Pods keep serving, one new Pod sits in <code>ImagePullBackOff</code>, and nothing else moves:</p>
+
+<pre class="shell"><code>kubectl set image deployment/web web=nginx:1.27-doesnotexist
+kubectl rollout status deployment/web
+kubectl get pods -l app=web</code></pre>
+
+<pre class="output"><code>Waiting for deployment "web" rollout to finish: 1 out of 4 new replicas have been updated...
+error: deployment "web" exceeded its progress deadline
+
+NAME                   READY   STATUS             RESTARTS   AGE
+web-6f8b9c7d5-2kq8n    1/1     Running            0          9m
+web-6f8b9c7d5-7hx4p    1/1     Running            0          9m
+web-6f8b9c7d5-c9w5z    1/1     Running            0          9m
+web-6f8b9c7d5-m3t6d    1/1     Running            0          9m
+web-7c9d4b8f6-x2v7q    0/1     ImagePullBackOff   0          2m</code></pre>
+
+<pre class="shell"><code># The conditions tell the story
+kubectl describe deployment web | grep -A4 Conditions</code></pre>
+
+<pre class="output"><code>Conditions:
+  Type           Status  Reason
+  ----           ------  ------
+  Available      True    MinimumReplicasAvailable
+  Progressing    False   ProgressDeadlineExceeded</code></pre>
+
+<p>The fix is <code>kubectl rollout undo deployment/web</code>, or a corrected <code>set image</code>. A healthy finished rollout shows <code>Progressing True NewReplicaSetAvailable</code>. Typical causes of a stall: a wrong image or missing pull secret, a readiness probe that never passes, a crash on start, insufficient quota or cluster capacity to create the surge Pod, or an admission policy rejecting the new Pods.</p>
+
+<div class="callout tip">
+  <strong>Let your pipeline decide</strong>
+  <p>Run <code>kubectl rollout status deployment/web --timeout=10m</code> as the last step of a deploy job. It exits non-zero on a deadline or timeout, so the pipeline can alert or run <code>kubectl rollout undo</code> automatically.</p>
+</div>
+
+<h2 id="scaling">Scaling</h2>
+
+<p>Scaling changes <code>spec.replicas</code> only. It does not create a new revision, and it takes effect immediately: the current ReplicaSet gains or loses Pods.</p>
+
+<pre class="shell"><code># Imperatively
+kubectl scale deployment/web --replicas=6
+
+# Only if the current count is what you expect (protects against racing with someone else)
+kubectl scale deployment/web --current-replicas=6 --replicas=8
+
+# Scale to zero: keeps the Deployment and its history, stops all Pods
+kubectl scale deployment/web --replicas=0</code></pre>
+
+<p>Declaratively, change <code>replicas:</code> in the manifest and apply it. If a <a href="16-autoscaling.html">HorizontalPodAutoscaler</a> manages the Deployment, <strong>remove <code>replicas</code> from the manifest</strong>; otherwise every apply resets the count the autoscaler chose.</p>
+
+<h3 id="proportional-scaling">Proportional scaling during a rollout</h3>
+
+<p>What if you scale while a rollout is in progress, and two ReplicaSets both have Pods? The controller spreads the new replicas across all active ReplicaSets <em>in proportion to their current size</em>, with larger ReplicaSets getting more. This avoids putting all new capacity on a version that might be about to fail.</p>
+
+<p>The documentation's example: a Deployment has 10 replicas with <code>maxSurge: 3</code> and <code>maxUnavailable: 2</code>, and a rollout is stuck with 8 old and 5 new Pods. You scale to 15. The 5 extra replicas are split proportionally: 3 go to the old ReplicaSet (8 to 11) and 2 to the new one (5 to 7). When the rollout eventually succeeds, everything moves to the new ReplicaSet as usual.</p>
+
+<h2 id="set-commands">Changing a Deployment imperatively</h2>
+
+<p>The <code>kubectl set</code> commands edit the Pod template for you, and so each one triggers a rollout (unless the Deployment is paused). They are ideal for quick experiments and exams; in production, change the manifest in Git instead so the cluster and the repository never drift apart.</p>
+
+<pre class="shell"><code># Change the image of container "web"
+kubectl set image deployment/web web=nginx:1.27
+
+# Change requests and limits of one container
+kubectl set resources deployment/web -c web --requests=cpu=100m,memory=128Mi --limits=memory=256Mi
+
+# Add, change, list and remove environment variables
+kubectl set env deployment/web LOG_LEVEL=debug FEATURE_X=on
+kubectl set env deployment/web --list
+kubectl set env deployment/web FEATURE_X-
+
+# Import every key of a ConfigMap as environment variables
+kubectl set env deployment/web --from=configmap/web-config
+
+# Open the live object in your editor, or apply a targeted patch
+kubectl edit deployment/web
+kubectl patch deployment/web -p '{"spec":{"template":{"spec":{"terminationGracePeriodSeconds":45}}}}'</code></pre>
+
+<h3 id="selector-immutability">The selector is immutable</h3>
+
+<p>In <code>apps/v1</code>, a Deployment's <code>spec.selector</code> cannot be changed after creation. Changing it would orphan every existing ReplicaSet and Pod at once. If you try, the API server responds:</p>
+
+<pre class="output"><code>The Deployment "web" is invalid: spec.selector: Invalid value: v1.LabelSelector{...}: field is immutable</code></pre>
+
+<p>Plan your selector up front: use a small, stable set such as <code>app.kubernetes.io/name</code> and <code>app.kubernetes.io/instance</code>, never a version label. If you really must change it, use the orphan pattern from <a href="05-objects-namespaces-labels.html">module 05</a>: delete the Deployment with <code>--cascade=orphan</code>, create the new one, wait for its Pods to be Ready, then delete the old ReplicaSet.</p>
+
+<h2 id="release-strategies">Release strategies beyond rolling updates</h2>
+
+<p>A rolling update always mixes old and new versions for a while, and it shifts traffic Pod by Pod rather than by percentage. Two classic patterns give you more control using nothing but Deployments, labels and a Service.</p>
+
+<h3 id="blue-green">Blue/green: switch a Service selector</h3>
+
+<p>Run the old version (<em>blue</em>) and the new version (<em>green</em>) as two complete Deployments side by side. The Service selects only one of them through a <code>version</code> label. When green is verified, you change the Service's selector and all traffic moves at once. Rolling back is the same one-line change in reverse.</p>
+
+<figure class="anim">
+<figcaption class="anim-title">Blue/green: two Deployments, one Service, one selector change</figcaption>
+<svg viewBox="0 0 720 260" role="img" aria-labelledby="bluegreen-title">
+  <title id="bluegreen-title">Traffic moves from the blue Deployment to the green Deployment when the Service selector changes</title>
+  <rect class="k-box" x="20" y="100" width="110" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="75" y="130">users</text>
+  <path class="k-line" d="M130 125 H168" marker-end="url(#k-arrow)"/>
+  <g data-hl="3">
+    <rect class="k-svc" x="170" y="88" width="180" height="74" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="260" y="114">Service web</text>
+    <text class="k-t-mono k-t-c" x="260" y="134">app=web</text>
+    <text class="k-t-mono k-t-c" x="260" y="152" data-text="1:version=blue;3:version=green">version=blue</text>
+  </g>
+  <rect class="k-panel" x="400" y="20" width="300" height="100" rx="10"/>
+  <text class="k-t k-t-b" x="416" y="42">Deployment web-blue (v1)</text>
+  <text class="k-t-sm k-t-e" x="688" y="42" data-text="1:live;3:idle, kept;4:scaled to 0">live</text>
+  <rect class="k-pod" x="420" y="58" width="80" height="46" rx="8" data-cls="1:k-pod;4:k-ghost"/>
+  <text class="k-t k-t-b k-t-c" x="460" y="86">v1</text>
+  <rect class="k-pod" x="510" y="58" width="80" height="46" rx="8" data-cls="1:k-pod;4:k-ghost"/>
+  <text class="k-t k-t-b k-t-c" x="550" y="86">v1</text>
+  <rect class="k-pod" x="600" y="58" width="80" height="46" rx="8" data-cls="1:k-pod;4:k-ghost"/>
+  <text class="k-t k-t-b k-t-c" x="640" y="86">v1</text>
+  <rect class="k-panel" x="400" y="140" width="300" height="100" rx="10" data-cls="1:k-ghost;2:k-panel"/>
+  <text class="k-t k-t-b" x="416" y="162" data-show="2-">Deployment web-green (v2)</text>
+  <text class="k-t-sm k-t-e" x="688" y="162" data-show="2-" data-text="2:testing;3:live">testing</text>
+  <g data-show="2-">
+    <rect class="k-pod-new" x="420" y="178" width="80" height="46" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="460" y="206">v2</text>
+    <rect class="k-pod-new" x="510" y="178" width="80" height="46" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="550" y="206">v2</text>
+    <rect class="k-pod-new" x="600" y="178" width="80" height="46" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="640" y="206">v2</text>
+  </g>
+  <path class="k-line-helm k-flow" d="M350 112 C 375 112, 375 70, 398 70" marker-end="url(#k-arrow-helm)" data-show="-2"/>
+  <path class="k-line-helm k-flow" d="M350 138 C 375 138, 375 190, 398 190" marker-end="url(#k-arrow-helm)" data-show="3-"/>
+</svg>
+<ol class="anim-steps">
+  <li>Blue (v1) serves all traffic. The Service selects <code>app=web,version=blue</code>.</li>
+  <li>You deploy green (v2) as a second, full-size Deployment labelled <code>version=green</code>. It receives no user traffic yet; you test it through <code>kubectl port-forward</code> or a separate preview Service.</li>
+  <li>One patch switches the selector to <code>version=green</code>. All new connections go to v2 at once. Blue is still running, so rolling back is the same patch with <code>version=blue</code>.</li>
+  <li>Once you trust green, scale blue to zero (or delete it). The next release deploys into blue and the roles swap.</li>
+</ol>
+</figure>
+
+<pre class="yaml" data-file="web-bluegreen.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-blue
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: web, version: blue}
+  template:
+    metadata:
+      labels: {app: web, version: blue}
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.26
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-green
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: web, version: green}
+  template:
+    metadata:
+      labels: {app: web, version: green}
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+    version: blue          # the switch
+  ports:
+    - port: 80
+      targetPort: 80</code></pre>
+
+<pre class="shell"><code># Switch all traffic to green
+kubectl patch service web -p '{"spec":{"selector":{"app":"web","version":"green"}}}'
+
+# Confirm which Pods the Service now points at
+kubectl get endpointslices -l kubernetes.io/service-name=web
+
+# Roll back instantly
+kubectl patch service web -p '{"spec":{"selector":{"app":"web","version":"blue"}}}'</code></pre>
+
+<div class="callout warn">
+  <strong>Costs and caveats of blue/green</strong>
+  <p>You run double capacity during the switch. Existing long-lived connections (WebSockets, HTTP keep-alive, gRPC streams) stay on the old Pods until they close, so the switch is not perfectly instant for them. And both versions must work against the same database schema, because you may switch back.</p>
+</div>
+
+<h3 id="canary">Canary: two Deployments behind one Service</h3>
+
+<p>A <strong>canary</strong> sends a small share of real traffic to the new version first. With plain Kubernetes you do it by running two Deployments whose Pods share the label the Service selects on. Because a Service spreads connections roughly evenly across ready endpoints, the share each version gets is roughly its share of Pods.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 245" role="img" aria-labelledby="canary-title canary-desc">
+  <title id="canary-title">Canary release with replica ratios</title>
+  <desc id="canary-desc">A Service selecting app=web sends traffic to nine stable v1 Pods and one canary v2 Pod, so the canary gets about ten percent of requests.</desc>
+  <rect class="k-svc" x="20" y="88" width="180" height="70" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="110" y="116">Service web</text>
+  <text class="k-t-mono k-t-c" x="110" y="138">selector app=web</text>
+  <rect class="k-panel" x="280" y="18" width="420" height="114" rx="10"/>
+  <text class="k-t k-t-b" x="296" y="42">Deployment web-stable: 9 replicas of v1</text>
+  <rect class="k-pod" x="296" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="314" y="80">v1</text>
+  <rect class="k-pod" x="340" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="358" y="80">v1</text>
+  <rect class="k-pod" x="384" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="402" y="80">v1</text>
+  <rect class="k-pod" x="428" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="446" y="80">v1</text>
+  <rect class="k-pod" x="472" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="490" y="80">v1</text>
+  <rect class="k-pod" x="516" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="534" y="80">v1</text>
+  <rect class="k-pod" x="560" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="578" y="80">v1</text>
+  <rect class="k-pod" x="604" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="622" y="80">v1</text>
+  <rect class="k-pod" x="648" y="56" width="36" height="40" rx="6"/>
+  <text class="k-t-sm k-t-c" x="666" y="80">v1</text>
+  <text class="k-t-sm" x="296" y="118">labels app=web, track=stable: gets about 90% of requests</text>
+  <rect class="k-panel" x="280" y="150" width="420" height="80" rx="10"/>
+  <text class="k-t k-t-b" x="296" y="174">Deployment web-canary: 1 replica of v2</text>
+  <rect class="k-pod-new" x="296" y="184" width="36" height="36" rx="6"/>
+  <text class="k-t-sm k-t-c" x="314" y="206">v2</text>
+  <text class="k-t-sm" x="346" y="206">labels app=web, track=canary: gets about 10%</text>
+  <path class="k-line-helm k-flow" d="M200 112 C 240 112, 240 75, 278 75" marker-end="url(#k-arrow-helm)"/>
+  <path class="k-line-helm" d="M200 134 C 240 134, 240 190, 278 190" marker-end="url(#k-arrow-helm)"/>
+</svg>
+<figcaption>The Service selects only <code>app=web</code>, so it does not care which Deployment a Pod belongs to. The <code>track</code> label lets you tell them apart in dashboards and target one with <code>kubectl</code>.</figcaption>
+</figure>
+
+<pre class="shell"><code># Start the canary next to web-stable (same app label, different track label and image)
+kubectl apply -f web-canary.yaml
+
+# Watch errors and latency for the canary only, then promote or abort
+kubectl logs -l app=web,track=canary --prefix -f
+
+# Promote: roll the stable Deployment to the new image, then remove the canary
+kubectl set image deployment/web-stable web=nginx:1.27
+kubectl delete deployment web-canary</code></pre>
+
+<p>This replica-ratio canary is coarse: 10% needs 10 Pods, 1% needs 100, and you cannot route by header or cookie. For precise percentages, use weighted routing in the <a href="10-ingress-gateway.html">Gateway API</a>, where an HTTPRoute splits traffic between two Services regardless of Pod counts:</p>
+
+<pre class="yaml" data-file="web-canary-route.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+spec:
+  parentRefs:
+    - name: public-gateway
+  rules:
+    - backendRefs:
+        - name: web-stable     # a Service selecting track=stable
+          port: 80
+          weight: 95
+        - name: web-canary     # a Service selecting track=canary
+          port: 80
+          weight: 5</code></pre>
+
+<p>To automate the whole loop (shift 5%, check metrics, shift 20%, check, promote or abort), use a <strong>progressive delivery</strong> controller. <a href="https://argoproj.github.io/rollouts/">Argo Rollouts</a> replaces the Deployment with a <code>Rollout</code> resource that supports canary and blue/green steps with metric analysis; <a href="https://flagger.app/">Flagger</a> drives existing Deployments through a service mesh or Gateway. Both are covered briefly in module <a href="25-production-gitops.html">25</a>.</p>
+
+<h2 id="zero-downtime">Zero-downtime checklist</h2>
+
+<p>A rolling update is only as safe as the Pods it rolls. Kubernetes can keep the right number of Pods running, but it cannot know whether your app is ready to serve, or how to finish in-flight requests, unless you tell it. Work through this list for every user-facing Deployment; module <a href="17-health-lifecycle.html">17</a> explains each item in depth.</p>
+
+<ol class="steps">
+  <li><strong>Readiness probe.</strong> Without one, a Pod counts as ready the moment its container starts, and the rollout happily replaces working Pods with ones that are still warming up.</li>
+  <li><strong><code>maxUnavailable: 0</code></strong> (or a small value) and enough cluster headroom for <code>maxSurge</code> Pods.</li>
+  <li><strong>Graceful shutdown.</strong> Handle SIGTERM by finishing in-flight requests, and set <code>terminationGracePeriodSeconds</code> long enough to do so.</li>
+  <li><strong>A short <code>preStop</code> sleep</strong> (for example 5 to 10 seconds) so load balancers and kube-proxy stop sending traffic before the app begins to shut down.</li>
+  <li><strong><code>minReadySeconds</code></strong> to catch Pods that crash shortly after becoming ready.</li>
+  <li><strong>A PodDisruptionBudget</strong> so node drains and cluster upgrades never take down too many replicas at once.</li>
+  <li><strong>At least two replicas, spread across nodes</strong> with topology spread constraints (module <a href="15-scheduling.html">15</a>).</li>
+  <li><strong>Backward-compatible changes.</strong> Old and new versions run side by side during a rollout, so database and API changes must work with both.</li>
+</ol>
+
+<pre class="yaml" data-file="zero-downtime-snippet.yaml"><code>spec:
+  minReadySeconds: 10
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    spec:
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: web
+          image: nginx:1.27
+          readinessProbe:
+            httpGet: {path: /, port: 80}
+            periodSeconds: 5
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10       # built-in sleep action; on older clusters use exec: ["sleep", "10"]</code></pre>
+
+<div class="callout tip">
+  <strong>The preStop sleep action</strong>
+  <p>The native <code>sleep</code> lifecycle action avoids needing a <code>sleep</code> binary in the image. It is available in recent Kubernetes releases; check <code>kubectl explain deployment.spec.template.spec.containers.lifecycle.preStop</code> on your cluster. If <code>sleep</code> is not listed, use <code>exec: {command: ["sleep", "10"]}</code> instead.</p>
+</div>
+
+<section class="lab">
+  <h2 id="lab">Lab: roll out, break, roll back, switch</h2>
+  <p class="lab-goal">Goal: perform a rolling update and watch ReplicaSets trade replicas, trigger and diagnose a stalled rollout, undo it, then do a blue/green switch. Any practice cluster works (kind, minikube, k3s, Docker Desktop; see <a href="03-cluster-setup.html">module 03</a>).</p>
+  <ol class="steps">
+    <li>
+      <p>Save this as <code>lab-web.yaml</code> and apply it. The short progress deadline makes the failure step quick.</p>
+<pre class="yaml" data-file="lab-web.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  annotations:
+    kubernetes.io/change-cause: "v1: nginx 1.26"
+spec:
+  replicas: 4
+  minReadySeconds: 3
+  progressDeadlineSeconds: 60
+  selector:
+    matchLabels: {app: web}
+  strategy:
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.26
+          readinessProbe:
+            httpGet: {path: /, port: 80}
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector: {app: web}
+  ports:
+    - port: 80</code></pre>
+<pre class="shell"><code>kubectl apply -f lab-web.yaml
+kubectl rollout status deployment/web
+# Ask the Service which nginx version answers (look for the Server header)
+kubectl run probe --rm -it --image=busybox:1.36 --restart=Never -- sh -c 'wget -S -O /dev/null http://web 2&gt;&amp;1 | grep Server'</code></pre>
+      <p>You should see <code>Server: nginx/1.26.x</code>.</p>
+    </li>
+    <li>
+      <p>In a second terminal, watch the ReplicaSets:</p>
+<pre class="shell"><code>kubectl get rs -l app=web --watch</code></pre>
+    </li>
+    <li>
+      <p>Roll out version 2 and follow it. In the watch terminal, the new ReplicaSet climbs 1, 2, 3, 4 while the old one drops 3, 2, 1, 0.</p>
+<pre class="shell"><code>kubectl set image deployment/web web=nginx:1.27
+kubectl annotate deployment/web kubernetes.io/change-cause="v2: nginx 1.27" --overwrite
+kubectl rollout status deployment/web
+kubectl rollout history deployment/web
+kubectl run probe --rm -it --image=busybox:1.36 --restart=Never -- sh -c 'wget -S -O /dev/null http://web 2&gt;&amp;1 | grep Server'</code></pre>
+    </li>
+    <li>
+      <p>Now roll out an image that does not exist and watch the rollout stall. After about 60 seconds <code>rollout status</code> gives up with an error.</p>
+<pre class="shell"><code>kubectl set image deployment/web web=nginx:1.27-doesnotexist
+kubectl annotate deployment/web kubernetes.io/change-cause="v3: broken tag" --overwrite
+kubectl rollout status deployment/web
+# One new Pod is stuck; the four v2 Pods still serve traffic
+kubectl get pods -l app=web
+kubectl get deployment web -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'</code></pre>
+      <p>You should see <code>Progressing=False (ProgressDeadlineExceeded)</code> while <code>Available=True</code>: users were never affected because <code>maxUnavailable</code> is 0.</p>
+    </li>
+    <li>
+      <p>Roll back and confirm the history:</p>
+<pre class="shell"><code>kubectl rollout undo deployment/web
+kubectl rollout status deployment/web
+# Revision 2 has become revision 4
+kubectl rollout history deployment/web</code></pre>
+    </li>
+    <li>
+      <p>Blue/green. Apply the two Deployments and Service from <code>web-bluegreen.yaml</code> above, but first delete the lab Deployment and Service, which use the same names:</p>
+<pre class="shell"><code>kubectl delete -f lab-web.yaml
+kubectl apply -f web-bluegreen.yaml
+kubectl rollout status deployment/web-blue
+kubectl rollout status deployment/web-green
+kubectl run probe --rm -it --image=busybox:1.36 --restart=Never -- sh -c 'wget -S -O /dev/null http://web 2&gt;&amp;1 | grep Server'
+# Switch to green and check again: the version changes in one step
+kubectl patch service web -p '{"spec":{"selector":{"app":"web","version":"green"}}}'
+kubectl run probe --rm -it --image=busybox:1.36 --restart=Never -- sh -c 'wget -S -O /dev/null http://web 2&gt;&amp;1 | grep Server'</code></pre>
+    </li>
+    <li>
+      <p>Clean up:</p>
+<pre class="shell"><code>kubectl delete -f web-bluegreen.yaml</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl create deployment web --image=nginx:1.27 --replicas=3</code></td><td>Create a Deployment imperatively.</td></tr>
+    <tr><td><code>kubectl create deployment web --image=nginx:1.27 --dry-run=client -o yaml</code></td><td>Generate a Deployment manifest.</td></tr>
+    <tr><td><code>kubectl get deploy,rs,pods -l app=web</code></td><td>See all three layers at once.</td></tr>
+    <tr><td><code>kubectl describe deployment web</code></td><td>Strategy, conditions, ReplicaSets and events.</td></tr>
+    <tr><td><code>kubectl set image deployment/web web=nginx:1.27</code></td><td>Change a container image (starts a rollout).</td></tr>
+    <tr><td><code>kubectl set resources deployment/web -c web --limits=memory=256Mi</code></td><td>Change requests or limits.</td></tr>
+    <tr><td><code>kubectl set env deployment/web LOG_LEVEL=debug</code></td><td>Add or change an environment variable.</td></tr>
+    <tr><td><code>kubectl annotate deployment/web kubernetes.io/change-cause="..." --overwrite</code></td><td>Record why a revision was made.</td></tr>
+    <tr><td><code>kubectl rollout status deployment/web --timeout=5m</code></td><td>Wait for a rollout; non-zero exit on failure.</td></tr>
+    <tr><td><code>kubectl rollout history deployment/web</code></td><td>List revisions.</td></tr>
+    <tr><td><code>kubectl rollout history deployment/web --revision=2</code></td><td>Show the template of one revision.</td></tr>
+    <tr><td><code>kubectl rollout undo deployment/web</code></td><td>Roll back to the previous revision.</td></tr>
+    <tr><td><code>kubectl rollout undo deployment/web --to-revision=1</code></td><td>Roll back to a specific revision.</td></tr>
+    <tr><td><code>kubectl rollout pause deployment/web</code></td><td>Stop rolling out template changes.</td></tr>
+    <tr><td><code>kubectl rollout resume deployment/web</code></td><td>Roll out everything changed while paused.</td></tr>
+    <tr><td><code>kubectl rollout restart deployment/web</code></td><td>Replace all Pods with a rolling update.</td></tr>
+    <tr><td><code>kubectl scale deployment/web --replicas=6</code></td><td>Change the replica count.</td></tr>
+    <tr><td><code>kubectl get rs -l app=web --watch</code></td><td>Watch ReplicaSets during a rollout.</td></tr>
+    <tr><td><code>kubectl patch service web -p '{"spec":{"selector":{"app":"web","version":"green"}}}'</code></td><td>Blue/green switch by changing a Service selector.</td></tr>
+    <tr><td><code>kubectl get endpointslices -l kubernetes.io/service-name=web</code></td><td>See which Pods a Service currently targets.</td></tr>
+    <tr><td><code>kubectl delete deployment web --cascade=orphan</code></td><td>Remove a Deployment but keep its Pods (to change the selector).</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>You change <code>replicas</code> from 3 to 5 and apply. Does <code>kubectl rollout history</code> show a new revision?</summary>
+  <p>No. Only changes to <code>spec.template</code> create a new ReplicaSet and revision. Scaling just changes the replica count of the current ReplicaSet.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Deployment has 10 replicas with the default strategy. During a rollout, what is the most Pods that can exist, and the fewest that must be available?</summary>
+  <p>Defaults are 25% each. maxSurge rounds up: 2.5 becomes 3, so at most 13 Pods. maxUnavailable rounds down: 2.5 becomes 2, so at least 8 must be available.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your rollout shows <code>Progressing False ProgressDeadlineExceeded</code>. Has Kubernetes rolled back for you?</summary>
+  <p>No. The deadline only marks the rollout as failed through a condition (and makes <code>kubectl rollout status</code> exit non-zero). The new ReplicaSet stays as it is until you run <code>kubectl rollout undo</code> or push a fix. Automatic rollback needs your pipeline or a tool such as Argo Rollouts.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why would you choose <code>Recreate</code> over <code>RollingUpdate</code>, given that it causes downtime?</summary>
+  <p>When two versions must never run at the same time: the Pod mounts a ReadWriteOnce volume that cannot attach to two Pods, or old and new code are incompatible with the same data or schema. Recreate guarantees all old Pods are gone before new ones start.</p>
+</details>
+
+<details class="quiz">
+  <summary>You updated a ConfigMap that your Deployment reads as environment variables, but the Pods still see the old values. What is the safest way to pick up the change?</summary>
+  <p><code>kubectl rollout restart deployment/web</code>. Environment variables are read only when a container starts, and restart triggers a normal rolling update with your surge and availability limits, unlike deleting Pods by hand.</p>
+</details>
+
+<details class="quiz">
+  <summary>In a replica-based canary you want to send 2% of traffic to the new version. What is the problem, and what is the alternative?</summary>
+  <p>With plain Services, traffic share follows Pod count, so 2% needs at least 50 Pods (49 stable, 1 canary). Use weighted routing in a Gateway API HTTPRoute (or a service mesh), or a progressive delivery tool such as Argo Rollouts or Flagger, to set percentages independently of replica counts.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>A ReplicaSet keeps N matching Pods running but cannot upgrade them; a Deployment adds versioned rollouts by managing one ReplicaSet per Pod template.</li>
+  <li>Only changes to the Pod template start a rollout. Scaling never creates a revision.</li>
+  <li><code>maxSurge</code> controls speed and extra capacity; <code>maxUnavailable</code> controls how much capacity you may lose. <code>1</code> and <code>0</code> is the safe production choice.</li>
+  <li><code>rollout status</code>, <code>history</code>, <code>undo</code>, <code>pause</code>, <code>resume</code> and <code>restart</code> are your release toolkit; record <code>kubernetes.io/change-cause</code> for readable history.</li>
+  <li><code>progressDeadlineSeconds</code> marks stalled rollouts as failed but never rolls back by itself.</li>
+  <li>The selector is immutable: keep it small and never include a version.</li>
+  <li>Blue/green switches a Service selector; canaries mix Deployments behind one Service, or use Gateway API weights and progressive delivery tools for precision.</li>
+  <li>Zero downtime needs readiness probes, graceful shutdown, a preStop delay and PodDisruptionBudgets, not just a rolling strategy.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>

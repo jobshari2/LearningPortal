@@ -1,0 +1,1148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Services and cluster networking | Kubernetes | Field Guide</title>
+<meta name="description" content="The Kubernetes network model, CNI plugins, Services of every type, EndpointSlices, kube-proxy modes, traffic policies and cluster DNS with CoreDNS, with the commands to inspect and debug each one.">
+<script>try{var t=localStorage.getItem('k8sfg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Saira+Condensed:wght@600;700;800&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body data-root=".." data-page="module" data-module="services">
+<main id="content">
+<article class="doc">
+
+<header class="plate">
+  <p class="plate-num">09</p>
+  <h1>Services and cluster networking</h1>
+  <p class="plate-lede">How every Pod gets an address, how a Service turns a moving set of Pods into one stable name and IP, and how kube-proxy and CoreDNS make that work on every node.</p>
+</header>
+
+<p class="lede">Pods come and go all the time, and each new Pod gets a new IP address. Services are the piece that makes this bearable: a stable virtual IP and DNS name in front of whatever Pods currently match a label selector. Almost every networking problem you will debug in Kubernetes is really a question about one of the layers in this module, so it pays to know what each layer does and how to look inside it.</p>
+
+<h2 id="network-model">The Kubernetes network model</h2>
+
+<p>Kubernetes does not ship a network implementation. Instead it defines a small set of rules that any network plugin must satisfy, and leaves the "how" to the plugin. The rules are short:</p>
+
+<ol>
+  <li><strong>Every Pod gets its own IP address.</strong> Containers in the Pod share it (see <a href="06-pods.html">Pods</a>). You never map container ports to host ports to avoid clashes, the way you would with plain Docker.</li>
+  <li><strong>Pods can reach every other Pod directly, on any node, without NAT.</strong> The source IP a Pod sees on an incoming connection is the real IP of the Pod that opened it.</li>
+  <li><strong>Agents on a node (the kubelet, system daemons) can reach every Pod on that node.</strong> This is how health probes work.</li>
+</ol>
+
+<p>The result is a flat network that behaves like one big LAN of Pods. It is simple for applications: a Pod is just a host with an IP. The complexity moves into the plugin that builds the network, and into Services, which add stable addresses on top.</p>
+
+<p>Three separate address ranges exist in a typical cluster. Keep them apart in your head, because errors often come from confusing them:</p>
+
+<table>
+  <thead><tr><th>Range</th><th>Example (kind defaults)</th><th>Who assigns it</th><th>Where it lives</th></tr></thead>
+  <tbody>
+    <tr><td>Node IPs</td><td><code>172.18.0.0/16</code></td><td>Your infrastructure (cloud VPC, DHCP, Docker network for kind)</td><td>Real network interfaces on machines</td></tr>
+    <tr><td>Pod CIDR</td><td><code>10.244.0.0/16</code>, split into one <code>/24</code> per node</td><td>Controller manager (node <code>podCIDR</code>) and the CNI plugin's IPAM</td><td>veth interfaces inside each Pod's network namespace</td></tr>
+    <tr><td>Service CIDR</td><td><code>10.96.0.0/16</code></td><td>The API server, when a Service is created</td><td>Nowhere: virtual IPs that exist only as rules on each node</td></tr>
+  </tbody>
+</table>
+
+<h3 id="cni">What a CNI plugin does</h3>
+
+<p>When the kubelet starts a Pod, the container runtime creates a new network namespace and calls the <strong>Container Network Interface (CNI)</strong> plugin configured on that node (the config lives in <code>/etc/cni/net.d/</code>, the binaries in <code>/opt/cni/bin/</code>). The plugin:</p>
+
+<ul>
+  <li>creates a virtual ethernet pair (<code>veth</code>): one end becomes <code>eth0</code> inside the Pod, the other stays on the node;</li>
+  <li>allocates an IP for the Pod from the node's range (IPAM) and configures it, plus a default route;</li>
+  <li>connects the node end to the node's networking, through a bridge, plain routes, or eBPF programs;</li>
+  <li>makes sure Pods on <em>other</em> nodes are reachable, which is where plugins differ most;</li>
+  <li>optionally enforces <a href="11-network-policies.html">NetworkPolicies</a>, encrypts traffic, or replaces kube-proxy.</li>
+</ul>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="svc-p2p-title svc-p2p-desc">
+  <title id="svc-p2p-title">Pod-to-Pod traffic across two nodes</title>
+  <desc id="svc-p2p-desc">Two nodes, worker-1 with Pod CIDR 10.244.1.0/24 and worker-2 with 10.244.2.0/24. A packet from Pod frontend at 10.244.1.5 leaves through its veth pair, the node bridge and eth0, crosses the node network either through a VXLAN overlay or plain routes, and arrives at Pod api-2 at 10.244.2.9 with its source address unchanged.</desc>
+  <rect class="k-node" x="10" y="10" width="340" height="226" rx="10"/>
+  <text class="k-t-sm k-t-b" x="26" y="32">Node worker-1</text>
+  <text class="k-t-sm k-t-mono" x="336" y="32" text-anchor="end">podCIDR 10.244.1.0/24</text>
+  <rect class="k-pod" x="30" y="48" width="140" height="58" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="100" y="73">frontend</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="100" y="93">10.244.1.5</text>
+  <rect class="k-pod" x="190" y="48" width="140" height="58" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="260" y="73">api-1</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="260" y="93">10.244.1.6</text>
+  <path class="k-line" d="M100 106 V140"/>
+  <path class="k-line" d="M260 106 V140"/>
+  <text class="k-t-sm" x="108" y="127">veth pair</text>
+  <rect class="k-box" x="30" y="140" width="300" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="180" y="162">cni0 bridge + routes</text>
+  <path class="k-line" d="M180 176 V194"/>
+  <rect class="k-box" x="110" y="194" width="140" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="180" y="213">eth0 172.18.0.3</text>
+
+  <rect class="k-node" x="370" y="10" width="340" height="226" rx="10"/>
+  <text class="k-t-sm k-t-b" x="386" y="32">Node worker-2</text>
+  <text class="k-t-sm k-t-mono" x="696" y="32" text-anchor="end">podCIDR 10.244.2.0/24</text>
+  <rect class="k-pod" x="390" y="48" width="140" height="58" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="460" y="73">api-2</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="460" y="93">10.244.2.9</text>
+  <rect class="k-pod" x="550" y="48" width="140" height="58" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="620" y="73">db-0</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="620" y="93">10.244.2.4</text>
+  <path class="k-line" d="M460 106 V140"/>
+  <path class="k-line" d="M620 106 V140"/>
+  <rect class="k-box" x="390" y="140" width="300" height="36" rx="8"/>
+  <text class="k-t-sm k-t-c" x="540" y="162">cni0 bridge + routes</text>
+  <path class="k-line" d="M540 176 V194"/>
+  <rect class="k-box" x="470" y="194" width="140" height="30" rx="6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="540" y="213">eth0 172.18.0.4</text>
+
+  <path class="k-line-helm" d="M180 224 V262 H540 V224"/>
+  <text class="k-t-sm k-t-c" x="360" y="254">node network: VXLAN overlay or plain routes</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="360" y="284">src 10.244.1.5 dst 10.244.2.9 (no NAT)</text>
+  <circle class="k-dot-helm" r="5">
+    <animateMotion dur="3.4s" repeatCount="indefinite" path="M100 106 V158 H180 V262 H540 V158 H460 V106"/>
+  </circle>
+</svg>
+<figcaption>A packet from <code>frontend</code> to <code>api-2</code> leaves its Pod through the veth pair, is routed by the node towards the node that owns <code>10.244.2.0/24</code>, and arrives with its original source IP. Whether it travels wrapped in a tunnel or as a plain routed packet is the CNI plugin's choice.</figcaption>
+</figure>
+
+<h3 id="overlay-vs-routed">Overlay versus routed networking</h3>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>Overlay (encapsulation)</h4>
+    <p>The node wraps each Pod packet inside another packet addressed to the destination node, usually VXLAN (UDP 4789) or Geneve. The underlying network only sees node-to-node traffic, so it works on almost any network, including clouds that drop unknown source IPs. The cost is a smaller effective MTU (about 50 bytes of headers) and a little CPU.</p>
+  </div>
+  <div class="panel">
+    <h4>Routed (native, no encapsulation)</h4>
+    <p>Pod packets travel unmodified, and the network knows which node owns which Pod CIDR: through BGP (Calico), static routes, or the cloud's own routing (AWS VPC CNI, Azure CNI give Pods real VPC addresses). Faster and easier to inspect with tcpdump, but the underlying network must cooperate.</p>
+  </div>
+</div>
+
+<table>
+  <thead><tr><th>Plugin</th><th>Data path</th><th>Notable for</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Flannel</strong></td><td>VXLAN overlay by default (host-gw routing optional)</td><td>Simplest option; no NetworkPolicy enforcement on its own.</td></tr>
+    <tr><td><strong>Calico</strong></td><td>Routed with BGP, or IP-in-IP / VXLAN overlay; iptables, nftables or eBPF data plane</td><td>Mature NetworkPolicy plus its own richer policy CRDs.</td></tr>
+    <tr><td><strong>Cilium</strong></td><td>eBPF data plane; overlay (VXLAN/Geneve) or native routing</td><td>Can replace kube-proxy entirely, L7 and DNS-aware policy, Hubble flow visibility.</td></tr>
+    <tr><td><strong>kindnet</strong></td><td>Simple routes between kind nodes</td><td>kind's default CNI; fine for learning.</td></tr>
+    <tr><td><strong>Cloud CNIs</strong></td><td>Pods get real VPC IPs (AWS VPC CNI, Azure CNI, GKE)</td><td>No overlay; Pod IP count limited by subnet and instance type.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Pod IPs and the node each Pod runs on
+kubectl get pods -A -o wide
+
+# The Pod CIDR assigned to each node (empty if your CNI does its own IPAM)
+kubectl get nodes -o custom-columns=NAME:.metadata.name,PODCIDR:.spec.podCIDR
+
+# Which CNI is installed: look in kube-system for its DaemonSet
+kubectl get daemonsets -n kube-system
+
+# On a kind cluster, peek at the CNI config inside a node container
+docker exec kind-worker ls /etc/cni/net.d/
+docker exec kind-worker ip route</code></pre>
+
+<pre class="output"><code>default via 172.18.0.1 dev eth0
+10.244.0.0/24 via 172.18.0.2 dev eth0
+10.244.2.0/24 via 172.18.0.4 dev eth0
+10.244.1.2 dev vethc3a1b2f4 scope host
+10.244.1.5 dev veth9d02e1aa scope host</code></pre>
+
+<p>That output is kindnet's routed model in a nutshell: every other node's Pod range is reachable via that node's IP, and each local Pod has a host route to its veth.</p>
+
+<div class="callout warn">
+  <strong>Pod CIDR overlaps break everything quietly</strong>
+  <p>If the Pod or Service CIDR overlaps your office VPN, VPC or Docker network, some destinations become unreachable from Pods with no clear error. Choose ranges when you create the cluster; changing them later is a rebuild in most setups.</p>
+</div>
+
+<h2 id="why-services">Why Services exist</h2>
+
+<p>Pod-to-Pod networking is not enough to build applications. Pods are disposable: a rollout replaces all of them, a node failure moves them, scaling adds and removes them, and every new Pod has a new IP. Clients would have to track a list of IPs, notice when Pods become unhealthy, and balance load between them.</p>
+
+<p>A <strong>Service</strong> solves this with three things:</p>
+
+<dl class="terms">
+  <dt>A stable virtual IP (the ClusterIP)</dt>
+  <dd>Allocated once from the Service CIDR and kept for the life of the Service, no matter how often its Pods change.</dd>
+  <dt>A stable DNS name</dt>
+  <dd><code>web.shop.svc.cluster.local</code>, served by CoreDNS, which resolves to that virtual IP.</dd>
+  <dt>Load balancing over healthy Pods</dt>
+  <dd>Traffic to the virtual IP is spread across the Pods that match the Service's label selector <em>and</em> are Ready.</dd>
+</dl>
+
+<h2 id="service-anatomy">Anatomy of a Service</h2>
+
+<p>Here is a Deployment and the Service in front of it. The only link between them is the label <code>app: web</code>: the Service does not know or care about the Deployment.</p>
+
+<pre class="yaml" data-file="web.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web                 # the Service selects Pods by this label
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - name: http         # a named port the Service can refer to
+              containerPort: 80
+          readinessProbe:        # only Ready Pods receive Service traffic
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+spec:
+  type: ClusterIP                # the default; can be omitted
+  selector:
+    app: web                     # every Ready Pod with this label is a backend
+  ports:
+    - name: http                 # required once a Service has more than one port
+      protocol: TCP              # TCP (default), UDP or SCTP
+      port: 80                   # the port clients connect to on the Service IP
+      targetPort: http           # the Pod port: a number or a containerPort name</code></pre>
+
+<table>
+  <thead><tr><th>Field</th><th>Meaning</th><th>Gotcha</th></tr></thead>
+  <tbody>
+    <tr><td><code>selector</code></td><td>Labels that pick backend Pods in the <em>same namespace</em>.</td><td>A typo here gives a Service with zero endpoints and no error. Services cannot select Pods in other namespaces.</td></tr>
+    <tr><td><code>port</code></td><td>Port exposed on the ClusterIP.</td><td>Clients use this one, not the container port.</td></tr>
+    <tr><td><code>targetPort</code></td><td>Port on the Pod that receives traffic. Defaults to the value of <code>port</code>.</td><td>A wrong targetPort gives "connection refused" even though endpoints exist.</td></tr>
+    <tr><td><code>protocol</code></td><td><code>TCP</code>, <code>UDP</code> or <code>SCTP</code>.</td><td>DNS needs both TCP and UDP, so declare two ports with the same number.</td></tr>
+    <tr><td><code>ports[].name</code></td><td>Identifies the port in EndpointSlices and DNS SRV records.</td><td>Mandatory when there is more than one port.</td></tr>
+    <tr><td><code>nodePort</code></td><td>For NodePort and LoadBalancer types: the port opened on every node.</td><td>Must be in the node port range, 30000 to 32767 by default.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="named-ports">Why named target ports are worth it</h3>
+
+<p>With <code>targetPort: http</code>, each Pod is asked "which port do you call <code>http</code>?". That lets you change the container port in a new release (say from 80 to 8080) without touching the Service, and even run old and new Pods side by side during a rollout with different numbers behind the same name.</p>
+
+<pre class="shell"><code>kubectl create namespace shop
+kubectl apply -f web.yaml
+
+# The Service, its ClusterIP and its ports
+kubectl get svc -n shop web
+
+# Selector, ports and the current endpoints in one view
+kubectl describe svc -n shop web</code></pre>
+
+<pre class="output"><code>NAME   TYPE        CLUSTER-IP    EXTERNAL-IP   PORT(S)   AGE
+web    ClusterIP   10.96.12.40   &lt;none&gt;        80/TCP    8s</code></pre>
+
+<h2 id="endpointslices">EndpointSlices: the live list of backends</h2>
+
+<p>A Service object only describes <em>what</em> to select. The actual list of Pod IPs lives in <strong>EndpointSlice</strong> objects (API group <code>discovery.k8s.io/v1</code>). The EndpointSlice controller in kube-controller-manager watches Services and Pods, and for every Service with a selector it keeps one or more slices up to date. kube-proxy on every node and CoreDNS watch these slices; they never look at Pods directly.</p>
+
+<p>Each slice holds up to 100 endpoints by default, so a Service with 250 Pods has at least three slices. Splitting the list this way means a single Pod change rewrites one small object instead of one huge one, which mattered a lot for big clusters with the older <code>Endpoints</code> API.</p>
+
+<pre class="shell"><code># EndpointSlices are labelled with the name of their Service
+kubectl get endpointslices -n shop -l kubernetes.io/service-name=web
+
+# Full detail, including the readiness conditions of each endpoint
+kubectl get endpointslices -n shop -l kubernetes.io/service-name=web -o yaml</code></pre>
+
+<pre class="output"><code>NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
+web-7xk2p   IPv4          80      10.244.1.8,10.244.2.7,10.244.3.4   2m</code></pre>
+
+<pre class="yaml" data-file="endpointslice (as stored)"><code>apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: web-7xk2p
+  namespace: shop
+  labels:
+    kubernetes.io/service-name: web
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+addressType: IPv4
+ports:
+  - name: http
+    port: 80
+    protocol: TCP
+endpoints:
+  - addresses: ["10.244.2.7"]
+    conditions:
+      ready: true          # passes readiness and is not terminating
+      serving: true        # passes readiness (even while terminating)
+      terminating: false
+    nodeName: kind-worker2
+    targetRef:
+      kind: Pod
+      name: web-5d8f9c7b6-kq2mx
+      namespace: shop</code></pre>
+
+<h3 id="readiness-and-endpoints">How readiness moves Pods in and out</h3>
+
+<p>The <code>ready</code> condition is what load balancing follows. A Pod whose readiness probe fails stays in the slice, but with <code>ready: false</code>, and kube-proxy stops sending it new connections. When it passes again, it is back within a second or two. When a Pod is deleted it becomes <code>terminating: true</code> and <code>ready: false</code> immediately, so new connections stop going to it while it shuts down gracefully.</p>
+
+<ul>
+  <li><code>kubectl describe svc</code> lists only ready addresses under <code>Endpoints</code>. An empty list means either the selector matches nothing or no matching Pod is Ready.</li>
+  <li><code>serving</code> and <code>terminating</code> let proxies use terminating-but-still-healthy Pods as a last resort when no ready Pod is left, which smooths rolling updates with <code>externalTrafficPolicy: Local</code>.</li>
+  <li>Set <code>spec.publishNotReadyAddresses: true</code> on a Service when Pods must find each other before they are Ready, for example a database cluster bootstrapping its members through a headless Service.</li>
+</ul>
+
+<div class="callout">
+  <strong>The Endpoints API is on its way out</strong>
+  <p>Before EndpointSlices, the same data lived in a single <code>Endpoints</code> object per Service. It still exists and is still mirrored for compatibility, but the <code>v1 Endpoints</code> API is deprecated from Kubernetes v1.33 and kubectl prints a warning when you use it. Read and write EndpointSlices in new tooling.</p>
+</div>
+
+<h2 id="how-clusterip-works">How a ClusterIP actually works</h2>
+
+<p>Nothing listens on a ClusterIP. There is no process, no interface, no proxy you can find with <code>ps</code>. Instead, <strong>kube-proxy</strong> runs on every node (usually as a DaemonSet), watches Services and EndpointSlices, and programs the node's kernel so that packets sent to <code>ClusterIP:port</code> are rewritten to a real Pod IP and port as they leave the sending Pod. The rewrite (DNAT) happens on the client's node, so the Service is effectively implemented in a distributed way, on every node, all the time.</p>
+
+<figure class="anim" data-autoplay data-interval="3200">
+<figcaption class="anim-title">A request to a ClusterIP, load-balanced by kube-proxy's rules</figcaption>
+<svg viewBox="0 0 720 300" role="img" aria-labelledby="svc-clusterip-title">
+  <title id="svc-clusterip-title">A client Pod connects to Service web at 10.96.12.40; node rules pick one of three backend Pods and rewrite the destination</title>
+  <rect class="k-pod" x="20" y="120" width="140" height="64" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="90" y="147">Pod client</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="90" y="167">10.244.1.5</text>
+
+  <g data-hl="1">
+    <rect class="k-svc" x="220" y="20" width="200" height="56" rx="10" data-cls="1:k-svc;2:k-ghost"/>
+    <text class="k-t k-t-b k-t-c" x="320" y="44">Service web</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="320" y="64">ClusterIP 10.96.12.40:80</text>
+  </g>
+  <text class="k-t-sm k-t-c" x="320" y="96" data-show="2-">virtual: no process listens here</text>
+
+  <g data-hl="2-4">
+    <rect class="k-box" x="220" y="110" width="200" height="90" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="320" y="134">kube-proxy rules</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="320" y="155">KUBE-SVC-WEB</text>
+    <text class="k-t-sm k-t-c" x="320" y="177" data-text="1:waiting for packets;2:match 10.96.12.40:80;3:pick at random, 1/3 each;4:DNAT to web-b;5:conntrack reverses NAT;6:new connection: web-c">waiting for packets</text>
+  </g>
+
+  <g data-hl="4-5">
+    <rect class="k-pod" x="540" y="20" width="160" height="56" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="620" y="44">web-a</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="620" y="64">10.244.1.8:8080</text>
+  </g>
+  <g data-hl="4-5">
+    <rect class="k-pod" x="540" y="112" width="160" height="56" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="620" y="136">web-b</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="620" y="156">10.244.2.7:8080</text>
+  </g>
+  <g data-hl="6">
+    <rect class="k-pod" x="540" y="204" width="160" height="56" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="620" y="228">web-c</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="620" y="248">10.244.3.4:8080</text>
+  </g>
+
+  <path class="k-line-helm k-dash" d="M160 136 C 190 136, 190 48, 218 48" marker-end="url(#k-arrow-helm)" data-show="1"/>
+  <path class="k-line-helm" d="M160 156 H218" marker-end="url(#k-arrow-helm)" data-show="2-4,6"/>
+  <g data-show="3">
+    <path class="k-line k-dash" d="M420 150 L538 50" marker-end="url(#k-arrow)"/>
+    <path class="k-line k-dash" d="M420 150 L538 140" marker-end="url(#k-arrow)"/>
+    <path class="k-line k-dash" d="M420 150 L538 230" marker-end="url(#k-arrow)"/>
+  </g>
+  <path class="k-line-ok k-flow" d="M420 150 L538 140" marker-end="url(#k-arrow-ok)" data-show="4"/>
+  <path class="k-line-ok k-flow" d="M538 160 C 480 240, 200 240, 162 178" marker-end="url(#k-arrow-ok)" data-show="5"/>
+  <path class="k-line-ok k-flow" d="M420 160 L538 230" marker-end="url(#k-arrow-ok)" data-show="6"/>
+
+  <rect class="k-box" x="20" y="252" width="500" height="38" rx="8"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="270" y="276" data-text="1:src 10.244.1.5:43122  dst 10.96.12.40:80;4:src 10.244.1.5:43122  dst 10.244.2.7:8080;5:reply src 10.96.12.40:80  dst 10.244.1.5:43122;6:new conn dst 10.96.12.40:80 -&gt; 10.244.3.4:8080">src 10.244.1.5:43122  dst 10.96.12.40:80</text>
+</svg>
+<ol class="anim-steps">
+  <li>The client resolves <code>web</code> through DNS and gets the ClusterIP <code>10.96.12.40</code>. It opens a TCP connection to <code>10.96.12.40:80</code>, exactly as if it were a real host.</li>
+  <li>The packet never travels to a "Service". As it leaves the client's Pod it passes through the node's netfilter hooks, where kube-proxy has installed a rule matching <code>10.96.12.40:80</code>. The ClusterIP is purely virtual.</li>
+  <li>The Service chain lists every <em>ready</em> endpoint from the EndpointSlices. In iptables mode a chain of random-probability rules picks one, giving each backend an equal share.</li>
+  <li>The chosen rule rewrites the destination (DNAT) to <code>10.244.2.7:8080</code>, the Pod's real IP and <code>targetPort</code>. From here on it is ordinary Pod-to-Pod routing through the CNI.</li>
+  <li>The kernel's connection tracking table remembers the translation, so the reply from <code>web-b</code> is rewritten back to come from <code>10.96.12.40:80</code>. The client never sees the Pod IP. All packets of this connection keep going to <code>web-b</code>.</li>
+  <li>Balancing happens per <em>connection</em>, not per request. A new connection gets a fresh random choice and may land on <code>web-c</code>. Long-lived connections (HTTP keep-alive, gRPC) stick to one Pod, which is why gRPC often needs client-side or L7 balancing.</li>
+</ol>
+</figure>
+
+<div class="callout tip">
+  <strong>You cannot ping a ClusterIP</strong>
+  <p>The rules only match the Service's protocol and ports, so ICMP to a ClusterIP gets no answer (in iptables mode) even when the Service works perfectly. Test Services with <code>curl</code>, <code>nc</code> or <code>wget</code> against the real port.</p>
+</div>
+
+<h2 id="service-types">Service types</h2>
+
+<p>The <code>type</code> field decides <em>who</em> can reach the Service. The types build on each other: a NodePort Service also has a ClusterIP, and a LoadBalancer Service also has a NodePort and a ClusterIP.</p>
+
+<figure class="fig framed">
+<svg viewBox="0 0 720 320" role="img" aria-labelledby="svc-types-title svc-types-desc">
+  <title id="svc-types-title">Service types as nested layers</title>
+  <desc id="svc-types-desc">An external client reaches a cloud load balancer, which forwards to a NodePort open on every node, which forwards to the ClusterIP, which balances across three Pods. LoadBalancer contains NodePort, which contains ClusterIP.</desc>
+  <rect class="k-box" x="10" y="150" width="80" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="50" y="180">client</text>
+  <rect class="k-panel" x="100" y="10" width="610" height="300" rx="12"/>
+  <text class="k-t-sm k-t-b" x="116" y="32">type: LoadBalancer</text>
+  <rect class="k-svc" x="116" y="145" width="120" height="60" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="176" y="171">cloud LB</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="176" y="191">203.0.113.10</text>
+  <rect class="k-node" x="252" y="46" width="450" height="256" rx="10"/>
+  <text class="k-t-sm k-t-b" x="268" y="68">type: NodePort, port 31080 on every node</text>
+  <rect class="k-svc" x="266" y="150" width="116" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="324" y="172">NodePort</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="324" y="190">nodeIP:31080</text>
+  <rect class="k-box" x="398" y="84" width="296" height="208" rx="10"/>
+  <text class="k-t-sm k-t-b" x="412" y="106">type: ClusterIP</text>
+  <rect class="k-svc" x="412" y="150" width="96" height="50" rx="8"/>
+  <text class="k-t k-t-b k-t-c" x="460" y="172">ClusterIP</text>
+  <text class="k-t-sm k-t-c k-t-mono" x="460" y="190">10.96.12.40</text>
+  <rect class="k-pod" x="540" y="114" width="140" height="44" rx="8"/>
+  <text class="k-t k-t-c" x="610" y="141">web-a :8080</text>
+  <rect class="k-pod" x="540" y="170" width="140" height="44" rx="8"/>
+  <text class="k-t k-t-c" x="610" y="197">web-b :8080</text>
+  <rect class="k-pod" x="540" y="226" width="140" height="44" rx="8"/>
+  <text class="k-t k-t-c" x="610" y="253">web-c :8080</text>
+  <path class="k-line" d="M90 175 H114" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M236 175 H264" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M382 175 H410" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M508 175 L538 136" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M508 175 L538 192" marker-end="url(#k-arrow)"/>
+  <path class="k-line" d="M508 175 L538 248" marker-end="url(#k-arrow)"/>
+  <circle class="k-dot" r="5">
+    <animateMotion dur="3s" repeatCount="indefinite" path="M50 175 H460 L538 192 H610"/>
+  </circle>
+</svg>
+<figcaption>Each type adds an outer layer. A LoadBalancer sends traffic to a NodePort on the nodes, the NodePort hands it to the ClusterIP rules, and those pick a Pod. ExternalName and headless Services sit outside this stack: they change what DNS returns instead of adding a virtual IP.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Type</th><th>Reachable from</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td><code>ClusterIP</code></td><td>Inside the cluster only</td><td>Service-to-service traffic. The default and by far the most common.</td></tr>
+    <tr><td><code>NodePort</code></td><td>Any node IP on a port in 30000 to 32767</td><td>Labs, bare metal behind your own load balancer, debugging.</td></tr>
+    <tr><td><code>LoadBalancer</code></td><td>An external IP provisioned by the cloud or a load balancer controller</td><td>Exposing a TCP or UDP service to the internet. For HTTP prefer one <a href="10-ingress-gateway.html">Ingress or Gateway</a>.</td></tr>
+    <tr><td><code>ExternalName</code></td><td>DNS only: a CNAME to an outside name</td><td>Giving an external database or API an in-cluster name.</td></tr>
+    <tr><td>Headless (<code>clusterIP: None</code>)</td><td>DNS returns Pod IPs directly</td><td>StatefulSets, client-side load balancing, peer discovery.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="type-clusterip">ClusterIP</h3>
+
+<p>Covered above. You can request a specific address inside the Service CIDR with <code>spec.clusterIP</code> (CoreDNS itself uses the well-known <code>10.96.0.10</code> on many clusters), but normally you let the API server pick one.</p>
+
+<pre class="yaml" data-file="api-clusterip.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: shop
+spec:
+  selector:
+    app: api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+    - name: metrics          # several ports on one Service, each with a name
+      port: 9090
+      targetPort: 9090</code></pre>
+
+<h3 id="type-nodeport">NodePort</h3>
+
+<p>A NodePort Service opens the same port on <strong>every</strong> node, whether or not a backend Pod runs there. Traffic to <code>anyNodeIP:nodePort</code> is forwarded to the Service's backends, possibly on another node. If you leave out <code>nodePort</code>, one is picked at random from the range (30000 to 32767 by default, configurable on the API server with <code>--service-node-port-range</code>).</p>
+
+<pre class="yaml" data-file="web-nodeport.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: web-nodeport
+  namespace: shop
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80            # still gets a ClusterIP on port 80
+      targetPort: http
+      nodePort: 30080     # fixed port on every node; omit to get a random one</code></pre>
+
+<pre class="shell"><code>kubectl apply -f web-nodeport.yaml
+kubectl get svc -n shop web-nodeport
+
+# Node addresses to try against
+kubectl get nodes -o wide
+
+# On kind, node IPs are Docker container IPs; test from inside the cluster
+kubectl run np-test --rm -it --restart=Never --image=nicolaka/netshoot:v0.13 -- curl -s http://172.18.0.3:30080</code></pre>
+
+<pre class="output"><code>NAME           TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)        AGE
+web-nodeport   NodePort   10.96.201.17   &lt;none&gt;        80:30080/TCP   5s</code></pre>
+
+<div class="callout warn">
+  <strong>NodePort limits</strong>
+  <p>Only about 2,700 ports exist in the range for the whole cluster, ports are awkward for clients, and you must manage firewalls and node IP changes yourself. NodePort is a building block, not usually the thing you hand to users.</p>
+</div>
+
+<h3 id="type-loadbalancer">LoadBalancer</h3>
+
+<p>A LoadBalancer Service asks the environment for an external load balancer. On a cloud, the <strong>cloud controller manager</strong> sees the Service, creates a cloud load balancer that targets the NodePort on your nodes, and writes the address into <code>status.loadBalancer.ingress</code>. Cloud-specific behaviour (internal vs public, NLB vs classic, health check paths) is controlled with annotations from your provider's docs.</p>
+
+<pre class="yaml" data-file="web-lb.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: web-lb
+  namespace: shop
+  annotations: {}             # cloud-specific settings go here
+spec:
+  type: LoadBalancer
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+  externalTrafficPolicy: Local   # keep the client source IP (see below)
+  loadBalancerSourceRanges:      # optional allow-list, if the provider supports it
+    - 203.0.113.0/24</code></pre>
+
+<pre class="shell"><code>kubectl apply -f web-lb.yaml
+
+# EXTERNAL-IP shows &lt;pending&gt; until something provisions a load balancer
+kubectl get svc -n shop web-lb --watch</code></pre>
+
+<p>On a local cluster there is no cloud, so EXTERNAL-IP stays <code>&lt;pending&gt;</code> forever unless you add a controller that plays the cloud's role:</p>
+
+<ul>
+  <li><strong>cloud-provider-kind</strong> (from the Kubernetes SIGs) runs on your machine next to a kind cluster and creates a small load balancer container for every LoadBalancer Service. Follow the project's README to install and start it; it needs access to the Docker socket.</li>
+  <li><strong>minikube tunnel</strong> does the same for minikube.</li>
+  <li><strong>MetalLB</strong> is the standard choice for bare metal and works on kind too: you give it a pool of addresses and it answers ARP (layer 2 mode) or announces routes with BGP.</li>
+</ul>
+
+<pre class="shell"><code># Install MetalLB (check https://metallb.io for the current version first)
+kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.14.9/config/manifests/metallb-native.yaml
+kubectl wait -n metallb-system --for=condition=Ready pod -l app=metallb --timeout=120s
+
+# Find the Docker network range kind uses, to pick a free slice of it for MetalLB
+docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}'</code></pre>
+
+<pre class="yaml" data-file="metallb-pool.yaml"><code>apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: kind-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - 172.18.255.200-172.18.255.250   # unused addresses inside the kind network
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: kind-l2
+  namespace: metallb-system
+spec:
+  ipAddressPools: ["kind-pool"]</code></pre>
+
+<div class="callout tip">
+  <strong>macOS and Windows</strong>
+  <p>With Docker Desktop, the kind network lives inside a VM, so addresses from MetalLB are reachable from Pods and from other containers but not from your browser. cloud-provider-kind handles this case for you; otherwise use <code>kubectl port-forward</code>.</p>
+</div>
+
+<h3 id="type-externalname">ExternalName</h3>
+
+<p>An ExternalName Service has no selector, no ClusterIP and no proxying at all. CoreDNS simply answers queries for it with a CNAME. It is a handy way to give an outside dependency an in-cluster name that you can later swap for a real in-cluster Service without changing the app.</p>
+
+<pre class="yaml" data-file="orders-db.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: orders-db
+  namespace: shop
+spec:
+  type: ExternalName
+  externalName: orders.abc123.eu-west-1.rds.amazonaws.com   # a DNS name, not an IP</code></pre>
+
+<div class="callout warn">
+  <strong>ExternalName is DNS only</strong>
+  <p>Ports in the spec are ignored, and the client still sends the <em>original</em> name in TLS SNI and the HTTP <code>Host</code> header (<code>orders-db.shop...</code>), which many HTTPS servers reject. Use it for protocols that do not care about the name, such as most databases, or for TLS clients you can configure with the real host name.</p>
+</div>
+
+<h3 id="type-headless">Headless Services</h3>
+
+<p>Setting <code>clusterIP: None</code> creates a <strong>headless</strong> Service: no virtual IP, no kube-proxy rules. DNS for the Service name returns the IPs of all ready Pods directly, and the client chooses. StatefulSets need one to give each Pod a stable DNS name (<a href="08-statefulsets-daemonsets-jobs.html">module 08</a>).</p>
+
+<pre class="yaml" data-file="db-headless.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: shop
+spec:
+  clusterIP: None            # headless
+  selector:
+    app: db
+  ports:
+    - name: postgres
+      port: 5432
+  publishNotReadyAddresses: true   # optional: let peers find each other while starting</code></pre>
+
+<pre class="shell"><code># A normal Service resolves to one virtual IP...
+kubectl run dns-a --rm -it --restart=Never --image=nicolaka/netshoot:v0.13 -n shop -- dig +short web.shop.svc.cluster.local
+
+# ...a headless one resolves to every ready Pod IP
+kubectl run dns-b --rm -it --restart=Never --image=nicolaka/netshoot:v0.13 -n shop -- dig +short db.shop.svc.cluster.local</code></pre>
+
+<h2 id="services-without-selectors">Services without selectors</h2>
+
+<p>Leave out the selector and Kubernetes creates the Service and its ClusterIP but no EndpointSlices. You then write the EndpointSlice yourself, pointing at any IPs you like: a database VM, a service in another cluster, a migration target. Clients inside the cluster use the Service name as usual, and kube-proxy balances over the addresses you listed.</p>
+
+<pre class="yaml" data-file="legacy-billing.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-billing
+  namespace: shop
+spec:                         # no selector
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: legacy-billing-1
+  namespace: shop
+  labels:
+    kubernetes.io/service-name: legacy-billing          # links the slice to the Service
+    endpointslice.kubernetes.io/managed-by: ops-team    # anything but the controller's name
+addressType: IPv4
+ports:
+  - name: http                # must match the Service port name
+    port: 8080
+    protocol: TCP
+endpoints:
+  - addresses: ["192.168.50.21"]
+    conditions:
+      ready: true
+  - addresses: ["192.168.50.22"]
+    conditions:
+      ready: true</code></pre>
+
+<div class="callout">
+  <strong>No health checks for manual endpoints</strong>
+  <p>Nothing probes these addresses. If one of the VMs goes down, kube-proxy keeps sending it a share of connections until you update the slice. Endpoint addresses also cannot be ClusterIPs of other Services or link-local addresses.</p>
+</div>
+
+<h2 id="kube-proxy">kube-proxy and its modes</h2>
+
+<p>kube-proxy is the component that turns Services and EndpointSlices into kernel rules on each node. It has several back ends, chosen with the <code>mode</code> setting in its configuration:</p>
+
+<table>
+  <thead><tr><th>Mode</th><th>How it works</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><code>iptables</code></td><td>A chain per Service and per endpoint in the <code>nat</code> table; random-probability rules pick the backend.</td><td>The long-time default on Linux. Rule updates get slower with tens of thousands of endpoints.</td></tr>
+    <tr><td><code>ipvs</code></td><td>Uses the kernel's IP Virtual Server load balancer, with real algorithms (round robin, least connections).</td><td>Was popular for very large clusters; it has fallen behind the other modes and newer guidance points to nftables. Check the release notes for its status in your version.</td></tr>
+    <tr><td><code>nftables</code></td><td>Uses the modern nftables framework with map lookups instead of long rule chains.</td><td>The newer mode, designed to replace both. It reached general availability in v1.33; check <code>kubectl version</code> and your distribution before switching.</td></tr>
+    <tr><td>None (replaced)</td><td>An eBPF data plane such as Cilium's kube-proxy replacement handles Services itself.</td><td>kube-proxy is not deployed at all.</td></tr>
+  </tbody>
+</table>
+
+<pre class="shell"><code># Which mode is kube-proxy using? (kubeadm and kind keep its config in a ConfigMap)
+kubectl get configmap kube-proxy -n kube-system -o jsonpath='{.data.config\.conf}' | grep -E '^mode'
+
+# Or ask the logs; look for "Using iptables Proxier" or similar
+kubectl logs -n kube-system -l k8s-app=kube-proxy --tail=100 | grep -i proxier</code></pre>
+
+<h3 id="inspect-iptables">Looking at the rules on a kind node</h3>
+
+<p>kind nodes are Docker containers, so you can step inside one and read exactly what kube-proxy wrote. Each Service gets a <code>KUBE-SVC-*</code> chain, and each endpoint a <code>KUBE-SEP-*</code> chain with the DNAT rule.</p>
+
+<pre class="shell"><code># Every Service chain on the node
+docker exec kind-worker iptables-save -t nat | grep KUBE-SVC | head -20
+
+# Follow one Service: the comment contains namespace/name:port
+docker exec kind-worker iptables-save -t nat | grep 'shop/web:http'
+
+# In nftables mode the rules live in a table called kube-proxy instead
+docker exec kind-worker nft list table ip kube-proxy | less</code></pre>
+
+<pre class="output"><code>-A KUBE-SERVICES -d 10.96.12.40/32 -p tcp -m comment --comment "shop/web:http cluster IP" -m tcp --dport 80 -j KUBE-SVC-4N57TFCL4MD7ZTDA
+-A KUBE-SVC-4N57TFCL4MD7ZTDA -m comment --comment "shop/web:http -&gt; 10.244.1.8:80" -m statistic --mode random --probability 0.33333333349 -j KUBE-SEP-6E7XQMQ4RAYOWTTM
+-A KUBE-SVC-4N57TFCL4MD7ZTDA -m comment --comment "shop/web:http -&gt; 10.244.2.7:80" -m statistic --mode random --probability 0.50000000000 -j KUBE-SEP-ZX7GRIZKSNUQ3LAJ
+-A KUBE-SVC-4N57TFCL4MD7ZTDA -m comment --comment "shop/web:http -&gt; 10.244.3.4:80" -j KUBE-SEP-PXD3YB4LHJAYKKW6
+-A KUBE-SEP-ZX7GRIZKSNUQ3LAJ -p tcp -m comment --comment "shop/web:http" -m tcp -j DNAT --to-destination 10.244.2.7:80</code></pre>
+
+<p>Notice the probabilities: the first rule matches one third of new connections; of the remaining two thirds, the second matches half; the last catches the rest. Each Pod ends up with one third. The chain hashes in your cluster will differ.</p>
+
+<h2 id="session-affinity">Session affinity</h2>
+
+<p>By default every new connection is balanced independently. If an application keeps per-client state in memory, you can ask kube-proxy to send all connections from the same client IP to the same Pod for a while:</p>
+
+<pre class="yaml" data-file="sticky.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-app
+  namespace: shop
+spec:
+  selector:
+    app: legacy-app
+  ports:
+    - port: 80
+      targetPort: 8080
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 3600     # default 10800 (3 hours)</code></pre>
+
+<div class="callout warn">
+  <strong>Affinity by IP is coarse</strong>
+  <p>Behind a NAT or a proxy, thousands of users share one source IP and all land on one Pod. It is better to keep session state in Redis or a database. If you need cookie-based stickiness, do it at L7 in an Ingress or Gateway.</p>
+</div>
+
+<h2 id="traffic-policies">Traffic policies: externalTrafficPolicy and internalTrafficPolicy</h2>
+
+<p>When traffic arrives at a node through a NodePort or load balancer, kube-proxy can either balance it across <em>all</em> backends in the cluster or only those on the same node.</p>
+
+<div class="grid-2">
+  <div class="panel">
+    <h4>externalTrafficPolicy: Cluster (default)</h4>
+    <p>Any node accepts the traffic and may forward it to a Pod on another node. To make the reply come back the same way, the node rewrites the source address to its own (SNAT), so <strong>the Pod sees a node IP, not the client IP</strong>. Load is even across Pods, but there is an extra hop.</p>
+  </div>
+  <div class="panel">
+    <h4>externalTrafficPolicy: Local</h4>
+    <p>A node only forwards to Pods on itself, with no SNAT, so <strong>the client source IP is preserved</strong>. Nodes without a local Pod drop the traffic; for LoadBalancer Services Kubernetes allocates a <code>healthCheckNodePort</code> so the cloud LB stops sending to those nodes. Load can be uneven if Pods are spread unevenly.</p>
+  </div>
+</div>
+
+<p><code>internalTrafficPolicy: Local</code> applies the same "this node only" rule to traffic from inside the cluster to the ClusterIP. It suits node-local agents run by a DaemonSet (a log or metrics collector) where crossing nodes would be wasteful. If no local Pod exists, the traffic is dropped, not rerouted.</p>
+
+<pre class="yaml" data-file="node-agent-svc.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: otel-agent
+  namespace: monitoring
+spec:
+  selector:
+    app: otel-agent           # a DaemonSet: one Pod per node
+  ports:
+    - name: otlp-grpc
+      port: 4317
+  internalTrafficPolicy: Local  # always talk to the agent on your own node</code></pre>
+
+<p>A gentler option for multi-zone clusters is <code>spec.trafficDistribution</code>, which <em>prefers</em> nearby endpoints but falls back to others. <code>PreferClose</code> was the first value; newer releases add more specific values such as <code>PreferSameZone</code>. Check the Service documentation for your version before relying on it.</p>
+
+<h2 id="dual-stack">Dual-stack Services</h2>
+
+<p>On a cluster configured for both IPv4 and IPv6, Pods get one address of each family and Services can too. Two fields control it:</p>
+
+<pre class="yaml" data-file="web-dualstack.yaml"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: web-ds
+  namespace: shop
+spec:
+  ipFamilyPolicy: PreferDualStack   # SingleStack (default), PreferDualStack or RequireDualStack
+  ipFamilies: [IPv6, IPv4]          # order decides the primary family (spec.clusterIP)
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: http</code></pre>
+
+<p>The Service then has two entries in <code>spec.clusterIPs</code>, and there is one EndpointSlice per address family. On a single-stack cluster <code>PreferDualStack</code> quietly falls back to one family, while <code>RequireDualStack</code> is rejected.</p>
+
+<h2 id="dns">Cluster DNS with CoreDNS</h2>
+
+<p>Every cluster runs a DNS server, almost always <strong>CoreDNS</strong>, as a Deployment in <code>kube-system</code> behind a Service traditionally named <code>kube-dns</code>. Its <code>kubernetes</code> plugin watches Services and EndpointSlices through the API and answers queries from that in-memory view; anything outside the cluster domain is forwarded to the upstream resolvers of the node. The kubelet writes the DNS Service IP into every Pod's <code>/etc/resolv.conf</code>.</p>
+
+<pre class="shell"><code># The DNS Service and the CoreDNS Pods behind it
+kubectl get svc,pods -n kube-system -l k8s-app=kube-dns
+
+# CoreDNS configuration (the Corefile)
+kubectl get configmap coredns -n kube-system -o yaml</code></pre>
+
+<h3 id="dns-records">Record formats</h3>
+
+<table>
+  <thead><tr><th>Name</th><th>Type</th><th>Answer</th></tr></thead>
+  <tbody>
+    <tr><td><code>web.shop.svc.cluster.local</code></td><td>A / AAAA</td><td>The ClusterIP of Service <code>web</code> in namespace <code>shop</code>.</td></tr>
+    <tr><td><code>db.shop.svc.cluster.local</code> (headless)</td><td>A / AAAA</td><td>One record per ready Pod IP.</td></tr>
+    <tr><td><code>db-0.db.shop.svc.cluster.local</code></td><td>A</td><td>One specific Pod behind a headless Service, when the Pod sets <code>hostname</code> and <code>subdomain</code> (StatefulSets do this for you).</td></tr>
+    <tr><td><code>_http._tcp.web.shop.svc.cluster.local</code></td><td>SRV</td><td>Port number and target name for the named port <code>http</code>.</td></tr>
+    <tr><td><code>orders-db.shop.svc.cluster.local</code> (ExternalName)</td><td>CNAME</td><td>The external name.</td></tr>
+    <tr><td><code>10-244-1-8.shop.pod.cluster.local</code></td><td>A</td><td>A Pod by its dashed IP. Rarely useful; it exists mainly for TLS certificates.</td></tr>
+  </tbody>
+</table>
+
+<p>The <code>cluster.local</code> suffix is the default cluster domain; some clusters change it, so applications should not hard-code it unless you control the cluster.</p>
+
+<h3 id="resolv-conf">Search domains and ndots</h3>
+
+<p>Look inside any Pod's <code>/etc/resolv.conf</code>:</p>
+
+<pre class="output"><code>search shop.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5</code></pre>
+
+<ul>
+  <li><strong>search</strong> lets short names work. From namespace <code>shop</code>, <code>web</code> becomes <code>web.shop.svc.cluster.local</code>, and <code>web.payments</code> becomes <code>web.payments.svc.cluster.local</code>, a Service in another namespace.</li>
+  <li><strong>ndots:5</strong> means "if the name has fewer than five dots, try the search domains <em>first</em>". That makes short names fast, but an external name such as <code>api.github.com</code> (two dots) is tried as <code>api.github.com.shop.svc.cluster.local</code>, then two more suffixes, before the real query. Each miss is a round trip, often for both A and AAAA.</li>
+</ul>
+
+<figure class="anim">
+<figcaption class="anim-title">A DNS lookup from inside a Pod</figcaption>
+<svg viewBox="0 0 720 290" role="img" aria-labelledby="svc-dns-title">
+  <title id="svc-dns-title">A Pod resolves the short name api through its resolv.conf and CoreDNS, then an external name walks the search list</title>
+  <rect class="k-pod" x="20" y="20" width="250" height="256" rx="12"/>
+  <text class="k-t-sm k-t-b" x="36" y="42">Pod client (namespace shop)</text>
+  <g data-hl="1,5,6">
+    <rect class="k-ctr" x="36" y="56" width="218" height="58" rx="8"/>
+    <text class="k-t k-t-b k-t-c" x="145" y="80">container: app</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="145" y="100" data-text="1:lookup api;5:connect 10.96.12.40:80;6:lookup pypi.org">lookup api</text>
+  </g>
+  <g data-hl="1-2">
+    <rect class="k-store" x="36" y="130" width="218" height="130" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="145" y="150">/etc/resolv.conf</text>
+    <text class="k-t-sm k-t-mono" x="48" y="172">nameserver 10.96.0.10</text>
+    <text class="k-t-sm k-t-mono" x="48" y="192">search shop.svc.cluster.local</text>
+    <text class="k-t-sm k-t-mono" x="96" y="210">svc.cluster.local</text>
+    <text class="k-t-sm k-t-mono" x="96" y="228">cluster.local</text>
+    <text class="k-t-sm k-t-mono" x="48" y="248">options ndots:5</text>
+  </g>
+
+  <path class="k-line-helm k-flow" d="M272 60 H528" marker-end="url(#k-arrow-helm)" data-show="3,6"/>
+  <text class="k-t-sm k-t-c k-t-mono" x="400" y="52" data-show="3,6" data-text="3:A? api.shop.svc.cluster.local;6:A? (four names in turn)">A? api.shop.svc.cluster.local</text>
+  <path class="k-line-ok" d="M528 96 H274" marker-end="url(#k-arrow-ok)" data-show="4"/>
+  <text class="k-t-sm k-t-c k-t-mono k-t-ok" x="400" y="116" data-show="4">A 10.96.12.40 (TTL 5s)</text>
+
+  <g data-show="2-">
+    <rect class="k-box" x="290" y="140" width="220" height="128" rx="8"/>
+    <text class="k-t-sm k-t-b k-t-c" x="400" y="160">search order (ndots:5)</text>
+    <g data-hl="2-4"><text class="k-t-sm" x="302" y="182" data-cls="6:k-t-bad" data-text="2:api.shop.svc.cluster.local;6:pypi.org.shop.svc.cluster.local">api.shop.svc.cluster.local</text></g>
+    <text class="k-t-sm" x="302" y="202" data-cls="6:k-t-bad" data-text="2:api.svc.cluster.local;6:pypi.org.svc.cluster.local">api.svc.cluster.local</text>
+    <text class="k-t-sm" x="302" y="222" data-cls="6:k-t-bad" data-text="2:api.cluster.local;6:pypi.org.cluster.local">api.cluster.local</text>
+    <g data-hl="6"><text class="k-t-sm" x="302" y="242" data-text="2:api;6:pypi.org">api</text></g>
+  </g>
+
+  <g data-hl="3-4,6">
+    <rect class="k-cp" x="530" y="40" width="170" height="74" rx="10"/>
+    <text class="k-t k-t-b k-t-c" x="615" y="66">CoreDNS</text>
+    <text class="k-t-sm k-t-c" x="615" y="84" data-text="1:Service kube-dns;6:forwards to upstream">Service kube-dns</text>
+    <text class="k-t-sm k-t-c k-t-mono" x="615" y="102">10.96.0.10:53</text>
+  </g>
+  <path class="k-line k-dash" d="M615 114 V198"/>
+  <text class="k-t-sm" x="624" y="160">watches</text>
+  <rect class="k-cp" x="530" y="200" width="170" height="50" rx="10"/>
+  <text class="k-t k-t-b k-t-c" x="615" y="230">API server</text>
+</svg>
+<ol class="anim-steps">
+  <li>The app asks the C library (or its runtime's resolver) for the address of <code>api</code>. The resolver reads <code>/etc/resolv.conf</code>, which the kubelet wrote when the Pod started.</li>
+  <li><code>api</code> has fewer than five dots, so the resolver builds candidates from the search list, starting with the Pod's own namespace.</li>
+  <li>The first candidate, <code>api.shop.svc.cluster.local</code>, is sent to <code>10.96.0.10</code>. That is itself a ClusterIP, so kube-proxy rules deliver the query to one of the CoreDNS Pods.</li>
+  <li>CoreDNS already knows every Service from its watch on the API server, so it answers immediately with the ClusterIP. The short TTL (5 seconds by default) keeps caches fresh.</li>
+  <li>The app connects to <code>10.96.12.40:80</code>, and the ClusterIP walkthrough above takes over.</li>
+  <li>Now the app looks up <code>pypi.org</code>. It has one dot, so the resolver tries all three cluster suffixes first; each returns NXDOMAIN. Only the fourth query, the bare name, is forwarded by CoreDNS to the upstream resolvers. Three wasted round trips per lookup, often doubled for AAAA.</li>
+</ol>
+</figure>
+
+<div class="callout tip">
+  <strong>Taming ndots for chatty clients</strong>
+  <p>Write fully qualified names with a trailing dot in configuration (<code>pypi.org.</code>, <code>web.shop.svc.cluster.local.</code>) to skip the search list entirely, or lower <code>ndots</code> for that Pod with <code>dnsConfig</code>. NodeLocal DNSCache (a per-node caching DaemonSet) is the cluster-wide fix when DNS latency or conntrack races on UDP become a problem.</p>
+</div>
+
+<h3 id="dns-policy">Pod dnsPolicy and dnsConfig</h3>
+
+<table>
+  <thead><tr><th>dnsPolicy</th><th>Behaviour</th></tr></thead>
+  <tbody>
+    <tr><td><code>ClusterFirst</code> (default)</td><td>Use cluster DNS; names outside the cluster domain are forwarded upstream by CoreDNS.</td></tr>
+    <tr><td><code>ClusterFirstWithHostNet</code></td><td>Same, for Pods with <code>hostNetwork: true</code> (otherwise they fall back to the node's resolver).</td></tr>
+    <tr><td><code>Default</code></td><td>Inherit the node's <code>/etc/resolv.conf</code>. Despite the name, this is not the default.</td></tr>
+    <tr><td><code>None</code></td><td>Ignore everything; use only what you put in <code>dnsConfig</code>.</td></tr>
+  </tbody>
+</table>
+
+<pre class="yaml" data-file="dns-tuned-pod.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: crawler
+  namespace: shop
+spec:
+  dnsPolicy: ClusterFirst
+  dnsConfig:                    # merged into the generated resolv.conf
+    options:
+      - name: ndots
+        value: "2"              # external names with 2+ dots go straight out
+      - name: single-request-reopen
+    searches:
+      - corp.example.com        # extra search domain appended to the list
+  containers:
+    - name: crawler
+      image: busybox:1.36
+      command: ["sh", "-c", "cat /etc/resolv.conf; sleep 3600"]</code></pre>
+
+<h2 id="working-with-services">Working with Services from the command line</h2>
+
+<h3 id="kubectl-expose">kubectl expose and create service</h3>
+
+<pre class="shell"><code># Create a ClusterIP Service for a Deployment, copying its selector
+kubectl expose deployment web -n shop --port=80 --target-port=8080 --name=web
+
+# Same, but as a NodePort; print the YAML instead of creating it
+kubectl expose deployment web -n shop --type=NodePort --port=80 --target-port=8080 --dry-run=client -o yaml
+
+# create service assumes the selector app=&lt;name&gt;
+kubectl create service clusterip api -n shop --tcp=80:8080
+
+# A headless Service imperatively
+kubectl create service clusterip db -n shop --clusterip="None" --tcp=5432:5432</code></pre>
+
+<h3 id="port-forward-svc">Reaching a Service from your laptop</h3>
+
+<pre class="shell"><code># Forward localhost:8080 to port 80 of the Service
+kubectl port-forward -n shop svc/web 8080:80
+
+# In another terminal
+curl -s http://localhost:8080/</code></pre>
+
+<div class="callout warn">
+  <strong>port-forward picks one Pod</strong>
+  <p><code>kubectl port-forward svc/web</code> resolves the Service to a single Pod when it starts and tunnels to that Pod through the API server. It does not load-balance and it does not use kube-proxy, so it cannot prove your Service rules work; it only proves the Pod does.</p>
+</div>
+
+<h3 id="debug-netshoot">Debugging with a netshoot Pod</h3>
+
+<p><code>nicolaka/netshoot</code> is an image packed with network tools (<code>curl</code>, <code>dig</code>, <code>nslookup</code>, <code>nc</code>, <code>tcpdump</code>, <code>iperf3</code>). Start one in the same namespace as the client you are debugging, and walk down the layers.</p>
+
+<pre class="shell"><code># An interactive toolbox Pod, deleted when you exit
+kubectl run netshoot -n shop --rm -it --restart=Never --image=nicolaka/netshoot:v0.13 -- bash
+
+# 1. Does the name resolve? (nslookup uses the search list)
+nslookup web
+
+# dig ignores the search list unless you ask for it
+dig +search +short web
+dig +short SRV _http._tcp.web.shop.svc.cluster.local
+
+# 2. Does the Service answer on its port?
+curl -sv --max-time 3 http://web:80/
+
+# 3. Does a Pod answer directly? (bypasses kube-proxy; take an IP from the EndpointSlice)
+curl -s --max-time 3 http://10.244.2.7:80/
+
+# 4. Is the port open at all?
+nc -zv web 80</code></pre>
+
+<table>
+  <thead><tr><th>Symptom</th><th>Likely layer</th><th>Check</th></tr></thead>
+  <tbody>
+    <tr><td>Name does not resolve</td><td>DNS or wrong namespace</td><td>Is CoreDNS running? Is it <code>web.other-ns</code>? Is the Service name spelled right?</td></tr>
+    <tr><td>Resolves, but times out</td><td>No ready endpoints, or a NetworkPolicy</td><td><code>kubectl get endpointslices -l kubernetes.io/service-name=web</code>; readiness probes; policies.</td></tr>
+    <tr><td>Connection refused</td><td>Wrong <code>targetPort</code>, or the app listens on 127.0.0.1</td><td>Compare <code>targetPort</code> with the port the process binds; the app must listen on <code>0.0.0.0</code>.</td></tr>
+    <tr><td>Pod IP works, Service IP does not</td><td>kube-proxy</td><td>kube-proxy Pod logs, the node's rules.</td></tr>
+  </tbody>
+</table>
+
+<section class="lab">
+  <h2 id="lab">Lab: load balancing, readiness, NodePort and DNS on kind</h2>
+  <p class="lab-goal">Goal: watch a ClusterIP spread connections over three Pods, see an unready Pod drop out of its EndpointSlice, reach the app through a NodePort from your own machine, and query cluster DNS. You need Docker, kind and kubectl (see <a href="03-cluster-setup.html">module 03</a>).</p>
+  <ol class="steps">
+    <li>
+      <p>Create a three-node kind cluster that maps host port 30080 to the same port on the control-plane node, so you can reach a NodePort from your laptop:</p>
+<pre class="yaml" data-file="kind-net.yaml"><code>kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 30080
+        protocol: TCP
+  - role: worker
+  - role: worker</code></pre>
+<pre class="shell"><code>kind create cluster --name net --config kind-net.yaml
+kubectl get nodes -o wide</code></pre>
+    </li>
+    <li>
+      <p>Deploy three replicas of <code>agnhost netexec</code>, a tiny test server whose <code>/hostname</code> endpoint returns the Pod name. The readiness probe passes as long as <code>/tmp/down</code> does not exist, which gives you a switch to make a Pod unready:</p>
+<pre class="yaml" data-file="whoami.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: whoami
+  template:
+    metadata:
+      labels:
+        app: whoami
+    spec:
+      containers:
+        - name: netexec
+          image: registry.k8s.io/e2e-test-images/agnhost:2.53
+          args: ["netexec", "--http-port=8080"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "test ! -e /tmp/down"]
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami
+spec:
+  selector:
+    app: whoami
+  ports:
+    - name: http
+      port: 80
+      targetPort: http</code></pre>
+<pre class="shell"><code>kubectl apply -f whoami.yaml
+kubectl rollout status deployment/whoami
+kubectl get pods -l app=whoami -o wide
+kubectl get svc whoami</code></pre>
+    </li>
+    <li>
+      <p>Call the Service twelve times from a client Pod. Each <code>curl</code> is a new connection, so you should see all three Pod names appear in a random mix:</p>
+<pre class="shell"><code>kubectl run client --rm -it --restart=Never --image=nicolaka/netshoot:v0.13 -- \
+  bash -c 'for i in $(seq 1 12); do curl -s http://whoami/hostname; echo; done'</code></pre>
+<pre class="output"><code>whoami-6c9f7d8b5-2xkqp
+whoami-6c9f7d8b5-r7m4t
+whoami-6c9f7d8b5-2xkqp
+whoami-6c9f7d8b5-hw9zn
+...</code></pre>
+    </li>
+    <li>
+      <p>Look at the EndpointSlice, then make one Pod unready and watch the slice change. Run the watch in a second terminal:</p>
+<pre class="shell"><code># Terminal 2: watch the slice
+kubectl get endpointslices -l kubernetes.io/service-name=whoami --watch
+
+# Terminal 1: flip one Pod to unready
+POD=$(kubectl get pods -l app=whoami -o jsonpath='{.items[0].metadata.name}')
+kubectl exec "$POD" -- touch /tmp/down
+
+# READY shows 0/1, but the Pod keeps Running
+kubectl get pods -l app=whoami
+
+# The endpoint stays in the slice with ready: false
+kubectl get endpointslices -l kubernetes.io/service-name=whoami -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"  ready="}{.conditions.ready}{"\n"}{end}'</code></pre>
+      <p>Repeat the curl loop from step 3: the unready Pod's name no longer appears. Then bring it back with <code>kubectl exec "$POD" -- rm /tmp/down</code> and confirm it rejoins.</p>
+    </li>
+    <li>
+      <p>Expose the same Pods through a NodePort on 30080 and call it from your own machine. The request enters the control-plane node and kube-proxy forwards it to a Pod on a worker:</p>
+<pre class="shell"><code>kubectl create service nodeport whoami-np --tcp=80:8080 --node-port=30080
+# create service uses the selector app=whoami-np; point it at our Pods instead
+kubectl set selector service whoami-np 'app=whoami'
+kubectl get svc whoami-np
+
+# From your laptop, through the kind port mapping
+for i in 1 2 3 4 5 6; do curl -s http://localhost:30080/hostname; echo; done</code></pre>
+    </li>
+    <li>
+      <p>Peek at the rules kube-proxy wrote for the Service on a node:</p>
+<pre class="shell"><code>docker exec net-worker iptables-save -t nat | grep 'default/whoami:http'</code></pre>
+      <p>If the command prints nothing, check the mode with the ConfigMap command from the <a href="#kube-proxy">kube-proxy section</a>; in nftables mode use <code>nft list table ip kube-proxy</code> instead.</p>
+    </li>
+    <li>
+      <p>Explore DNS from a toolbox Pod:</p>
+<pre class="shell"><code>kubectl run dns --rm -it --restart=Never --image=nicolaka/netshoot:v0.13 -- bash
+
+# Inside the Pod:
+cat /etc/resolv.conf
+nslookup whoami
+dig +search +short whoami
+dig +short SRV _http._tcp.whoami.default.svc.cluster.local
+dig +short kube-dns.kube-system.svc.cluster.local
+exit</code></pre>
+      <p>Compare the address from <code>nslookup whoami</code> with the CLUSTER-IP from <code>kubectl get svc whoami</code>. They match.</p>
+    </li>
+    <li>
+      <p>Clean up by deleting the cluster:</p>
+<pre class="shell"><code>kind delete cluster --name net</code></pre>
+    </li>
+  </ol>
+</section>
+
+<h2 id="commands">Command summary</h2>
+
+<table class="cmds">
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>kubectl get pods -o wide</code></td><td>Show Pod IPs and their nodes.</td></tr>
+    <tr><td><code>kubectl get nodes -o custom-columns=NAME:.metadata.name,PODCIDR:.spec.podCIDR</code></td><td>Pod CIDR assigned to each node.</td></tr>
+    <tr><td><code>kubectl get svc -A</code></td><td>List Services, types, ClusterIPs and ports in every namespace.</td></tr>
+    <tr><td><code>kubectl describe svc web</code></td><td>Selector, ports and ready endpoints of a Service.</td></tr>
+    <tr><td><code>kubectl get endpointslices -l kubernetes.io/service-name=web</code></td><td>The EndpointSlices behind a Service.</td></tr>
+    <tr><td><code>kubectl get endpointslices -l kubernetes.io/service-name=web -o yaml</code></td><td>Endpoint conditions (ready, serving, terminating) and target Pods.</td></tr>
+    <tr><td><code>kubectl expose deployment web --port=80 --target-port=8080</code></td><td>Create a ClusterIP Service for a Deployment.</td></tr>
+    <tr><td><code>kubectl expose deployment web --type=NodePort --port=80 --target-port=8080</code></td><td>Create a NodePort Service.</td></tr>
+    <tr><td><code>kubectl create service clusterip db --clusterip="None" --tcp=5432:5432</code></td><td>Create a headless Service.</td></tr>
+    <tr><td><code>kubectl create service externalname orders-db --external-name=orders.example.com</code></td><td>Create an ExternalName Service.</td></tr>
+    <tr><td><code>kubectl set selector service web 'app=web'</code></td><td>Replace a Service's selector.</td></tr>
+    <tr><td><code>kubectl get svc web -o jsonpath='{.spec.clusterIP}'</code></td><td>Print just the ClusterIP.</td></tr>
+    <tr><td><code>kubectl port-forward svc/web 8080:80</code></td><td>Tunnel a local port to one Pod behind a Service.</td></tr>
+    <tr><td><code>kubectl run netshoot --rm -it --restart=Never --image=nicolaka/netshoot:v0.13 -- bash</code></td><td>Start a throwaway network toolbox Pod.</td></tr>
+    <tr><td><code>nslookup web</code></td><td>Resolve a Service name using the Pod's search list (inside a Pod).</td></tr>
+    <tr><td><code>dig +short SRV _http._tcp.web.shop.svc.cluster.local</code></td><td>Look up the SRV record of a named port (inside a Pod).</td></tr>
+    <tr><td><code>kubectl get svc,pods -n kube-system -l k8s-app=kube-dns</code></td><td>Show the cluster DNS Service and CoreDNS Pods.</td></tr>
+    <tr><td><code>kubectl get configmap coredns -n kube-system -o yaml</code></td><td>Read the CoreDNS Corefile.</td></tr>
+    <tr><td><code>kubectl get configmap kube-proxy -n kube-system -o yaml</code></td><td>Read kube-proxy's configuration, including its mode.</td></tr>
+    <tr><td><code>kubectl logs -n kube-system -l k8s-app=kube-proxy</code></td><td>kube-proxy logs from every node.</td></tr>
+    <tr><td><code>docker exec kind-worker iptables-save -t nat</code></td><td>Dump the NAT rules kube-proxy wrote on a kind node.</td></tr>
+    <tr><td><code>docker exec kind-worker nft list table ip kube-proxy</code></td><td>Dump kube-proxy's rules in nftables mode.</td></tr>
+  </tbody>
+</table>
+
+<h2 id="check-yourself">Check yourself</h2>
+
+<details class="quiz">
+  <summary>A Service exists and DNS resolves its name, but every request times out. What do you check first?</summary>
+  <p>Its endpoints: <code>kubectl get endpointslices -l kubernetes.io/service-name=NAME</code> or <code>kubectl describe svc NAME</code>. An empty list means the selector does not match the Pod labels (or the Pods are in another namespace), or the Pods are not Ready. If endpoints exist, check the <code>targetPort</code> and any NetworkPolicies.</p>
+</details>
+
+<details class="quiz">
+  <summary>Why does <code>ping</code> to a ClusterIP fail even though <code>curl</code> to it works?</summary>
+  <p>A ClusterIP is virtual. kube-proxy only installs rules for the Service's protocol and ports, so ICMP has nothing to match and no host owns the address to reply.</p>
+</details>
+
+<details class="quiz">
+  <summary>You need the real client IP in your web server's logs behind a LoadBalancer Service. What do you change, and what is the trade-off?</summary>
+  <p>Set <code>externalTrafficPolicy: Local</code>. Nodes then only forward to local Pods without SNAT, so the source IP is preserved, and the cloud LB uses the health check node port to skip nodes without a Pod. The trade-off is potentially uneven load, since each node's share is split only among its own Pods.</p>
+</details>
+
+<details class="quiz">
+  <summary>A Pod in namespace <code>shop</code> calls <code>http://billing/</code> but billing lives in namespace <code>finance</code>. What name should it use, and why does the short name fail?</summary>
+  <p><code>billing.finance</code> (or the full <code>billing.finance.svc.cluster.local</code>). The first search domain is the Pod's own namespace, so <code>billing</code> expands to <code>billing.shop.svc.cluster.local</code>, which does not exist.</p>
+</details>
+
+<details class="quiz">
+  <summary>When would you choose a headless Service over a normal ClusterIP Service?</summary>
+  <p>When clients need to know the individual Pod addresses: StatefulSet members that address each other by stable name (<code>db-0.db</code>), databases that do their own peer discovery, or clients that do their own load balancing such as gRPC with client-side balancing.</p>
+</details>
+
+<details class="quiz">
+  <summary>Your gRPC clients all hit the same backend Pod even with five replicas. Why?</summary>
+  <p>kube-proxy balances per connection, and gRPC keeps one long-lived HTTP/2 connection carrying many requests. Use client-side balancing over a headless Service, or an L7 proxy (Gateway API GRPCRoute, a service mesh) that balances individual requests.</p>
+</details>
+
+<h2 id="takeaways">Key takeaways</h2>
+
+<ul class="takeaways">
+  <li>Every Pod gets a routable IP and can reach every other Pod without NAT; the CNI plugin builds that network with overlays, routes or eBPF.</li>
+  <li>A Service is a stable virtual IP and DNS name in front of the Ready Pods that match its selector, listed in EndpointSlices.</li>
+  <li>kube-proxy implements ClusterIPs as DNAT rules on every node; balancing is random and per connection.</li>
+  <li>ClusterIP, NodePort and LoadBalancer stack on each other; ExternalName and headless Services change DNS answers instead.</li>
+  <li>Readiness decides traffic: an unready Pod stays in the slice with <code>ready: false</code> and gets no new connections.</li>
+  <li><code>externalTrafficPolicy: Local</code> preserves client IPs at the cost of even spreading.</li>
+  <li>CoreDNS serves <code>name.namespace.svc.cluster.local</code>; the search list and <code>ndots:5</code> make short names work and external names slower.</li>
+  <li>Debug top-down from a netshoot Pod: DNS, Service port, Pod IP, then kube-proxy.</li>
+</ul>
+
+</article>
+</main>
+<script src="../assets/js/search-index.js"></script>
+<script src="../assets/js/site.js"></script>
+</body>
+</html>
